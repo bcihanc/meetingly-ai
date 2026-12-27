@@ -16,6 +16,7 @@ use crate::private_model::{PinnedModel, PrivateModelService};
 use crate::reports::{Claim, Running};
 use crate::session::RecordingSession;
 use crate::settings::SettingsStore;
+use crate::shared::{is_language, language};
 use crate::speech_out::Voice;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -688,9 +689,11 @@ impl PracticeService {
         }
         let about = meeting.practice.clone().unwrap_or_else(|| PracticeAbout { topic: meeting.title.clone(), ..Default::default() });
         let code = self.deps.settings.get().output_language;
-        let language = answer_language(&self.deps.settings, Some(&code));
         let background = self.background(&about, model.budget);
-        let (request, shortened) = feedback_request(&Material { about: &about, background: &background, turns: &turns }, &language, model.budget);
+        let material = Material { about: &about, background: &background, turns: &turns };
+        // As it was stored: the setting may have changed since.
+        let spoken = if is_language(&meeting.language) { &meeting.language } else { &code };
+        let (request, shortened) = feedback_request(&material, language(&code), language(spoken), model.budget);
         let reply = model.chat.chat(request, None, Task::Report, None).await.map_err(|e| {
             crate::error!("practice", "the feedback failed: {}", e.message);
             describe_without_quotes(&e)
@@ -953,6 +956,35 @@ pub(crate) mod tests {
         phases.dedup();
         let expected = ["preparing 1", "speaking 1", "answering 1", "preparing 2", "speaking 2", "answering 2", "preparing 3", "speaking 3", "answering 3", "feedback 3", "idle 0"];
         assert_eq!(phases, expected);
+    }
+
+    #[tokio::test]
+    async fn stronger_answers_are_in_the_language_of_the_practice_whatever_is_set_later() {
+        let r = rehearsal(vec![Reply::Text("Neden biz?"), Reply::Text(FEEDBACK)]);
+        r.settings.update(&json!({ "audioLanguage": "tr", "outputLanguage": "de" }), Origin::Local);
+        r.start(1).await.unwrap();
+        r.answer(1, "Ürünü seviyorum").await;
+        r.ended().await;
+        let id = r.stored().id;
+        let written = || until("the end of the request", || !r.practice.running.has(&id));
+        // Both settings have changed since; only the language to read the feedback in follows.
+        r.settings.update(&json!({ "audioLanguage": "fr", "outputLanguage": "es" }), Origin::Local);
+        written().await;
+        r.practice.write_feedback(&id).unwrap();
+        r.has_asked(3).await;
+        written().await;
+        let sent = r.main.requests();
+        for (body, read) in [(&sent[1], "German"), (&sent[2], "Spanish")] {
+            assert!(body.contains(&format!("Respond in {read}")) && body.contains("version of answer 1 in Turkish"), "{body}");
+        }
+        assert!(!sent[2].contains("French") && !sent[2].contains("German"));
+        assert_eq!((r.stored().language.as_str(), r.stored().summary.unwrap()["language"].clone()), ("tr", json!("es")));
+
+        // A record that does not say what was spoken: nothing is guessed.
+        r.meetings.update(&id, false, |m| m.language = String::new());
+        r.practice.write_feedback(&id).unwrap();
+        r.has_asked(4).await;
+        assert!(r.main.requests()[3].contains("Respond in Spanish") && !r.main.requests()[3].contains("only the stronger answers"));
     }
 
     #[tokio::test]

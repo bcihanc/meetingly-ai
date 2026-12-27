@@ -531,7 +531,7 @@ export interface MeetingView extends MeetingItem {
   lines: { n: number; label: string; text: string; at: number }[]
 }
 
-/** What the model says about a practice. */
+/** What the model says about a practice, in the answer language. Only `better` is in the language that was spoken. */
 export interface PracticeFeedback {
   worked: string[]
   improve: string[]
