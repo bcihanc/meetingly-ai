@@ -645,6 +645,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::chat::{Capture, ChatDeps, ChatService};
     use crate::llm::{Chat, Llm};
+    use crate::refine_queue::{FinalText, RefineQueue};
     use crate::settings::{Meta, Origin};
     use crate::suggestions::SuggestionService;
     use crate::test_server::{Reply, TestServer};
@@ -862,6 +863,30 @@ pub(crate) mod tests {
                 assert!(session.last_to_answer().is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn finish_takes_the_sentence_another_thread_is_handing_on() {
+        let (session, socket, _m) = setup();
+        session.start().await.unwrap();
+        let current = socket.lock().unwrap().clone().unwrap();
+        // The second pass as in LocalAsrSocket: its lines go through the session's listeners, and Finish flushes it.
+        let s = current.clone();
+        let queue = RefineQueue::new(Arc::new(move |f: FinalText, _| said(&s, &f.text, "them", f.speech_final)));
+        let q = queue.clone();
+        *current.at_the_end.lock().unwrap() = Some(Arc::new(move || q.flush()));
+        let (started, has_started) = std::sync::mpsc::channel();
+        session.events.on("transcript", move |_| {
+            let _ = started.send(());
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let id = queue.hold(FinalText { channel: 1, text: "live words".into(), speech_final: true });
+        let handing_on = std::thread::spawn(move || queue.resolve(id, "The last words"));
+        has_started.recv().unwrap();
+        let meeting = session.finish().await.expect("a meeting with that sentence");
+        assert_eq!(meeting.full_transcript_text, "Them: The last words");
+        handing_on.join().unwrap();
     }
 
     struct Wired {

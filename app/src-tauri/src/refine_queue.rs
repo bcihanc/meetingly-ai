@@ -3,7 +3,7 @@
 //! pass fails, comes back empty or takes longer than the timeout). Utterances leave in the order they came.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -17,7 +17,8 @@ type Emit = Arc<dyn Fn(FinalText, bool) + Send + Sync>;
 
 pub struct RefineQueue {
     waiting: Mutex<(BTreeMap<u32, FinalText>, u32)>,
-    /// Held while a line is handed on. `emit` must not call back into the queue, except for `waiting_text`.
+    /// Held while a line is handed on, and by `flush`. `emit` must not call back into the queue, except for
+    /// `waiting_text`.
     handing_on: Mutex<()>,
     emit: Emit,
     timeout: Duration,
@@ -77,18 +78,25 @@ impl RefineQueue {
         self.waiting.lock().unwrap().0.len()
     }
 
-    /// Everything waiting goes on now, as the live model wrote it.
+    /// Everything waiting goes on now, as the live model wrote it. A line that another thread is handing on has
+    /// arrived too when this returns.
     pub fn flush(&self) {
+        let _turn = self.turn();
         let ids: Vec<u32> = self.waiting.lock().unwrap().0.keys().copied().collect();
         for id in ids {
-            self.release(id, None);
+            self.release_in_turn(id, None);
         }
     }
 
-    /// One at a time: the timers run on other threads, and the next line must not overtake one on its way out.
     fn release(&self, id: u32, text: Option<String>) {
-        let _turn = self.handing_on.lock().unwrap();
+        let _turn = self.turn();
         self.release_in_turn(id, text);
+    }
+
+    /// One at a time: the timers run on other threads, and the next line must not overtake one on its way out.
+    /// The lock guards no data, so a listener that panicked under it does no harm to the lines after.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.handing_on.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn release_in_turn(&self, id: u32, text: Option<String>) {
@@ -184,5 +192,43 @@ mod tests {
         q.resolve(next, "two");
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(*out.lock().unwrap(), vec!["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn a_flush_waits_for_a_line_that_is_on_its_way_out() {
+        let out = Arc::new(Mutex::new(vec![]));
+        let sink = out.clone();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let emit: Emit = Arc::new(move |f: FinalText, _| {
+            let _ = started.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            sink.lock().unwrap().push(f.text);
+        });
+        let q = RefineQueue::with(emit, Duration::from_millis(5000), 4);
+        let id = q.hold(fin(1, "last words"));
+        let other = q.clone();
+        let handing_on = std::thread::spawn(move || other.resolve(id, "The last words."));
+        has_started.recv().unwrap();
+        assert_eq!(q.size(), 0, "nothing waits any more, yet the line has not arrived");
+        q.flush(); // Finish saves the meeting right after this
+        assert_eq!(*out.lock().unwrap(), vec!["The last words."]);
+        handing_on.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_panics_costs_one_line_not_the_rest() {
+        let out = Arc::new(Mutex::new(vec![]));
+        let sink = out.clone();
+        let emit: Emit = Arc::new(move |f: FinalText, _| {
+            assert_ne!(f.text, "one", "a listener's own mistake");
+            sink.lock().unwrap().push(f.text);
+        });
+        let q = RefineQueue::with(emit, Duration::from_millis(5000), 4);
+        let (one, two, _three) = (q.hold(fin(1, "one")), q.hold(fin(1, "two")), q.hold(fin(1, "three")));
+        let other = q.clone();
+        assert!(std::thread::spawn(move || other.resolve(one, "one")).join().is_err());
+        q.resolve(two, "two");
+        q.flush();
+        assert_eq!(*out.lock().unwrap(), vec!["two", "three"]);
     }
 }
