@@ -330,25 +330,23 @@ impl DocumentStore {
         let added = Loaded::new(Document { id: uuid::Uuid::new_v4().simple().to_string(), name, text: text.to_string(), enabled: true });
         let mut documents = self.documents.lock().unwrap();
         documents.push(added);
-        self.persist(&documents);
-        Ok(())
+        self.persist(&documents).inspect_err(|_| {
+            documents.pop();
+        })
     }
 
-    pub fn set_enabled(&self, id: &str, enabled: bool) {
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
         let mut documents = self.documents.lock().unwrap();
-        if let Some(d) = documents.iter_mut().find(|d| d.document.id == id) {
-            d.document.enabled = enabled;
-            self.persist(&documents);
-        }
+        let Some(at) = documents.iter().position(|d| d.document.id == id) else { return Ok(()) };
+        let before = std::mem::replace(&mut documents[at].document.enabled, enabled);
+        self.persist(&documents).inspect_err(|_| documents[at].document.enabled = before)
     }
 
-    pub fn remove(&self, id: &str) {
+    pub fn remove(&self, id: &str) -> Result<(), String> {
         let mut documents = self.documents.lock().unwrap();
-        let before = documents.len();
-        documents.retain(|d| d.document.id != id);
-        if documents.len() != before {
-            self.persist(&documents);
-        }
+        let Some(at) = documents.iter().position(|d| d.document.id == id) else { return Ok(()) };
+        let removed = documents.remove(at);
+        self.persist(&documents).inspect_err(|_| documents.insert(at, removed))
     }
 
     /// What the switched-on documents hold for this question, at most `max_chars` characters. All of their text
@@ -398,7 +396,7 @@ impl DocumentStore {
         out
     }
 
-    fn persist(&self, documents: &[Loaded]) {
+    fn persist(&self, documents: &[Loaded]) -> Result<(), String> {
         let result = (|| -> std::io::Result<()> {
             if let Some(dir) = self.file.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -413,9 +411,10 @@ impl DocumentStore {
             }
             std::fs::rename(&tmp, &self.file)
         })();
-        if let Err(e) = result {
+        result.map_err(|e| {
             crate::error!("documents", "failed to write store: {e}");
-        }
+            t("The document could not be saved.")
+        })
     }
 }
 
@@ -659,8 +658,8 @@ mod tests {
         let list = store.list();
         assert_eq!(list.iter().map(|d| (d.name.len(), d.chars, d.enabled)).collect::<Vec<_>>(), [(6, 12, true), (6, 6, true), (200, 5, true)]);
         assert_ne!(list[0].id, list[1].id);
-        store.set_enabled(&list[0].id, false);
-        store.remove(&list[1].id);
+        store.set_enabled(&list[0].id, false).unwrap();
+        store.remove(&list[1].id).unwrap();
         let again = DocumentStore::new(file.clone()).list();
         assert_eq!(again.iter().map(|d| (d.id.clone(), d.enabled)).collect::<Vec<_>>(), [(list[0].id.clone(), false), (list[2].id.clone(), true)]);
         #[cfg(unix)]
@@ -677,8 +676,8 @@ mod tests {
         let store = DocumentStore::new(file.clone());
         assert!(store.list().is_empty());
         assert_eq!(store.for_question("broken", 12_000), "");
-        store.set_enabled("nothing", true);
-        store.remove("nothing");
+        store.set_enabled("nothing", true).unwrap();
+        store.remove("nothing").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[{broken");
         store.add("a.txt", "new").unwrap();
         assert_eq!(DocumentStore::new(file).list().len(), 1);
@@ -698,6 +697,22 @@ mod tests {
         assert_eq!(store.for_question("", whole.chars().count() - 1), "");
     }
 
+    #[test]
+    fn a_change_that_cannot_be_written_is_refused_and_not_kept() {
+        let file = tmp("unwritable");
+        let store = DocumentStore::new(file.clone());
+        store.add("cv.pdf", "Ada").unwrap();
+        let before = store.list();
+        // A folder where the temporary file goes makes every write fail.
+        std::fs::create_dir(file.with_extension("json.tmp")).unwrap();
+        let refused = Err("The document could not be saved.".to_string());
+        assert_eq!(store.add("notes.md", "Rust"), refused);
+        assert_eq!(store.set_enabled(&before[0].id, false), refused);
+        assert_eq!(store.remove(&before[0].id), refused);
+        assert_eq!(store.list(), before);
+        assert_eq!(store.for_question("", 12_000), "cv.pdf:\nAda");
+    }
+
     /// 10,000 characters in lines of 50, with a marked line at the start, the middle and the end.
     fn long_text(mark: &str) -> String {
         (0..200).map(|i| if i % 90 == 0 { format!("{mark} {i:03} {:.<w$}\n", "", w = 44 - mark.chars().count()) } else { format!("{:ş<49}\n", i) }).collect()
@@ -709,7 +724,7 @@ mod tests {
         store.add("cv.pdf", &long_text("kubernetes")).unwrap();
         store.add("off.md", &long_text("kubernetes")).unwrap();
         store.add("notes.md", &long_text("kubernetes")).unwrap();
-        store.set_enabled(&store.list()[1].id, false);
+        store.set_enabled(&store.list()[1].id, false).unwrap();
         let out = store.for_question("Kubernetes deneyimin var mı?", 12_000);
         assert!(out.chars().count() <= 12_000 && out.starts_with("cv.pdf:\n"), "{out}");
         assert!(!out.contains("off.md"), "a switched-off document never appears");

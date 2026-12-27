@@ -108,6 +108,7 @@ export function MeetingView({ id, line, asking, onBack }: { id: string; line: nu
             label={t("Ask about this meeting")}
             includePrivate={false}
             disabled={meeting.localOnly && !host}
+            onScreen={answering}
             onAsk={() => setAt({ line: null, fromAnswer: false })}
           >
             {/* Nothing is said about the private model before the settings are here. */}

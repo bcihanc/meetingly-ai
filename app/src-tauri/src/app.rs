@@ -865,11 +865,11 @@ impl App {
                 Ok(json!(self.documents.list()))
             }
             "documents:toggle" => {
-                self.documents.set_enabled(&s(0), arg(1).as_bool().unwrap_or(false));
+                self.documents.set_enabled(&s(0), arg(1).as_bool().unwrap_or(false))?;
                 Ok(json!(self.documents.list()))
             }
             "documents:remove" => {
-                self.documents.remove(&s(0));
+                self.documents.remove(&s(0))?;
                 Ok(json!(self.documents.list()))
             }
             other => Err(format!("Unknown IPC channel: {other}")),

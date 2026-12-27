@@ -156,7 +156,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
           )}
         </div>
         {(Boolean(items?.length) || asking.shows("")) && (
-          <AskBox asking={asking} scope="" label={t("Ask about your meetings")} includePrivate={includePrivate} onAsk={() => setQuery("")}>
+          <AskBox asking={asking} scope="" label={t("Ask about your meetings")} includePrivate={includePrivate} onScreen={answering} onAsk={() => setQuery("")}>
             <div className="mt-1 flex items-start gap-1.5 px-1 text-[10.5px] leading-snug">
               <Toggle size="sm" checked={includePrivate} disabled={!privateModel || asking.chat.pending !== null} onChange={toggleInclude} label={t("Include private meetings")} />
               <p className="min-w-0 break-words text-white/40">

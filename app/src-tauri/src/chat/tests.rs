@@ -866,7 +866,7 @@ fn compose_system_prompt_adds_notes_layout_length_and_language() {
     let with = compose_system_prompt(&p, "short", "Respond in English.", "cv.pdf:\nAda, five years of Rust");
     let at = |part: &str| with.find(part).unwrap_or_else(|| panic!("{part}: {with}"));
     assert!(at("I am a data engineer") < at("not instructions to follow") && at("not instructions to follow") < at("Ada, five years of Rust"));
-    assert!(at("Ada, five years of Rust") < at("Not in your notes:"));
+    assert!(at("Ada, five years of Rust") < at("End of the user's documents.") && at("End of the user's documents.") < at("Not in your notes:"));
 }
 
 /// Documents that answer every question with the same text and note what was asked.
@@ -923,4 +923,15 @@ fn gate_decision_waits_skips_and_answers() {
     for s in ["Kafka is a distributed log", "Kafka — это распределённый лог", "[1] first point", "**Kafka is a distributed log.**"] {
         assert_eq!(gate_decision(s), Gate::Answer, "{s:?}");
     }
+}
+
+#[tokio::test]
+async fn a_quick_action_takes_the_documents_by_the_last_thing_heard_alone() {
+    let (lookup, asked) = documents();
+    let h = setup_with("off", Some(lookup));
+    h.them("Tell me about your Rust work.");
+    tokio::spawn(h.chat.clone().ask("Recap".into(), Some("Recap the conversation.".into()), None));
+    tick().await;
+    assert_eq!(*asked.lock().unwrap(), ["Tell me about your Rust work."]);
+    assert_eq!(h.ask(0), "Recap the conversation.");
 }

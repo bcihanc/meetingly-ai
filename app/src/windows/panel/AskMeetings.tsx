@@ -55,10 +55,12 @@ export function useAsking() {
     }
   }
 
-  /** Cancels the question that is running; the answers before it stay. */
+  /** Cancels the question that is running; the answers before it stay, and it goes back into its empty field. */
   const cancel = () => {
     turn.current++
+    const { scope, pending } = chat
     setChat((c) => ({ ...c, pending: null }))
+    if (pending !== null) setDrafts((all) => (all[scope]?.trim() ? all : { ...all, [scope]: pending }))
     void api.invoke("meetings:ask-cancel")
   }
 
@@ -143,6 +145,7 @@ export function AskBox({
   label,
   includePrivate,
   disabled,
+  onScreen,
   onAsk,
   children
 }: {
@@ -151,6 +154,8 @@ export function AskBox({
   label: string
   includePrivate: boolean
   disabled?: boolean
+  /** Whether this scope's conversation is on screen. */
+  onScreen: boolean
   onAsk: () => void
   children?: ReactNode
 }) {
@@ -182,10 +187,15 @@ export function AskBox({
         />
         {/* Keys, so that a click on one button cannot reach the one that takes its place. */}
         {running ? (
-          <Button key="cancel" variant="secondary" size="sm" onClick={asking.cancel}>{t("Cancel")}</Button>
+          <>
+            {chat.scope !== scope && (
+              <p key="elsewhere" className="min-w-0 max-w-[45%] self-center text-[10.5px] leading-tight text-white/45">{t("Another question is still running.")}</p>
+            )}
+            <Button key="cancel" variant="secondary" size="sm" onClick={asking.cancel}>{t("Cancel")}</Button>
+          </>
         ) : (
           <>
-            {asking.shows(scope) && (
+            {onScreen && (
               <Button key="new" variant="ghost" size="sm" className="px-1.5" onClick={asking.clear}>{t("New question")}</Button>
             )}
             <Button key="ask" type="submit" variant="primary" size="icon-sm" disabled={disabled || !draft.trim()} title={t("Ask")} aria-label={t("Ask")}>

@@ -548,7 +548,6 @@ export interface MeetingAnswer {
   leftOut: number
 }
 
-/** Plans the relay knows. "guest" is the allowance for builds from before accounts. */
 /** A document whose text goes along with questions as background; the file itself is not kept. */
 export interface DocumentInfo {
   id: string
@@ -557,6 +556,7 @@ export interface DocumentInfo {
   enabled: boolean
 }
 
+/** Plans the relay knows. "guest" is the allowance for builds from before accounts. */
 export type PlanName = "guest" | "free" | "lite" | "pro" | "unlimited"
 
 export interface PlanUsage {
