@@ -1,10 +1,11 @@
-//! Every session is also a plain text file (Documents/Meetingly), readable without an account and without any AI
-//! (port of electron/services/transcriptFiles.ts). Saved every minute while listening; a crash loses at most a minute.
-//! A private meeting's file goes to the app's own data folder instead, because Documents may be cloud-synced.
+//! Every session is also a plain text file, readable without an account and without any AI (port of
+//! electron/services/transcriptFiles.ts). It goes to Documents/Meetingly; a private meeting's goes to the app's own
+//! data folder instead, because Documents may be cloud-synced.
+//! Saved every minute while listening; a crash loses at most a minute.
 
 use crate::i18n::tv;
 use crate::meetings::Meeting;
-use crate::session::format_transcript;
+use crate::session::{format_transcript, RecordingSession};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -94,6 +95,20 @@ impl TranscriptAutosave {
         } else {
             &self.dir
         }
+    }
+
+    /// Settings changed: a session that just turned private has its file moved at once, not at the next minute.
+    pub fn follow_privacy(&self, session: &RecordingSession) {
+        if session.sync_privacy() {
+            if let Err(e) = self.save() {
+                crate::warn!("session", "could not save the transcript so far: {e}");
+            }
+        }
+    }
+
+    /// A new session begins: an earlier one that never finished keeps its file.
+    pub fn forget(&self) {
+        *self.state.lock().unwrap() = (None, 0);
     }
 
     pub fn set_draft(&self, f: Draft) {

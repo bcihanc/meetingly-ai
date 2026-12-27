@@ -133,6 +133,7 @@ impl App {
             let plan = plan.clone();
             let autosave_f = autosave.clone();
             let autosave_d = autosave.clone();
+            let autosave_s = autosave.clone();
             let last = last_transcript.clone();
             RecordingSession::new(SessionDeps {
                 settings: settings.clone(),
@@ -149,6 +150,7 @@ impl App {
                     Err(e) => crate::warn!("session", "could not save the transcript file: {e}"),
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
+                on_started: Some(Arc::new(move || autosave_s.forget())),
                 create_socket: None,
             })
         };
@@ -217,7 +219,7 @@ impl App {
             let a = Arc::downgrade(&app);
             app.settings.on_change(move |_, _| {
                 if let Some(a) = a.upgrade() {
-                    a.session.sync_privacy();
+                    a.autosave.follow_privacy(&a.session);
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();

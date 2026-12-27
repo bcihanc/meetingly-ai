@@ -567,7 +567,7 @@ function SettingsTab({ settings, update }: {
         </SettingRow>
       </div>
       <div className="flex items-center gap-1 border-t border-white/10 p-1.5">
-        <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void api.invoke("transcripts:reveal")} title={t("Every session is saved as a text file in Documents/Meetingly.")}>
+        <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void api.invoke("transcripts:reveal")} title={t("Every session is saved as a text file in Documents/Meetingly. Meetings kept on this computer are saved in the app's own folder.")}>
           <FolderOpen className="h-3 w-3" /> {t("Saved transcripts")}
         </Button>
         <span className="min-w-0 flex-1 truncate pr-1.5 text-right text-[10.5px] text-white/30" title={`Meetingly ${settings.version}`}>v{settings.version}</span>

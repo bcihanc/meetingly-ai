@@ -35,6 +35,8 @@ pub struct SessionDeps {
     pub cloud_transcription: Arc<dyn Fn() -> bool + Send + Sync>,
     pub on_finished: Option<Arc<dyn Fn(&Meeting) + Send + Sync>>,
     pub on_discarded: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// A new session begins (not a resume).
+    pub on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Injectable for tests.
     pub create_socket: Option<CreateSocket>,
 }
@@ -171,12 +173,13 @@ impl RecordingSession {
     }
 
     /// Settings changed: a running session becomes private when the switch is on, and never goes back.
-    pub fn sync_privacy(&self) {
+    /// True when this call made it private.
+    pub fn sync_privacy(&self) -> bool {
         let keep_local = self.deps.settings.get().keep_meetings_local;
         let mut st = self.state.lock().unwrap();
-        if st.status != "idle" && keep_local {
-            st.private = true;
-        }
+        let turned = st.status != "idle" && keep_local && !st.private;
+        st.private |= turned;
+        turned
     }
 
     pub async fn start(&self) -> Result<Value, String> {
@@ -194,6 +197,9 @@ impl RecordingSession {
             st.private = false;
             st.reconnects = 0;
             st.started_at = Some(now_ms());
+        }
+        if let Some(f) = &self.deps.on_started {
+            f();
         }
         self.set_status("connecting", None);
         self.sync_privacy();
@@ -605,6 +611,10 @@ mod tests {
     }
 
     fn setup() -> (Arc<RecordingSession>, Arc<Mutex<Option<Arc<FakeSocket>>>>, Arc<MeetingStore>) {
+        setup_with(None)
+    }
+
+    fn setup_with(on_started: Option<Arc<dyn Fn() + Send + Sync>>) -> (Arc<RecordingSession>, Arc<Mutex<Option<Arc<FakeSocket>>>>, Arc<MeetingStore>) {
         let dir = std::env::temp_dir().join(format!("meetingly-session-{}-{}", std::process::id(), crate::chat::new_id()));
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "win32".into(), locale: "en".into() }));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
@@ -619,6 +629,7 @@ mod tests {
             cloud_transcription: Arc::new(|| true),
             on_finished: None,
             on_discarded: None,
+            on_started,
             create_socket: Some(Arc::new(move |_d, _l, sink| {
                 let s = Arc::new(FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::new(0) });
                 *l.lock().unwrap() = Some(s.clone());
@@ -767,6 +778,72 @@ mod tests {
         assert!(file.starts_with(&private));
         assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn turning_private_midway_saves_at_once_and_only_then() {
+        let (session, socket, _m) = setup();
+        let root = std::env::temp_dir().join(format!("meetingly-once-{}-{}", std::process::id(), crate::chat::new_id()));
+        let (documents, private) = (root.join("documents"), root.join("private"));
+        let autosave = TranscriptAutosave::new(documents.clone(), private.clone());
+        let s = session.clone();
+        autosave.set_draft(Arc::new(move || s.draft()));
+        let files = |dir: &std::path::Path| std::fs::read_dir(dir).map(|d| d.map(|e| e.unwrap().path()).collect::<Vec<_>>()).unwrap_or_default();
+        let current = || socket.lock().unwrap().clone().unwrap();
+        let switch = |on: bool| {
+            session.deps.settings.update(&json!({ "keepMeetingsLocal": on }), Origin::Local);
+            autosave.follow_privacy(&session); // the settings listener in App::start
+        };
+
+        session.start().await.unwrap();
+        said(&current(), "The salary is confidential", "them", true);
+        autosave.save().unwrap();
+        switch(true);
+        assert_eq!((files(&documents).len(), files(&private).len()), (0, 1), "moved without waiting for the next minute");
+
+        said(&current(), "More words", "them", true);
+        switch(true); // any later settings change
+        assert!(!std::fs::read_to_string(&files(&private)[0]).unwrap().contains("More words"), "only the change to private writes");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_leaves_the_file_of_an_unfinished_one() {
+        let slot: Arc<Mutex<Option<Arc<TranscriptAutosave>>>> = Arc::new(Mutex::new(None));
+        let s = slot.clone();
+        let (session, socket, _m) = setup_with(Some(Arc::new(move || s.lock().unwrap().as_ref().unwrap().forget())));
+        let root = std::env::temp_dir().join(format!("meetingly-idle-{}-{}", std::process::id(), crate::chat::new_id()));
+        let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
+        *slot.lock().unwrap() = Some(autosave.clone());
+        let d = session.clone();
+        autosave.set_draft(Arc::new(move || d.draft()));
+        let texts = || {
+            let mut all: Vec<String> = std::fs::read_dir(root.join("documents")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+            all.sort();
+            all
+        };
+        let current = || socket.lock().unwrap().clone().unwrap();
+
+        session.start().await.unwrap();
+        said(&current(), "Session A words", "them", true);
+        autosave.save().unwrap();
+        session.set_status("idle", None); // the engine gave up: no Finish, no Discard
+
+        // Session B is discarded before its first save: A's file is not B's to remove.
+        session.start().await.unwrap();
+        said(&current(), "Discarded words", "them", true);
+        session.cancel();
+        autosave.discard();
+        assert_eq!(texts().len(), 1);
+
+        session.start().await.unwrap();
+        said(&current(), "Session B words", "them", true);
+        said(&current(), "and more of them", "them", true);
+        autosave.save().unwrap();
+        let all = texts();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|t| t.contains("Session A words")) && all.iter().any(|t| t.contains("Session B words")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
