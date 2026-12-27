@@ -743,6 +743,7 @@ impl CloudSync {
             language: r["language"].as_str().filter(|l| !l.is_empty()).unwrap_or("en").into(),
             status: r["status"].as_str().unwrap_or("completed").into(),
             summary: r.get("summary").filter(|s| !s.is_null()).cloned(),
+            report_error: None,
             local_only: None,
             kind: existing.as_ref().and_then(|e| e.kind.clone()),
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(|| parse_time(r["created"].as_str().unwrap_or(""))),

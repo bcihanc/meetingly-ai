@@ -36,10 +36,10 @@ pub fn describe_own_key_error(status: Option<u16>, raw: &str, base_url: &str, mo
         Some(401) | Some(403) => tv("{host} rejected the API key. Check the key and try again.", &[("host", host)]),
         Some(404) => tv("{host} answered 404: check the API address and the model name ({model}).", &[("host", host), ("model", model.into())]),
         Some(429) => tv("{host} says you are over your rate limit or out of credits.", &[("host", host)]),
-        Some(s) => tv("{host} answered with an error ({status}): {detail}", &[("host", host), ("status", s.to_string()), ("detail", detail)]),
-        None => tv("Cannot reach {host}: {detail}", &[("host", host), ("detail", detail)]),
+        Some(s) => tv("{host} answered with an error ({status}): {detail}", &[("host", host), ("status", s.to_string()), ("detail", detail.clone())]),
+        None => tv("Cannot reach {host}: {detail}", &[("host", host), ("detail", detail.clone())]),
     };
-    LlmError { status, message, own_key: true, ..Default::default() }
+    LlmError { status, message, own_key: true, server_text: detail, ..Default::default() }
 }
 
 #[derive(Deserialize)]

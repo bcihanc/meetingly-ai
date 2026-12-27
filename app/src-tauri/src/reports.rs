@@ -4,7 +4,7 @@
 use crate::archive::labelled;
 use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
-use crate::llm::{ai_ready, no_endpoint_message, Chat, LlmError, Message, Task};
+use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::private_model::PrivateModelService;
 use crate::settings::SettingsStore;
@@ -202,6 +202,12 @@ impl ReportGenerator {
         self.running.lock().unwrap().insert(id.into()).then(|| Claim { running: self.running.clone(), id: id.into() })
     }
 
+    /// Whether this meeting's report is being written: false only after everybody has heard of its end.
+    #[cfg(test)]
+    pub(crate) fn is_running(&self, id: &str) -> bool {
+        self.running.lock().unwrap().contains(id)
+    }
+
     /// The same, waiting for it. A meeting whose report is being written already is returned as it is.
     pub async fn generate(&self, meeting_id: &str) -> Option<Meeting> {
         if let Some(claim) = self.claim(meeting_id) {
@@ -227,12 +233,13 @@ impl ReportGenerator {
     async fn write(&self, meeting: Meeting, writer: Writer) {
         let id = meeting.id.as_str();
         if meeting.full_transcript_text.trim().is_empty() {
-            self.meetings.update(id, false, |m| m.status = "failed".into());
+            self.failed(id, t("This meeting has no transcript."));
             return;
         }
         self.meetings.update(id, false, |m| {
             m.status = "processing".into();
             m.summary = None;
+            m.report_error = None;
         });
         let language = self.settings.get().output_language;
         match report(&meeting, &writer, &language).await {
@@ -257,9 +264,16 @@ impl ReportGenerator {
             }
             Err(err) => {
                 crate::error!("reports", "generation failed: {}", err.message);
-                self.meetings.update(id, false, |m| m.status = "failed".into());
+                self.failed(id, describe_without_quotes(&err));
             }
         }
+    }
+
+    fn failed(&self, id: &str, why: String) {
+        self.meetings.update(id, false, |m| {
+            m.status = "failed".into();
+            m.report_error = Some(why);
+        });
     }
 }
 
@@ -274,7 +288,7 @@ async fn report(meeting: &Meeting, writer: &Writer, language: &str) -> Result<Va
     let notes = notes(&meeting.full_transcript_text, writer, language).await?;
     let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref())).await?;
     let summary = parse_report(&reply, language);
-    if is_report(&reply, &summary) { Ok(summary) } else { Err(LlmError::message("the reply is not a report")) }
+    if is_report(&reply, &summary) { Ok(summary) } else { Err(LlmError::message(t("The model's answer was not a report. Try again, or use another model."))) }
 }
 
 /// What the report request carries instead of a transcript that is too long for it: notes on its parts, made one
@@ -293,7 +307,7 @@ async fn notes(transcript: &str, writer: &Writer, language: &str) -> Result<Opti
             break;
         }
         if round == NOTE_ROUNDS || size > before / 10 * 9 {
-            return Err(LlmError::message("the notes do not get short enough"));
+            return Err(LlmError::message(t("The private model's context size is too small for this meeting.")));
         }
         before = size;
         let what = if round == 0 { "a meeting transcript" } else { "the notes on a meeting" };
@@ -304,7 +318,7 @@ async fn notes(transcript: &str, writer: &Writer, language: &str) -> Result<Opti
             let cut_into = if round == 0 && labelled(part).0.is_empty() { speaker } else { "" };
             let reply = ask(writer, language, build_notes_prompt(what, part, (i + 1, parts.len()), cut_into, words)).await?;
             if reply.trim().is_empty() {
-                return Err(LlmError::message("a part of the meeting got no notes"));
+                return Err(LlmError::message(t("The model gave no answer for a part of this meeting. Try again, or use another model.")));
             }
             written.push(reply.trim().to_string());
             speaker = part.lines().rev().map(|line| labelled(line).0).find(|label| !label.is_empty()).unwrap_or(speaker);
@@ -570,6 +584,63 @@ mod tests {
             let p = private("report", "Them: hello", 4096, vec![Reply::Text(reply)]);
             let meeting = p.report().await;
             assert_eq!((meeting.status.as_str(), meeting.title.trim()), ("completed", "Plan"), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_report_says_why_until_the_next_one_starts() {
+        let p = private("why-failed", "Them: hello", 4096, vec![Reply::Status(401), Reply::Text("**TITLE:**\nPlan")]);
+        let host = crate::own_key::host_of(&p.model.url);
+        assert_eq!(p.report().await.report_error, Some(format!("{host} rejected the API key. Check the key and try again.")));
+
+        // Gone as soon as the next one begins, not only when it works.
+        let (seen, store) = (Arc::new(Mutex::new(vec![])), Arc::downgrade(&p.meetings));
+        let s = seen.clone();
+        p.meetings.on_changed(move |_| {
+            let m = store.upgrade().unwrap().get("m1").unwrap();
+            s.lock().unwrap().push((m.status, m.report_error));
+        });
+        assert_eq!(p.report().await.report_error, None);
+        assert_eq!(*seen.lock().unwrap(), [("processing".to_string(), None), ("completed".to_string(), None)]);
+    }
+
+    #[tokio::test]
+    async fn every_way_to_fail_has_its_words() {
+        let long = "Them: a few words\n".repeat(400);
+        for (transcript, reply, why) in [
+            ("Them: hello", "I'm sorry, no.", "The model's answer was not a report. Try again, or use another model."),
+            (&long, leak("blah ".repeat(2000)), "The private model's context size is too small for this meeting."),
+            (&long, "<think>so much to", "The model gave no answer for a part of this meeting. Try again, or use another model."),
+            (" \n", "**TITLE:**\nPlan", "This meeting has no transcript."),
+        ] {
+            let p = private("failing", transcript, 2048, vec![Reply::Text(reply)]);
+            assert_eq!(p.report().await.report_error.as_deref(), Some(why));
+        }
+
+        // Nobody listens there.
+        let p = private("unreachable", "Them: hello", 4096, vec![Reply::Status(500)]);
+        p.settings.update(&json!({ "privateModel": { "baseUrl": "http://127.0.0.1:1/v1", "model": "m", "key": "" } }), Origin::Local);
+        assert!(p.report().await.report_error.unwrap().starts_with("Cannot reach 127.0.0.1:1: "));
+    }
+
+    #[tokio::test]
+    async fn the_reason_never_quotes_the_meeting() {
+        let transcript = "Them: The offer is SECRET-42 and nobody else may know";
+        for status in [400, 401, 404, 413, 429, 500] {
+            let p = private("quoting", transcript, 4096, vec![Reply::Echo(status)]);
+            // The same for a meeting that is not private, from the main endpoint.
+            let main = TestServer::start(vec![Reply::Echo(status)]);
+            let (settings, meetings, reports) = services("quoting-main");
+            save_endpoint(&settings, &main);
+            meetings.update("m1", false, |m| m.full_transcript_text = transcript.into());
+            for meeting in [p.report().await, reports.generate("m1").await.unwrap()] {
+                assert_eq!(meeting.status, "failed", "{status}");
+                let why = meeting.report_error.unwrap();
+                assert!(!why.contains("Analyze") && !why.contains("SECRET-42"), "{status}: {why}");
+                if matches!(status, 400 | 413 | 500) {
+                    assert_eq!(why, format!("The AI server answered with an error ({status}). The log file has the details."));
+                }
+            }
         }
     }
 

@@ -54,11 +54,12 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     localOnly: i === 1,
     kind: null,
     summary: hasReport ? REPORT : null,
+    reportError: i === 5 ? "Cannot reach localhost:11434: Connection error: error sending request for url (http://localhost:11434/v1/chat/completions)" : null,
     lines
   }
 })
 const stored = (id) => meetings.find((m) => m.id === id)
-const item = ({ summary, lines, ...rest }) => rest
+const item = ({ summary, reportError, lines, ...rest }) => rest
 let pending = null
 const finishReport = (m) => {
   Object.assign(m, { status: "completed", hasReport: true, summary: REPORT })
@@ -80,7 +81,7 @@ const answers = {
   "meetings:report": (id) => {
     const m = stored(id)
     if (m.localOnly && !settings.privateModel) throw new Error("Set a private model in Settings to make this report.")
-    m.status = "processing"
+    Object.assign(m, { status: "processing", reportError: null })
     emit("meetings:changed")
     setTimeout(() => finishReport(m), 1500)
   },

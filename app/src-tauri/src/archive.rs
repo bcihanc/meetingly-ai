@@ -133,10 +133,11 @@ pub fn item(m: &Meeting) -> Value {
     })
 }
 
-/// One opened meeting: the list entry, the report and the numbered transcript.
+/// One opened meeting: the list entry, the report or why it failed, and the numbered transcript.
 pub fn view(m: &Meeting) -> Value {
     let mut out = item(m);
     out["summary"] = report(m);
+    out["reportError"] = json!(m.report_error);
     out["lines"] = json!(lines(m));
     out
 }
@@ -352,7 +353,7 @@ mod tests {
         let old: Meeting = serde_json::from_value(json!({ "id": "x", "fullTranscriptText": "Them: hi" })).unwrap();
         assert_eq!(item(&old), json!({ "id": "x", "title": "", "startTime": 0.0, "duration": 0.0, "status": "", "hasReport": false, "localOnly": false, "kind": null }));
         let v = view(&old);
-        assert_eq!(v["summary"], Value::Null);
+        assert_eq!((v["summary"].clone(), v["reportError"].clone()), (Value::Null, Value::Null));
         assert_eq!(v["lines"], json!([{ "n": 0, "label": "Them", "text": "hi", "at": 0.0 }]));
         assert_eq!(find(&[old], "hi")[0]["line"], 0);
     }
@@ -369,6 +370,14 @@ mod tests {
         let v = view(&m);
         assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["kind"].clone()), (json!(true), json!(true), json!("practice")));
         assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr" }));
+    }
+
+    #[test]
+    fn an_opened_meeting_says_why_its_report_failed() {
+        let mut m = meeting("a", 1.0, vec![]);
+        m.report_error = Some("Cannot reach the server".into());
+        assert_eq!(view(&m)["reportError"], "Cannot reach the server");
+        assert!(item(&m).get("reportError").is_none(), "the list does without it");
     }
 
     /// cargo test --release --lib -- --ignored search_speed --nocapture

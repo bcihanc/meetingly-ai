@@ -45,6 +45,9 @@ pub struct Meeting {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Value>,
+    /// Why the last report failed, in words for the user. It quotes nothing of the meeting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_only: Option<bool>,
     /// "practice", or none for a meeting that was recorded.
@@ -203,6 +206,17 @@ mod tests {
         assert_eq!(written[0]["kind"], "practice");
         assert!(written[1].get("kind").is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_reason_of_a_failed_report_is_optional_in_the_file() {
+        let old: Meeting = serde_json::from_str(r#"{"id":"o","status":"failed"}"#).unwrap();
+        assert_eq!(old.report_error, None);
+        assert!(serde_json::to_value(&old).unwrap().get("reportError").is_none());
+        let failed = Meeting { report_error: Some("why".into()), ..old };
+        let written = serde_json::to_value(&failed).unwrap();
+        assert_eq!(written["reportError"], "why");
+        assert_eq!(serde_json::from_value::<Meeting>(written).unwrap(), failed);
     }
 
     #[test]

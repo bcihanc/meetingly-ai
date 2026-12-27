@@ -147,7 +147,12 @@ function Report({ meeting }: { meeting: Meeting }) {
   const label = meeting.localOnly && host ? t("Make report with {host}", { host }) : failed ? t("Try again") : t("Make report")
   return (
     <div className="flex flex-wrap items-center gap-2">
-      {failed && meeting.localOnly && <p className="text-white/45">{t("The report was not finished.")}</p>}
+      {failed && (
+        <div className="w-full min-w-0">
+          <p className="text-white/45">{t("The report was not finished.")}</p>
+          {meeting.reportError && <p className="break-words text-[11px] text-rose-300">{meeting.reportError}</p>}
+        </div>
+      )}
       <Button variant="primary" size="sm" className="max-w-full" disabled={asking} onClick={() => void make()} title={label}>
         <span className="truncate">{label}</span>
       </Button>

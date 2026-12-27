@@ -489,6 +489,8 @@ export interface Meeting {
   language: LanguageCode
   status: MeetingStatus
   summary?: MeetingSummary
+  /** Why the last report failed, in the interface language. Rust app only. */
+  reportError?: string
   /**
    * Recorded with "Keep meetings on this computer": after its end only the private model may get its text, also once
    * the setting is turned off.
@@ -516,6 +518,8 @@ export interface MeetingItem {
 /** One opened meeting. */
 export interface MeetingView extends MeetingItem {
   summary: MeetingSummary | null
+  /** Why the last report failed; null when it did not, or when nobody knows. */
+  reportError: string | null
   /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
   lines: { n: number; label: string; text: string; at: number }[]
 }

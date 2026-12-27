@@ -8,6 +8,8 @@ pub enum Reply {
     /// The assistant's answer: JSON, or server-sent events when the request asks to stream.
     Text(&'static str),
     Status(u16),
+    /// An error that repeats the request, as some servers write them.
+    Echo(u16),
     Redirect(String),
 }
 
@@ -92,10 +94,17 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, keys: &Mutex<Vec<String>>
             (200, "Content-Type: application/json\r\n".to_string(), answer.to_string())
         }
         Reply::Status(code) => (*code, "Content-Type: application/json\r\n".to_string(), r#"{"error":{"message":"test status"}}"#.to_string()),
+        Reply::Echo(code) => (*code, "Content-Type: application/json\r\n".to_string(), serde_json::json!({ "error": { "message": asked(&body) } }).to_string()),
         Reply::Redirect(to) => (307, format!("Location: {to}\r\n"), String::new()),
     };
     let response = format!("HTTP/1.1 {status} Test\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
     let _ = reader.into_inner().write_all(response.as_bytes());
+}
+
+/// The last message of a request.
+fn asked(body: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    body["messages"].as_array().and_then(|m| m.last()?["content"].as_str()).unwrap_or("").to_string()
 }
 
 #[cfg(test)]

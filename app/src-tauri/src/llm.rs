@@ -123,6 +123,8 @@ pub struct LlmError {
     pub aborted: bool,
     /// Could not connect, or timed out.
     pub network: bool,
+    /// What the server wrote, as `message` repeats it.
+    pub server_text: String,
 }
 
 impl LlmError {
@@ -210,6 +212,18 @@ pub fn describe_relay_error(err: &LlmError) -> String {
         return t("Cannot reach the Meetingly server. Check your internet connection.");
     }
     err.message.clone()
+}
+
+/// `describe_relay_error` for a message that is kept. What the server wrote stays out, because it can quote the
+/// request; the log has it.
+pub fn describe_without_quotes(err: &LlmError) -> String {
+    let text = describe_relay_error(err);
+    match err.status {
+        Some(status) if err.code().is_empty() && !err.server_text.is_empty() && text.contains(&err.server_text) => {
+            tv("The AI server answered with an error ({status}). The log file has the details.", &[("status", status.to_string())])
+        }
+        _ => text,
+    }
 }
 
 /// Receives each streamed piece of the reply (spelled out: async_trait would otherwise pin the lifetime).
@@ -322,7 +336,7 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
                 let parsed: Option<Value> = serde_json::from_str(&text).ok();
                 let relay = parsed.as_ref().and_then(|v| v.get("error")).and_then(|e| serde_json::from_value::<RelayError>(e.clone()).ok());
                 let message = relay.as_ref().map(|r| r.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{status} {}", text.chars().take(200).collect::<String>()));
-                return Err(LlmError { status: Some(status), relay, message, ..Default::default() });
+                return Err(LlmError { status: Some(status), relay, server_text: message.clone(), message, ..Default::default() });
             }
             Err(e) => {
                 if attempt == 0 && (policy.repeat_after_timeout || !e.is_timeout()) {
@@ -482,6 +496,11 @@ mod tests {
         assert_eq!(describe_relay_error(&LlmError { network: true, ..Default::default() }), "Cannot reach the Meetingly server. Check your internet connection.");
         let own = LlmError { own_key: true, message: "api.openai.com rejected the API key.".into(), status: Some(401), ..Default::default() };
         assert_eq!(describe_relay_error(&own), "api.openai.com rejected the API key.");
+        // From the relay: its own refusals stay, a text it only passes on does not.
+        let passed_on = LlmError { status: Some(400), message: "400 your words".into(), server_text: "400 your words".into(), ..Default::default() };
+        assert_eq!(describe_relay_error(&passed_on), "400 your words");
+        assert_eq!(describe_without_quotes(&passed_on), "The AI server answered with an error (400). The log file has the details.");
+        assert_eq!(describe_without_quotes(&relay("busy", None, 0.0)), "Another request is still running. Try again in a moment.");
     }
 
     fn temp_settings(tag: &str) -> Arc<SettingsStore> {

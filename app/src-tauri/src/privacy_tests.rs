@@ -13,7 +13,6 @@ use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
 use crate::test_server::{Reply, TestServer};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,8 +28,6 @@ struct World {
     chat: Arc<ChatService>,
     suggestions: Arc<SuggestionService>,
     reports: Arc<ReportGenerator>,
-    /// How often a stored meeting has changed.
-    changes: Arc<AtomicUsize>,
 }
 
 fn world() -> World {
@@ -62,12 +59,7 @@ fn world() -> World {
     });
     let suggestions = SuggestionService::new(settings.clone(), llm, session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
-    let changes = Arc::new(AtomicUsize::new(0));
-    let count = changes.clone();
-    meetings.on_changed(move |_| {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
-    World { settings, meetings, session, socket, chat, suggestions, reports, changes }
+    World { settings, meetings, session, socket, chat, suggestions, reports }
 }
 
 impl World {
@@ -79,9 +71,12 @@ impl World {
         said(&self.socket.lock().unwrap().clone().unwrap(), text, "them", true);
     }
 
-    async fn ask(&self, text: &str) {
+    /// Asks in chat; the question must have reached `main`, because chat drops one without a word while it is busy.
+    async fn ask(&self, main: &TestServer, text: &str) {
+        until("the answer before this question", || !self.chat.is_busy()).await;
         self.chat.clone().send(text.into(), None).await;
         assert_eq!(self.chat.history().last().unwrap().kind, "text", "answered, not refused");
+        assert!(main.requests().iter().any(|body| last_message(body) == text), "\"{text}\" was never sent");
     }
 
     /// The only private meeting there is.
@@ -89,11 +84,13 @@ impl World {
         self.meetings.list().into_iter().find(Meeting::is_local_only).expect("a private meeting")
     }
 
-    /// Presses the report button and waits until the report is written, or has failed.
+    /// Presses the report button and waits until the report is written, or has failed. The button does nothing while
+    /// the report before it still ends.
     async fn make_report(&self) -> Meeting {
-        let before = self.changes.load(Ordering::SeqCst);
-        self.reports.make(&self.private_meeting().id).unwrap();
-        until("a begun and ended report", || self.changes.load(Ordering::SeqCst) == before + 2).await;
+        let id = self.private_meeting().id;
+        until("the end of the report before", || !self.reports.is_running(&id)).await;
+        self.reports.make(&id).unwrap();
+        until("the end of the report", || !self.reports.is_running(&id)).await;
         self.private_meeting()
     }
 
@@ -105,12 +102,18 @@ impl World {
         self.session.start().await.unwrap();
         self.hear("The offer is SECRET-42, and that stays between the two of us until the board has decided on it in May.");
         until("the auto-answer", || self.chat.history().len() == 2).await;
-        self.ask("What about parental leave?").await;
+        self.ask(main, "What about parental leave?").await;
         // The engine hands on its last words while the session ends.
         let socket = self.socket.lock().unwrap().clone().unwrap();
         let s = Arc::downgrade(&socket);
         *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "One last thing about SECRET-42", "them", true)));
     }
+}
+
+/// What the user's side said last in a request.
+fn last_message(body: &str) -> String {
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().into()
 }
 
 fn assert_no_secrets(bodies: &[String]) {
@@ -158,20 +161,20 @@ async fn after_a_private_meeting_only_the_private_model_gets_its_text() {
     assert_eq!(main.requests().len(), before, "nothing but questions goes to the main endpoint");
 
     // Chat, the Answer button and suggested questions.
-    w.ask("Write a mail about the launch").await;
+    w.ask(&main, "Write a mail about the launch").await;
     assert!(!w.chat.clone().answer_last().await);
     w.suggestions.clone().refresh().await;
     assert_eq!(main.requests().len(), before + 1);
 
     // Another main endpoint.
     w.set("ownKey", &other_main);
-    w.ask("Make it shorter").await;
+    w.ask(&other_main, "Make it shorter").await;
     assert_eq!(w.make_report().await.status, "completed");
     assert_eq!((other_main.requests().len(), private.requests().len()), (1, 5));
 
     // The switch turned off: this meeting stays private.
     keep_local(&w.session, false);
-    w.ask("And friendlier").await;
+    w.ask(&other_main, "And friendlier").await;
     assert_eq!(w.make_report().await.status, "completed");
     assert_eq!((other_main.requests().len(), private.requests().len()), (2, 6));
 
@@ -179,8 +182,7 @@ async fn after_a_private_meeting_only_the_private_model_gets_its_text() {
     w.session.start().await.unwrap();
     w.hear("The launch is in May");
     until("the auto-answer", || other_main.requests().len() == 3).await;
-    until("the end of it", || !w.chat.is_busy()).await;
-    w.ask("Who owns the launch?").await;
+    w.ask(&other_main, "Who owns the launch?").await;
     let normal = w.session.finish().await.unwrap();
     until("its report", || w.meetings.get(&normal.id).unwrap().summary.is_some()).await;
     assert!(other_main.requests().last().unwrap().contains("The launch is in May"));
