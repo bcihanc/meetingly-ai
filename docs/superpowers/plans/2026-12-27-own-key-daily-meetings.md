@@ -542,4 +542,44 @@ Measured on 2026-12-27 on macOS arm64 (Node 24.22.2, cargo 1.97.0), before any c
 
 ## Not tested
 
-Filled in by Task 19.
+What was checked, on 2026-12-27: a debug build on one Mac (Apple M4 Pro, macOS 26.6.2). The model was a local test server with fixed answers, the speech came from files made with `say`, and the interface ran in Chromium with a fake app (`vite.mock.config.mts`). In the real app only the four tabs were looked at, in Turkish. Everything below is open.
+
+**Left for the user**
+
+1. One meeting with the user's own endpoint.
+2. The time to the first word with 5 and with 60 minutes of memory.
+3. One spoken practice.
+
+**Systems**
+
+- Windows and Linux: nothing was run or compiled there. New and untried on them: the system voices (System.Speech, `spd-say`), the process that reads a document, windows and tray. On Windows also key storage, whose code in `secret_box.rs` changed. On Linux also the Answer button without system audio.
+- `spd-say` does not tell whether it has a voice for the language, so on Linux a question may count as read aloud although it was not.
+- Intel Macs and older macOS versions.
+- A real profile of the original app, with its settings, meetings and key. Old files are read in unit tests only.
+- The workflows in `.github/`, because nothing was pushed.
+- A release build, the installer, starting with the system, and an update from a feed. Only the rule "no feed, no update" has a test.
+
+**AI**
+
+- No real provider or model was asked. How good answers, reports, citations, practice questions and feedback are, and whether small models keep to the format, is not known.
+- Real speed: long reports on a slow model, the 10-minute limit, and a transcript that is split for a real context size.
+- A saved key: the test endpoints had none, so the Mac's keychain was not used in the running app, for the main key or for the private model.
+- A private model on another computer: the question before saving was seen in the preview only.
+- Text stayed off the main endpoint after a private meeting in every run and in `privacy_tests.rs`. Follow-up questions about a private meeting were not asked in the real app.
+
+**Sound**
+
+- The real microphone, real call audio and the permission questions of macOS. The test files played the other side only; the user's own side, and both at once, were not heard by the real engine.
+- Nothing was played aloud: the voice in a practice, stopping it, and whether the microphone hears it.
+- Meetings of real length. The longest run was 14 seconds, so a second pass that falls behind, a lost engine and an hour of transcript were seen in unit tests only.
+
+**Interface in the real app**
+
+- The Meetings tab with an opened meeting, questions, documents, "About me" and practice were used in the preview only, not in the system's web view.
+- The native file picker: whether it opens above the panel, and whether it shows in a screen share while stealth mode is on.
+- Stealth mode in a real screen share, and the global shortcuts (the test profiles had none).
+- New texts in the other languages are English until the translation script runs, so their width was not looked at.
+
+**Known gap, not fixed**
+
+- Finish keeps the words that the engine has written so far. It writes them about every half second, so a word spoken in the last 0.6 seconds before Finish can be missing or cut. With 2 of the 3 test files that end with the last word, that word was missing.
