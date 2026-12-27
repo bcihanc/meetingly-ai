@@ -13,7 +13,7 @@ use crate::settings::SettingsStore;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +24,7 @@ const TITLE_TOKENS: usize = 40;
 /// Less room than this holds no title, date and something of the report.
 const MIN_OUTLINE_TOKENS: usize = 60;
 const PASSAGES_CHARS: usize = 12_000;
+const MIN_LINE_TOKENS: usize = 20;
 /// Earlier questions and answers that go along with a new one.
 const MAX_EXCHANGES: usize = 3;
 
@@ -118,6 +119,8 @@ struct Passage {
     to: usize,
     /// The place of its best match among the hits, and that line.
     best: (usize, usize),
+    /// The tokens that its line is cut to; None for the whole text.
+    cut: Option<usize>,
 }
 
 /// Where a passage of the request comes from; the answer cites it as [n].
@@ -267,7 +270,8 @@ fn render(meetings: &[Picked], passages: &[Passage]) -> String {
         }
         out += &format!("[{}] ", i + 1);
         for line in &meeting.lines[p.from..=p.to] {
-            out += &if line.label.is_empty() { format!("{}\n", line.text) } else { format!("{}: {}\n", line.label, line.text) };
+            let text = p.cut.map_or_else(|| line.text.clone(), |tokens| shorten_to_fit(&line.text, tokens));
+            out += &if line.label.is_empty() { format!("{text}\n") } else { format!("{}: {text}\n", line.label) };
         }
         out.push('\n');
     }
@@ -293,38 +297,66 @@ fn with(list: &[Passage], new: Passage) -> Vec<Passage> {
 }
 
 /// The best passages that fit into `room` tokens and PASSAGES_CHARS, and whether more room would hold more. A passage
-/// is a matching line with its neighbours. One open meeting that fits goes whole, each line under its own number.
+/// is a matching line with its neighbours. One open meeting that fits goes whole, each line under its own number. Of
+/// one that does not, its start and its end take the room that the matches leave: a question like "What was decided?"
+/// may share no word with it.
 fn passages(found: &Found, room: usize) -> (Vec<Passage>, bool) {
     // None when they fit, else whether more room would help: it does not against the limit in characters.
     let too_long = |list: &[Passage]| {
         let text = render(&found.meetings, list);
         if text.chars().count() > PASSAGES_CHARS { Some(false) } else { (estimate_tokens(&text) > room).then_some(true) }
     };
-    let mut short_of_room = false;
-    if found.scope.meeting_id.is_some() {
-        let whole: Vec<Passage> = (0..found.meetings[0].lines.len()).map(|line| Passage { meeting: 0, from: line, to: line, best: (line, line) }).collect();
-        match too_long(&whole) {
-            None => return (whole, false),
-            Some(room_helps) => short_of_room = room_helps,
+    let single = |meeting: usize, line: usize, place: usize| Passage { meeting, from: line, to: line, best: (place, line), cut: None };
+    let open = found.scope.meeting_id.is_some();
+    let length = found.meetings[0].lines.len();
+    if open {
+        let whole: Vec<Passage> = (0..length).map(|line| single(0, line, line)).collect();
+        if too_long(&whole).is_none() {
+            return (whole, false);
         }
     }
     let mut kept: Vec<Passage> = vec![];
+    let mut short_of_room = false;
     for (place, &(meeting, line)) in found.hits.iter().enumerate() {
         let last = found.meetings[meeting].lines.len() - 1;
-        let alone = Passage { meeting, from: line, to: line, best: (place, line) };
-        let next = with(&kept, Passage { from: line.saturating_sub(1), to: (line + 1).min(last), ..alone });
-        match too_long(&next) {
-            None => kept = next,
-            Some(room_helps) => {
-                // In a small context the best line may only fit without its neighbours.
-                if kept.is_empty() && too_long(&[alone]).is_none() {
-                    kept.push(alone);
-                }
-                return (kept, room_helps);
+        let next = with(&kept, Passage { from: line.saturating_sub(1), to: (line + 1).min(last), ..single(meeting, line, place) });
+        if let Some(room_helps) = too_long(&next) {
+            short_of_room = room_helps;
+            break;
+        }
+        kept = next;
+    }
+    // In a small context the best line may only fit without its neighbours, or in part.
+    if let (true, Some(&(meeting, line))) = (kept.is_empty(), found.hits.first()) {
+        kept.extend(part(&found.meetings, single(meeting, line, 0), room));
+    }
+    if open {
+        let mut rest: VecDeque<usize> = (0..length).filter(|line| !kept.iter().any(|p| (p.from..=p.to).contains(line))).collect();
+        // What the start and the end have taken so far: the next line is for the one with less.
+        let mut taken = [0, 0];
+        loop {
+            let side = usize::from(taken[0] > taken[1]);
+            let Some(line) = (if side == 0 { rest.pop_front() } else { rest.pop_back() }) else { break };
+            let next = with(&kept, single(0, line, found.hits.len()));
+            if let Some(room_helps) = too_long(&next) {
+                short_of_room = room_helps;
+                break;
             }
+            kept = next;
+            taken[side] += estimate_tokens(&found.meetings[0].lines[line].text);
+        }
+        if kept.is_empty() && length > 0 {
+            kept.extend(part(&found.meetings, single(0, 0, 0), room));
         }
     }
     (kept, short_of_room)
+}
+
+/// A passage of one line, cut to what fits into `room` tokens; None when that would be a few words only.
+fn part(meetings: &[Picked], line: Passage, room: usize) -> Option<Passage> {
+    let frame = estimate_tokens(&render(meetings, &[Passage { cut: Some(0), ..line }]));
+    let left = room.saturating_sub(frame);
+    (left >= MIN_LINE_TOKENS).then_some(Passage { cut: Some(left), ..line })
 }
 
 /// The request in at most `budget` tokens, the instructions and the thread included. Summaries take up to a third of
@@ -611,6 +643,74 @@ mod tests {
         assert!(text.contains("[1] Them: Hello\n\n[2] You: Hi\n\n[3] Them: Shall we start\n\n") && !text.contains("Title b"));
     }
 
+    /// 200 long lines, each with its own mark, "L0;" to "L199;".
+    fn long_meeting() -> Meeting {
+        let lines: Vec<String> = (0..200).map(|i| format!("L{i}; {}", "talk ".repeat(20 + i % 50))).collect();
+        meeting("long", 1, &lines.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// The lines of a long meeting that a request holds, each only once.
+    fn marks(request: &Request) -> Vec<usize> {
+        let text = &request.messages.last().unwrap().content;
+        let found: Vec<usize> = (0..200).filter(|i| text.contains(&format!(" L{i}; "))).collect();
+        assert!(found.iter().all(|i| text.matches(&format!(" L{i}; ")).count() == 1), "no line twice");
+        found
+    }
+
+    #[test]
+    fn a_long_open_meeting_without_a_match_goes_with_its_start_and_its_end() {
+        let m = long_meeting();
+        for (budget, least) in [(usize::MAX, 10_000), (4096 - RESERVED_TOKENS, 5_000)] {
+            let request = built(&[m.clone()], &about("long", "What was decided?"), budget);
+            let text = &request.messages.last().unwrap().content;
+            let marks = marks(&request);
+            let start = marks.iter().take_while(|i| marks.contains(&0) && **i < 100).count();
+            assert_eq!(marks, (0..start).chain(200 - (marks.len() - start)..200).collect::<Vec<_>>(), "without a gap from both ends");
+            let size = |lines: &[usize]| lines.iter().map(|i| 20 + i % 50).sum::<usize>();
+            assert!(size(&marks[..start]).abs_diff(size(&marks[start..])) <= 70, "half each: {marks:?}");
+            let passages = text.find("QUESTION").unwrap() - text.find("PASSAGES").unwrap();
+            assert!((least..=12_000).contains(&passages) && size_of(&request.messages) <= budget, "{passages}");
+            // Every line can be cited.
+            assert_eq!(places(&request), marks.iter().enumerate().map(|(i, line)| (i + 1, "long", *line)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn the_start_and_the_end_take_only_the_room_that_the_matches_leave() {
+        let mut m = long_meeting();
+        for i in [1, 100] {
+            m.transcript[i].text += "walrus";
+        }
+        let request = built(&[m.clone()], &about("long", "walrus"), usize::MAX);
+        let found = marks(&request);
+        assert!([0, 1, 2, 3, 99, 100, 101, 198, 199].iter().all(|i| found.contains(i)), "{found:?}");
+        assert!(!found.contains(&98) && !found.contains(&102));
+        // The match keeps its neighbours, and the start goes on after it, one number for each line.
+        assert_eq!(places(&request)[..2], [(1, "long", 1), (2, "long", 3)]);
+        assert!(places(&request).iter().any(|p| p.2 == 100) && !places(&request).iter().any(|p| [0, 2, 99, 101].contains(&p.2)));
+
+        // Matches everywhere: they take it all.
+        for segment in &mut m.transcript[60..140] {
+            segment.text += "walrus walrus";
+        }
+        let found = marks(&built(&[m], &about("long", "walrus"), usize::MAX));
+        assert!(found.iter().filter(|i| (59..=140).contains(*i)).count() * 10 >= found.len() * 9, "{found:?}");
+    }
+
+    #[test]
+    fn a_line_too_long_for_the_smallest_context_goes_in_part() {
+        // 400 Chinese characters take 400 tokens, more than a context of 2048 leaves.
+        let lines: Vec<String> = (0..20).map(|i| format!("{i}開始{}終了", "会議".repeat(195))).collect();
+        let m = meeting("a", 1, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+        for ask in [about("a", "What was decided?"), about_all("会議"), about("a", "会議")] {
+            let request = built(&[m.clone()], &ask, 2048 - RESERVED_TOKENS);
+            let text = &request.messages.last().unwrap().content;
+            assert!(size_of(&request.messages) <= 2048 - RESERVED_TOKENS);
+            assert_eq!(places(&request), [(1, "a", 0)]);
+            assert!(text.contains("[1] Them: 0開始会議会議") && text.contains(" … ") && text.contains("会議終了\n\nQUESTION"), "{text}");
+        }
+    }
+
     #[test]
     fn without_a_match_the_newest_summaries_still_go_with_dates() {
         let all: Vec<Meeting> = (1..=10).map(|day| reported(meeting(&format!("m{day}"), day, &["Bonjour"]), &format!("Overview {day}."))).collect();
@@ -664,7 +764,7 @@ mod tests {
                             let text = &request.messages.last().unwrap().content;
                             let summaries = estimate_tokens(&text[text.find("MEETINGS").unwrap()..text.find("PASSAGES").unwrap_or(text.len())]);
                             assert!(summaries <= budget / 3 || request.passages.is_empty(), "{summaries} tokens of summaries");
-                            assert!(context == 2048 || !request.passages.is_empty(), "no passage at {context}");
+                            assert!(!request.passages.is_empty(), "no passage at {context}");
                         }
                     }
                 }
@@ -687,6 +787,12 @@ mod tests {
         assert_eq!(asked(2900 - RESERVED_TOKENS), (vec!["Question 2".to_string(), "Answer 2 s".into()], true));
         assert_eq!(asked(2048 - RESERVED_TOKENS), (vec![], true));
         assert_eq!(asked(usize::MAX).0.len(), 6);
+
+        // The same without a match: the thread leaves room for the start and the end of the meeting.
+        let ask = about("a", "What was decided?");
+        let request = build(&ask.question, &found(&[m.clone()], &ask), &thread, "", at(27, 9), 4096 - RESERVED_TOKENS);
+        let lines: Vec<usize> = places(&request).iter().map(|p| p.2).collect();
+        assert_eq!((request.messages.len(), lines.first(), lines.last()), (6, Some(&0), Some(&119)));
 
         // A short meeting leaves room for all three.
         let short = build("price", &found(&[meeting("a", 1, &["The price"])], &about("a", "price")), &thread, "", at(27, 9), 4096 - RESERVED_TOKENS);
@@ -904,6 +1010,20 @@ mod tests {
             assert!(size <= budget && size > budget * 8 / 10, "{size} of {budget} tokens: it fits, and the passages fill it");
         }
         assert_eq!(w.counts(), (0, 4));
+    }
+
+    #[tokio::test]
+    async fn what_was_decided_in_a_long_private_meeting_can_be_answered_and_cited() {
+        let w = world(vec![private(long_meeting())], vec![Reply::Text("x")], vec![Reply::Text("They agreed [1][3].")]);
+        for _ in 0..4 {
+            let answer = w.ask(about("long", "What was decided?")).await;
+            assert_eq!(answer["sources"].as_array().unwrap().iter().map(|s| s["line"].clone()).collect::<Vec<_>>(), [0, 2]);
+        }
+        assert_eq!(w.counts(), (0, 4));
+        for body in w.private.requests() {
+            assert!(body.contains(" L0; ") && body.contains(" L199; "));
+        }
+        assert_eq!(messages(&w.private.requests()[3]).len(), 7, "the thread is short, so it stays");
     }
 
     #[tokio::test]
