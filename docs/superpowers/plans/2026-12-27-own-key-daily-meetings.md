@@ -514,9 +514,10 @@ assert_eq!(meeting.transcript[0].channel.as_deref(), Some("them")); // the quest
 
 ### Task 19: Documentation and full check
 
-**Files:** Modify `README.md`, `CLAUDE.md`, `shared/i18n/locales/en.json`, `shared/i18n/catalogs.ts`, this plan.
+**Files:** Modify `README.md`, `CLAUDE.md`, `shared/i18n/locales/en.json`, `shared/i18n/locales/tr.json`, `shared/i18n/catalogs.ts`, this plan.
 
-- [ ] Run `node scripts/i18n.mjs extract` and `node scripts/i18n.mjs build`. New text shows in English in other languages until the user runs the translation script.
+- [ ] Run `node scripts/i18n.mjs extract`. Translate every text that is in `shared/i18n/locales/en.json` and missing in `tr.json` into Turkish by hand, without the translation script (the user's decision). Follow the wording that `tr.json` already uses, and keep placeholders such as `{host}` and `{n}` as they are. Then run `node scripts/i18n.mjs build`.
+- [ ] Check that no key of `en.json` is missing in `tr.json`, that the placeholders match, and look at every new screen in Turkish at 528 px and 380 px width. In all languages other than Turkish, new text shows in English until the user runs the translation script.
 - [ ] Add a short "This fork" section at the top of `README.md`. Leave the translated READMEs alone. Update the statements in `CLAUDE.md` that are no longer true: `keepMeetingsLocal`, the relay as the default, setting steps, new modules, and the preview command.
 - [ ] Run at the same time: the gate, the relay tests, and `npx vite build --config vite.tauri.config.mts`. Then regenerate `src-tauri/generated` and run `git diff --exit-code -- src-tauri/generated`.
 - [ ] Run the app on a throwaway profile whose endpoint is a small local server in a temporary folder that answers "OK": `IGPT_SMOKE=1`, plus `IGPT_SMOKE_WAV` with a file made by `say`. Expected: `utterances` is not empty and `chat.kind` is `text`.

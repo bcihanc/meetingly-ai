@@ -107,7 +107,7 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
 - The app does not guess whether an address is private. For an address outside this computer and the local network, or an Ollama model name ending in `cloud`, it says that text leaves the computer and asks the user to confirm.
 - Requests to it never fall back to the main key and do not follow redirects to another host.
 - A transcript that does not fit the context size is split. 1500 tokens stay free for instructions and the reply, and a token is counted as 3 characters, or 1 for Chinese, Japanese and Korean. Each part becomes notes, and the notes become one report.
-- A report request, for both models, may take up to 10 minutes and is not repeated after a timeout (also not after HTTP 408 or 504).
+- A report request, for both models, may take up to 10 minutes and is not repeated after a timeout (also not after HTTP 408, 504 or 524).
 - The setting's text changes from "No meeting report" to say that the report uses the private model when one is set.
 
 ## Part 4. Questions across meetings
@@ -178,5 +178,5 @@ Each step is its own commit and leaves a working app.
 ## Left to the builder
 
 - Module names, wording of labels, exact layout within the existing panel style.
-- New strings show in English until the translation script runs, because it needs a gateway key.
+- New strings are translated into Turkish by hand (the user's decision). In the other languages they show in English until the translation script runs, because it needs a gateway key.
 - Checks with real AI requests or a real microphone need the user's go-ahead first.
