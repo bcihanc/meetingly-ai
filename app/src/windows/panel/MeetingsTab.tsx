@@ -3,13 +3,15 @@ import { Search } from "lucide-react"
 import type { MeetingHit, MeetingItem } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
-import { useEvent } from "@/lib/hooks"
+import { useEvent, useSettings } from "@/lib/hooks"
 import { groupByDay, markParts, meetingDuration, meetingStatus } from "@/lib/meetings"
 import { cn } from "@/lib/utils"
+import { Toggle } from "@/components/ui/fields"
+import { AskBox, Answers, useAsking } from "./AskMeetings"
 import { MeetingView } from "./MeetingView"
 
 /**
- * Stored meetings by day, with search; an opened meeting takes the tab's place until Back. Memoized: the panel
+ * Stored meetings by day, with search and questions; an opened meeting takes the tab's place until Back. Memoized: the panel
  * renders many times a second while recording, for the audio levels.
  */
 export const MeetingsTab = memo(function MeetingsTab() {
@@ -22,6 +24,20 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const [open, setOpen] = useState<{ id: string; line: number | null; times: number } | null>(null)
   const [changes, setChanges] = useState(0)
   useEvent("meetings:changed", () => setChanges((n) => n + 1))
+
+  const asking = useAsking()
+  const [settings] = useSettings()
+  const privateModel = settings?.privateModel ?? null
+  const [include, setInclude] = useState(false)
+  const includePrivate = include && privateModel !== null
+  const toggleInclude = (on: boolean) => {
+    setInclude(on)
+    asking.clear()
+  }
+  // Without a private model the switch goes off, and that starts a new conversation as turning it off does.
+  useEffect(() => {
+    if (include && settings && !settings.privateModel) toggleInclude(false)
+  })
 
   const show = (id: string, line: number | null) => setOpen((last) => ({ id, line, times: (last?.times ?? 0) + 1 }))
   // Opened from outside (Finish); the pending id covers a panel that wasn't loaded yet when it was asked.
@@ -73,11 +89,13 @@ export const MeetingsTab = memo(function MeetingsTab() {
 
   const byId = new Map(items?.map((item) => [item.id, item]))
   const searching = query.trim() !== ""
+  // Search results come first; the conversation is back when the search is cleared.
+  const answering = !searching && asking.shows("")
 
   return (
     <>
-      {open && <MeetingView key={open.times} id={open.id} line={open.line} onBack={() => setOpen(null)} />}
-      {/* Stays mounted under an opened meeting, so Back returns to the same place and the same search. */}
+      {open && <MeetingView key={open.times} id={open.id} line={open.line} asking={asking} onBack={() => setOpen(null)} />}
+      {/* Stays mounted under an opened meeting, so Back returns to the same place, the same search and the same answer. */}
       <div className={cn("min-h-0 flex-1 flex-col", open ? "hidden" : "flex")}>
         <div className="relative shrink-0 border-b border-white/10 p-1.5">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/35" />
@@ -91,7 +109,8 @@ export const MeetingsTab = memo(function MeetingsTab() {
           />
         </div>
         {[listError, searchError].map((error, i) => error && <p key={i} className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>)}
-        <div className="scroll min-h-0 flex-1 px-1 pb-1">
+        <Answers asking={asking} hidden={!answering} onSource={(source) => show(source.meetingId, source.line)} />
+        <div className={cn("scroll min-h-0 flex-1 px-1 pb-1", answering && "hidden")}>
           {searching ? (
             found?.hits.length === 0 ? (
               <Empty text={t("No meetings match your search.")} />
@@ -136,6 +155,17 @@ export const MeetingsTab = memo(function MeetingsTab() {
             ))
           )}
         </div>
+        {(Boolean(items?.length) || asking.shows("")) && (
+          <AskBox asking={asking} scope="" label={t("Ask about your meetings")} includePrivate={includePrivate} onAsk={() => setQuery("")}>
+            <div className="mt-1 flex items-start gap-1.5 px-1 text-[10.5px] leading-snug">
+              <Toggle size="sm" checked={includePrivate} disabled={!privateModel || asking.chat.pending !== null} onChange={toggleInclude} label={t("Include private meetings")} />
+              <p className="min-w-0 break-words text-white/40">
+                <span className="text-white/70">{t("Include private meetings")}.</span>{" "}
+                {privateModel ? t("The whole question then goes to {host}.", { host: privateModel.destination }) : settings && t("Set a private model first.")}
+              </p>
+            </div>
+          </AskBox>
+        )}
       </div>
     </>
   )

@@ -44,4 +44,23 @@ describe("renderMarkdown", () => {
     expect(html).toContain("<ul><li>one</li><li>two</li></ul>")
     expect(html).toContain("<pre><code>let a = 1 &lt; 2</code></pre>")
   })
+
+  const cite = (n: number) => `<button type="button" class="cite" data-cite="${n}">${n}</button>`
+  it("turns a citation into a button only for numbers the answer has a source for", () => {
+    expect(renderMarkdown("Due Friday [1].", 1)).toBe(`<p>Due Friday ${cite(1)}.</p>`)
+    expect(renderMarkdown("Due Friday [1].")).toBe("<p>Due Friday [1].</p>")
+    expect(renderMarkdown("[2]", 1)).toBe("<p>[2]</p>")
+    expect(renderMarkdown("[0]", 1)).toBe("<p>[0]</p>")
+  })
+  it("leaves numbers inside code as text", () => {
+    expect(renderMarkdown("`a[1]`\n\n```\nb[1]\n```", 1)).toBe("<p><code>a[1]</code></p><pre><code>b[1]</code></pre>")
+  })
+  it("keeps bold and lists around citations", () => {
+    expect(renderMarkdown("- **Friday [1][2]**\n- Ann [2]", 2)).toBe(`<ul><li><strong>Friday ${cite(1)}${cite(2)}</strong></li><li>Ann ${cite(2)}</li></ul>`)
+  })
+  it("lets the model add no markup through a citation", () => {
+    expect(renderMarkdown('<button class="cite" data-cite="1">x</button> [1" onclick="x]', 1)).toBe(
+      "<p>&lt;button class=&quot;cite&quot; data-cite=&quot;1&quot;&gt;x&lt;/button&gt; [1&quot; onclick=&quot;x]</p>"
+    )
+  })
 })

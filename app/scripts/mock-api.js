@@ -60,6 +60,22 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
 })
 const stored = (id) => meetings.find((m) => m.id === id)
 const item = ({ summary, reportError, lines, ...rest }) => rest
+// A question with "slow" in it takes 8 seconds, one with "fail" is rejected. The sources' numbers have a gap.
+const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, line })
+const answerFor = ({ meetingId, includePrivate }) => ({
+  text: [
+    meetingId ? "**The offer goes out on Friday** [1]." : "**The offer goes out on Friday** [1], and the release moved [3].",
+    "",
+    "- Ann writes the offer [1]",
+    "- Testing needs three more days [3]",
+    "- `offers[1]` stays as it is",
+    "",
+    ...Array.from({ length: 6 }, (_, i) => `Point ${i + 1}: the team talked through the pricing, the discount for renewals and who takes the follow-up.\n`)
+  ].join("\n"),
+  sources: meetingId ? [source(1, meetingId, 2), source(3, meetingId, 6)] : [source(1, "m0", 1), source(3, "m3", 90)],
+  leftOut: meetingId || includePrivate ? 0 : 1
+})
+let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
   Object.assign(m, { status: "completed", hasReport: true, summary: REPORT })
@@ -95,6 +111,16 @@ const answers = {
     pending = null
     return id
   },
+  "meetings:ask": (ask) =>
+    new Promise((resolve, reject) => {
+      cancelAsk = () => reject(new Error("Cancelled."))
+      const fail = ask.question.includes("fail")
+      setTimeout(
+        () => (fail ? reject(new Error("Cannot reach localhost:11434: Connection error: error sending request for url (http://localhost:11434/v1/chat/completions)")) : resolve(answerFor(ask))),
+        ask.question.includes("slow") ? 8000 : 600
+      )
+    }),
+  "meetings:ask-clear": () => cancelAsk?.(),
   "settings:get": () => settings,
   "settings:update": (patch) => {
     settings = { ...settings, ...patch }

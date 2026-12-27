@@ -94,6 +94,9 @@ a {
 .md strong {
   @apply font-semibold text-white;
 }
+.md .cite {
+  @apply mx-0.5 inline-block min-w-[1.25em] cursor-pointer rounded bg-white/10 px-1 align-[0.15em] text-[10px] font-medium leading-[1.4] text-sky-200 transition-colors hover:bg-sky-500/40 hover:text-white;
+}
 
 input[type="password"],
 input[type="text"],

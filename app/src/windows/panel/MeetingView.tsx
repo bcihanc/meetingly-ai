@@ -8,9 +8,16 @@ import { useEvent, useSettings } from "@/lib/hooks"
 import { meetingDuration, reportSections, reportText, speakerText, transcriptText } from "@/lib/meetings"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { AskBox, Answers, type Asking } from "./AskMeetings"
 
-/** One stored meeting: its report, then its transcript. It opens at transcript line `line`, or at the top. */
-export function MeetingView({ id, line, onBack }: { id: string; line: number | null; onBack: () => void }) {
+/**
+ * One stored meeting: its report, then its transcript, and a question field about it. It opens at transcript line
+ * `line`, or at the top. An answer about this meeting takes the place of the report and the transcript.
+ */
+export function MeetingView({ id, line, asking, onBack }: { id: string; line: number | null; asking: Asking; onBack: () => void }) {
+  // `fromAnswer`: a citation led to the line, so Back goes to the answer and not to the list.
+  const [at, setAt] = useState({ line, fromAnswer: false })
+  const [settings] = useSettings()
   // undefined while loading, null when there is no such meeting.
   const [meeting, setMeeting] = useState<Meeting | null | undefined>(undefined)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -36,29 +43,36 @@ export function MeetingView({ id, line, onBack }: { id: string; line: number | n
   const loaded = Boolean(meeting)
   useEffect(() => {
     const el = box.current
-    if (!el || line === null) return
+    if (!el || at.line === null) return
     // Once, as soon as the view has a height: the tab may still be hidden when the data arrives.
     const observer = new ResizeObserver(() => {
-      const target = el.querySelector(`[data-line="${line}"]`)
+      const target = el.querySelector(`[data-line="${at.line}"]`)
       if (!target || !el.clientHeight) return
       el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientHeight / 3
       observer.disconnect()
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [loaded, line])
+  }, [loaded, at.line])
+
+  const conversation = asking.shows(id)
+  // An opened line is read first, also when there is an answer.
+  const answering = conversation && at.line === null
+  const backToAnswer = conversation && at.fromAnswer
+  const back = backToAnswer ? () => setAt({ line: null, fromAnswer: false }) : onBack
+  const host = settings?.privateModel?.destination
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-start gap-1 border-b border-white/10 p-1.5">
-        <Button variant="ghost" size="icon-sm" onClick={onBack} title={t("Back to the list")}>
+        <Button variant="ghost" size="icon-sm" onClick={back} title={backToAnswer ? t("Back to the answer") : t("Back to the list")}>
           <ArrowLeft className="h-3.5 w-3.5" />
         </Button>
         {meeting && (
           <div className="min-w-0 flex-1 pt-0.5">
             <h2 className="selectable truncate text-[12.5px] font-semibold text-white" title={meeting.title}>{meeting.title || t("Untitled meeting")}</h2>
             <p className="text-[10.5px] text-white/40">{formatDate(meeting.startTime)} · {meetingDuration(meeting.duration)}</p>
-            <div className="mt-1 flex flex-wrap gap-1">
+            <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
               {meeting.summary && <CopyButton label={t("Copy report")} text={() => reportText(meeting)} />}
               {meeting.lines.length > 0 && <CopyButton label={t("Copy transcript")} text={() => transcriptText(meeting)} />}
             </div>
@@ -68,13 +82,13 @@ export function MeetingView({ id, line, onBack }: { id: string; line: number | n
       {loadError && <p className="px-2.5 py-1 text-[11px] text-rose-300">{loadError}</p>}
       {meeting === null && <p className="px-4 py-6 text-center text-[11.5px] text-white/45">{t("This meeting is no longer there.")}</p>}
       {meeting && (
-        <div ref={box} className="scroll selectable min-h-0 flex-1 space-y-3 px-2.5 py-2 text-[12.5px] leading-relaxed">
+        <div ref={box} className={cn("scroll selectable min-h-0 flex-1 space-y-3 px-2.5 py-2 text-[12.5px] leading-relaxed", answering && "hidden")}>
           <Report meeting={meeting} />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
               {meeting.lines.map((l, i) => (
-                <div key={l.n} data-line={l.n} className={cn("rounded px-1 py-0.5", l.n === line && "bg-amber-300/15 ring-1 ring-inset ring-amber-300/40")}>
+                <div key={l.n} data-line={l.n} className={cn("rounded px-1 py-0.5", l.n === at.line && "bg-amber-300/15 ring-1 ring-inset ring-amber-300/40")}>
                   {l.label && l.label !== meeting.lines[i - 1]?.label && (
                     <span className={cn("mt-1 block text-[10.5px] font-medium", l.label === "You" ? "text-sky-300/70" : "text-white/40")}>{speakerText(l.label)}</span>
                   )}
@@ -84,6 +98,26 @@ export function MeetingView({ id, line, onBack }: { id: string; line: number | n
             </section>
           )}
         </div>
+      )}
+      {meeting && (
+        <>
+          <Answers asking={asking} hidden={!answering} onSource={(source) => setAt({ line: source.line, fromAnswer: true })} />
+          <AskBox
+            asking={asking}
+            scope={id}
+            label={t("Ask about this meeting")}
+            includePrivate={false}
+            disabled={meeting.localOnly && !host}
+            onAsk={() => setAt({ line: null, fromAnswer: false })}
+          >
+            {/* Nothing is said about the private model before the settings are here. */}
+            {meeting.localOnly && settings && (
+              <p className="mt-1 break-words px-1 text-[10.5px] leading-snug text-white/40">
+                {host ? t("Answered by your private model ({host}).", { host }) : t("Set a private model first.")}
+              </p>
+            )}
+          </AskBox>
+        </>
       )}
     </div>
   )
