@@ -116,7 +116,7 @@ export function PanelWindow() {
           </div>
         )}
         <div className="flex min-h-0 flex-1">
-          {rail && <Suggestions state={suggestions} onOff={() => void update({ suggestions: false })} />}
+          {rail && <Suggestions state={suggestions} aiReady={aiReady} onOff={() => void update({ suggestions: false })} />}
           <div className="flex min-w-0 flex-1 flex-col">
             {/* Both tabs stay mounted: a reply keeps streaming and scroll positions survive tab switches. */}
             <div className={cn("min-h-0 flex-1 flex-col", tab === "answers" ? "flex" : "hidden")}>
@@ -204,7 +204,7 @@ const ACTION_ICONS: Record<QuickActionId, React.ReactNode> = {
 }
 
 /** Questions drawn from the conversation, then fixed quick actions; a click answers in the Answers tab. */
-function Suggestions({ state, onOff }: { state: SuggestionsState; onOff: () => void }) {
+function Suggestions({ state, aiReady, onOff }: { state: SuggestionsState; aiReady: boolean; onOff: () => void }) {
   const [busy, setBusy] = useState(false)
   useEvent("chat:busy", setBusy)
   const use = (id: string) => void api.invoke("suggestions:use", id).catch(() => {})
@@ -234,7 +234,11 @@ function Suggestions({ state, onOff }: { state: SuggestionsState; onOff: () => v
       <div className="scroll min-h-0 flex-1 space-y-0.5 px-1 pb-1">
         {state.items.length === 0 ? (
           <p className="px-1.5 py-1 text-[11px] leading-snug text-white/35">
-            {state.updating ? t("Reading the conversation…") : t("Questions show up here as the conversation goes.")}
+            {!aiReady
+              ? t("Suggested questions need an API key or a local model.")
+              : state.updating
+                ? t("Reading the conversation…")
+                : t("Questions show up here as the conversation goes.")}
           </p>
         ) : (
           state.items.map((s) => (
@@ -320,7 +324,7 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
               ? t("Ask anything, or press Listen: questions from the meeting are answered here.")
               : aiReady
                 ? t("Ask anything. Auto-answer is off.")
-                : t("Ask anything, or press Listen and then Answer when a question is heard.")}
+                : t("Add your API key or a local model below to get answers. Listening and transcripts work without it.")}
           </p>
         )}
         {history.map((m) => <Message key={m.id} message={m} />)}
