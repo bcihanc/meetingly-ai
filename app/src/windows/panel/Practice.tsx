@@ -4,7 +4,7 @@ import type { PracticeState, SettingsView } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { listAudioInputs } from "@/lib/audio"
-import { useEvent } from "@/lib/hooks"
+import { useEvent, useSessionState } from "@/lib/hooks"
 import { deafMicrophone, practiceArrival, practiceControls, practiceModel } from "@/lib/meetings"
 import { Button } from "@/components/ui/button"
 import { Input, Select, Toggle } from "@/components/ui/fields"
@@ -76,7 +76,8 @@ export function usePractice(onDone: (meetingId: string, notice: string | null) =
       setError(null)
       try {
         await api.invoke("practice:start", input)
-        setFormOpen(false)
+        // A practice that ended before this answer came has opened the form again, to say why.
+        if (phase.current !== "idle") setFormOpen(false)
       } catch (err) {
         if (!left.current) setError((err as Error).message)
       } finally {
@@ -179,15 +180,24 @@ function Running({ practice }: { practice: Practice }) {
   const press = () => {
     if (performance.now() - since.current > 400) practice.next()
   }
+  // What the session is busy with while nothing else shows: the speech model's download, a lost connection.
+  const { notice } = useSessionState()
   // Once the feedback is due, the questions are over.
   const atQuestion = phase !== "feedback" && !state.meetingId
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {/* Outside the answer's scroll area, so that a long answer does not push the question out of sight. */}
+      {atQuestion && (
+        <div className="scroll selectable max-h-[50%] shrink-0 space-y-2 border-b border-white/10 px-2.5 py-2">
+          <p className="text-[10.5px] font-medium uppercase tracking-wide text-white/35">{t("Question {n} of {total}", { n, total })}</p>
+          {state.question && <p className="break-words text-[14px] leading-snug text-white">{state.question}</p>}
+        </div>
+      )}
       <div className="scroll selectable min-h-0 flex-1 space-y-2 px-2.5 py-2">
-        {atQuestion && <p className="text-[10.5px] font-medium uppercase tracking-wide text-white/35">{t("Question {n} of {total}", { n, total })}</p>}
-        {atQuestion && state.question && <p className="break-words text-[14px] leading-snug text-white">{state.question}</p>}
         {phase === "preparing" && <p className={WAITING}>{t("Preparing the question…")}</p>}
+        {phase === "preparing" && notice && <p className="break-words text-[11px] leading-snug text-white/45">{notice}</p>}
+        {phase === "error" && state.meetingId && <p className="text-[12.5px] text-white">{t("The feedback could not be written. Your practice is saved.")}</p>}
         {phase === "feedback" && <p className={WAITING}>{t("Writing the feedback…")}</p>}
         {phase === "speaking" && <p className="text-[11.5px] text-sky-300">{t("Speaking…")}</p>}
         {phase === "answering" && (

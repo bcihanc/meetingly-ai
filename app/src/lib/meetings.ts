@@ -46,7 +46,7 @@ export function meetingDuration(ms: number): string {
 
 /** What the list says about a meeting's report. */
 export function meetingStatus(item: MeetingItem): string {
-  if (item.kind === "practice") return item.status === "failed" && !item.hasReport ? t("Practice, feedback failed") : t("Practice")
+  if (item.kind === "practice") return item.status === "failed" && !item.hasReport ? t("Practice, no feedback yet") : t("Practice")
   if (item.hasReport) return t("report ready")
   if (item.status === "processing") return t("making the report…")
   if (item.status === "failed") return t("report failed")

@@ -121,11 +121,12 @@ describe("fileRefusal", () => {
 
 describe("a practice in the list", () => {
   const status = (more: Partial<MeetingItem>) => meetingStatus(item("a", new Date(), { kind: "practice", ...more }))
-  it("is named a practice where a meeting shows its report, and says when its feedback failed", () => {
+  it("is named a practice where a meeting shows its report, and says when it has no feedback", () => {
     expect(status({ hasReport: true })).toBe("Practice")
     expect(status({ status: "processing" })).toBe("Practice")
     expect(status({ localOnly: true })).toBe("Practice")
-    expect(status({ status: "failed" })).toBe("Practice, feedback failed")
+    // The same state follows a failure and "Stop writing", so it names what is missing, not why.
+    expect(status({ status: "failed" })).toBe("Practice, no feedback yet")
   })
 })
 
