@@ -4,6 +4,7 @@
 
 use crate::i18n::{t, tv};
 use crate::own_key::{describe_own_key_error, reasoning_for};
+use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -280,7 +281,7 @@ impl Llm {
                 Ok(Route { url: format!("{}/v1/chat/completions", relay_http_url()), key: APP_TOKEN.into(), model: RELAY_MODEL.into(), headers, own: None })
             }
             Some(own) => {
-                let key = if own.key.is_empty() { String::new() } else { crate::secret_box::open(&own.key).map_err(LlmError::message)? };
+                let key = if own.key.is_empty() { String::new() } else { crate::secret_box::open(&own.key, Slot::OwnKey).map_err(LlmError::message)? };
                 Ok(Route::own(own, key))
             }
         }
@@ -309,7 +310,8 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
             Ok(res) if res.status().is_success() => return Ok(res),
             Ok(res) => {
                 let status = res.status().as_u16();
-                let timed_out = matches!(status, 408 | 504);
+                // 524 is what Cloudflare answers when the server behind it took too long.
+                let timed_out = matches!(status, 408 | 504 | 524);
                 let retryable = (matches!(status, 408 | 409 | 429) || status >= 500) && (policy.repeat_after_timeout || !timed_out);
                 if attempt == 0 && retryable && retry_allowed(Some(res.headers())) {
                     attempt += 1;
@@ -525,7 +527,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_gateway_timeout_is_repeated_for_answers_only() {
-        for (status, task, requests) in [(504, Task::Report, 1), (408, Task::Report, 1), (504, Task::Answer, 2), (408, Task::Answer, 2), (500, Task::Report, 2)] {
+        for (status, task, requests) in [
+            (504, Task::Report, 1),
+            (408, Task::Report, 1),
+            (524, Task::Report, 1),
+            (504, Task::Answer, 2),
+            (408, Task::Answer, 2),
+            (524, Task::Answer, 2),
+            (500, Task::Report, 2),
+        ] {
             let server = TestServer::start(vec![Reply::Status(status), Reply::Text("late")]);
             let result = own_llm(&server, &format!("retry-{status}-{}", task.header())).chat(vec![Message::new("user", "hi")], None, task, None).await;
             assert_eq!(server.requests().len(), requests, "{status} {task:?}");

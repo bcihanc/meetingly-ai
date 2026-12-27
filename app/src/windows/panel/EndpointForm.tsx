@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button"
  * One OpenAI-compatible endpoint: address, key and model. The model list loads from the endpoint when it offers
  * one; Save checks everything with one tiny request. Extra fields passed as children sit under the model, in the
  * same grid. When onSave answers with a confirmHost, nothing was saved: the form asks first and then sends the
- * same input again as confirmed.
+ * same input again as confirmed. Whatever onSave throws is shown under the fields; the browser's own checks are off.
  */
 export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PRESETS[0].baseUrl, onModels, onSave, onClose, children }: {
   title: string
@@ -68,6 +68,7 @@ export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PR
   return (
     <form
       className="border-t border-white/10 bg-white/[0.03] px-2.5 py-2 text-[11.5px] text-white/70"
+      noValidate
       onSubmit={(e) => {
         e.preventDefault()
         void save()
@@ -84,10 +85,13 @@ export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PR
               type="button"
               className={cn("rounded px-1.5 py-0.5 text-[10.5px]", baseUrl === p.baseUrl ? "bg-white/15 text-white" : "text-white/50 hover:bg-white/10 hover:text-white")}
               onClick={() => {
+                // A key typed for one address never goes to another one.
+                const typed = p.baseUrl === baseUrl ? key : ""
+                setKey(typed)
                 setBaseUrl(p.baseUrl)
                 setConfirm(null)
                 setModels([])
-                void loadModels(p.baseUrl)
+                void loadModels(p.baseUrl, typed)
               }}
             >
               {p.label}

@@ -18,8 +18,18 @@ pub fn init(user_data: PathBuf) {
     let _ = USER_DATA.set(user_data);
 }
 
-fn reenter() -> String {
-    crate::i18n::t("The saved API key cannot be opened on this computer. Re-enter it in Use your own API key.")
+/// Which setting a sealed key belongs to: a key that cannot be opened is entered again in that setting's own form.
+#[derive(Clone, Copy)]
+pub enum Slot {
+    OwnKey,
+    PrivateModel,
+}
+
+fn reenter(slot: Slot) -> String {
+    match slot {
+        Slot::OwnKey => crate::i18n::t("The saved API key cannot be opened on this computer. Re-enter it in Use your own API key."),
+        Slot::PrivateModel => crate::i18n::t("The saved API key cannot be opened on this computer. Re-enter it in Settings, under Private model."),
+    }
 }
 
 fn unavailable() -> String {
@@ -41,13 +51,14 @@ fn encrypt_with(key: &[u8], prefix: &[u8], plain: &str) -> Result<String, String
     Ok(format!("enc:{}", b64().encode(blob)))
 }
 
-fn decrypt_with(key: &[u8], body: &[u8]) -> Result<String, String> {
+/// None when the key or the text is not the one it was sealed with.
+fn decrypt_with(key: &[u8], body: &[u8]) -> Option<String> {
     if body.len() < 12 + 16 {
-        return Err(reenter());
+        return None;
     }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| reenter())?;
-    let plain = cipher.decrypt(Nonce::from_slice(&body[..12]), &body[12..]).map_err(|_| reenter())?;
-    String::from_utf8(plain).map_err(|_| reenter())
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let plain = cipher.decrypt(Nonce::from_slice(&body[..12]), &body[12..]).ok()?;
+    String::from_utf8(plain).ok()
 }
 
 /// Seals a key for settings.json.
@@ -56,15 +67,15 @@ pub fn seal(plain: &str) -> Result<String, String> {
     encrypt_with(&key, platform::PREFIX, plain)
 }
 
-/// Opens a sealed key. Older builds saved plain values: those come back as they are.
-pub fn open(stored: &str) -> Result<String, String> {
+/// Opens the sealed key of `slot`. Older builds saved plain values: those come back as they are.
+pub fn open(stored: &str, slot: Slot) -> Result<String, String> {
     let Some(encoded) = stored.strip_prefix("enc:") else { return Ok(stored.to_string()) };
-    let blob = b64().decode(encoded).map_err(|_| reenter())?;
+    let blob = b64().decode(encoded).map_err(|_| reenter(slot))?;
     if blob.len() < 3 || &blob[..3] != platform::PREFIX {
-        return Err(reenter());
+        return Err(reenter(slot));
     }
-    let key = platform::master_key(false)?.ok_or_else(reenter)?;
-    decrypt_with(&key, &blob[3..])
+    let key = platform::master_key(false)?.ok_or_else(|| reenter(slot))?;
+    decrypt_with(&key, &blob[3..]).ok_or_else(|| reenter(slot))
 }
 
 /// A key saved in plain text by an old build is sealed on startup (the setting stays if the keychain is missing).
@@ -106,15 +117,15 @@ mod platform {
         }
     }
 
-    /// The OSCrypt key from <userData>/Local State; created (as Chromium would) when `create` and missing.
+    /// The OSCrypt key from <userData>/Local State; created (as Chromium would) when `create` and missing. None when
+    /// there is none to read.
     pub fn master_key(create: bool) -> Result<Option<Vec<u8>>, String> {
         let Some(dir) = USER_DATA.get() else { return Err(super::unavailable()) };
         let file = dir.join("Local State");
         let mut state: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
         if let Some(enc) = state["os_crypt"]["encrypted_key"].as_str() {
-            let raw = b64().decode(enc).map_err(|_| super::reenter())?;
-            let blob = raw.strip_prefix(b"DPAPI").ok_or_else(super::reenter)?;
-            return Ok(dpapi(blob, false));
+            let Ok(raw) = b64().decode(enc) else { return Ok(None) };
+            return Ok(raw.strip_prefix(b"DPAPI").and_then(|blob| dpapi(blob, false)));
         }
         if !create {
             return Ok(None);
@@ -169,9 +180,9 @@ mod tests {
         init(dir.clone());
         let sealed = seal("sk-test-123").unwrap();
         assert!(sealed.starts_with("enc:"));
-        assert_eq!(open(&sealed).unwrap(), "sk-test-123");
-        assert_eq!(open("plain-old").unwrap(), "plain-old");
-        assert!(open("enc:AAAA").is_err());
+        assert_eq!(open(&sealed, Slot::OwnKey).unwrap(), "sk-test-123");
+        assert_eq!(open("plain-old", Slot::OwnKey).unwrap(), "plain-old");
+        assert!(open("enc:AAAA", Slot::OwnKey).is_err());
         let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("Local State")).unwrap()).unwrap();
         assert!(state["os_crypt"]["encrypted_key"].as_str().is_some());
         let _ = std::fs::remove_dir_all(dir);

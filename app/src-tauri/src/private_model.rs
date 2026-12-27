@@ -4,6 +4,7 @@
 use crate::i18n::t;
 use crate::llm::{answer_language, chat_over, policy, vision_over, Chat, LlmError, LlmResult, Message, OnChunk, Route, Task};
 use crate::own_key::{self, host_of, normalize_base_url, OwnKeyInput};
+use crate::secret_box::{self, Slot};
 use crate::settings::{Origin, OwnKey, SettingsStore};
 use reqwest::redirect;
 use serde::Deserialize;
@@ -104,7 +105,7 @@ impl PrivateModelService {
     /// The private slot's own key only: the main key never goes to this address.
     fn key_for(&self, typed: &str, url: &str) -> Result<String, String> {
         let saved = self.settings.get().private_model;
-        own_key::key_for(typed, url, saved.as_ref().map(|s| (s.base_url.as_str(), s.key.as_str())))
+        own_key::key_for(typed, url, Slot::PrivateModel, saved.as_ref().map(|s| (s.base_url.as_str(), s.key.as_str())))
     }
 
     pub async fn models(&self, input: OwnKeyInput) -> Result<Vec<String>, String> {
@@ -133,7 +134,7 @@ impl PrivateModelService {
     /// The model as set now, for one job: later changes to the setting do not reach it.
     pub fn pin(&self) -> Result<Arc<PinnedModel>, String> {
         let saved = self.settings.get().private_model.ok_or_else(|| t("Set a private model in Settings first."))?;
-        let key = if saved.key.is_empty() { String::new() } else { crate::secret_box::open(&saved.key)? };
+        let key = if saved.key.is_empty() { String::new() } else { secret_box::open(&saved.key, Slot::PrivateModel)? };
         Ok(Arc::new(PinnedModel {
             settings: self.settings.clone(),
             http: client_for(&saved.base_url)?,
@@ -244,7 +245,28 @@ mod tests {
         set(&settings, "ownKey", "http://localhost:1/v1", "");
         assert_eq!(service.pin().err().unwrap(), "Set a private model in Settings first.");
         set(&settings, "privateModel", "http://localhost:1/v1", "enc:AAAA");
-        assert!(service.pin().err().unwrap().starts_with("The saved API key cannot be opened"));
+        assert_eq!(service.pin().err().unwrap(), REENTER);
+    }
+
+    const REENTER: &str = "The saved API key cannot be opened on this computer. Re-enter it in Settings, under Private model.";
+
+    #[tokio::test]
+    async fn an_unreadable_private_key_sends_the_user_to_the_private_form() {
+        let server = TestServer::start(vec![Reply::Text("OK")]);
+        let settings = temp_settings("locked");
+        for slot in ["ownKey", "privateModel"] {
+            set(&settings, slot, &server.url, "enc:AAAA");
+        }
+        let service = PrivateModelService::new(settings.clone());
+        assert_eq!(service.models(list_input(&server.url)).await.unwrap_err(), REENTER);
+        assert_eq!(service.save(input(&server.url, "m", false)).await.unwrap_err(), REENTER);
+
+        // The main key's own messages still name its form.
+        let main = "The saved API key cannot be opened on this computer. Re-enter it in Use your own API key.";
+        assert_eq!(crate::own_key::OwnKeyService::new(settings.clone()).models(list_input(&server.url)).await.unwrap_err(), main);
+        let err = crate::llm::Llm::new(settings).chat(vec![Message::new("user", "hi")], None, Task::Answer, None).await.unwrap_err();
+        assert_eq!(err.message, main);
+        assert!(server.requests().is_empty());
     }
 
     #[tokio::test]

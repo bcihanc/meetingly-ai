@@ -3,6 +3,7 @@
 
 use crate::i18n::{t, tv};
 use crate::llm::LlmError;
+use crate::secret_box::Slot;
 use crate::settings::{Origin, SettingsStore};
 use regex::Regex;
 use serde::Deserialize;
@@ -51,14 +52,14 @@ pub struct OwnKeyInput {
     pub model: Option<String>,
 }
 
-/// The key for a request to `url`: the one typed now, else the saved one (address, sealed key) of the same slot
-/// when the address is unchanged.
-pub(crate) fn key_for(typed: &str, url: &str, saved: Option<(&str, &str)>) -> Result<String, String> {
+/// The key for a request to `url`: the one typed now, else the one saved in `slot` (address, sealed key) when the
+/// address is unchanged.
+pub(crate) fn key_for(typed: &str, url: &str, slot: Slot, saved: Option<(&str, &str)>) -> Result<String, String> {
     if !typed.trim().is_empty() {
         return Ok(typed.trim().to_string());
     }
     match saved {
-        Some((base_url, key)) if !key.is_empty() && normalize_base_url(base_url) == normalize_base_url(url) => crate::secret_box::open(key),
+        Some((base_url, key)) if !key.is_empty() && normalize_base_url(base_url) == normalize_base_url(url) => crate::secret_box::open(key, slot),
         _ => Ok(String::new()),
     }
 }
@@ -132,7 +133,7 @@ impl OwnKeyService {
 
     fn key_for(&self, input: &OwnKeyInput) -> Result<String, String> {
         let saved = self.settings.get().own_key;
-        key_for(&input.key, &input.base_url, saved.as_ref().map(|s| (s.base_url.as_str(), s.key.as_str())))
+        key_for(&input.key, &input.base_url, Slot::OwnKey, saved.as_ref().map(|s| (s.base_url.as_str(), s.key.as_str())))
     }
 
     pub async fn models(&self, input: OwnKeyInput) -> Result<Vec<String>, String> {

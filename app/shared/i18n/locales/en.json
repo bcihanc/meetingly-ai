@@ -177,6 +177,7 @@
  "The key stays on this computer.",
  "The language spoken in the meeting.",
  "The live transcript shows here while listening.",
+ "The saved API key cannot be opened on this computer. Re-enter it in Settings, under Private model.",
  "The saved API key cannot be opened on this computer. Re-enter it in Use your own API key.",
  "The selected microphone was not found. Pick another one in Settings.",
  "The service is temporarily out of credits. Try again later.",
@@ -210,6 +211,7 @@
  "Upgrade for more.",
  "Upgrade to Pro for more.",
  "Upgrade to Unlimited for more.",
+ "Use a number from 2048 to 1000000.",
  "Use it anyway",
  "Use your own API key",
  "Use your own API key…",
@@ -238,7 +240,7 @@
  "{host} says you are over your rate limit or out of credits.",
  "{label} (system audio)",
  "{minutes} min",
- "{model} at {destination}",
+ "{model} at {destination}, context size {size}",
  "{s}s",
  "{title}: not captured"
 ]

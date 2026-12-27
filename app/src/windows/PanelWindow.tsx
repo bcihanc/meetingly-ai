@@ -16,6 +16,7 @@ import {
   type ChatChunk,
   type ChatMessage,
   type LanguageCode,
+  type OwnKeyInput,
   type PanelTab,
   type PrivateModelView,
   type QuickActionId,
@@ -635,12 +636,17 @@ function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
     setSize(String(current?.contextTokens ?? 4096))
     setOpen(true)
   }
+  const save = async (input: OwnKeyInput & { confirmed?: boolean }) => {
+    const contextTokens = Number(size)
+    if (!Number.isInteger(contextTokens) || contextTokens < 2048 || contextTokens > 1_000_000) throw new Error(t("Use a number from 2048 to 1000000."))
+    return api.invoke("private:save", { ...input, contextTokens })
+  }
   return (
     <div>
       <SettingRow
         label={t("Private model")}
         hint={t("Makes reports and answers questions about meetings kept on this computer.")}
-        detail={current ? t("{model} at {destination}", { model: current.model, destination: current.destination }) : undefined}
+        detail={current ? t("{model} at {destination}, context size {size}", { model: current.model, destination: current.destination, size: current.contextTokens }) : undefined}
       >
         {!open && (
           <div className="flex shrink-0 gap-1">
@@ -663,13 +669,15 @@ function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
             current={current}
             defaultBaseUrl={OLLAMA_URL}
             onModels={(input) => api.invoke("private:models", input)}
-            onSave={(input) => api.invoke("private:save", { ...input, contextTokens: Number(size) || undefined })}
+            onSave={save}
             onClose={() => setOpen(false)}
           >
             <label htmlFor={sizeId} className="text-white/50">{t("Context size")}</label>
             <input
               id={sizeId}
               type="number"
+              min={2048}
+              max={1000000}
               className="h-6 min-w-0 rounded border border-white/[0.12] bg-white/5 px-2 text-[11.5px] text-white focus:border-white/35 focus:outline-none"
               value={size}
               onChange={(e) => setSize(e.target.value)}
