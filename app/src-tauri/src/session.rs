@@ -56,6 +56,8 @@ struct State {
     last_other: Option<Utterance>,
     /// False when only the microphone is captured: then the user's own words are all there is to answer.
     hears_other_side: bool,
+    /// "Keep meetings on this computer" was on at some moment of this session. Kept after it ends.
+    private: bool,
     engine_key: String,
     opening: bool,
 }
@@ -163,6 +165,20 @@ impl RecordingSession {
         self.state.lock().unwrap().hears_other_side = hears;
     }
 
+    /// Whether the current session, or the last one until the next start, is private.
+    pub fn is_private(&self) -> bool {
+        self.state.lock().unwrap().private
+    }
+
+    /// Settings changed: a running session becomes private when the switch is on, and never goes back.
+    pub fn sync_privacy(&self) {
+        let keep_local = self.deps.settings.get().keep_meetings_local;
+        let mut st = self.state.lock().unwrap();
+        if st.status != "idle" && keep_local {
+            st.private = true;
+        }
+    }
+
     pub async fn start(&self) -> Result<Value, String> {
         {
             let mut st = self.state.lock().unwrap();
@@ -175,10 +191,12 @@ impl RecordingSession {
             st.last_utterance = None;
             st.last_other = None;
             st.hears_other_side = true;
+            st.private = false;
             st.reconnects = 0;
             st.started_at = Some(now_ms());
         }
         self.set_status("connecting", None);
+        self.sync_privacy();
         match self.open_socket().await {
             Ok(()) => {
                 self.set_status("recording", None);
@@ -256,16 +274,15 @@ impl RecordingSession {
         if let Some(s) = socket {
             s.flush();
         }
+        self.sync_privacy();
         let meeting = self.to_meeting(now_ms());
         self.teardown();
         self.set_status("idle", None);
-        let meeting = meeting?;
-        // Kept on this computer: no report (it would send the transcript to the AI) and never synced.
-        let local = self.deps.settings.get().keep_meetings_local;
-        let mut saved = meeting;
+        let mut saved = meeting?;
+        // Private: no report (it would send the transcript to the AI) and never synced.
+        let local = saved.is_local_only();
         if local {
             saved.status = "completed".into();
-            saved.local_only = Some(true);
         }
         self.deps.meetings.save(saved.clone(), false);
         if let Some(f) = &self.deps.on_finished {
@@ -359,6 +376,7 @@ impl RecordingSession {
             transcript: segments,
             language: self.deps.settings.get().audio_language,
             status: "processing".into(),
+            local_only: st.private.then_some(true),
             created_at: end,
             updated_at: end,
             ..Default::default()
@@ -556,7 +574,8 @@ impl TranscriptSource for RecordingSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Meta;
+    use crate::settings::{Meta, Origin};
+    use crate::transcript_files::TranscriptAutosave;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct FakeSocket {
@@ -666,6 +685,88 @@ mod tests {
         // An engine that mixes both sides gives no channel.
         (current().sink)(SocketEvent::Transcript(TranscriptEvent { text: "And the deadline?".into(), is_final: true, speech_final: true, confidence: 1.0, speaker: None, channel: None }));
         assert_eq!(answered().as_deref(), Some("And the deadline?"));
+    }
+
+    fn keep_local(session: &RecordingSession, on: bool) {
+        session.deps.settings.update(&json!({ "keepMeetingsLocal": on }), Origin::Local);
+        session.sync_privacy(); // what the settings listener in App::start does
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_was_private_at_any_moment_stays_private() {
+        let (session, socket, meetings) = setup();
+        let current = || socket.lock().unwrap().clone().unwrap();
+        session.start().await.unwrap();
+        said(&current(), "The salary is confidential", "them", true);
+        assert!(!session.is_private());
+        assert_eq!(session.draft().unwrap().local_only, None);
+
+        keep_local(&session, true);
+        assert_eq!(session.draft().unwrap().local_only, Some(true)); // the minute-by-minute file must know too
+        keep_local(&session, false);
+        assert!(session.is_private());
+
+        let meeting = session.finish().await.unwrap();
+        assert_eq!((meeting.local_only, meeting.status.as_str()), (Some(true), "completed"));
+        assert_eq!(meetings.list()[0].local_only, Some(true));
+        assert!(session.is_private(), "a finished private meeting stays private until the next one");
+
+        session.start().await.unwrap();
+        assert!(!session.is_private());
+        said(&current(), "Nothing secret", "them", true);
+        assert_eq!(session.finish().await.unwrap().local_only, None);
+    }
+
+    #[tokio::test]
+    async fn the_switch_counts_at_start_and_at_finish_and_outlives_a_discard() {
+        let (session, socket, _m) = setup();
+        let current = || socket.lock().unwrap().clone().unwrap();
+        keep_local(&session, true); // no session: nothing to mark
+        assert!(!session.is_private());
+
+        session.start().await.unwrap(); // on from the first moment, off before a word is said
+        keep_local(&session, false);
+        said(&current(), "Hello", "them", true);
+        assert!(session.is_private());
+        session.cancel();
+        keep_local(&session, false);
+        assert!(session.is_private(), "a discarded private meeting stays private until the next one");
+
+        session.start().await.unwrap();
+        assert!(!session.is_private());
+        said(&current(), "Hello", "them", true);
+        // The listener has not run yet when Finish is pressed.
+        session.deps.settings.update(&json!({ "keepMeetingsLocal": true }), Origin::Local);
+        assert_eq!(session.finish().await.unwrap().local_only, Some(true));
+        assert!(session.is_private());
+    }
+
+    #[tokio::test]
+    async fn turning_the_switch_on_midway_moves_the_text_file() {
+        let (session, socket, _m) = setup();
+        let root = std::env::temp_dir().join(format!("meetingly-move-{}-{}", std::process::id(), crate::chat::new_id()));
+        let (documents, private) = (root.join("documents"), root.join("private"));
+        let autosave = TranscriptAutosave::new(documents.clone(), private.clone());
+        let s = session.clone();
+        autosave.set_draft(Arc::new(move || s.draft()));
+        let names = |dir: &std::path::Path| std::fs::read_dir(dir).map(|d| d.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()).unwrap_or_default();
+
+        session.start().await.unwrap();
+        said(&socket.lock().unwrap().clone().unwrap(), "The salary is confidential", "them", true);
+        autosave.save().unwrap();
+        assert_eq!(names(&documents).len(), 1);
+        assert!(!private.exists(), "the private folder appears only when a private transcript is written");
+
+        keep_local(&session, true);
+        keep_local(&session, false);
+        autosave.save().unwrap(); // no new words
+        assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
+
+        let meeting = session.finish().await.unwrap();
+        let file = autosave.finish(&meeting).unwrap();
+        assert!(file.starts_with(&private));
+        assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

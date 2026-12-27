@@ -1,5 +1,6 @@
 //! Every session is also a plain text file (Documents/Meetingly), readable without an account and without any AI
 //! (port of electron/services/transcriptFiles.ts). Saved every minute while listening; a crash loses at most a minute.
+//! A private meeting's file goes to the app's own data folder instead, because Documents may be cloud-synced.
 
 use crate::i18n::tv;
 use crate::meetings::Meeting;
@@ -58,14 +59,16 @@ pub fn write_transcript_file(dir: &Path, m: &Meeting, previous: Option<&Path>) -
     std::fs::create_dir_all(dir)?;
     let name = transcript_file_name(m.start_time, &m.title);
     let file = match previous {
-        Some(p) if is_name_or_copy(p, &name) => p.to_path_buf(),
+        Some(p) if p.parent() == Some(dir) && is_name_or_copy(p, &name) => p.to_path_buf(),
         _ => unique_path(dir, &name),
     };
     std::fs::write(&file, transcript_text(m))?;
     // The new file is complete before the old one goes, so a crash in between leaves a copy rather than nothing.
     if let Some(p) = previous {
         if p != file {
-            let _ = std::fs::remove_file(p);
+            if let Err(e) = std::fs::remove_file(p) {
+                crate::warn!("session", "could not remove the earlier transcript file {}: {e}", p.display());
+            }
         }
     }
     Ok(file)
@@ -75,28 +78,38 @@ type Draft = Arc<dyn Fn() -> Option<Meeting> + Send + Sync>;
 
 pub struct TranscriptAutosave {
     pub dir: PathBuf,
+    private_dir: PathBuf,
     draft: Mutex<Option<Draft>>,
     state: Mutex<(Option<PathBuf>, usize)>,
 }
 
 impl TranscriptAutosave {
-    pub fn new(dir: PathBuf) -> Arc<TranscriptAutosave> {
-        Arc::new(TranscriptAutosave { dir, draft: Mutex::new(None), state: Mutex::new((None, 0)) })
+    pub fn new(dir: PathBuf, private_dir: PathBuf) -> Arc<TranscriptAutosave> {
+        Arc::new(TranscriptAutosave { dir, private_dir, draft: Mutex::new(None), state: Mutex::new((None, 0)) })
+    }
+
+    fn folder(&self, m: &Meeting) -> &Path {
+        if m.is_local_only() {
+            &self.private_dir
+        } else {
+            &self.dir
+        }
     }
 
     pub fn set_draft(&self, f: Draft) {
         *self.draft.lock().unwrap() = Some(f);
     }
 
-    /// Writes the transcript so far, when something was heard since the last write.
+    /// Writes the transcript so far, when something was heard since the last write or its folder changed.
     pub fn save(&self) -> std::io::Result<()> {
         let draft = self.draft.lock().unwrap().clone();
         let Some(m) = draft.and_then(|d| d()) else { return Ok(()) };
         let mut st = self.state.lock().unwrap();
-        if m.transcript.len() == st.1 {
+        let folder = self.folder(&m);
+        if m.transcript.len() == st.1 && st.0.as_deref().map_or(true, |p| p.parent() == Some(folder)) {
             return Ok(());
         }
-        st.0 = Some(write_transcript_file(&self.dir, &m, st.0.as_deref())?);
+        st.0 = Some(write_transcript_file(folder, &m, st.0.as_deref())?);
         st.1 = m.transcript.len();
         Ok(())
     }
@@ -104,7 +117,7 @@ impl TranscriptAutosave {
     /// The finished session's file, named after its final title.
     pub fn finish(&self, m: &Meeting) -> std::io::Result<PathBuf> {
         let mut st = self.state.lock().unwrap();
-        let result = write_transcript_file(&self.dir, m, st.0.as_deref());
+        let result = write_transcript_file(self.folder(m), m, st.0.as_deref());
         *st = (None, 0);
         result
     }
@@ -145,5 +158,42 @@ mod tests {
         let text = std::fs::read_to_string(&renamed).unwrap();
         assert!(text.starts_with("Renamed\r\n") && text.contains("Them: hi\r\n"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_private_session_keeps_its_file_out_of_the_normal_folder() {
+        let root = std::env::temp_dir().join(format!("meetingly-tx-private-{}-{}", std::process::id(), crate::chat::new_id()));
+        let (dir, private_dir) = (root.join("documents"), root.join("private"));
+        let count = |d: &Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
+        let meeting = Arc::new(Mutex::new(Meeting {
+            title: "Weekly sync".into(),
+            transcript: vec![crate::meetings::Segment { text: "hi".into(), timestamp: 0.0, confidence: 1.0, speaker: None, channel: None }],
+            ..Default::default()
+        }));
+        let autosave = TranscriptAutosave::new(dir.clone(), private_dir.clone());
+        let m = meeting.clone();
+        autosave.set_draft(Arc::new(move || Some(m.lock().unwrap().clone())));
+
+        // A file from an earlier meeting with the same name is never touched.
+        let earlier = write_transcript_file(&dir, &meeting.lock().unwrap(), None).unwrap();
+        autosave.save().unwrap();
+        assert_eq!((count(&dir), count(&private_dir)), (2, 0));
+
+        meeting.lock().unwrap().local_only = Some(true); // no new words
+        autosave.save().unwrap();
+        assert_eq!((count(&dir), count(&private_dir)), (1, 1));
+        assert!(earlier.exists());
+
+        autosave.discard();
+        assert_eq!((count(&dir), count(&private_dir)), (1, 0));
+
+        // Private only at the end: the finished file replaces the one in the normal folder.
+        meeting.lock().unwrap().local_only = None;
+        autosave.save().unwrap();
+        meeting.lock().unwrap().local_only = Some(true);
+        let done = autosave.finish(&meeting.lock().unwrap()).unwrap();
+        assert!(done.starts_with(&private_dir));
+        assert_eq!((count(&dir), count(&private_dir)), (1, 1));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

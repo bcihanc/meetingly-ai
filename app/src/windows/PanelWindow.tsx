@@ -559,7 +559,7 @@ function SettingsTab({ settings, update }: {
         <SettingRow label={t("Suggested questions")} hint={t("Off: just the transcript, nothing is sent to the AI for them.")}>
           <Toggle checked={settings.suggestions} onChange={(on) => void update({ suggestions: on })} label={t("Suggested questions")} />
         </SettingRow>
-        <SettingRow label={t("Keep meetings on this computer")} hint={t("No meeting report and no sync to your account. Answers and suggested questions still use the AI.")}>
+        <SettingRow label={t("Keep meetings on this computer")} hint={t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. No report is made.")}>
           <Toggle checked={settings.keepMeetingsLocal} onChange={(on) => void update({ keepMeetingsLocal: on })} label={t("Keep meetings on this computer")} />
         </SettingRow>
         <SettingRow label={t("Stealth mode")} hint={t("Hidden from screen sharing, recordings and screenshots.")}>
@@ -581,7 +581,7 @@ function SettingRow({ label, hint, children }: { label: string; hint?: string; c
     <div className="flex min-h-[40px] items-center gap-3 py-1.5">
       <div className="min-w-0 flex-1">
         <div className="truncate text-[12px] font-medium text-white/90" title={label}>{label}</div>
-        {hint && <p className="line-clamp-2 text-[10.5px] leading-snug text-white/40">{hint}</p>}
+        {hint && <p className="line-clamp-3 text-[10.5px] leading-snug text-white/40">{hint}</p>}
       </div>
       {children}
     </div>

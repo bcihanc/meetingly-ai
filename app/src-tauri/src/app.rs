@@ -121,9 +121,9 @@ impl App {
         let lib_dir = handle.path().resource_dir().map(|d| d.join("transcribe")).ok().filter(|d| d.join(if cfg!(windows) { "transcribe.dll" } else if cfg!(target_os = "macos") { "libtranscribe.dylib" } else { "libtranscribe.so" }).exists());
         crate::local_asr::set_native_lib_dir(lib_dir.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("transcribe").join(dev_platform_dir())));
 
-        // Each session is also a .txt in Documents/Meetingly.
+        // Each session is also a .txt in Documents/Meetingly; a private one stays in the app's data folder.
         let transcripts = dirs::document_dir().unwrap_or_else(|| user_data.clone()).join("Meetingly");
-        let autosave = TranscriptAutosave::new(transcripts);
+        let autosave = TranscriptAutosave::new(transcripts, user_data.join("transcripts"));
         let windows = Arc::new(WindowManager::new(handle.clone(), bridge));
         handle.manage(windows.clone());
 
@@ -217,6 +217,7 @@ impl App {
             let a = Arc::downgrade(&app);
             app.settings.on_change(move |_, _| {
                 if let Some(a) = a.upgrade() {
+                    a.session.sync_privacy();
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();
