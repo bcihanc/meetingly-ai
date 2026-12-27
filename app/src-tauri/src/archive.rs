@@ -147,7 +147,7 @@ fn report(m: &Meeting) -> Value {
         out.insert(key.to_string(), value);
     }
     out.insert("generatedAt".into(), json!(stored["generatedAt"].as_f64().unwrap_or(0.0)));
-    out.insert("language".into(), json!(m.language));
+    out.insert("language".into(), json!(stored["language"].as_str().unwrap_or(&m.language)));
     Value::Object(out)
 }
 
@@ -397,6 +397,9 @@ mod tests {
         let v = view(&m);
         assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["feedback"].clone()), (json!(true), json!(true), Value::Null));
         assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr" }));
+        // Otherwise it is the language the report was written in, not the one that was spoken.
+        m.summary = Some(json!({ "decisions": ["Ship it"], "language": "de" }));
+        assert_eq!(view(&m)["summary"]["language"], "de");
     }
 
     #[test]
