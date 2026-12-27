@@ -531,6 +531,23 @@ export interface MeetingHit {
   snippet: string
 }
 
+/** A question about one meeting, or about all of them when `meetingId` is null. */
+export interface MeetingAsk {
+  question: string
+  meetingId: string | null
+  /** Also look at meetings kept on this computer: the whole question then goes to the private model. */
+  includePrivate: boolean
+}
+
+export interface MeetingAnswer {
+  /** Cites its sources as [1] or [2][3]: one number in each pair of brackets, and each is the `n` of a source. */
+  text: string
+  /** The passages that the text cites; `line` is the line to open the meeting at (`n` in MeetingView). */
+  sources: { n: number; meetingId: string; title: string; startTime: number; line: number }[]
+  /** Private meetings that were not looked at, because includePrivate was off. */
+  leftOut: number
+}
+
 /** Plans the relay knows. "guest" is the allowance for builds from before accounts. */
 export type PlanName = "guest" | "free" | "lite" | "pro" | "unlimited"
 

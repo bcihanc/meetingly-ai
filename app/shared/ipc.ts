@@ -6,6 +6,8 @@ import type {
   ChatChunk,
   ChatMessage,
   Meeting,
+  MeetingAnswer,
+  MeetingAsk,
   MeetingHit,
   MeetingItem,
   MeetingView,
@@ -115,6 +117,13 @@ export interface InvokeMap {
   "meetings:show": (id: string) => void
   /** The meeting meetings:show asked for, once (the panel takes it when it loads). */
   "meetings:pending": () => string | null
+  /**
+   * Answers from the stored meetings, with sources. Follow-up questions build on the answers before; another
+   * meetingId or includePrivate starts again. A new question cancels the one that is running.
+   */
+  "meetings:ask": (ask: MeetingAsk) => MeetingAnswer
+  /** Forget the questions so far and cancel the running one, which then fails with "Cancelled.". */
+  "meetings:ask-clear": () => void
 
   /** Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). */
   "audio:start": (opts: { source: string; deviceId: string }) => { warnings: string[] }
@@ -207,6 +216,8 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:report",
   "meetings:show",
   "meetings:pending",
+  "meetings:ask",
+  "meetings:ask-clear",
   "audio:start",
   "audio:stop",
   "audio:devices"

@@ -1,9 +1,10 @@
-//! Where the text of a private meeting goes once it has ended: the real settings, stores, session, chat, suggestions
-//! and reports, wired as in App, with one test server as the main endpoint and one as the private model.
+//! Where the text of a private meeting goes once it has ended: the real settings, stores, session, chat, suggestions,
+//! reports and questions about the meetings, wired as in App, with one test server as the main endpoint and one as the private model.
 
 use crate::app::utterance_heard;
 use crate::chat::{Capture, ChatDeps, ChatService};
 use crate::llm::{Chat, Llm};
+use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
 use crate::private_model::PrivateModelService;
 use crate::reports::ReportGenerator;
@@ -28,6 +29,7 @@ struct World {
     chat: Arc<ChatService>,
     suggestions: Arc<SuggestionService>,
     reports: Arc<ReportGenerator>,
+    questions: Arc<MeetingQuestions>,
 }
 
 fn world() -> World {
@@ -35,7 +37,9 @@ fn world() -> World {
     let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
     let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
     let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
-    let reports = ReportGenerator::new(llm.clone(), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
+    let private = PrivateModelService::new(settings.clone());
+    let reports = ReportGenerator::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
+    let questions = MeetingQuestions::new(llm.clone(), private, meetings.clone(), settings.clone());
     let socket = LastSocket::default();
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
@@ -59,7 +63,7 @@ fn world() -> World {
     });
     let suggestions = SuggestionService::new(settings.clone(), llm, session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
-    World { settings, meetings, session, socket, chat, suggestions, reports }
+    World { settings, meetings, session, socket, chat, suggestions, reports, questions }
 }
 
 impl World {
@@ -77,6 +81,11 @@ impl World {
         self.chat.clone().send(text.into(), None).await;
         assert_eq!(self.chat.history().last().unwrap().kind, "text", "answered, not refused");
         assert!(main.requests().iter().any(|body| last_message(body) == text), "\"{text}\" was never sent");
+    }
+
+    /// Asks about the stored meetings: one of them, or all.
+    async fn ask_meetings(&self, question: &str, meeting: Option<&str>, include_private: bool) -> Result<Value, String> {
+        self.questions.ask(Ask { question: question.into(), meeting_id: meeting.map(String::from), include_private }).await
     }
 
     /// The only private meeting there is.
@@ -194,6 +203,60 @@ async fn after_a_private_meeting_only_the_private_model_gets_its_text() {
     assert_eq!(main.requests().len(), before + 1);
     assert_eq!(private.requests().len(), 6);
     assert!(private.requests().iter().all(|b| b.contains("SECRET-42") && !b.contains("The launch is in May")));
+}
+
+#[tokio::test]
+async fn questions_about_meetings_take_private_text_to_the_private_model_only() {
+    let main = TestServer::start(vec![Reply::Text("It means ninety thousand a year."), Reply::Text("**Noted.**")]);
+    let asked_main = TestServer::start(vec![Reply::Text("**TITLE:**\nLaunch plan\n\n**OVERVIEW:**\nThe launch was set."), Reply::Text("In May [2].")]);
+    let private = TestServer::start(vec![Reply::Text(PRIVATE_REPORT), Reply::Text("SECRET-42 [1], as the tusk budget says.")]);
+    let w = world();
+    w.set("privateModel", &private);
+    w.private_meeting_running(&main).await;
+    w.session.finish().await.unwrap();
+    let id = w.private_meeting().id;
+    until("the private report", || !w.reports.is_running(&id) && w.private_meeting().summary.is_some()).await;
+
+    // A meeting that is not private, about the same things.
+    w.set("ownKey", &asked_main);
+    w.settings.update(&json!({ "autoAnswer": "off", "suggestions": false }), Origin::Local);
+    keep_local(&w.session, false);
+    w.session.start().await.unwrap();
+    w.hear("The board has decided on the offer, and the launch is in May.");
+    let normal = w.session.finish().await.unwrap().id;
+    until("its report", || !w.reports.is_running(&normal) && w.meetings.get(&normal).unwrap().summary.is_some()).await;
+    let counts = || (asked_main.requests().len(), private.requests().len());
+    assert_eq!(counts(), (1, 1));
+
+    // All meetings: the private one is counted, and that is all the main endpoint could tell about it.
+    let question = "What did the board decide about the offer?";
+    let answer = w.ask_meetings(question, None, false).await.unwrap();
+    assert_eq!((counts(), answer["leftOut"].clone()), ((2, 1), json!(1)));
+    assert!(asked_main.requests()[1].contains("The board has decided on the offer") && asked_main.requests()[1].contains("Launch plan"));
+
+    // The private one, open.
+    let answer = w.ask_meetings(question, Some(&id), false).await.unwrap();
+    assert_eq!((counts(), answer["sources"][0]["meetingId"].clone()), ((2, 2), json!(id)));
+    assert!(private.requests()[1].contains("SECRET-42") && private.requests()[1].contains("Codename Walrus"));
+    w.ask_meetings("And who said that?", None, false).await.unwrap();
+
+    // Included, twice, so that its thread holds private answers; then left out again.
+    for _ in 0..2 {
+        assert_eq!(w.ask_meetings(question, None, true).await.unwrap()["leftOut"], 0);
+    }
+    assert_eq!(counts(), (3, 4));
+    assert!(private.requests()[3].matches("the tusk budget says").count() == 1 && private.requests()[3].contains("the launch is in May"));
+    w.ask_meetings("And who said that?", None, false).await.unwrap();
+    w.ask_meetings("What does the launch cost?", Some(&normal), false).await.unwrap();
+    assert_eq!(counts(), (5, 4));
+
+    // Without a private model, private text goes nowhere.
+    w.settings.update(&json!({ "privateModel": Value::Null }), Origin::Local);
+    for (meeting, include_private) in [(None, true), (Some(id.as_str()), false), (Some(normal.as_str()), true)] {
+        assert_eq!(w.ask_meetings(question, meeting, include_private).await.unwrap_err(), "Set a private model in Settings first.");
+    }
+    assert_eq!(counts(), (5, 4));
+    assert_no_secrets(&asked_main.requests());
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
 use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{Level, Logger};
+use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::MeetingStore;
 use crate::own_key::{OwnKeyInput, OwnKeyService};
 use crate::private_model::{PrivateModelInput, PrivateModelService, Saved};
@@ -44,6 +45,7 @@ pub struct App {
     pub own_key: Arc<OwnKeyService>,
     pub private_model: Arc<PrivateModelService>,
     pub reports: Arc<ReportGenerator>,
+    pub meeting_questions: Arc<MeetingQuestions>,
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
@@ -152,6 +154,7 @@ impl App {
         let meetings = Arc::new(MeetingStore::new(user_data.join("meetings.json")));
         let private_model = PrivateModelService::new(settings.clone());
         let reports = ReportGenerator::new(llm.clone(), private_model.clone(), meetings.clone(), settings.clone());
+        let meeting_questions = MeetingQuestions::new(llm.clone(), private_model.clone(), meetings.clone(), settings.clone());
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
         let refine = RefineModels::new(model_dir);
@@ -242,6 +245,7 @@ impl App {
             own_key,
             private_model,
             reports,
+            meeting_questions,
             windows,
             asr_model,
             refine,
@@ -833,6 +837,14 @@ impl App {
                 ok
             }
             "meetings:pending" => Ok(json!(self.meeting_pending.lock().unwrap().take())),
+            "meetings:ask" => {
+                let ask: Ask = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
+                self.meeting_questions.ask(ask).await
+            }
+            "meetings:ask-clear" => {
+                self.meeting_questions.clear();
+                ok
+            }
             other => Err(format!("Unknown IPC channel: {other}")),
         }
     }

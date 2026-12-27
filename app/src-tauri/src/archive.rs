@@ -96,7 +96,7 @@ pub fn lines(m: &Meeting) -> Vec<Line> {
 }
 
 /// Every text of the report, in the order the sections are shown.
-fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
+pub(crate) fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
     SECTIONS.iter().filter_map(|(key, _)| m.summary.as_ref()?.get(*key)).flat_map(|v| match v {
         Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
         v => v.as_str().into_iter().collect::<Vec<_>>(),

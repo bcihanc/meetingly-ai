@@ -399,6 +399,8 @@
     "meetings:report",
     "meetings:show",
     "meetings:pending",
+    "meetings:ask",
+    "meetings:ask-clear",
     "audio:start",
     "audio:stop",
     "audio:devices"

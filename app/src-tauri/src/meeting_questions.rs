@@ -1,0 +1,998 @@
+//! Questions about the stored meetings, or about one of them. A word search picks what the model gets to read, and one
+//! request answers with numbered sources. As soon as a private meeting may be part of it, the whole question goes to
+//! the private model; the main one gets nothing of such a meeting, also not through earlier answers.
+
+use crate::archive::{self, Line};
+use crate::fit::{estimate_tokens, shorten_to_fit, RESERVED_TOKENS};
+use crate::i18n::t;
+use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
+use crate::meetings::{now_ms, Meeting, MeetingStore};
+use crate::private_model::PrivateModelService;
+use crate::search::rank;
+use crate::settings::SettingsStore;
+use regex::{Captures, Regex};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio_util::sync::CancellationToken;
+
+const MAX_MEETINGS: usize = 8;
+/// 800 characters of a meeting's report.
+const SUMMARY_TOKENS: usize = 800 / 3;
+const TITLE_TOKENS: usize = 40;
+/// Less room than this holds no title, date and something of the report.
+const MIN_OUTLINE_TOKENS: usize = 60;
+const PASSAGES_CHARS: usize = 12_000;
+/// Earlier questions and answers that go along with a new one.
+const MAX_EXCHANGES: usize = 3;
+
+const INSTRUCTIONS: &str = "Answer the user's question about their past meetings. Give the answer first and keep it short.
+- Use only the text you are given. If it does not hold the answer, say so and do not guess.
+- After each statement taken from a passage, cite the passage's number, like [1] or [2][3]. What comes from a meeting's summary gets no number.
+- In passages, \"You\" is the user and \"Them\" is the other side.";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ask {
+    pub question: String,
+    /// One open meeting; all of them when None.
+    #[serde(default)]
+    pub meeting_id: Option<String>,
+    #[serde(default)]
+    pub include_private: bool,
+}
+
+pub struct MeetingQuestions {
+    /// The main endpoint: never for a question that a private meeting is part of.
+    llm: Arc<dyn Chat>,
+    private: Arc<PrivateModelService>,
+    meetings: Arc<MeetingStore>,
+    /// Read for the answer language.
+    settings: Arc<SettingsStore>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Cancelled, under the state's lock, by the next question and by `clear`.
+    running: CancellationToken,
+    thread: Option<Thread>,
+}
+
+/// Who gets the question and what it is about.
+#[derive(Clone, PartialEq)]
+struct Scope {
+    /// It goes to the private model.
+    private: bool,
+    include_private: bool,
+    meeting_id: Option<String>,
+}
+
+/// Questions that follow each other. Its answers can repeat what was read for them.
+#[derive(Clone)]
+struct Thread {
+    scope: Scope,
+    /// The meetings that were read for it.
+    meetings: HashSet<String>,
+    exchanges: Vec<Exchange>,
+}
+
+#[derive(Clone)]
+struct Exchange {
+    question: String,
+    /// Without citations: their numbers belong to the passages of another request.
+    answer: String,
+}
+
+/// A meeting that goes into the request, copied out of the store.
+struct Picked {
+    id: String,
+    title: String,
+    start: f64,
+    /// Overview, decisions and action items of its report.
+    summary: String,
+    lines: Vec<Line>,
+    /// 0 for the best match.
+    place: usize,
+}
+
+/// What a question is answered from.
+struct Found {
+    scope: Scope,
+    /// It continues the thread there is.
+    follows: bool,
+    /// Private meetings that were not looked at.
+    left_out: usize,
+    /// Newest first.
+    meetings: Vec<Picked>,
+    /// The matching lines of these meetings as (meeting, line), best first.
+    hits: Vec<(usize, usize)>,
+}
+
+/// A stretch of one meeting's transcript, both ends included.
+#[derive(Clone, Copy)]
+struct Passage {
+    meeting: usize,
+    from: usize,
+    to: usize,
+    /// The place of its best match among the hits, and that line.
+    best: (usize, usize),
+}
+
+/// Where a passage of the request comes from; the answer cites it as [n].
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Source {
+    n: usize,
+    meeting_id: String,
+    title: String,
+    start_time: f64,
+    line: usize,
+}
+
+struct Request {
+    messages: Vec<Message>,
+    passages: Vec<Source>,
+}
+
+impl Thread {
+    /// Whether a question may see this thread: nothing about it has changed, and no meeting in it has become private
+    /// (or is gone, so that nobody can tell) while it is on its way to the main model.
+    fn continues(&self, scope: &Scope, all: &[Meeting]) -> bool {
+        let still_open = |id: &String| all.iter().any(|m| m.id == *id && !m.is_local_only());
+        self.scope == *scope && (scope.private || self.meetings.iter().all(still_open))
+    }
+}
+
+impl Picked {
+    fn heading(&self) -> String {
+        let title = if self.title.trim().is_empty() { "Untitled meeting" } else { self.title.trim() };
+        format!("{} ({})", shorten_to_fit(title, TITLE_TOKENS), date(self.start))
+    }
+}
+
+/// "Tuesday, December 22, 2026, 14:05"
+fn date(ms: f64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d, %Y, %H:%M").to_string()).unwrap_or_default()
+}
+
+fn summary(m: &Meeting) -> String {
+    let mut parts = vec![];
+    for (key, name) in [("overview", "Overview"), ("decisions", "Decisions"), ("actionItems", "Action items")] {
+        let text = match m.summary.as_ref().and_then(|s| s.get(key)) {
+            Some(Value::String(text)) => text.trim().to_string(),
+            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            parts.push(format!("{name}: {text}"));
+        }
+    }
+    shorten_to_fit(&parts.join("\n"), SUMMARY_TOKENS)
+}
+
+/// Chooses the meetings and the lines that match, and with them who gets the question. It runs inside the store's
+/// lock and copies what the request needs, so that the choice and the text are of the same moment.
+fn gather(all: &[Meeting], ask: &Ask, thread: Option<&Thread>) -> Result<Found, String> {
+    let mut left_out = 0;
+    let mut candidates: Vec<&Meeting> = match &ask.meeting_id {
+        Some(id) => vec![all.iter().find(|m| m.id == *id).ok_or_else(|| t("This meeting could not be found."))?],
+        None => all.iter().filter(|m| !m.is_practice()).collect(),
+    };
+    if ask.meeting_id.is_none() && !ask.include_private {
+        let before = candidates.len();
+        candidates.retain(|m| !m.is_local_only());
+        left_out = before - candidates.len();
+    }
+    if candidates.is_empty() {
+        return Err(if left_out > 0 {
+            t("All your meetings are kept on this computer. Turn on Include private meetings to ask about them.")
+        } else {
+            t("There are no meetings to ask about yet.")
+        });
+    }
+    candidates.sort_by(|a, b| b.start_time.total_cmp(&a.start_time));
+    let private = ask.include_private || candidates.iter().any(|m| m.is_local_only());
+    let scope = Scope { private, include_private: ask.include_private, meeting_id: ask.meeting_id.clone() };
+    let thread = thread.filter(|t| t.continues(&scope, all));
+
+    // "And who said that?" has no words of its own to search for.
+    let before = thread.and_then(|t| t.exchanges.last()).map_or("", |e| e.question.as_str());
+    let query = format!("{}\n{before}", ask.question);
+    let mut lines: Vec<Vec<Line>> = candidates.iter().map(|m| archive::lines(m)).collect();
+    let places: Vec<(usize, usize)> = lines.iter().enumerate().flat_map(|(m, lines)| (0..lines.len()).map(move |line| (m, line))).collect();
+    let ranked = rank(&query, &lines.iter().flatten().map(|l| l.text.as_str()).collect::<Vec<_>>());
+
+    // A meeting counts as much as its best line, plus its title and its report.
+    let mut scores = vec![0.0f32; candidates.len()];
+    for (i, score) in &ranked {
+        let best = &mut scores[places[*i].0];
+        *best = best.max(*score);
+    }
+    let reports: Vec<String> = candidates.iter().map(|m| archive::report_texts(m).collect::<Vec<_>>().join("\n")).collect();
+    let about: Vec<&str> = candidates.iter().zip(&reports).flat_map(|(m, report)| [m.title.as_str(), report.as_str()]).collect();
+    for (i, score) in rank(&query, &about) {
+        scores[i / 2] += score;
+    }
+    // Equal scores keep their order, so places without a match go to the newest.
+    let mut best: Vec<usize> = (0..candidates.len()).collect();
+    best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    best.truncate(MAX_MEETINGS);
+    let mut chosen: Vec<(usize, usize)> = best.into_iter().enumerate().map(|(place, m)| (m, place)).collect();
+    chosen.sort_unstable();
+
+    let hit = |i: usize| chosen.iter().position(|c| c.0 == places[i].0).map(|m| (m, places[i].1));
+    let hits = ranked.iter().filter_map(|(i, _)| hit(*i)).collect();
+    let pick = |(m, place): (usize, usize)| Picked {
+        id: candidates[m].id.clone(),
+        title: candidates[m].title.clone(),
+        start: candidates[m].start_time,
+        summary: summary(candidates[m]),
+        lines: std::mem::take(&mut lines[m]),
+        place,
+    };
+    Ok(Found { scope, follows: thread.is_some(), left_out, meetings: chosen.iter().copied().map(pick).collect(), hits })
+}
+
+/// Title, date and summary of the meetings, newest first, in at most `room` tokens. The best matches get theirs first.
+fn outlines(meetings: &[Picked], room: usize) -> String {
+    const HEAD: &str = "MEETINGS\n\n";
+    let mut left = room.saturating_sub(estimate_tokens(HEAD));
+    let mut best: Vec<usize> = (0..meetings.len()).collect();
+    best.sort_by_key(|i| meetings[*i].place);
+    let mut texts = vec![];
+    for i in best {
+        if left < MIN_OUTLINE_TOKENS {
+            break;
+        }
+        let whole = format!("{}\n{}", meetings[i].heading(), meetings[i].summary);
+        let text = shorten_to_fit(whole.trim_end(), left - 1) + "\n\n";
+        left = left.saturating_sub(estimate_tokens(&text));
+        texts.push((i, text));
+    }
+    texts.sort_unstable();
+    if texts.is_empty() { String::new() } else { HEAD.to_string() + &texts.into_iter().map(|(_, text)| text).collect::<String>() }
+}
+
+/// The passages as the model reads them, numbered from 1 in the order of the list.
+fn render(meetings: &[Picked], passages: &[Passage]) -> String {
+    let mut out = String::new();
+    let mut last = None;
+    for (i, p) in passages.iter().enumerate() {
+        let meeting = &meetings[p.meeting];
+        if last != Some(p.meeting) {
+            out += &format!("{}{}\n\n", if i == 0 { "PASSAGES\n\n" } else { "" }, meeting.heading());
+            last = Some(p.meeting);
+        }
+        out += &format!("[{}] ", i + 1);
+        for line in &meeting.lines[p.from..=p.to] {
+            out += &if line.label.is_empty() { format!("{}\n", line.text) } else { format!("{}: {}\n", line.label, line.text) };
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The list with one more passage, in the order of meetings and lines. Passages that share a line become one.
+fn with(list: &[Passage], new: Passage) -> Vec<Passage> {
+    let mut all = list.to_vec();
+    all.push(new);
+    all.sort_by_key(|p| (p.meeting, p.from));
+    let mut out: Vec<Passage> = vec![];
+    for p in all {
+        match out.last_mut() {
+            Some(last) if last.meeting == p.meeting && p.from <= last.to => {
+                last.to = last.to.max(p.to);
+                last.best = last.best.min(p.best);
+            }
+            _ => out.push(p),
+        }
+    }
+    out
+}
+
+/// The best passages that fit into `room` tokens and PASSAGES_CHARS, and whether more room would hold more. A passage
+/// is a matching line with its neighbours. One open meeting that fits goes whole, each line under its own number.
+fn passages(found: &Found, room: usize) -> (Vec<Passage>, bool) {
+    // None when they fit, else whether more room would help: it does not against the limit in characters.
+    let too_long = |list: &[Passage]| {
+        let text = render(&found.meetings, list);
+        if text.chars().count() > PASSAGES_CHARS { Some(false) } else { (estimate_tokens(&text) > room).then_some(true) }
+    };
+    let mut short_of_room = false;
+    if found.scope.meeting_id.is_some() {
+        let whole: Vec<Passage> = (0..found.meetings[0].lines.len()).map(|line| Passage { meeting: 0, from: line, to: line, best: (line, line) }).collect();
+        match too_long(&whole) {
+            None => return (whole, false),
+            Some(room_helps) => short_of_room = room_helps,
+        }
+    }
+    let mut kept: Vec<Passage> = vec![];
+    for (place, &(meeting, line)) in found.hits.iter().enumerate() {
+        let last = found.meetings[meeting].lines.len() - 1;
+        let alone = Passage { meeting, from: line, to: line, best: (place, line) };
+        let next = with(&kept, Passage { from: line.saturating_sub(1), to: (line + 1).min(last), ..alone });
+        match too_long(&next) {
+            None => kept = next,
+            Some(room_helps) => {
+                // In a small context the best line may only fit without its neighbours.
+                if kept.is_empty() && too_long(&[alone]).is_none() {
+                    kept.push(alone);
+                }
+                return (kept, room_helps);
+            }
+        }
+    }
+    (kept, short_of_room)
+}
+
+/// The request in at most `budget` tokens, the instructions and the thread included. Summaries take up to a third of
+/// it. When not everything fits, the oldest exchanges go first, as long as the thread takes more than a third of what
+/// the summaries leave, and then the lowest passages.
+fn build(question: &str, found: &Found, exchanges: &[Exchange], language: &str, now: f64, budget: usize) -> Request {
+    let system = format!("{INSTRUCTIONS}\n{language}");
+    let today = format!("Today is {}.\n\n", date(now));
+    let question = format!("QUESTION: {}", shorten_to_fit(question, budget / 4));
+    let fixed: usize = [&system, &today, &question].into_iter().map(|text| estimate_tokens(text)).sum();
+    let mut room = budget.saturating_sub(fixed);
+    let outlines = outlines(&found.meetings, room.min(budget / 3));
+    room -= estimate_tokens(&outlines);
+
+    let mut past = exchanges;
+    let passages = loop {
+        let taken = past.iter().map(|e| estimate_tokens(&e.question) + estimate_tokens(&e.answer)).sum::<usize>();
+        let (passages, short_of_room) = passages(found, room.saturating_sub(taken));
+        if past.is_empty() || (taken <= room && (!short_of_room || taken <= room / 3)) {
+            break passages;
+        }
+        past = &past[1..];
+    };
+
+    let mut messages = vec![Message::new("system", system)];
+    messages.extend(past.iter().flat_map(|e| [Message::new("user", &*e.question), Message::new("assistant", &*e.answer)]));
+    messages.push(Message::new("user", format!("{today}{outlines}{}{question}", render(&found.meetings, &passages))));
+    let source = |(i, p): (usize, &Passage)| {
+        let m = &found.meetings[p.meeting];
+        Source { n: i + 1, meeting_id: m.id.clone(), title: m.title.clone(), start_time: m.start, line: p.best.1 }
+    };
+    Request { messages, passages: passages.iter().enumerate().map(source).collect() }
+}
+
+/// The text with every citation as single numbers, [1][2], and the numbers it cites. Numbers above `count` are
+/// removed, and code keeps its brackets.
+fn citations(text: &str, count: usize) -> (String, BTreeSet<usize>) {
+    static CODE_OR_CITATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)```.*?(?:```|\z)|`[^`\n]+`|(?P<space>[ \t]*)[\[【](?P<list>\s*[0-9]+(?:\s*[,;、，–-]\s*[0-9]+)*\s*)[\]】]").unwrap()
+    });
+    let mut cited = BTreeSet::new();
+    let cleaned = CODE_OR_CITATION.replace_all(text, |c: &Captures| {
+        let Some(list) = c.name("list") else { return c[0].to_string() };
+        let mut numbers = vec![];
+        for part in list.as_str().split([',', ';', '、', '，']) {
+            // One number, or a range. A number too large to read is above any count.
+            let mut ends = part.split(['-', '–']).map(|n| n.trim().parse().unwrap_or(usize::MAX));
+            let first: usize = ends.next().unwrap_or(usize::MAX);
+            for n in first.max(1)..=ends.last().unwrap_or(first).min(count) {
+                if !numbers.contains(&n) {
+                    numbers.push(n);
+                }
+            }
+        }
+        cited.extend(&numbers);
+        if numbers.is_empty() { String::new() } else { c["space"].to_string() + &numbers.iter().map(|n| format!("[{n}]")).collect::<String>() }
+    });
+    (cleaned.trim().to_string(), cited)
+}
+
+pub fn clean_citations(text: &str, count: usize) -> String {
+    citations(text, count).0
+}
+
+impl MeetingQuestions {
+    pub fn new(llm: Arc<dyn Chat>, private: Arc<PrivateModelService>, meetings: Arc<MeetingStore>, settings: Arc<SettingsStore>) -> Arc<Self> {
+        Arc::new(MeetingQuestions { llm, private, meetings, settings, state: Default::default() })
+    }
+
+    /// Forgets the thread and cancels the question that is running.
+    pub fn clear(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.running.cancel();
+        st.thread = None;
+    }
+
+    /// Answers with { text, sources, leftOut } (MeetingAnswer in shared/types.ts). It cancels the question before it.
+    pub async fn ask(&self, ask: Ask) -> Result<Value, String> {
+        let ask = Ask { question: ask.question.trim().to_string(), ..ask };
+        if ask.question.is_empty() {
+            return Err(t("Ask a question first."));
+        }
+        let running = CancellationToken::new();
+        let thread = {
+            let mut st = self.state.lock().unwrap();
+            std::mem::replace(&mut st.running, running.clone()).cancel();
+            st.thread.clone()
+        };
+        let found = self.meetings.read(|all| gather(all, &ask, thread.as_ref()))?;
+        let (model, budget): (Arc<dyn Chat>, usize) = if found.scope.private {
+            let pinned = self.private.pin()?;
+            let budget = (pinned.context_tokens() as usize).saturating_sub(RESERVED_TOKENS);
+            (pinned, budget)
+        } else {
+            (self.llm.clone(), usize::MAX)
+        };
+        // A change ends the thread, whether this question gets its answer or not.
+        let thread = thread.filter(|_| found.follows);
+        self.while_running(&running, |st| st.thread = thread.clone())?;
+
+        let mut thread = thread.unwrap_or_else(|| Thread { scope: found.scope.clone(), meetings: HashSet::new(), exchanges: vec![] });
+        let request = build(&ask.question, &found, &thread.exchanges, &answer_language(&self.settings, None), now_ms(), budget);
+        let reply = tokio::select! {
+            _ = running.cancelled() => return Err(t("Cancelled.")),
+            reply = model.chat(request.messages, None, Task::Answer, None) => reply,
+        };
+        // An error that comes together with the cancel is no news to anybody.
+        let reply = self.while_running(&running, |_| reply)?.map_err(|e| describe_relay_error(&e))?;
+        let (text, cited) = citations(&reply.text, request.passages.len());
+        if text.is_empty() {
+            return Err(t("(empty reply)"));
+        }
+        thread.meetings.extend(found.meetings.iter().map(|m| m.id.clone()));
+        thread.exchanges.push(Exchange { question: ask.question, answer: clean_citations(&text, 0) });
+        if thread.exchanges.len() > MAX_EXCHANGES {
+            thread.exchanges.remove(0);
+        }
+        self.while_running(&running, |st| st.thread = Some(thread))?;
+        let sources: Vec<Source> = request.passages.into_iter().filter(|s| cited.contains(&s.n)).collect();
+        Ok(json!({ "text": text, "sources": sources, "leftOut": found.left_out }))
+    }
+
+    /// Changes the state for a question, unless that question has been cancelled.
+    fn while_running<R>(&self, running: &CancellationToken, f: impl FnOnce(&mut State) -> R) -> Result<R, String> {
+        let mut st = self.state.lock().unwrap();
+        if running.is_cancelled() { Err(t("Cancelled.")) } else { Ok(f(&mut st)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{Llm, LlmError, LlmResult, OnChunk};
+    use crate::meetings::Segment;
+    use crate::settings::{Meta, Origin};
+    use crate::test_server::{Reply, TestServer};
+    use chrono::TimeZone;
+    use tokio::sync::Semaphore;
+
+    #[test]
+    fn citations_are_single_numbers_that_exist() {
+        assert_eq!(clean_citations("Price is 80 [1][9], due Friday [2, 7].", 2), "Price is 80 [1], due Friday [2].");
+        for (text, clean) in [
+            ("a [1, 2] b [1,2] c [ 1 ] d [1-3] e [2–3]", "a [1][2] b [1][2] c [1] d [1][2][3] e [2][3]"),
+            ("80です【1】。90です【2、3】。", "80です[1]。90です[2][3]。"),
+            ("[3; 1, 3]", "[3][1]"),
+            ("Nothing [4], [0] or [99999999999999999999999] [1-99999999999999999999999].", "Nothing, or [1][2][3]."),
+            ("[7] First\n- [8] second [1] [2]", "First\n- second [1] [2]"),
+            ("[no-answer] [x] [] [ ] [1a] [Ann, 2] a[b]", "[no-answer] [x] [] [ ] [1a] [Ann, 2] a[b]"),
+            ("Use `list[9]` [9] or:\n```js\nlist[7] = [8, 9]\n```\nDone [2, 9]", "Use `list[9]` or:\n```js\nlist[7] = [8, 9]\n```\nDone [2]"),
+        ] {
+            assert_eq!(clean_citations(text, 3), clean);
+        }
+        assert_eq!(clean_citations("It was 80 [1].", 0), "It was 80.");
+    }
+
+    fn at(day: u32, hour: u32) -> f64 {
+        chrono::Local.with_ymd_and_hms(2026, 12, day, hour, 5, 0).unwrap().timestamp_millis() as f64
+    }
+
+    /// A meeting on a day of December 2026 with these lines, "Them" and "You" in turn.
+    fn meeting(id: &str, day: u32, lines: &[&str]) -> Meeting {
+        let said = |(i, text): (usize, &&str)| Segment { text: text.to_string(), channel: Some(if i % 2 == 0 { "them" } else { "you" }.into()), ..Default::default() };
+        Meeting { id: id.into(), title: format!("Title {id}"), start_time: at(day, 14), status: "completed".into(), transcript: lines.iter().enumerate().map(said).collect(), ..Default::default() }
+    }
+
+    fn private(mut m: Meeting) -> Meeting {
+        m.local_only = Some(true);
+        m
+    }
+
+    fn practice(mut m: Meeting) -> Meeting {
+        m.kind = Some("practice".into());
+        m
+    }
+
+    fn reported(mut m: Meeting, overview: &str) -> Meeting {
+        m.summary = Some(json!({ "title": "x", "overview": overview, "decisions": ["Ship it", "Wait for May"], "actionItems": ["Ann: write the offer"], "topics": ["TOPIC"] }));
+        m
+    }
+
+    fn about_all(question: &str) -> Ask {
+        Ask { question: question.into(), meeting_id: None, include_private: false }
+    }
+
+    fn with_private(question: &str) -> Ask {
+        Ask { include_private: true, ..about_all(question) }
+    }
+
+    fn about(id: &str, question: &str) -> Ask {
+        Ask { meeting_id: Some(id.into()), ..about_all(question) }
+    }
+
+    fn found(all: &[Meeting], ask: &Ask) -> Found {
+        gather(all, ask, None).unwrap()
+    }
+
+    fn built(all: &[Meeting], ask: &Ask, budget: usize) -> Request {
+        build(&ask.question, &found(all, ask), &[], "Respond in English.", at(27, 9), budget)
+    }
+
+    fn ids(found: &Found) -> Vec<&str> {
+        found.meetings.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    /// The numbers, meetings and lines of all passages of a request.
+    fn places(request: &Request) -> Vec<(usize, &str, usize)> {
+        request.passages.iter().map(|s| (s.n, s.meeting_id.as_str(), s.line)).collect()
+    }
+
+    fn size_of(messages: &[Message]) -> usize {
+        messages.iter().map(|m| estimate_tokens(&m.content)).sum()
+    }
+
+    // ---- which meetings and lines ----
+
+    #[test]
+    fn the_best_eight_meetings_go_and_free_places_are_for_the_newest() {
+        let mut all: Vec<Meeting> = (1..=12).map(|day| meeting(&format!("m{day}"), day, &["Nothing of note"])).collect();
+        all[0].title = "Zanzibar call".into();
+        all[1] = reported(meeting("m2", 2, &["Nothing of note"]), "They want to open an office in Zanzibar.");
+        all[2] = meeting("m3", 3, &["Hello", "We fly to Zanzibar"]);
+        let found = found(&all, &about_all("What about Zanzibar?"));
+        assert_eq!(ids(&found), ["m12", "m11", "m10", "m9", "m8", "m3", "m2", "m1"], "newest first");
+        let mut best: Vec<usize> = (0..8).collect();
+        best.sort_by_key(|i| found.meetings[*i].place);
+        let mut matching = best[..3].to_vec();
+        matching.sort();
+        assert_eq!((matching, &best[3..]), (vec![5, 6, 7], &[0, 1, 2, 3, 4][..]));
+        assert_eq!(found.hits, [(5, 1)]);
+    }
+
+    #[test]
+    fn rare_words_count_across_the_whole_archive() {
+        // "budget" is in every meeting and three times in the first; "walrus" is in one line.
+        let mut all: Vec<Meeting> = (1..=9).map(|day| meeting(&format!("m{day}"), day, &["The budget, the budget and the budget", "Yes"])).collect();
+        all.push(meeting("w", 10, &["The budget", "The walrus budget"]));
+        let found = found(&all, &about_all("walrus budget"));
+        assert_eq!(found.meetings[found.hits[0].0].id, "w");
+        assert_eq!((found.hits[0].1, found.meetings[found.hits[0].0].place), (1, 0));
+    }
+
+    #[test]
+    fn a_passage_is_a_match_with_its_neighbours_and_overlapping_ones_are_one() {
+        let old = meeting("old", 1, &["a0", "a1", "a2", "the price", "a4", "a5", "a6"]);
+        let new = meeting("new", 2, &["price list", "b1", "price price price", "b3", "b4", "b5", "b6", "a price", "b8"]);
+        let request = built(&[old, new], &about_all("price"), usize::MAX);
+        // 0 and 2 share line 1, and 2 matches best.
+        assert_eq!(places(&request), [(1, "new", 2), (2, "new", 7), (3, "old", 3)]);
+        let text = &request.messages.last().unwrap().content;
+        let passages = &text[text.find("PASSAGES").unwrap()..text.find("QUESTION").unwrap()];
+        let heading = |id: &str, day: &str| format!("Title {id} ({day}, 2026, 14:05)\n\n");
+        assert_eq!(
+            passages,
+            format!(
+                "PASSAGES\n\n{}[1] Them: price list\nYou: b1\nThem: price price price\nYou: b3\n\n[2] Them: b6\nYou: a price\nThem: b8\n\n{}[3] Them: a2\nYou: the price\nThem: a4\n\n",
+                heading("new", "Wednesday, December 2"),
+                heading("old", "Tuesday, December 1")
+            )
+        );
+    }
+
+    #[test]
+    fn passages_take_at_most_12000_characters_the_best_first() {
+        let filler = "word ".repeat(70);
+        let line = |i: usize| if i % 5 == 2 { format!("{i} offer {filler}{}", if i == 97 { "offer discount" } else { "" }) } else { format!("{i} {filler}") };
+        let lines: Vec<String> = (0..200).map(line).collect();
+        let m = meeting("long", 1, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+        for ask in [about_all("offer discount"), about("long", "offer discount")] {
+            let request = built(&[m.clone()], &ask, usize::MAX);
+            let text = &request.messages.last().unwrap().content;
+            let passages = text.find("QUESTION").unwrap() - text.find("PASSAGES").unwrap();
+            assert!((10_000..=12_000).contains(&passages), "{passages}");
+            assert!(places(&request).iter().any(|p| p.2 == 97));
+        }
+    }
+
+    #[test]
+    fn an_open_meeting_that_fits_is_sent_whole_with_a_number_for_every_line() {
+        let all = [meeting("a", 1, &["Hello", "Hi", "Shall we start"]), meeting("b", 2, &["Hello"])];
+        let request = built(&all, &about("a", "What was promised?"), usize::MAX);
+        assert_eq!(places(&request), [(1, "a", 0), (2, "a", 1), (3, "a", 2)]);
+        let text = &request.messages.last().unwrap().content;
+        assert!(text.contains("[1] Them: Hello\n\n[2] You: Hi\n\n[3] Them: Shall we start\n\n") && !text.contains("Title b"));
+    }
+
+    #[test]
+    fn without_a_match_the_newest_summaries_still_go_with_dates() {
+        let all: Vec<Meeting> = (1..=10).map(|day| reported(meeting(&format!("m{day}"), day, &["Bonjour"]), &format!("Overview {day}."))).collect();
+        let request = built(&all, &about_all("What did I promise this week?"), usize::MAX);
+        assert!(request.passages.is_empty());
+        let text = &request.messages.last().unwrap().content;
+        assert!(text.starts_with("Today is Sunday, December 27, 2026, 09:05.\n\nMEETINGS\n\nTitle m10 (Thursday, December 10, 2026, 14:05)\nOverview: Overview 10.\nDecisions: Ship it; Wait for May\nAction items: Ann: write the offer\n\nTitle m9 ("));
+        assert!(text.contains("Overview 3.") && !text.contains("Overview 2.") && !text.contains("TOPIC") && !text.contains("PASSAGES"));
+        assert!(text.ends_with("QUESTION: What did I promise this week?"));
+        let system = &request.messages[0];
+        assert!(system.role == "system" && system.content.ends_with("Respond in English."));
+    }
+
+    #[test]
+    fn a_summary_takes_at_most_800_characters_and_keeps_the_action_items() {
+        let m = reported(meeting("a", 1, &["Hello"]), &"long words ".repeat(400));
+        let summary = &found(&[m], &about_all("hi")).meetings[0].summary;
+        assert!(summary.chars().count() <= 800 && summary.chars().count() > 700, "{}", summary.chars().count());
+        assert!(summary.starts_with("Overview: long") && summary.ends_with("Action items: Ann: write the offer"));
+    }
+
+    // ---- the private model's budget ----
+
+    fn exchange(question: &str, answer: &str) -> Exchange {
+        Exchange { question: question.into(), answer: answer.into() }
+    }
+
+    #[test]
+    fn the_whole_private_request_fits_whatever_it_is_made_of() {
+        let latin: Vec<String> = (0..120).map(|i| format!("{i} the offer {}", "talk ".repeat(i % 80))).collect();
+        let dense: Vec<String> = (0..120).map(|i| format!("価格{}", "交渉".repeat(i % 190))).collect();
+        let thread: Vec<Exchange> = (0..3).map(|i| exchange(&format!("Question {i} on the offer?"), &format!("Answer {i}. {}", "said ".repeat(60 * (3 - i))))).collect();
+        for lines in [latin, dense] {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let all: Vec<Meeting> = (1..=10)
+                .map(|day| {
+                    let mut m = reported(meeting(&format!("m{day}"), day, &lines), &"会議の要約 with words ".repeat(50));
+                    m.title = "A very long title 価格 ".repeat(if day % 2 == 0 { 40 } else { 1 });
+                    m
+                })
+                .collect();
+            for context in [2048, 4096, 8192, 32_768] {
+                let budget = context - RESERVED_TOKENS;
+                for question in ["What about the offer 価格?".to_string(), "why the offer 価格 ".repeat(800)] {
+                    for ask in [about_all(&question), about("m3", &question)] {
+                        for past in [&[][..], &thread[..]] {
+                            let request = build(&question, &found(&all, &ask), past, "Respond in English.", at(27, 9), budget);
+                            let size = size_of(&request.messages);
+                            assert!(size <= budget, "{size} of {budget} tokens");
+                            assert!(size * 10 >= budget * 6 || context > 8192 || lines[0].starts_with('価'), "{size} of {budget} tokens: the room is used");
+                            let text = &request.messages.last().unwrap().content;
+                            let summaries = estimate_tokens(&text[text.find("MEETINGS").unwrap()..text.find("PASSAGES").unwrap_or(text.len())]);
+                            assert!(summaries <= budget / 3 || request.passages.is_empty(), "{summaries} tokens of summaries");
+                            assert!(context == 2048 || !request.passages.is_empty(), "no passage at {context}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_oldest_exchange_goes_first_and_the_newest_stays_beside_the_best_passages() {
+        let lines: Vec<String> = (0..120).map(|i| format!("{i} the offer {}{}", "talk ".repeat(40), if i == 60 { "discount" } else { "" })).collect();
+        let m = meeting("a", 1, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let ask = about("a", "the offer discount");
+        let thread: Vec<Exchange> = (0..3).map(|i| exchange(&format!("Question {i}"), &format!("Answer {i} {}", "said ".repeat(180)))).collect();
+        let asked = |budget| {
+            let request = build(&ask.question, &found(&[m.clone()], &ask), &thread, "", at(27, 9), budget);
+            let past: Vec<String> = request.messages[1..request.messages.len() - 1].iter().map(|m| m.content.chars().take(10).collect()).collect();
+            (past, places(&request).iter().any(|p| p.2 == 60))
+        };
+        assert_eq!(asked(4096 - RESERVED_TOKENS), (vec!["Question 1".to_string(), "Answer 1 s".into(), "Question 2".into(), "Answer 2 s".into()], true));
+        assert_eq!(asked(2900 - RESERVED_TOKENS), (vec!["Question 2".to_string(), "Answer 2 s".into()], true));
+        assert_eq!(asked(2048 - RESERVED_TOKENS), (vec![], true));
+        assert_eq!(asked(usize::MAX).0.len(), 6);
+
+        // A short meeting leaves room for all three.
+        let short = build("price", &found(&[meeting("a", 1, &["The price"])], &about("a", "price")), &thread, "", at(27, 9), 4096 - RESERVED_TOKENS);
+        assert_eq!(short.messages.len(), 8);
+    }
+
+    // ---- questions ----
+
+    struct World {
+        settings: Arc<SettingsStore>,
+        meetings: Arc<MeetingStore>,
+        questions: Arc<MeetingQuestions>,
+        main: TestServer,
+        private: TestServer,
+    }
+
+    fn stores() -> (Arc<SettingsStore>, Arc<MeetingStore>) {
+        let dir = std::env::temp_dir().join(format!("meetingly-questions-{}-{}", std::process::id(), crate::chat::new_id()));
+        let meta = Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() };
+        (Arc::new(SettingsStore::new(dir.join("settings.json"), meta)), Arc::new(MeetingStore::new(dir.join("meetings.json"))))
+    }
+
+    fn world(all: Vec<Meeting>, main: Vec<Reply>, private: Vec<Reply>) -> World {
+        let (settings, meetings) = stores();
+        let (main, private) = (TestServer::start(main), TestServer::start(private));
+        for (slot, server) in [("ownKey", &main), ("privateModel", &private)] {
+            settings.update(&json!({ slot: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+        }
+        for m in all {
+            meetings.save(m, false);
+        }
+        let questions = MeetingQuestions::new(Arc::new(Llm::new(settings.clone())), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
+        World { settings, meetings, questions, main, private }
+    }
+
+    impl World {
+        async fn ask(&self, ask: Ask) -> Value {
+            self.questions.ask(ask).await.unwrap()
+        }
+
+        /// How many requests the main and the private model got.
+        fn counts(&self) -> (usize, usize) {
+            (self.main.requests().len(), self.private.requests().len())
+        }
+    }
+
+    /// The messages of a request body, without the instructions.
+    fn messages(body: &str) -> Vec<Message> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        serde_json::from_value::<Vec<Message>>(body["messages"].clone()).unwrap().split_off(1)
+    }
+
+    /// One private and two normal meetings that all match, and two practices.
+    fn archive() -> Vec<Meeting> {
+        let mut secret = private(reported(meeting("p", 3, &["The offer is PRIVATE-WORDS", "Fine"]), "PRIVATE-SUMMARY of the offer"));
+        secret.title = "PRIVATE-TITLE offer".into();
+        vec![
+            reported(meeting("a", 1, &["Hello", "The offer is 80 units", "Good"]), "They made an offer."),
+            meeting("b", 2, &["Hi", "Hm", "No offer yet"]),
+            secret,
+            practice(meeting("x", 4, &["PRACTICE offer"])),
+            private(practice(meeting("y", 5, &["PRACTICE offer"]))),
+        ]
+    }
+
+    fn assert_nothing_private(bodies: &[String]) {
+        for body in bodies {
+            assert!(!body.contains("PRIVATE-") && !body.contains("December 3"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn private_meetings_and_practices_are_left_out_and_only_the_first_are_counted() {
+        let w = world(archive(), vec![Reply::Text("It is 80 units [2], not less [7].")], vec![Reply::Text("x")]);
+        let answer = w.ask(about_all("What is the offer?")).await;
+        assert_eq!(answer, json!({
+            "text": "It is 80 units [2], not less.",
+            "sources": [{ "n": 2, "meetingId": "a", "title": "Title a", "startTime": at(1, 14), "line": 1 }],
+            "leftOut": 1
+        }));
+        assert_eq!(w.counts(), (1, 0));
+        assert_nothing_private(&w.main.requests());
+        let request = &w.main.requests()[0];
+        assert!(request.contains("The offer is 80 units") && request.contains("No offer yet") && !request.contains("PRACTICE"));
+    }
+
+    #[tokio::test]
+    async fn including_private_meetings_sends_the_whole_question_to_the_private_model() {
+        let w = world(archive(), vec![Reply::Text("Nothing.")], vec![Reply::Text("It is PRIVATE-WORDS [1] and 80 [3].")]);
+        let answer = w.ask(with_private("What is the offer?")).await;
+        assert_eq!((w.counts(), answer["leftOut"].clone()), ((0, 1), json!(0)));
+        assert_eq!(answer["sources"].as_array().unwrap().iter().map(|s| s["meetingId"].as_str().unwrap()).collect::<Vec<_>>(), ["p", "a"]);
+        assert!(w.private.requests()[0].contains("PRIVATE-SUMMARY") && w.private.requests()[0].contains("80 units") && !w.private.requests()[0].contains("PRACTICE"));
+
+        // Turned off again: nothing of the first question or answer goes along.
+        w.ask(about_all("And what does Ann do?")).await;
+        assert_eq!(w.counts(), (1, 1));
+        assert_nothing_private(&w.main.requests());
+        assert_eq!(messages(&w.main.requests()[0]).len(), 1);
+        assert!(!w.main.requests()[0].contains("What is the offer?"));
+
+        // And on again: a new thread as well.
+        w.ask(with_private("Who said so?")).await;
+        assert_eq!(messages(&w.private.requests()[1]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_open_private_meeting_goes_to_the_private_model_only() {
+        let w = world(archive(), vec![Reply::Text("Main [2]")], vec![Reply::Text("Private [1]")]);
+        let answer = w.ask(about("p", "What is the offer?")).await;
+        assert_eq!((w.counts(), answer["leftOut"].clone(), answer["sources"][0]["title"].clone()), ((0, 1), json!(0), json!("PRIVATE-TITLE offer")));
+        assert!(!w.private.requests()[0].contains("80 units"), "no other meeting");
+
+        // A normal one goes to the main model, in a thread of its own, unless private meetings are included.
+        let answer = w.ask(about("a", "What is the offer?")).await;
+        assert_eq!((w.counts(), answer["leftOut"].clone(), answer["sources"][0]["line"].clone()), ((1, 1), json!(0), json!(1)));
+        w.ask(Ask { include_private: true, ..about("a", "What is the offer?") }).await;
+        assert_eq!(w.counts(), (1, 2));
+        assert_nothing_private(&w.main.requests());
+    }
+
+    #[tokio::test]
+    async fn an_open_practice_can_be_asked_about() {
+        let w = world(archive(), vec![Reply::Text("Main [1]")], vec![Reply::Text("Private [1]")]);
+        assert_eq!(w.ask(about("x", "What did I say?")).await["sources"][0]["meetingId"], "x");
+        assert_eq!(w.ask(about("y", "What did I say?")).await["sources"][0]["meetingId"], "y");
+        assert_eq!(w.counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn follow_ups_carry_three_exchanges_without_their_citations() {
+        let replies = vec![Reply::Text("One [1]."), Reply::Text("Two [2]."), Reply::Status(400), Reply::Text("Three."), Reply::Text("Four."), Reply::Text("Five.")];
+        let w = world(archive(), replies, vec![Reply::Text("x")]);
+        for question in ["offer 1", "offer 2"] {
+            w.ask(about_all(question)).await;
+        }
+        let failed = w.questions.ask(about_all("offer failed")).await.unwrap_err();
+        assert!(failed.contains("answered with an error (400)"), "{failed}");
+        for question in ["offer 3", "offer 4", "offer 5"] {
+            w.ask(about_all(question)).await;
+        }
+        let sent = messages(w.main.requests().last().unwrap());
+        assert_eq!(sent.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "user", "assistant", "user", "assistant", "user"]);
+        assert_eq!(sent[..6].iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["offer 2", "Two.", "offer 3", "Three.", "offer 4", "Four."]);
+
+        // Another meeting, and then all of them again: a new thread each time.
+        for ask in [about("a", "offer 6"), about("b", "offer 7"), about_all("offer 8")] {
+            w.ask(ask).await;
+            assert_eq!(messages(w.main.requests().last().unwrap()).len(), 1);
+        }
+        w.questions.clear();
+        w.ask(about_all("offer 9")).await;
+        assert_eq!(messages(w.main.requests().last().unwrap()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_change_starts_a_new_thread_even_when_its_question_fails() {
+        let w = world(archive(), vec![Reply::Text("One.")], vec![Reply::Status(400)]);
+        w.ask(about_all("offer 1")).await;
+        w.questions.ask(with_private("offer 2")).await.unwrap_err();
+        w.ask(about_all("offer 3")).await;
+        assert_eq!(messages(&w.main.requests()[1]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_turned_private_takes_its_thread_with_it() {
+        let w = world(archive(), vec![Reply::Text("It is 80 units [2].")], vec![Reply::Text("x")]);
+        w.ask(about_all("What is the offer?")).await;
+        w.meetings.update("a", false, |m| m.local_only = Some(true));
+        let answer = w.ask(about_all("Who said that about the offer?")).await;
+        assert_eq!((w.counts(), answer["leftOut"].clone()), ((2, 0), json!(2)));
+        let second = &w.main.requests()[1];
+        assert_eq!(messages(second).len(), 1);
+        assert!(!second.contains("80 units") && !second.contains("What is the offer?") && !second.contains("Title a"));
+
+        // The same for one open meeting.
+        w.ask(about("b", "What is the offer?")).await;
+        w.meetings.update("b", false, |m| m.local_only = Some(true));
+        w.ask(about("b", "Who said that?")).await;
+        assert_eq!(w.counts(), (3, 1));
+        assert_eq!(messages(&w.private.requests()[0]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_is_searched_with_the_question_before_it() {
+        let filler = "talk ".repeat(75);
+        let mut lines = vec![filler.as_str(); 100];
+        lines[50] = "The walrus is ours";
+        let w = world(vec![meeting("a", 1, &lines)], vec![Reply::Text("Ours [1].")], vec![Reply::Text("x")]);
+        w.ask(about_all("Whose is the walrus?")).await;
+        let answer = w.ask(about_all("Did somebody disagree?")).await;
+        assert_eq!(answer["sources"][0]["line"], 50);
+        w.questions.clear();
+        assert_eq!(w.ask(about_all("Did somebody disagree?")).await["sources"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn what_is_missing_is_said_before_anything_is_sent() {
+        let w = world(vec![], vec![Reply::Text("x")], vec![Reply::Text("x")]);
+        let refused = |ask: Ask| async { w.questions.ask(ask).await.unwrap_err() };
+        let (none, all_private) = ("There are no meetings to ask about yet.", "All your meetings are kept on this computer. Turn on Include private meetings to ask about them.");
+        assert_eq!(refused(about_all("offer")).await, none);
+        w.meetings.save(private(practice(meeting("y", 1, &["Hi"]))), false);
+        assert_eq!((refused(about_all("offer")).await, refused(with_private("offer")).await), (none.to_string(), none.to_string()));
+        w.meetings.save(private(meeting("p", 2, &["Hi"])), false);
+        assert_eq!(refused(about_all("offer")).await, all_private);
+        assert_eq!(refused(about("nope", "offer")).await, "This meeting could not be found.");
+        assert_eq!(refused(with_private("  ")).await, "Ask a question first.");
+
+        w.settings.update(&json!({ "privateModel": null, "ownKey": null }), Origin::Local);
+        for ask in [with_private("offer"), about("p", "offer"), about("y", "offer")] {
+            assert_eq!(refused(ask).await, "Set a private model in Settings first.");
+        }
+        w.meetings.save(meeting("a", 3, &["Hi"]), false);
+        assert_eq!(refused(about_all("offer")).await, "Add your API key or a local model first, at the bottom of the Answers tab.");
+        assert_eq!(w.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_an_answer_is_an_error_and_stays_out_of_the_thread() {
+        let w = world(archive(), vec![Reply::Text("x")], vec![Reply::Text("<think>hm"), Reply::Text("[9]"), Reply::Text("Yes.")]);
+        for _ in 0..2 {
+            assert_eq!(w.questions.ask(with_private("offer")).await.unwrap_err(), "(empty reply)");
+        }
+        w.ask(with_private("offer")).await;
+        assert_eq!(messages(&w.private.requests()[2]).len(), 1);
+    }
+
+    /// A main model that answers when it is told to.
+    #[derive(Default)]
+    struct Waiting {
+        asked: Mutex<Vec<Vec<Message>>>,
+        go: Option<Semaphore>,
+        /// Runs just before the answer is handed over.
+        before_answer: Mutex<Option<Box<dyn Fn() + Send>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Chat for Waiting {
+        async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, task: Task, _cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
+            assert!(on_chunk.is_none() && task == Task::Answer);
+            self.asked.lock().unwrap().push(messages);
+            if let Some(go) = &self.go {
+                go.acquire().await.unwrap().forget();
+            }
+            if let Some(f) = self.before_answer.lock().unwrap().as_ref() {
+                f();
+            }
+            Ok(LlmResult { text: "Late.".into(), tokens: 0 })
+        }
+        async fn vision(&self, _: &str, _: &str, _: Option<&str>) -> Result<LlmResult, LlmError> {
+            unreachable!()
+        }
+        fn language_instruction(&self, _: Option<&str>) -> String {
+            String::new()
+        }
+    }
+
+    fn waiting(model: Waiting) -> (Arc<Waiting>, Arc<MeetingQuestions>) {
+        let (settings, meetings) = stores();
+        meetings.save(meeting("a", 1, &["The offer"]), false);
+        let model = Arc::new(model);
+        (model.clone(), MeetingQuestions::new(model, PrivateModelService::new(settings.clone()), meetings, settings))
+    }
+
+    #[tokio::test]
+    async fn clear_and_a_new_question_cancel_the_running_one() {
+        let (model, questions) = waiting(Waiting { go: Some(Semaphore::new(0)), ..Default::default() });
+        let ask = |text: &str| {
+            let (questions, ask) = (questions.clone(), about_all(text));
+            tokio::spawn(async move { questions.ask(ask).await })
+        };
+        let asked = |n: usize| {
+            let model = model.clone();
+            async move { crate::session::tests::until("the request", || model.asked.lock().unwrap().len() == n).await }
+        };
+        let first = ask("first");
+        asked(1).await;
+        questions.clear();
+        assert_eq!(first.await.unwrap().unwrap_err(), "Cancelled.");
+
+        let second = ask("second");
+        asked(2).await;
+        let third = ask("third");
+        asked(3).await;
+        assert_eq!(second.await.unwrap().unwrap_err(), "Cancelled.");
+        model.go.as_ref().unwrap().add_permits(2);
+        assert_eq!(third.await.unwrap().unwrap()["text"], "Late.");
+
+        ask("fourth").await.unwrap().unwrap();
+        let asked = model.asked.lock().unwrap();
+        assert_eq!([&asked[1], &asked[2], &asked[3]].map(|m| m.len()), [2, 2, 4]);
+        assert_eq!(asked[3][1].content, "third");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_arrives_with_the_cancel_stays_out_of_the_thread() {
+        // The cancel and the answer are ready at the same moment, so either may be seen first.
+        for _ in 0..30 {
+            let (model, questions) = waiting(Waiting::default());
+            let q = questions.clone();
+            *model.before_answer.lock().unwrap() = Some(Box::new(move || q.clear()));
+            assert_eq!(questions.ask(about_all("first")).await.unwrap_err(), "Cancelled.");
+            *model.before_answer.lock().unwrap() = None;
+            questions.ask(about_all("second")).await.unwrap();
+            assert_eq!(model.asked.lock().unwrap()[1].len(), 2);
+        }
+    }
+}
