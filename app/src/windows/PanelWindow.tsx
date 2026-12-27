@@ -278,9 +278,12 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
   const listRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
+  // What the Answer button would answer: the app picks it, so the user's own words don't replace a question.
+  const readHeard = () => void api.invoke("session:last-utterance").then((u) => setHeard(u?.text ?? null))
+
   useEffect(() => {
     void api.invoke("chat:history").then(setHistory)
-    void api.invoke("session:last-utterance").then((u) => setHeard(u?.text ?? null))
+    readHeard()
     inputRef.current?.focus()
   }, [])
   useEvent("chat:message", (m) => {
@@ -293,7 +296,7 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
     setHistory([])
     setStream(null)
   })
-  useEvent("session:utterance", (u) => setHeard(u.text))
+  useEvent("session:utterance", readHeard)
   useEvent("session:state", (s) => {
     if (s.status === "idle") setHeard(null)
   })

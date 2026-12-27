@@ -138,6 +138,8 @@ pub type OnLevels = Arc<dyn Fn(Option<f32>, Option<f32>) + Send + Sync>;
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
     pub warnings: Vec<String>,
+    /// Whether system audio (the other side) opened; false when only the microphone is captured.
+    pub captures_system: bool,
 }
 
 impl AudioCapture {
@@ -177,7 +179,7 @@ fn system_hint() -> String {
 /// Starts capturing. The streams live on a thread of their own (they can't move between threads everywhere).
 pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLevels) -> Result<AudioCapture, String> {
     let stop = Arc::new(AtomicBool::new(false));
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(Vec<String>, bool), String>>();
     let (source, device_id, stop_flag) = (source.to_string(), device_id.to_string(), stop.clone());
     std::thread::Builder::new()
         .name("audio-capture".into())
@@ -241,14 +243,14 @@ pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLeve
             if sides.is_empty() {
                 return ready_tx.send(Err(t("No audio source could be opened"))).unwrap_or(());
             }
-            let _ = ready_tx.send(Ok(warnings));
+            let has_sys = sides.iter().any(|s| !s.0);
+            let _ = ready_tx.send(Ok((warnings, has_sys)));
 
             // Mixing: both sides resampled into their queues; a chunk goes out when every captured side has 100 ms
             // (a side that lags far behind is padded with silence so the other never stalls).
             let mut mic_q: Vec<f32> = vec![];
             let mut sys_q: Vec<f32> = vec![];
             let has_mic = sides.iter().any(|s| s.0);
-            let has_sys = sides.iter().any(|s| !s.0);
             let mut last_levels = Instant::now();
             let mut last_report = Instant::now();
             let mut peak = (0f32, 0f32);
@@ -309,7 +311,7 @@ pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLeve
         .map_err(|e| e.to_string())?;
     // The first time, macOS asks the user to allow the microphone and system audio: opening waits for that answer.
     match ready_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Ok(warnings)) => Ok(AudioCapture { stop, warnings }),
+        Ok(Ok((warnings, captures_system))) => Ok(AudioCapture { stop, warnings, captures_system }),
         Ok(Err(e)) => Err(e),
         Err(_) => {
             stop.store(true, Ordering::SeqCst);

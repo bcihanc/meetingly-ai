@@ -665,7 +665,7 @@ impl App {
             "session:cancel" => Ok(self.session.cancel()),
             "session:audio" => ok, // the Rust app captures audio itself (audio:start)
             "session:transcript" => Ok(json!(self.session.transcript())),
-            "session:last-utterance" => Ok(serde_json::to_value(self.session.last()).unwrap_or(Value::Null)),
+            "session:last-utterance" => Ok(serde_json::to_value(self.session.last_to_answer()).unwrap_or(Value::Null)),
             "audio:start" => {
                 let v = arg(0);
                 self.stop_audio();
@@ -685,6 +685,7 @@ impl App {
                     }),
                 )?;
                 let warnings = capture.warnings.clone();
+                self.session.set_hears_other_side(capture.captures_system);
                 *self.audio.lock().unwrap() = Some(capture);
                 Ok(json!({ "warnings": warnings }))
             }

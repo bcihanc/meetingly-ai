@@ -52,6 +52,10 @@ struct State {
     segments: Vec<Segment>,
     pending: HashMap<String, Vec<Segment>>,
     last_utterance: Option<Utterance>,
+    /// The last utterance that was not the user's own (an engine without channels counts as the other side).
+    last_other: Option<Utterance>,
+    /// False when only the microphone is captured: then the user's own words are all there is to answer.
+    hears_other_side: bool,
     engine_key: String,
     opening: bool,
 }
@@ -147,8 +151,16 @@ impl RecordingSession {
         format_transcript(&self.state.lock().unwrap().segments)
     }
 
-    pub fn last(&self) -> Option<Utterance> {
-        self.state.lock().unwrap().last_utterance.clone()
+    /// What the Answer button answers: the last thing the other side said, or the user's own last words when the
+    /// other side is not captured.
+    pub fn last_to_answer(&self) -> Option<Utterance> {
+        let st = self.state.lock().unwrap();
+        if st.hears_other_side { st.last_other.clone() } else { st.last_utterance.clone() }
+    }
+
+    /// Set from what audio capture could open (system audio can fail on Linux and on older macOS).
+    pub fn set_hears_other_side(&self, hears: bool) {
+        self.state.lock().unwrap().hears_other_side = hears;
     }
 
     pub async fn start(&self) -> Result<Value, String> {
@@ -161,6 +173,8 @@ impl RecordingSession {
             st.segments.clear();
             st.pending.clear();
             st.last_utterance = None;
+            st.last_other = None;
+            st.hears_other_side = true;
             st.reconnects = 0;
             st.started_at = Some(now_ms());
         }
@@ -488,6 +502,9 @@ impl RecordingSession {
             let last = pending.last().unwrap();
             let u = Utterance { text: pending.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "), speaker: last.speaker, channel: last.channel.clone(), timestamp: now_ms() };
             st.last_utterance = Some(u.clone());
+            if u.channel.as_deref() != Some("you") {
+                st.last_other = Some(u.clone());
+            }
             u
         };
         self.events.emit("utterance", &serde_json::to_value(&utterance).unwrap_or_default());
@@ -526,7 +543,7 @@ impl SessionView for RecordingSession {
         self.transcript()
     }
     fn last_utterance(&self) -> Option<Utterance> {
-        self.last()
+        self.last_to_answer()
     }
 }
 
@@ -609,7 +626,7 @@ mod tests {
         said(&s, "Hm", "you", true);
         said(&s, "a rate limiter?", "them", true);
         assert_eq!(*heard.lock().unwrap(), vec!["Hm".to_string(), "So how would you design a rate limiter?".to_string()]);
-        assert_eq!(session.last().unwrap().channel.as_deref(), Some("them"));
+        assert_eq!(session.last_to_answer().unwrap().channel.as_deref(), Some("them"));
         assert_eq!(session.transcript(), "Them: So how would you design\nYou: Hm\nThem: a rate limiter?");
         session.send_audio(&[0u8; 8]);
         assert_eq!(*s.audio.lock().unwrap(), 8);
@@ -618,6 +635,37 @@ mod tests {
         assert_eq!(meetings.list().len(), 1);
         assert_eq!(session.status(), "idle");
         assert!(!s.is_open());
+    }
+
+    #[tokio::test]
+    async fn the_answer_button_takes_the_other_side() {
+        let (session, socket, _m) = setup();
+        let current = || socket.lock().unwrap().clone().unwrap();
+        let answered = || session.last_to_answer().map(|u| u.text);
+
+        session.start().await.unwrap();
+        said(&current(), "What is your price?", "them", true);
+        said(&current(), "Yes, of course", "you", true);
+        assert_eq!(answered().as_deref(), Some("What is your price?"));
+        assert_eq!(SessionView::last_utterance(session.as_ref()).map(|u| u.text).as_deref(), Some("What is your price?"));
+
+        // A new session where only the user spoke: nothing to answer while the other side is captured.
+        session.cancel();
+        session.start().await.unwrap();
+        said(&current(), "Yes, of course", "you", true);
+        assert_eq!(answered(), None);
+        session.set_hears_other_side(false); // Linux, old macOS, microphone only
+        assert_eq!(answered().as_deref(), Some("Yes, of course"));
+
+        // The next session starts out expecting the other side again.
+        session.cancel();
+        session.start().await.unwrap();
+        said(&current(), "Let me think", "you", true);
+        assert_eq!(answered(), None);
+
+        // An engine that mixes both sides gives no channel.
+        (current().sink)(SocketEvent::Transcript(TranscriptEvent { text: "And the deadline?".into(), is_final: true, speech_final: true, confidence: 1.0, speaker: None, channel: None }));
+        assert_eq!(answered().as_deref(), Some("And the deadline?"));
     }
 
     #[tokio::test]
