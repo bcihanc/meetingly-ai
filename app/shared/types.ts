@@ -366,6 +366,8 @@ export interface SessionState {
   connected: boolean
   audioSource: AudioSource
   audioDeviceId: string
+  /** A practice conversation, not a meeting: no pause, no finish, no suggestions. Rust app only. */
+  practice?: boolean
 }
 
 /**
@@ -455,9 +457,9 @@ export const QUICK_ACTIONS: { id: QuickActionId; label: string; prompt: string }
   }
 ]
 
-/** The rail shows, and the panel is widened for it, only during a session with suggestions on. */
-export function suggestionsVisible(settings: Pick<Settings, "suggestions"> | null, status: SessionStatus): boolean {
-  return Boolean(settings?.suggestions) && status !== "idle"
+/** The rail shows, and the panel is widened for it, only during a meeting with suggestions on. */
+export function suggestionsVisible(settings: Pick<Settings, "suggestions"> | null, status: SessionStatus, practice = false): boolean {
+  return Boolean(settings?.suggestions) && status !== "idle" && !practice
 }
 
 export interface MeetingSummary {

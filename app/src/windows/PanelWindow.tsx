@@ -81,7 +81,7 @@ export function PanelWindow() {
   }
   const aiReady = Boolean(settings?.ownKey)
   const handsFree = aiReady && settings?.autoAnswer !== "off"
-  const rail = suggestionsVisible(settings, session.status)
+  const rail = suggestionsVisible(settings, session.status, session.practice)
   const dragToolbar = useDragToolbar()
   // What changes the width of the header's content; the header's own width is watched inside.
   const header = useCompactHeader([settings?.uiLocale, tab, session.status, handsFree])
@@ -100,7 +100,7 @@ export function PanelWindow() {
             <TabButton active={tab === "settings"} onClick={() => choose("settings")}>{t("Settings")}</TabButton>
           </div>
           <div className="no-drag ml-auto flex shrink-0 items-center gap-0.5">
-            {session.status !== "idle" && settings && (
+            {session.status !== "idle" && !session.practice && settings && (
               <Button
                 variant={rail ? "secondary" : "ghost"}
                 size="icon-sm"

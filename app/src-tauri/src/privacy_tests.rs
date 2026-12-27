@@ -283,6 +283,44 @@ async fn without_a_private_model_nothing_is_sent_at_all() {
 }
 
 #[tokio::test]
+async fn a_practice_sends_none_of_its_words_and_leaves_no_meeting() {
+    let main = TestServer::start(vec![Reply::Text("**Noted.**")]);
+    let w = world();
+    w.set("ownKey", &main);
+    w.settings.update(&json!({ "autoAnswer": "always", "suggestions": true }), Origin::Local);
+    w.session.start_practice().await.unwrap();
+    // Enough for an auto-answer and for a first suggestion in a meeting, from either side.
+    let words = "SECRET-42 is what I would earn, and I led the migration there for two years. ".repeat(3);
+    let practise = |channel: &str| said(&w.socket.lock().unwrap().clone().unwrap(), &words, channel, true);
+    practise("you");
+    practise("them");
+    assert!(!w.chat.clone().answer_last().await);
+    w.suggestions.clone().refresh().await;
+    // Suggestions wait two seconds for more words.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert!(main.requests().is_empty() && w.chat.history().is_empty());
+
+    // The user may still ask something: during the practice, and after it.
+    w.ask(&main, "What about parental leave?").await;
+    w.session.end_practice();
+    w.ask(&main, "Write a mail").await;
+    assert_eq!(main.requests().len(), 2);
+    assert!(main.requests().iter().all(|body| !body.contains("SECRET-42")));
+
+    // Quitting in the middle of one.
+    w.session.start_practice().await.unwrap();
+    practise("you");
+    assert!(w.session.finish().await.is_none());
+    assert!(w.meetings.list().is_empty());
+
+    // The next meeting is listened to as always.
+    w.session.start().await.unwrap();
+    w.hear("The launch is in May");
+    until("the auto-answer", || main.requests().len() == 3).await;
+    assert!(main.requests()[2].contains("The launch is in May") && !main.requests()[2].contains("SECRET-42"));
+}
+
+#[tokio::test]
 async fn a_running_report_keeps_the_private_model_it_began_with() {
     let main = TestServer::start(vec![Reply::Text("**Noted.**")]);
     let (first, second) = (TestServer::start(vec![Reply::Text(PRIVATE_REPORT)]), TestServer::start(vec![Reply::Text(PRIVATE_REPORT)]));

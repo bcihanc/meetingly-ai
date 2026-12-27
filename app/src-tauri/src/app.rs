@@ -105,8 +105,9 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-fn suggestions_visible(settings: &Settings, status: &str) -> bool {
-    settings.suggestions && status != "idle"
+/// suggestionsVisible in shared/types.ts.
+fn suggestions_visible(settings: &Settings, status: &str, practice: bool) -> bool {
+    settings.suggestions && status != "idle" && !practice
 }
 
 /// A new session has begun: nothing of the one before goes into its requests. Told by the session itself, because a
@@ -130,8 +131,11 @@ pub fn session_changed(was: &str, now: &str, session: &RecordingSession, chat: &
 }
 
 /// A finished utterance, on whichever thread the speech engine handed it on: the on-device one reads its worker on a
-/// plain thread, where tokio::spawn panics.
-pub fn utterance_heard(utterance: &Value, chat: &Arc<ChatService>, suggestions: &Arc<SuggestionService>) {
+/// plain thread, where tokio::spawn panics. In a practice there is nobody to answer.
+pub fn utterance_heard(utterance: &Value, session: &RecordingSession, chat: &Arc<ChatService>, suggestions: &Arc<SuggestionService>) {
+    if session.is_practice() {
+        return;
+    }
     // Queued here and checked later: the end of the session drops what has not been checked yet.
     if serde_json::from_value(utterance.clone()).is_ok_and(|heard| chat.hear(&heard)) {
         tauri::async_runtime::spawn(chat.clone().drain());
@@ -428,9 +432,9 @@ impl App {
         }
     }
 
-    /// The panel is wider while the suggestions rail shows (during a session, setting on).
+    /// The panel is wider while the suggestions rail shows (during a meeting, setting on).
     fn fit_panel(&self) {
-        let extra = if suggestions_visible(&self.settings.get(), &self.session.status()) { SUGGESTIONS_WIDTH } else { 0.0 };
+        let extra = if suggestions_visible(&self.settings.get(), &self.session.status(), self.session.is_practice()) { SUGGESTIONS_WIDTH } else { 0.0 };
         self.windows.set_panel_extra(extra);
     }
 
@@ -477,7 +481,7 @@ impl App {
         self.session.events.on("utterance", move |u| {
             let Some(a) = me.upgrade() else { return };
             a.windows.broadcast("session:utterance", u.clone());
-            utterance_heard(u, &a.chat, &a.suggestions);
+            utterance_heard(u, &a.session, &a.chat, &a.suggestions);
         });
         let w2 = w.clone();
         self.suggestions.events.on("state", move |s| w2.broadcast("suggestions:state", s.clone()));
@@ -528,7 +532,7 @@ impl App {
             }
             a.fit_panel();
             // Turned on mid-session: start from what was said so far.
-            if suggestions_visible(s, &a.session.status()) {
+            if suggestions_visible(s, &a.session.status(), a.session.is_practice()) {
                 a.suggestions.on_utterance();
             }
             a.windows.broadcast("settings:changed", a.settings.view());
@@ -893,5 +897,15 @@ mod tests {
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
         assert!(renderer_settings_patch(&json!([1])).is_err());
+    }
+
+    #[test]
+    fn the_suggestions_rail_is_for_meetings() {
+        let file = std::env::temp_dir().join(format!("meetingly-rail-{}-{}.json", std::process::id(), crate::chat::new_id()));
+        let store = SettingsStore::new(file, Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() });
+        assert!(!suggestions_visible(&store.get(), "recording", false), "off until it is turned on");
+        store.update(&json!({ "suggestions": true }), Origin::Local);
+        let visible = |status: &str, practice: bool| suggestions_visible(&store.get(), status, practice);
+        assert_eq!([visible("recording", false), visible("idle", false), visible("recording", true)], [true, false, false]);
     }
 }

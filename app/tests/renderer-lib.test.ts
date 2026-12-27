@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { formatDuration, formatWhen, truncate } from "../src/lib/format"
 import { renderMarkdown } from "../src/lib/markdown"
+import { suggestionsVisible } from "../shared/types"
 
 describe("formatDuration", () => {
   it("formats seconds, minutes and hours", () => {
@@ -16,6 +17,16 @@ describe("formatWhen", () => {
     const now = new Date(2026, 8, 17, 15, 0).getTime()
     expect(formatWhen(now - 60_000, now)).toMatch(/\d{1,2}:\d{2}/)
     expect(formatWhen(now - 3 * 86_400_000, now)).toMatch(/Sep/)
+  })
+})
+
+describe("suggestionsVisible", () => {
+  it("is for meetings: a practice counts as no session, as in app.rs", () => {
+    const on = { suggestions: true }
+    expect(suggestionsVisible(on, "recording")).toBe(true)
+    expect(suggestionsVisible(on, "recording", true)).toBe(false)
+    expect(suggestionsVisible(on, "idle", false)).toBe(false)
+    expect(suggestionsVisible({ suggestions: false }, "recording", false)).toBe(false)
   })
 })
 

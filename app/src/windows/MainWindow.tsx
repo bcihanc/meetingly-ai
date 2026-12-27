@@ -88,19 +88,22 @@ export function MainWindow() {
               {elapsed}
               <Captions className="h-4 w-4 opacity-80" />
             </Button>
-            {live && (
+            {session.practice && <span className="px-1 text-xs font-medium text-white/70">{t("Practice")}</span>}
+            {live && !session.practice && (
               <Button variant="ghost" size="icon" onClick={() => run(() => api.invoke("session:pause"))} title={t("Pause")}>
                 <Pause className="h-4 w-4" />
               </Button>
             )}
-            {paused && (
+            {paused && !session.practice && (
               <Button variant="ghost" size="icon" onClick={() => run(() => api.invoke("session:resume"))} title={t("Resume")}>
                 <Play className="h-4 w-4" />
               </Button>
             )}
-            <Button variant="ghost" size="icon" className="text-emerald-300 hover:text-emerald-200" onClick={finish} title={t("Finish and save meeting")}>
-              <Check className="h-4 w-4" />
-            </Button>
+            {!session.practice && (
+              <Button variant="ghost" size="icon" className="text-emerald-300 hover:text-emerald-200" onClick={finish} title={t("Finish and save meeting")}>
+                <Check className="h-4 w-4" />
+              </Button>
+            )}
             <Button variant="ghost" size="icon" className="text-white/50" onClick={() => run(() => api.invoke("session:cancel"))} title={t("Discard session")}>
               <X className="h-4 w-4" />
             </Button>

@@ -34,6 +34,7 @@ pub mod session;
 pub mod settings;
 pub mod shared;
 pub mod smoke;
+pub mod speech_out;
 pub mod suggestions;
 #[cfg(test)]
 pub mod test_server;
