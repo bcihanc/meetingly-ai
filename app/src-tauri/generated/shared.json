@@ -296,7 +296,8 @@
       "moveDown": "CommandOrControl+Down"
     },
     "cloud": null,
-    "ownKey": null
+    "ownKey": null,
+    "privateModel": null
   },
   "quickActions": [
     {
@@ -388,6 +389,9 @@
     "ownkey:models",
     "ownkey:save",
     "ownkey:clear",
+    "private:models",
+    "private:save",
+    "private:clear",
     "ownkey:pending",
     "meetings:list",
     "meetings:search",

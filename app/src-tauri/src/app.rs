@@ -11,6 +11,7 @@ use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{Level, Logger};
 use crate::meetings::MeetingStore;
 use crate::own_key::{OwnKeyInput, OwnKeyService};
+use crate::private_model::{PrivateModelInput, PrivateModelService, Saved};
 use crate::plan::PlanService;
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
@@ -41,6 +42,7 @@ pub struct App {
     pub cloud: Arc<CloudSync>,
     pub plan: Arc<PlanService>,
     pub own_key: Arc<OwnKeyService>,
+    pub private_model: Arc<PrivateModelService>,
     pub reports: Arc<ReportGenerator>,
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
@@ -225,6 +227,7 @@ impl App {
             }),
         );
         let own_key = Arc::new(OwnKeyService::new(settings.clone()));
+        let private_model = PrivateModelService::new(settings.clone());
 
         let app = Arc::new(App {
             handle: handle.clone(),
@@ -237,6 +240,7 @@ impl App {
             cloud,
             plan,
             own_key,
+            private_model,
             reports,
             windows,
             asr_model,
@@ -796,6 +800,22 @@ impl App {
                 self.own_key.clear();
                 Ok(self.settings.view())
             }
+            "private:models" => {
+                let input: OwnKeyInput = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
+                Ok(json!(self.private_model.models(input).await?))
+            }
+            "private:save" => {
+                let input: PrivateModelInput = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
+                let confirm_host = match self.private_model.save(input).await? {
+                    Saved::Done => None,
+                    Saved::Confirm { host } => Some(host),
+                };
+                Ok(json!({ "confirmHost": confirm_host, "settings": self.settings.view() }))
+            }
+            "private:clear" => {
+                self.private_model.clear();
+                Ok(self.settings.view())
+            }
             "ownkey:pending" => Ok(json!(self.own_key_pending.swap(false, Ordering::SeqCst))),
             "meetings:list" => Ok(self.meetings.read(|all| {
                 let mut newest: Vec<_> = all.iter().collect();
@@ -830,7 +850,7 @@ mod tests {
 
     #[test]
     fn the_renderer_cannot_change_identity_or_credentials() {
-        let patch = renderer_settings_patch(&json!({ "answerLength": "short", "cloud": { "token": "x" }, "ownKey": {}, "deviceId": "abc" })).unwrap();
+        let patch = renderer_settings_patch(&json!({ "answerLength": "short", "cloud": { "token": "x" }, "ownKey": {}, "privateModel": {}, "deviceId": "abc" })).unwrap();
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
         assert!(renderer_settings_patch(&json!([1])).is_err());

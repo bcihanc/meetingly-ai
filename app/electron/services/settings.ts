@@ -87,6 +87,7 @@ export class SettingsStore extends EventEmitter {
       cloud: settings.cloud ? { ...settings.cloud, token: "" } : null,
       // Nor does the API key.
       ownKey: settings.ownKey ? { baseUrl: settings.ownKey.baseUrl, model: settings.ownKey.model, hasKey: Boolean(settings.ownKey.key) } : null,
+      privateModel: null,
       version: this.meta.version,
       platform: this.meta.platform,
       uiLocale: this.uiLocale(),

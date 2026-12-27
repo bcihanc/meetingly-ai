@@ -51,6 +51,75 @@ pub struct OwnKeyInput {
     pub model: Option<String>,
 }
 
+/// The key for a request to `url`: the one typed now, else the saved one (address, sealed key) of the same slot
+/// when the address is unchanged.
+pub(crate) fn key_for(typed: &str, url: &str, saved: Option<(&str, &str)>) -> Result<String, String> {
+    if !typed.trim().is_empty() {
+        return Ok(typed.trim().to_string());
+    }
+    match saved {
+        Some((base_url, key)) if !key.is_empty() && normalize_base_url(base_url) == normalize_base_url(url) => crate::secret_box::open(key),
+        _ => Ok(String::new()),
+    }
+}
+
+/// The model names the endpoint offers.
+pub(crate) async fn list_models(http: &reqwest::Client, base: &str, key: &str) -> Result<Vec<String>, String> {
+    let mut req = http.get(format!("{base}/models")).timeout(Duration::from_secs(15));
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let res = req.send().await.map_err(|e| describe_own_key_error(None, &e.to_string(), base, "").message)?;
+    if !res.status().is_success() {
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        return Err(describe_own_key_error(Some(status), &text, base, "").message);
+    }
+    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let mut ids: Vec<String> = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
+    ids.sort();
+    Ok(ids)
+}
+
+/// The address and model as they would be saved, or what is missing.
+pub(crate) fn address_and_model(base_url: &str, model: Option<&str>) -> Result<(String, String), String> {
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://[^/]+").unwrap());
+    let base_url = normalize_base_url(base_url);
+    if !ADDRESS.is_match(&base_url) {
+        return Err(t("Enter the API address, starting with https://"));
+    }
+    let model = model.unwrap_or_default().trim().to_string();
+    if model.is_empty() {
+        return Err(t("Choose a model."));
+    }
+    Ok((base_url, model))
+}
+
+/// Checks the address, key and model with a one-word request. Returns the key as it may be stored: sealed.
+pub(crate) async fn check(http: &reqwest::Client, base_url: &str, model: &str, key: &str, timeout: Duration) -> Result<String, String> {
+    // Seal before the billable check: an unavailable keychain must not leave the secret in plain text.
+    let stored = if key.is_empty() { String::new() } else { crate::secret_box::seal(key)? };
+    let mut body = json!({ "model": model, "messages": [{ "role": "user", "content": "Reply with the word OK." }] });
+    if let Some(effort) = reasoning_for(model) {
+        body["reasoning_effort"] = json!(effort);
+    }
+    let res = http
+        .post(format!("{base_url}/chat/completions"))
+        .bearer_auth(if key.is_empty() { "none" } else { key })
+        .timeout(timeout)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| describe_own_key_error(None, &e.to_string(), base_url, model).message)?;
+    if !res.status().is_success() {
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
+        return Err(describe_own_key_error(Some(status), &detail, base_url, model).message);
+    }
+    Ok(stored)
+}
+
 pub struct OwnKeyService {
     settings: Arc<SettingsStore>,
     http: reqwest::Client,
@@ -61,69 +130,19 @@ impl OwnKeyService {
         OwnKeyService { settings, http: reqwest::Client::new() }
     }
 
-    /// The key to use: the one typed now, else the saved one when the endpoint is unchanged.
     fn key_for(&self, input: &OwnKeyInput) -> Result<String, String> {
-        if !input.key.trim().is_empty() {
-            return Ok(input.key.trim().to_string());
-        }
-        match self.settings.get().own_key {
-            Some(saved) if !saved.key.is_empty() && normalize_base_url(&saved.base_url) == normalize_base_url(&input.base_url) => crate::secret_box::open(&saved.key),
-            _ => Ok(String::new()),
-        }
+        let saved = self.settings.get().own_key;
+        key_for(&input.key, &input.base_url, saved.as_ref().map(|s| (s.base_url.as_str(), s.key.as_str())))
     }
 
     pub async fn models(&self, input: OwnKeyInput) -> Result<Vec<String>, String> {
-        let base = normalize_base_url(&input.base_url);
-        let key = self.key_for(&input)?;
-        let mut req = self.http.get(format!("{base}/models")).timeout(Duration::from_secs(15));
-        if !key.is_empty() {
-            req = req.bearer_auth(&key);
-        }
-        let res = req.send().await.map_err(|e| describe_own_key_error(None, &e.to_string(), &base, "").message)?;
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let text = res.text().await.unwrap_or_default();
-            return Err(describe_own_key_error(Some(status), &text, &base, "").message);
-        }
-        let body: Value = res.json().await.map_err(|e| e.to_string())?;
-        let mut ids: Vec<String> = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
-        ids.sort();
-        Ok(ids)
+        list_models(&self.http, &normalize_base_url(&input.base_url), &self.key_for(&input)?).await
     }
 
-    /// Checks the address, key and model with a one-word request, then saves them.
+    /// Checks the address, key and model, then saves them.
     pub async fn save(&self, input: OwnKeyInput) -> Result<(), String> {
-        static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://[^/]+").unwrap());
-        let base_url = normalize_base_url(&input.base_url);
-        if !ADDRESS.is_match(&base_url) {
-            return Err(t("Enter the API address, starting with https://"));
-        }
-        let model = input.model.clone().unwrap_or_default().trim().to_string();
-        if model.is_empty() {
-            return Err(t("Choose a model."));
-        }
-        let key = self.key_for(&input)?;
-        // Seal before the billable check: an unavailable keychain must not leave the secret in plain text.
-        let stored = if key.is_empty() { String::new() } else { crate::secret_box::seal(&key)? };
-        let mut body = json!({ "model": model, "messages": [{ "role": "user", "content": "Reply with the word OK." }] });
-        if let Some(effort) = reasoning_for(&model) {
-            body["reasoning_effort"] = json!(effort);
-        }
-        let res = self
-            .http
-            .post(format!("{base_url}/chat/completions"))
-            .bearer_auth(if key.is_empty() { "none" } else { &key })
-            .timeout(Duration::from_secs(30))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| describe_own_key_error(None, &e.to_string(), &base_url, &model).message)?;
-        if !res.status().is_success() {
-            let status = res.status().as_u16();
-            let text = res.text().await.unwrap_or_default();
-            let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
-            return Err(describe_own_key_error(Some(status), &detail, &base_url, &model).message);
-        }
+        let (base_url, model) = address_and_model(&input.base_url, input.model.as_deref())?;
+        let stored = check(&self.http, &base_url, &model, &self.key_for(&input)?, Duration::from_secs(30)).await?;
         self.settings.update(&json!({ "ownKey": { "baseUrl": base_url, "model": model, "key": stored } }), Origin::Local);
         Ok(())
     }

@@ -209,6 +209,23 @@ export interface Settings {
   cloud: import("./cloud").CloudAccount | null
   /** The user's own OpenAI-compatible endpoint; when set, AI requests go there instead of the relay. Never synced. */
   ownKey: OwnKey | null
+  /** The model for meetings kept on this computer, after they end; Rust app only. Never synced. */
+  privateModel: PrivateModel | null
+}
+
+export interface PrivateModel extends OwnKey {
+  /** The model's context size; a long transcript is split to fit it. */
+  contextTokens: number
+}
+
+export interface PrivateModelView extends OwnKeyView {
+  contextTokens: number
+}
+
+export interface PrivateModelInput extends OwnKeyInput {
+  contextTokens?: number
+  /** The user agreed that text goes to an address outside this computer and the local network. */
+  confirmed?: boolean
 }
 
 export interface OwnKey {
@@ -320,12 +337,14 @@ export const DEFAULT_SETTINGS: Settings = {
   activePromptId: DEFAULT_PROMPT.id,
   shortcuts: DEFAULT_SHORTCUTS,
   cloud: null,
-  ownKey: null
+  ownKey: null,
+  privateModel: null
 }
 
 /** Settings as seen by the renderer, plus resolved facts about the environment. */
-export interface SettingsView extends Omit<Settings, "ownKey"> {
+export interface SettingsView extends Omit<Settings, "ownKey" | "privateModel"> {
   ownKey: OwnKeyView | null
+  privateModel: PrivateModelView | null
   version: string
   platform: string
   /** The interface language in use: the system language when Meetingly speaks it, else English. */

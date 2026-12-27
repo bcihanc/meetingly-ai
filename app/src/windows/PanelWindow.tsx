@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { Camera, Check, CircleHelp, Copy, Eraser, FolderOpen, ListChecks, MessageSquareQuote, MessageSquareReply, Mic, PanelLeft, RefreshCw, SendHorizontal, Volume2, X, Zap } from "lucide-react"
 import {
   ANSWER_LENGTHS,
@@ -6,6 +6,7 @@ import {
   AUDIO_SOURCE_LABELS,
   AUTO_ANSWER_LABELS,
   LANGUAGES,
+  OWN_KEY_PRESETS,
   QUICK_ACTIONS,
   segmentLabel,
   suggestionsVisible,
@@ -16,6 +17,7 @@ import {
   type ChatMessage,
   type LanguageCode,
   type PanelTab,
+  type PrivateModelView,
   type QuickActionId,
   type SettingsView,
   type SuggestionsState
@@ -26,11 +28,12 @@ import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine }
 import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
 import { speakerText, startsNewSession } from "@/lib/meetings"
-import { cn, copyText } from "@/lib/utils"
+import { cn, copyText, hostOf } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
 import { Select, Toggle } from "@/components/ui/fields"
 import { Markdown } from "@/components/Markdown"
+import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
 
@@ -607,6 +610,7 @@ function SettingsTab({ settings, update }: {
         <SettingRow label={t("Keep meetings on this computer")} hint={t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. No report is made.")}>
           <Toggle checked={settings.keepMeetingsLocal} onChange={(on) => void update({ keepMeetingsLocal: on })} label={t("Keep meetings on this computer")} />
         </SettingRow>
+        <PrivateModelRow current={settings.privateModel} />
         <SettingRow label={t("Stealth mode")} hint={t("Hidden from screen sharing, recordings and screenshots.")}>
           <Toggle checked={settings.stealth} onChange={(on) => void update({ stealth: on })} label={t("Stealth mode")} />
         </SettingRow>
@@ -621,12 +625,71 @@ function SettingsTab({ settings, update }: {
   )
 }
 
-function SettingRow({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+/** The second model, for meetings kept on this computer; its form opens under the row. */
+function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
+  const [open, setOpen] = useState(false)
+  const [size, setSize] = useState("")
+  const sizeId = useId()
+  const show = () => {
+    setSize(String(current?.contextTokens ?? 4096))
+    setOpen(true)
+  }
+  return (
+    <div>
+      <SettingRow
+        label={t("Private model")}
+        hint={t("Makes reports and answers questions about meetings kept on this computer.")}
+        detail={current ? t("{model} at {host}", { model: current.model, host: hostOf(current.baseUrl) }) : undefined}
+      >
+        {!open && (
+          <div className="flex shrink-0 gap-1">
+            <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" onClick={show}>
+              {current ? t("Change") : t("Set up")}
+            </Button>
+            {current && (
+              <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void api.invoke("private:clear").catch(() => {})}>
+                {t("Remove")}
+              </Button>
+            )}
+          </div>
+        )}
+      </SettingRow>
+      {open && (
+        <div className="-mx-2.5">
+          <EndpointForm
+            title={t("Private model")}
+            note={t("The key stays on this computer.")}
+            current={current}
+            defaultBaseUrl={OLLAMA_URL}
+            onModels={(input) => api.invoke("private:models", input)}
+            onSave={(input) => api.invoke("private:save", { ...input, contextTokens: Number(size) || undefined })}
+            onClose={() => setOpen(false)}
+          >
+            <label htmlFor={sizeId} className="text-white/50">{t("Context size")}</label>
+            <input
+              id={sizeId}
+              type="number"
+              className="h-6 min-w-0 rounded border border-white/[0.12] bg-white/5 px-2 text-[11.5px] text-white focus:border-white/35 focus:outline-none"
+              value={size}
+              onChange={(e) => setSize(e.target.value)}
+            />
+            <p className="col-start-2 text-[10.5px] leading-snug text-white/40">{t("Must match the model's own context setting. Ollama often uses 4096.")}</p>
+          </EndpointForm>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const OLLAMA_URL = OWN_KEY_PRESETS.find((p) => p.label === "Ollama")!.baseUrl
+
+function SettingRow({ label, hint, detail, children }: { label: string; hint?: string; detail?: string; children: React.ReactNode }) {
   return (
     <div className="flex min-h-[40px] items-center gap-3 py-1.5">
       <div className="min-w-0 flex-1">
         <div className="truncate text-[12px] font-medium text-white/90" title={label}>{label}</div>
         {hint && <p className="line-clamp-3 text-[10.5px] leading-snug text-white/40">{hint}</p>}
+        {detail && <p className="truncate text-[11px] text-sky-200/70" title={detail}>{detail}</p>}
       </div>
       {children}
     </div>

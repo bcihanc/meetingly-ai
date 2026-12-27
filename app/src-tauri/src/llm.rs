@@ -75,6 +75,21 @@ impl Task {
     }
 }
 
+/// How long a request may take, and whether one that timed out is sent again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Policy {
+    pub timeout: Duration,
+    pub repeat_after_timeout: bool,
+}
+
+/// A report can take a slow model many minutes; sending it again after a timeout would only double the wait.
+pub fn policy(task: Task) -> Policy {
+    match task {
+        Task::Report => Policy { timeout: Duration::from_secs(600), repeat_after_timeout: false },
+        _ => Policy { timeout: Duration::from_secs(90), repeat_after_timeout: true },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LlmResult {
     pub text: String,
@@ -208,12 +223,27 @@ pub trait Chat: Send + Sync {
     fn language_instruction(&self, code: Option<&str>) -> String;
 }
 
-struct Route {
-    url: String,
-    key: String,
-    model: String,
-    headers: Vec<(String, String)>,
-    own: Option<OwnKey>,
+/// Where one request goes and what it is signed with.
+pub(crate) struct Route {
+    pub(crate) url: String,
+    pub(crate) key: String,
+    pub(crate) model: String,
+    pub(crate) headers: Vec<(String, String)>,
+    /// The user's own endpoint, for wording its errors; None for the relay.
+    pub(crate) own: Option<OwnKey>,
+}
+
+impl Route {
+    /// The user's own endpoint. `key` is the opened one; a local server without keys still wants a header.
+    pub(crate) fn own(endpoint: OwnKey, key: String) -> Route {
+        Route {
+            url: format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/')),
+            key: if key.is_empty() { "none".into() } else { key },
+            model: endpoint.model.clone(),
+            headers: vec![],
+            own: Some(endpoint),
+        }
+    }
 }
 
 pub struct Llm {
@@ -251,153 +281,173 @@ impl Llm {
             }
             Some(own) => {
                 let key = if own.key.is_empty() { String::new() } else { crate::secret_box::open(&own.key).map_err(LlmError::message)? };
-                Ok(Route {
-                    url: format!("{}/chat/completions", own.base_url.trim_end_matches('/')),
-                    key: if key.is_empty() { "none".into() } else { key },
-                    model: own.model.clone(),
-                    headers: vec![],
-                    own: Some(own),
-                })
+                Ok(Route::own(own, key))
             }
         }
     }
+}
 
-    async fn send(&self, route: &Route, body: &Value, cancel: Option<&CancellationToken>) -> Result<reqwest::Response, LlmError> {
-        // Like the OpenAI SDK with maxRetries 1: one retry for connection errors, 408/409/429/5xx, unless the server
-        // says not to (the relay's limit refusals carry x-should-retry: false).
-        let mut attempt = 0;
-        loop {
-            let mut req = self.http.post(&route.url).bearer_auth(&route.key).timeout(Duration::from_secs(90)).json(body);
-            for (k, v) in &route.headers {
-                req = req.header(k, v);
+pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, policy: Policy, cancel: Option<&CancellationToken>) -> Result<reqwest::Response, LlmError> {
+    // Like the OpenAI SDK with maxRetries 1: one retry for connection errors, 408/409/429/5xx, unless the server
+    // says not to (the relay's limit refusals carry x-should-retry: false).
+    let mut attempt = 0;
+    loop {
+        let mut req = http.post(&route.url).bearer_auth(&route.key).timeout(policy.timeout).json(body);
+        for (k, v) in &route.headers {
+            req = req.header(k, v);
+        }
+        let sent = async { req.send().await };
+        let result = match cancel {
+            Some(c) => tokio::select! {
+                _ = c.cancelled() => return Err(LlmError { aborted: true, message: "Request was aborted.".into(), ..Default::default() }),
+                r = sent => r,
+            },
+            None => sent.await,
+        };
+        let retry_allowed = |headers: Option<&reqwest::header::HeaderMap>| headers.and_then(|h| h.get("x-should-retry")).and_then(|v| v.to_str().ok()) != Some("false");
+        match result {
+            Ok(res) if res.status().is_success() => return Ok(res),
+            Ok(res) => {
+                let status = res.status().as_u16();
+                let timed_out = matches!(status, 408 | 504);
+                let retryable = (matches!(status, 408 | 409 | 429) || status >= 500) && (policy.repeat_after_timeout || !timed_out);
+                if attempt == 0 && retryable && retry_allowed(Some(res.headers())) {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    continue;
+                }
+                let text = res.text().await.unwrap_or_default();
+                let parsed: Option<Value> = serde_json::from_str(&text).ok();
+                let relay = parsed.as_ref().and_then(|v| v.get("error")).and_then(|e| serde_json::from_value::<RelayError>(e.clone()).ok());
+                let message = relay.as_ref().map(|r| r.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{status} {}", text.chars().take(200).collect::<String>()));
+                return Err(LlmError { status: Some(status), relay, message, ..Default::default() });
             }
-            let sent = async { req.send().await };
-            let result = match cancel {
-                Some(c) => tokio::select! {
-                    _ = c.cancelled() => return Err(LlmError { aborted: true, message: "Request was aborted.".into(), ..Default::default() }),
-                    r = sent => r,
-                },
-                None => sent.await,
-            };
-            let retry_allowed = |headers: Option<&reqwest::header::HeaderMap>| headers.and_then(|h| h.get("x-should-retry")).and_then(|v| v.to_str().ok()) != Some("false");
-            match result {
-                Ok(res) if res.status().is_success() => return Ok(res),
-                Ok(res) => {
-                    let status = res.status().as_u16();
-                    let retryable = matches!(status, 408 | 409 | 429) || status >= 500;
-                    if attempt == 0 && retryable && retry_allowed(Some(res.headers())) {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(600)).await;
-                        continue;
-                    }
-                    let text = res.text().await.unwrap_or_default();
-                    let parsed: Option<Value> = serde_json::from_str(&text).ok();
-                    let relay = parsed.as_ref().and_then(|v| v.get("error")).and_then(|e| serde_json::from_value::<RelayError>(e.clone()).ok());
-                    let message = relay.as_ref().map(|r| r.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{status} {}", text.chars().take(200).collect::<String>()));
-                    return Err(LlmError { status: Some(status), relay, message, ..Default::default() });
+            Err(e) => {
+                if attempt == 0 && (policy.repeat_after_timeout || !e.is_timeout()) {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    continue;
                 }
-                Err(e) => {
-                    if attempt == 0 {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(600)).await;
-                        continue;
-                    }
-                    return Err(LlmError { network: true, message: format!("Connection error: {e}"), ..Default::default() });
-                }
+                return Err(LlmError { network: true, message: format!("Connection error: {e}"), ..Default::default() });
             }
         }
     }
+}
 
-    fn own_error(route: &Route, err: LlmError) -> LlmError {
-        match (&route.own, err.aborted) {
-            (Some(own), false) => describe_own_key_error(err.status, &err.message, &own.base_url, &own.model),
-            _ => err,
+fn own_error(route: &Route, err: LlmError) -> LlmError {
+    match (&route.own, err.aborted) {
+        (Some(own), false) => describe_own_key_error(err.status, &err.message, &own.base_url, &own.model),
+        _ => err,
+    }
+}
+
+pub(crate) async fn chat_over(
+    http: &reqwest::Client,
+    route: &Route,
+    policy: Policy,
+    messages: Vec<Message>,
+    mut on_chunk: Option<OnChunk>,
+    cancel: Option<CancellationToken>,
+) -> Result<LlmResult, LlmError> {
+    let mut body = json!({ "model": route.model, "messages": messages });
+    if route.own.is_some() {
+        if let Some(effort) = reasoning_for(&route.model) {
+            body["reasoning_effort"] = json!(effort);
         }
     }
+    if on_chunk.is_some() {
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    let res = send(http, route, &body, policy, cancel.as_ref()).await.map_err(|e| own_error(route, e))?;
+    let Some(on_chunk) = on_chunk.as_mut() else {
+        let v: Value = res.json().await.map_err(|e| own_error(route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
+        return Ok(LlmResult {
+            text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(),
+            tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0),
+        });
+    };
+    let mut stream = res.bytes_stream();
+    let mut buf = String::new();
+    let mut out = LlmResult::default();
+    loop {
+        let next = match &cancel {
+            Some(c) => tokio::select! {
+                _ = c.cancelled() => return Err(LlmError { aborted: true, message: "Request was aborted.".into(), ..Default::default() }),
+                n = stream.next() => n,
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| own_error(route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(end) = buf.find('\n') {
+            let line = buf[..end].trim().to_string();
+            buf.drain(..=end);
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("").to_string();
+            if !delta.is_empty() {
+                out.text.push_str(&delta);
+                on_chunk(&delta);
+            }
+            if let Some(total) = v["usage"]["total_tokens"].as_u64() {
+                out.tokens = total;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn vision_over(
+    http: &reqwest::Client,
+    route: &Route,
+    policy: Policy,
+    base64_jpeg: &str,
+    prompt: &str,
+    system: Option<&str>,
+) -> Result<LlmResult, LlmError> {
+    let mut messages = vec![];
+    if let Some(s) = system {
+        messages.push(json!({ "role": "system", "content": s }));
+    }
+    messages.push(json!({ "role": "user", "content": [
+        { "type": "text", "text": prompt },
+        { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{base64_jpeg}") } }
+    ]}));
+    let mut body = json!({ "model": route.model, "messages": messages });
+    if route.own.is_some() {
+        if let Some(effort) = reasoning_for(&route.model) {
+            body["reasoning_effort"] = json!(effort);
+        }
+    }
+    let res = send(http, route, &body, policy, None).await.map_err(|e| own_error(route, e))?;
+    let v: Value = res.json().await.map_err(|e| LlmError { network: true, message: e.to_string(), ..Default::default() })?;
+    Ok(LlmResult { text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(), tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0) })
+}
+
+/// The sentence that tells the model which language to answer in: `code`, else the answer language set now.
+pub(crate) fn answer_language(settings: &SettingsStore, code: Option<&str>) -> String {
+    let code = code.map(String::from).unwrap_or_else(|| settings.get().output_language);
+    crate::shared::language(&code).instruction.clone()
 }
 
 #[async_trait::async_trait]
 impl Chat for Llm {
     fn language_instruction(&self, code: Option<&str>) -> String {
-        let code = code.map(String::from).unwrap_or_else(|| self.settings.get().output_language);
-        crate::shared::language(&code).instruction.clone()
+        answer_language(&self.settings, code)
     }
 
-    async fn chat(&self, messages: Vec<Message>, mut on_chunk: Option<OnChunk>, task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
-        let route = self.route(task)?;
-        let mut body = json!({ "model": route.model, "messages": messages });
-        if route.own.is_some() {
-            if let Some(effort) = reasoning_for(&route.model) {
-                body["reasoning_effort"] = json!(effort);
-            }
-        }
-        if on_chunk.is_some() {
-            body["stream"] = json!(true);
-            body["stream_options"] = json!({ "include_usage": true });
-        }
-        let res = self.send(&route, &body, cancel.as_ref()).await.map_err(|e| Self::own_error(&route, e))?;
-        let Some(on_chunk) = on_chunk.as_mut() else {
-            let v: Value = res.json().await.map_err(|e| Self::own_error(&route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
-            return Ok(LlmResult {
-                text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(),
-                tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0),
-            });
-        };
-        let mut stream = res.bytes_stream();
-        let mut buf = String::new();
-        let mut out = LlmResult::default();
-        loop {
-            let next = match &cancel {
-                Some(c) => tokio::select! {
-                    _ = c.cancelled() => return Err(LlmError { aborted: true, message: "Request was aborted.".into(), ..Default::default() }),
-                    n = stream.next() => n,
-                },
-                None => stream.next().await,
-            };
-            let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|e| Self::own_error(&route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(end) = buf.find('\n') {
-                let line = buf[..end].trim().to_string();
-                buf.drain(..=end);
-                let Some(data) = line.strip_prefix("data:") else { continue };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-                let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("").to_string();
-                if !delta.is_empty() {
-                    out.text.push_str(&delta);
-                    on_chunk(&delta);
-                }
-                if let Some(total) = v["usage"]["total_tokens"].as_u64() {
-                    out.tokens = total;
-                }
-            }
-        }
-        Ok(out)
+    async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
+        chat_over(&self.http, &self.route(task)?, policy(task), messages, on_chunk, cancel).await
     }
 
     async fn vision(&self, base64_jpeg: &str, prompt: &str, system: Option<&str>) -> Result<LlmResult, LlmError> {
-        let route = self.route(Task::Vision)?;
-        let mut messages = vec![];
-        if let Some(s) = system {
-            messages.push(json!({ "role": "system", "content": s }));
-        }
-        messages.push(json!({ "role": "user", "content": [
-            { "type": "text", "text": prompt },
-            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{base64_jpeg}") } }
-        ]}));
-        let mut body = json!({ "model": route.model, "messages": messages });
-        if route.own.is_some() {
-            if let Some(effort) = reasoning_for(&route.model) {
-                body["reasoning_effort"] = json!(effort);
-            }
-        }
-        let res = self.send(&route, &body, None).await.map_err(|e| Self::own_error(&route, e))?;
-        let v: Value = res.json().await.map_err(|e| LlmError { network: true, message: e.to_string(), ..Default::default() })?;
-        Ok(LlmResult { text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(), tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0) })
+        vision_over(&self.http, &self.route(Task::Vision)?, policy(Task::Vision), base64_jpeg, prompt, system).await
     }
 }
 
@@ -459,6 +509,51 @@ mod tests {
         let llm = Llm::new(settings);
         assert_eq!(llm.chat(vec![Message::new("user", "hi")], None, Task::Answer, None).await.unwrap().text, "OK");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_report_may_take_ten_minutes_and_is_not_repeated() {
+        assert_eq!(policy(Task::Report), Policy { timeout: Duration::from_secs(600), repeat_after_timeout: false });
+        assert_eq!(policy(Task::Answer), Policy { timeout: Duration::from_secs(90), repeat_after_timeout: true });
+    }
+
+    fn own_llm(server: &TestServer, tag: &str) -> Llm {
+        let settings = temp_settings(tag);
+        settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+        Llm::new(settings)
+    }
+
+    #[tokio::test]
+    async fn a_gateway_timeout_is_repeated_for_answers_only() {
+        for (status, task, requests) in [(504, Task::Report, 1), (408, Task::Report, 1), (504, Task::Answer, 2), (408, Task::Answer, 2), (500, Task::Report, 2)] {
+            let server = TestServer::start(vec![Reply::Status(status), Reply::Text("late")]);
+            let result = own_llm(&server, &format!("retry-{status}-{}", task.header())).chat(vec![Message::new("user", "hi")], None, task, None).await;
+            assert_eq!(server.requests().len(), requests, "{status} {task:?}");
+            assert_eq!(result.is_ok(), requests == 2, "{status} {task:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_apps_own_timeout_is_repeated_only_when_the_policy_says_so() {
+        for (repeat_after_timeout, connections) in [(false, 1), (true, 2)] {
+            // A server that takes the request and never answers.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+            let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = seen.clone();
+            std::thread::spawn(move || {
+                let mut held = vec![];
+                for stream in listener.incoming().flatten() {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(stream);
+                }
+            });
+            let route = Route { url, key: "none".into(), model: "m".into(), headers: vec![], own: None };
+            let quick = Policy { timeout: Duration::from_millis(200), repeat_after_timeout };
+            let err = send(&reqwest::Client::new(), &route, &json!({}), quick, None).await.unwrap_err();
+            assert!(err.network);
+            assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), connections);
+        }
     }
 
     #[test]

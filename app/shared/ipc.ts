@@ -12,6 +12,7 @@ import type {
   ScreenshotResult,
   SessionState,
   OwnKeyInput,
+  PrivateModelInput,
   Settings,
   SettingsView,
   PlanState,
@@ -96,6 +97,10 @@ export interface InvokeMap {
   /** Check the endpoint, key and model with one tiny request, then use them for every AI request. */
   "ownkey:save": (input: OwnKeyInput) => SettingsView
   "ownkey:clear": () => SettingsView
+  "private:models": (input: OwnKeyInput) => string[]
+  /** A confirmHost means nothing was sent or saved: the text would leave this network for that host. */
+  "private:save": (input: PrivateModelInput) => { confirmHost: string | null; settings: SettingsView }
+  "private:clear": () => SettingsView
   /** True once after the tray asked for the own-key form (the panel takes it when it loads). */
   "ownkey:pending": () => boolean
 
@@ -192,6 +197,9 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "ownkey:models",
   "ownkey:save",
   "ownkey:clear",
+  "private:models",
+  "private:save",
+  "private:clear",
   "ownkey:pending",
   "meetings:list",
   "meetings:search",

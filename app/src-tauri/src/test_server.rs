@@ -15,6 +15,7 @@ pub struct TestServer {
     /// The API address to save as an own endpoint; ends in /v1.
     pub url: String,
     requests: Arc<Mutex<Vec<String>>>,
+    authorizations: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestServer {
@@ -26,25 +27,33 @@ impl TestServer {
         let requests: Arc<Mutex<Vec<String>>> = Default::default();
         let replies = Arc::new(replies);
         let seen = requests.clone();
+        let authorizations: Arc<Mutex<Vec<String>>> = Default::default();
+        let keys = authorizations.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (seen, replies) = (seen.clone(), replies.clone());
-                std::thread::spawn(move || serve(stream, &seen, &replies));
+                let (seen, keys, replies) = (seen.clone(), keys.clone(), replies.clone());
+                std::thread::spawn(move || serve(stream, &seen, &keys, &replies));
             }
         });
-        TestServer { url, requests }
+        TestServer { url, requests, authorizations }
     }
 
     /// The bodies received so far, oldest first.
     pub fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
     }
+
+    /// The Authorization header of each request, in the same order; empty when it had none.
+    pub fn authorizations(&self) -> Vec<String> {
+        self.authorizations.lock().unwrap().clone()
+    }
 }
 
 /// Answers the requests of one connection, one request per connection (`Connection: close`).
-fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, replies: &[Reply]) {
+fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, keys: &Mutex<Vec<String>>, replies: &[Reply]) {
     let mut reader = BufReader::new(stream);
     let mut length = 0;
+    let mut authorization = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -57,6 +66,9 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, replies: &[Reply]) {
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap_or(0);
             }
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization = value.trim().to_string();
+            }
         }
     }
     let mut body = vec![0; length];
@@ -67,6 +79,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, replies: &[Reply]) {
     let index = {
         let mut seen = seen.lock().unwrap();
         seen.push(body.clone());
+        keys.lock().unwrap().push(authorization);
         (seen.len() - 1).min(replies.len() - 1)
     };
     let (status, headers, payload) = match &replies[index] {

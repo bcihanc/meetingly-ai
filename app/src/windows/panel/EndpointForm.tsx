@@ -7,25 +7,30 @@ import { Button } from "@/components/ui/button"
 
 /**
  * One OpenAI-compatible endpoint: address, key and model. The model list loads from the endpoint when it offers
- * one; Save checks everything with one tiny request. Extra fields passed as children sit under the model.
+ * one; Save checks everything with one tiny request. Extra fields passed as children sit under the model, in the
+ * same grid. When onSave answers with a confirmHost, nothing was saved: the form asks first and then sends the
+ * same input again as confirmed.
  */
-export function EndpointForm({ title, note, current, onModels, onSave, onClose, children }: {
+export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PRESETS[0].baseUrl, onModels, onSave, onClose, children }: {
   title: string
   note: string
   current: OwnKeyView | null
+  defaultBaseUrl?: string
   onModels: (input: OwnKeyInput) => Promise<string[]>
-  onSave: (input: OwnKeyInput) => Promise<void>
+  onSave: (input: OwnKeyInput & { confirmed?: boolean }) => Promise<{ confirmHost: string | null } | void>
   onClose?: () => void
   children?: ReactNode
 }) {
   const id = useId()
-  const [baseUrl, setBaseUrl] = useState<string>(current?.baseUrl ?? OWN_KEY_PRESETS[0].baseUrl)
+  const [baseUrl, setBaseUrl] = useState<string>(current?.baseUrl ?? defaultBaseUrl)
   const [key, setKey] = useState("")
   const [model, setModel] = useState(current?.model ?? "")
   const [models, setModels] = useState<string[]>([])
   const [modelsNote, setModelsNote] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // What waits for a yes; any edit drops it, so the yes is always to the host that was named.
+  const [confirm, setConfirm] = useState<{ host: string; input: OwnKeyInput } | null>(null)
   const keepsSavedKey = Boolean(current?.hasKey && current.baseUrl === baseUrl.trim().replace(/\/+$/, ""))
 
   const loadModels = async (url = baseUrl, apiKey = key) => {
@@ -44,12 +49,14 @@ export function EndpointForm({ title, note, current, onModels, onSave, onClose, 
     if (current) void loadModels()
   }, [])
 
-  const save = async () => {
+  const save = async (input: OwnKeyInput = { baseUrl, key, model }, confirmed?: boolean) => {
     setSaving(true)
     setError(null)
+    setConfirm(null)
     try {
-      await onSave({ baseUrl, key, model })
-      onClose?.()
+      const answer = await onSave(confirmed ? { ...input, confirmed } : input)
+      if (answer?.confirmHost) setConfirm({ host: answer.confirmHost, input })
+      else onClose?.()
     } catch (err) {
       setError(invokeError(err))
     } finally {
@@ -65,6 +72,7 @@ export function EndpointForm({ title, note, current, onModels, onSave, onClose, 
         e.preventDefault()
         void save()
       }}
+      onChange={() => setConfirm(null)}
     >
       <div className="mb-1.5 flex items-center gap-1.5">
         <KeyRound className="h-3 w-3 text-white/50" />
@@ -77,6 +85,7 @@ export function EndpointForm({ title, note, current, onModels, onSave, onClose, 
               className={cn("rounded px-1.5 py-0.5 text-[10.5px]", baseUrl === p.baseUrl ? "bg-white/15 text-white" : "text-white/50 hover:bg-white/10 hover:text-white")}
               onClick={() => {
                 setBaseUrl(p.baseUrl)
+                setConfirm(null)
                 setModels([])
                 void loadModels(p.baseUrl)
               }}
@@ -107,20 +116,38 @@ export function EndpointForm({ title, note, current, onModels, onSave, onClose, 
             <option key={m} value={m} />
           ))}
         </datalist>
+        {children}
       </div>
-      {children}
       {modelsNote && <p className="mt-1 text-[11px] text-white/40">{modelsNote}</p>}
       {error && <p className="selectable mt-1 text-[11px] text-rose-300">{error}</p>}
+      {confirm && (
+        <p role="alert" className="mt-1.5 break-words rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
+          {t("Text from private meetings will leave this computer and go to {host}. Use it anyway?", { host: confirm.host })}
+        </p>
+      )}
       <div className="mt-1.5 flex items-center gap-1">
         <span className="min-w-0 flex-1 text-[10.5px] leading-snug text-white/35">{note}</span>
-        {onClose && (
-          <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={onClose}>
-            {t("Cancel")}
-          </Button>
+        {confirm ? (
+          <>
+            <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => setConfirm(null)}>
+              {t("Cancel")}
+            </Button>
+            <Button variant="primary" size="sm" className="h-6 px-2.5 text-[11px]" onClick={() => void save(confirm.input, true)}>
+              {t("Use it anyway")}
+            </Button>
+          </>
+        ) : (
+          <>
+            {onClose && (
+              <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={onClose}>
+                {t("Cancel")}
+              </Button>
+            )}
+            <Button type="submit" variant="primary" size="sm" className="h-6 px-2.5 text-[11px]" disabled={saving || !model.trim() || !baseUrl.trim()}>
+              {saving ? t("Checking…") : t("Save")}
+            </Button>
+          </>
         )}
-        <Button type="submit" variant="primary" size="sm" className="h-6 px-2.5 text-[11px]" disabled={saving || !model.trim() || !baseUrl.trim()}>
-          {saving ? t("Checking…") : t("Save")}
-        </Button>
       </div>
     </form>
   )

@@ -3,6 +3,7 @@ import { KeyRound } from "lucide-react"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { useEvent, useSettings } from "@/lib/hooks"
+import { hostOf } from "@/lib/utils"
 import { EndpointForm } from "./EndpointForm"
 
 /**
@@ -53,12 +54,4 @@ export function KeyBar() {
       </button>
     </div>
   )
-}
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).host
-  } catch {
-    return url
-  }
 }

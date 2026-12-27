@@ -19,6 +19,7 @@ pub mod logger;
 pub mod meetings;
 pub mod own_key;
 pub mod plan;
+pub mod private_model;
 pub mod refine_queue;
 pub mod reports;
 pub mod screen_capture;

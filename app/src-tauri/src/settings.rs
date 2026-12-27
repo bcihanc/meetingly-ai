@@ -46,6 +46,17 @@ pub struct OwnKey {
     pub key: String,
 }
 
+/// The model for meetings kept on this computer, after they end (private_model.rs). Never synced.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateModelSetting {
+    pub base_url: String,
+    pub model: String,
+    /// Sealed like the own key, or empty.
+    pub key: String,
+    pub context_tokens: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -67,6 +78,7 @@ pub struct Settings {
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub cloud: Option<CloudAccount>,
     pub own_key: Option<OwnKey>,
+    pub private_model: Option<PrivateModelSetting>,
     /// Anything else in the file is kept as it was.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -155,6 +167,15 @@ pub fn normalize(s: &Value) -> Settings {
         }
         Some(OwnKey { base_url: base.into(), model: model.into(), key: k.get("key").and_then(Value::as_str).unwrap_or("").into() })
     });
+    let private_model = s.get("privateModel").and_then(|k| {
+        let base = k.get("baseUrl")?.as_str()?;
+        let model = k.get("model")?.as_str()?;
+        if !HTTP.is_match(base) || model.is_empty() {
+            return None;
+        }
+        let context_tokens = k.get("contextTokens").and_then(Value::as_f64).unwrap_or(4096.0).clamp(2048.0, 1_000_000.0) as u32;
+        Some(PrivateModelSetting { base_url: base.into(), model: model.into(), key: k.get("key").and_then(Value::as_str).unwrap_or("").into(), context_tokens })
+    });
     let lang = |key: &str| {
         let v = string_or(s, key, "en");
         if shared::is_language(&v) {
@@ -167,7 +188,7 @@ pub fn normalize(s: &Value) -> Settings {
     let known = [
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
-        "suggestions", "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "__v",
+        "suggestions", "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
@@ -195,6 +216,7 @@ pub fn normalize(s: &Value) -> Settings {
         shortcuts,
         cloud,
         own_key,
+        private_model,
         extra,
     }
 }
@@ -293,7 +315,7 @@ impl SettingsStore {
         *self.conflicts.lock().unwrap() = actions;
     }
 
-    /// What the renderer sees: never the device token or the API key.
+    /// What the renderer sees: never the device token or an API key.
     pub fn view(&self) -> Value {
         let s = self.get();
         let mut v = serde_json::to_value(&s).unwrap_or_default();
@@ -302,6 +324,10 @@ impl SettingsStore {
         }
         v["ownKey"] = match &s.own_key {
             Some(k) => json!({ "baseUrl": k.base_url, "model": k.model, "hasKey": !k.key.is_empty() }),
+            None => Value::Null,
+        };
+        v["privateModel"] = match &s.private_model {
+            Some(m) => json!({ "baseUrl": m.base_url, "model": m.model, "hasKey": !m.key.is_empty(), "contextTokens": m.context_tokens }),
             None => Value::Null,
         };
         v["version"] = json!(self.meta.version);
@@ -478,6 +504,32 @@ mod tests {
         assert_eq!(normalize(&json!({})).answer_memory_minutes, 15);
         let saved = serde_json::to_value(normalize(&json!({ "answerMemoryMinutes": 45 }))).unwrap();
         assert_eq!(saved["answerMemoryMinutes"], 45);
+    }
+
+    #[test]
+    fn the_private_model_is_saved_without_showing_its_key() {
+        let file = tmp("private");
+        let store = SettingsStore::new(file.clone(), meta());
+        store.update(&json!({ "privateModel": { "baseUrl": "http://localhost:11434/v1", "model": "m", "key": "enc:hidden", "contextTokens": 100 } }), Origin::Local);
+        let v = store.view();
+        assert_eq!(v["privateModel"], json!({ "baseUrl": "http://localhost:11434/v1", "model": "m", "hasKey": true, "contextTokens": 2048 }));
+        assert!(!v.to_string().contains("enc:hidden"));
+        assert_eq!(SettingsStore::new(file, meta()).get().private_model.unwrap().key, "enc:hidden", "kept across a restart");
+        store.update(&json!({ "privateModel": null }), Origin::Local);
+        assert_eq!(store.view()["privateModel"], Value::Null);
+    }
+
+    #[test]
+    fn the_private_context_size_stays_in_range() {
+        let size = |v: Value| normalize(&json!({ "privateModel": { "baseUrl": "http://x/v1", "model": "m", "contextTokens": v } })).private_model.unwrap().context_tokens;
+        assert_eq!(size(Value::Null), 4096);
+        assert_eq!(size(json!("8000")), 4096);
+        assert_eq!(size(json!(-1)), 2048);
+        assert_eq!(size(json!(100)), 2048);
+        assert_eq!(size(json!(8192)), 8192);
+        assert_eq!(size(json!(5_000_000_000u64)), 1_000_000);
+        assert!(normalize(&json!({ "privateModel": { "baseUrl": "file:///x", "model": "m" } })).private_model.is_none());
+        assert!(normalize(&json!({ "privateModel": { "baseUrl": "http://x/v1", "model": "" } })).private_model.is_none());
     }
 
     #[test]
