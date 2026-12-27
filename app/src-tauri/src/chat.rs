@@ -44,6 +44,9 @@ pub struct ChatMessage {
     pub kind: String,
     pub text: String,
     pub timestamp: f64,
+    /// The recording session it belongs to. Requests carry only the current session's messages.
+    #[serde(default)]
+    pub session: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -66,6 +69,8 @@ pub struct Capture {
 pub trait SessionView: Send + Sync {
     fn transcript_text(&self) -> String;
     fn last_utterance(&self) -> Option<Utterance>;
+    /// No session is running.
+    fn is_idle(&self) -> bool;
 }
 
 /// What chat reads from the settings.
@@ -115,6 +120,8 @@ struct Fragment {
 #[derive(Default)]
 struct State {
     history: Vec<ChatMessage>,
+    /// The current session's number. Text taken from the state keeps the number it was taken under.
+    session: u64,
     /// A visible reply or screen analysis is in flight.
     busy: bool,
     /// An auto-answer check still deciding whether to answer. Invisible; a user action cancels it.
@@ -250,6 +257,24 @@ impl ChatService {
         self.state.lock().unwrap().history.clone()
     }
 
+    /// The current session's messages: the only ones that go along with a request.
+    pub fn session_history(&self) -> Vec<ChatMessage> {
+        Self::session_history_locked(&self.state.lock().unwrap(), None)
+    }
+
+    fn session_history_locked(st: &State, except: Option<&str>) -> Vec<ChatMessage> {
+        st.history.iter().filter(|m| m.session == st.session && Some(m.id.as_str()) != except).cloned().collect()
+    }
+
+    /// From now on nothing said or asked before goes along with a request. The messages stay on screen, and a reply
+    /// still on its way keeps its own session's number.
+    pub fn begin_session(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.session += 1;
+        Self::reset_heard_locked(&mut st);
+        Self::supersede_probe_locked(&mut st);
+    }
+
     pub fn clear(&self) {
         {
             let mut st = self.state.lock().unwrap();
@@ -266,9 +291,9 @@ impl ChatService {
             return;
         }
         self.supersede_probe();
-        self.push(None, "user", "text", trimmed.clone());
+        let shown = self.push(None, None, "user", "text", trimmed.clone());
         let content = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).unwrap_or(trimmed);
-        self.clone().reply(content, "text", None, false).await;
+        self.clone().reply(content, "text", shown.session, Some(&shown.id), None, false).await;
         self.drain_soon();
     }
 
@@ -276,28 +301,40 @@ impl ChatService {
     /// calls for an answer and answers in the same call. "always" answers every utterance. The user's own speech
     /// (microphone channel) is context only.
     pub async fn auto_answer(self: Arc<Self>, utterance: Utterance) {
+        if self.hear(&utterance) {
+            self.drain().await;
+        }
+    }
+
+    /// Queues what was heard; true when `drain` has something to check. Separate from the check, which runs later, so
+    /// that the end of the session drops words still waiting for it.
+    pub fn hear(&self, utterance: &Utterance) -> bool {
         if self.deps.settings.auto_answer() == "off" || !self.can_auto_answer() {
-            return;
+            return false;
         }
         if utterance.channel.as_deref() == Some("you") {
-            return;
+            return false;
         }
         let text = utterance.text.trim().to_string();
         {
             let mut st = self.state.lock().unwrap();
+            // The speech engine handed on its last words just after the session ended.
+            if self.deps.session.is_idle() {
+                return false;
+            }
             // A very short utterance only counts as the rest of a half-sentence (held, or being checked now).
             if text.is_empty() || (letter_count(&text) < AUTO_ANSWER_MIN_LETTERS && Self::held_fragment(&st).is_none() && !st.checking_unfinished) {
-                return;
+                return false;
             }
             if Self::just_answered(&st, &text) {
-                return;
+                return false;
             }
             st.queued = Some(match st.queued.take() {
                 Some(q) => format!("{q} {text}"),
                 None => text,
             });
         }
-        self.drain().await;
+        true
     }
 
     fn can_auto_answer(&self) -> bool {
@@ -314,18 +351,19 @@ impl ChatService {
 
     /// "Answer now": the last thing heard, always answered.
     pub async fn answer_last(self: Arc<Self>) -> bool {
-        let Some(last) = self.deps.session.last_utterance() else { return false };
-        if self.is_busy() {
-            return false;
-        }
-        self.supersede_probe();
-        {
-            // What waits to be checked is this utterance or older: answering it now covers it.
+        let (last, session) = {
             let mut st = self.state.lock().unwrap();
+            let Some(last) = self.deps.session.last_utterance() else { return false };
+            if st.busy {
+                return false;
+            }
+            Self::supersede_probe_locked(&mut st);
+            // What waits to be checked is this utterance or older: answering it now covers it.
             st.queued = None;
             st.fragment = None;
-        }
-        self.clone().answer_utterance(last.text.trim().to_string(), false).await;
+            (last, st.session)
+        };
+        self.clone().answer_utterance(last.text.trim().to_string(), session, false).await;
         self.drain_soon();
         true
     }
@@ -335,6 +373,7 @@ impl ChatService {
             return Err(t("Wait for the current answer to finish."));
         }
         self.supersede_probe();
+        let session = self.state.lock().unwrap().session;
         self.set_busy(true);
         let restore = self.deps.hide_for_capture.as_ref().map(|h| h());
         let result: Result<Value, String> = async {
@@ -347,12 +386,12 @@ impl ChatService {
             let system = self.system_prompt();
             let res = self.deps.llm.vision(&shot.base64, &p, Some(&system)).await.map_err(|e| error_text(&e))?;
             let text = if res.text.is_empty() { t("(no description)") } else { res.text.clone() };
-            self.push(None, "assistant", "screenshot", text);
+            self.push(Some(session), None, "assistant", "screenshot", text);
             Ok(json!({ "text": res.text, "tokens": res.tokens, "dimensions": format!("{}x{}", shot.width, shot.height) }))
         }
         .await;
         if let Err(e) = &result {
-            self.push(None, "assistant", "error", e.clone());
+            self.push(Some(session), None, "assistant", "error", e.clone());
         }
         self.set_busy(false);
         self.drain_soon();
@@ -360,7 +399,7 @@ impl ChatService {
     }
 
     /// Checks queued utterances one at a time; pauses while a visible reply runs.
-    async fn drain(self: Arc<Self>) {
+    pub async fn drain(self: Arc<Self>) {
         {
             let mut st = self.state.lock().unwrap();
             if st.draining {
@@ -371,7 +410,7 @@ impl ChatService {
         loop {
             let next = {
                 let mut st = self.state.lock().unwrap();
-                if st.queued.is_none() || st.busy {
+                if st.queued.is_none() || st.busy || self.deps.session.is_idle() {
                     break;
                 }
                 // A half-sentence left unanswered just before is checked together with what followed it.
@@ -391,9 +430,9 @@ impl ChatService {
                 if Self::just_answered(&st, &next) || (held.is_none() && letter_count(&next) < AUTO_ANSWER_MIN_LETTERS) {
                     continue;
                 }
-                (next, mode == "questions")
+                (next, st.session, mode == "questions")
             };
-            self.clone().answer_utterance(next.0, next.1).await;
+            self.clone().answer_utterance(next.0, next.1, next.2).await;
         }
         self.state.lock().unwrap().draining = false;
     }
@@ -406,13 +445,18 @@ impl ChatService {
 
     /// A user action wins over an undecided auto-answer check: cancelled, so it uses no tokens nobody sees.
     fn supersede_probe(&self) {
-        if let Some(p) = self.state.lock().unwrap().probe.take() {
+        Self::supersede_probe_locked(&mut self.state.lock().unwrap());
+    }
+
+    fn supersede_probe_locked(st: &mut State) {
+        if let Some(p) = st.probe.take() {
             p.superseded.store(true, Ordering::SeqCst);
             p.cancel.cancel();
         }
     }
 
-    async fn answer_utterance(self: Arc<Self>, text: String, may_decline: bool) {
+    /// `session`: the one `text` was heard in.
+    async fn answer_utterance(self: Arc<Self>, text: String, session: u64, may_decline: bool) {
         let answer = "answer it directly: give the answer itself, ready to say out loud, never advice about how to answer";
         // About a third of real utterances end without punctuation: some cut mid-sentence by a pause, most complete.
         // A missed question is worse than a repeated answer, so the hint leans towards answering.
@@ -427,25 +471,29 @@ impl ChatService {
             format!("Heard in the meeting: \"{text}\"\n\nThe user wants an answer to this: {answer}.")
         };
         self.state.lock().unwrap().checking_unfinished = may_decline && !unfinished.is_empty();
-        let message = self.clone().reply(ask, "auto", Some(text.clone()), may_decline).await;
+        let message = self.clone().reply(ask, "auto", session, None, Some(text.clone()), may_decline).await;
         let mut st = self.state.lock().unwrap();
         st.checking_unfinished = false;
+        // What the next session hears is neither the rest of these words nor a repeat of them.
+        let current = st.session == session;
         // Left unanswered and unfinished by the AI itself: held, to be checked again with whatever is heard next.
         // Not when the user overrode the check or it failed, and not for ever.
-        st.fragment = if may_decline && st.model_skipped && !unfinished.is_empty() && st.parts < FRAGMENT_MAX_PARTS {
+        st.fragment = if current && may_decline && st.model_skipped && !unfinished.is_empty() && st.parts < FRAGMENT_MAX_PARTS {
             Some(Fragment { text: text.clone(), at: now_ms(), parts: st.parts })
         } else {
             None
         };
         if let Some(m) = message {
-            st.answered = Some((words_of(&text), now_ms()));
+            if current {
+                st.answered = Some((words_of(&text), now_ms()));
+            }
             drop(st);
             self.events.emit("auto-answer", &serde_json::to_value(&m).unwrap_or_default());
         }
     }
 
     /// Become visible: show what was heard and mark chat busy. Refused if a user action took over.
-    fn commit(&self, probe: &Option<Arc<Probe>>, heard: &Option<String>) -> bool {
+    fn commit(&self, probe: &Option<Arc<Probe>>, session: u64, heard: &Option<String>) -> bool {
         {
             let mut st = self.state.lock().unwrap();
             if let Some(p) = probe {
@@ -456,20 +504,24 @@ impl ChatService {
             }
         }
         if let Some(h) = heard {
-            self.push(None, "user", "auto", h.clone());
+            self.push(Some(session), None, "user", "auto", h.clone());
         }
         self.set_busy(true);
         true
     }
 
-    /// One LLM turn. For an auto-answer, `heard` is shown only once the reply commits to answering; with `gate`, the
-    /// start of the stream is held back until it is clear whether the model answered or skipped.
-    async fn reply(self: Arc<Self>, user_content: String, kind: &str, heard: Option<String>, gate: bool) -> Option<ChatMessage> {
+    /// One LLM turn, stored under `session`, the one its text belongs to. `shown`: the id of the user's message when
+    /// send() has already shown it. For an auto-answer, `heard` is shown only once the reply commits to answering;
+    /// with `gate`, the start of the stream is held back until it is clear whether the model answered or skipped.
+    async fn reply(self: Arc<Self>, user_content: String, kind: &str, session: u64, shown: Option<&str>, heard: Option<String>, gate: bool) -> Option<ChatMessage> {
         let (messages, probe) = {
             let mut st = self.state.lock().unwrap();
-            // send() has already shown the user's message; an auto-answer has not shown anything yet.
-            let history = if heard.is_none() && !st.history.is_empty() { &st.history[..st.history.len() - 1] } else { &st.history[..] };
-            let mut messages = build_messages(&self.system_prompt(), history, &self.deps.session.transcript_text());
+            // Words of a session that is over are no longer sent.
+            if heard.is_some() && st.session != session {
+                return None;
+            }
+            let history = Self::session_history_locked(&st, shown);
+            let mut messages = build_messages(&self.system_prompt(), &history, &self.deps.session.transcript_text());
             messages.push(Message::new("user", user_content));
             st.model_skipped = false;
             let probe = gate.then(|| Arc::new(Probe { superseded: AtomicBool::new(false), cancel: CancellationToken::new() }));
@@ -481,7 +533,7 @@ impl ChatService {
         let id = new_id();
         // Per-reply stream state: (gate, committed, head).
         let local = Arc::new(Mutex::new((if probe.is_some() { Gate::Wait } else { Gate::Answer }, false, String::new())));
-        if probe.is_none() && self.commit(&probe, &heard) {
+        if probe.is_none() && self.commit(&probe, session, &heard) {
             local.lock().unwrap().1 = true;
         }
         let on_chunk: OnChunk = {
@@ -500,7 +552,7 @@ impl ChatService {
                         if decision == Gate::Wait {
                             return;
                         }
-                        let committed = decision == Gate::Answer && me.commit(&probe, &heard);
+                        let committed = decision == Gate::Answer && me.commit(&probe, session, &heard);
                         l.0 = if committed { Gate::Answer } else { Gate::Skip };
                         if committed {
                             l.1 = true;
@@ -519,7 +571,7 @@ impl ChatService {
                 let outcome = local.lock().unwrap().0;
                 let mut shown = true;
                 if outcome != Gate::Answer {
-                    let committed_now = outcome != Gate::Skip && gate_decision(&res.text) == Gate::Answer && self.commit(&probe, &heard);
+                    let committed_now = outcome != Gate::Skip && gate_decision(&res.text) == Gate::Answer && self.commit(&probe, session, &heard);
                     if committed_now {
                         local.lock().unwrap().1 = true;
                     } else {
@@ -539,16 +591,16 @@ impl ChatService {
                         self.state.lock().unwrap().probe_failures = 0;
                     }
                     let text = if res.text.is_empty() { t("(empty reply)") } else { res.text };
-                    Some(self.push(Some(id.clone()), "assistant", kind, text))
+                    Some(self.push(Some(session), Some(id.clone()), "assistant", kind, text))
                 }
             }
             Err(err) => {
                 if local.lock().unwrap().1 {
-                    self.push(Some(id.clone()), "assistant", "error", error_text(&err));
+                    self.push(Some(session), Some(id.clone()), "assistant", "error", error_text(&err));
                 } else {
                     crate::warn!("auto-answer", "failed: {}", error_text(&err));
                     if !superseded {
-                        self.note_probe_failure(&err);
+                        self.note_probe_failure(session, &err);
                     }
                 }
                 None
@@ -570,7 +622,7 @@ impl ChatService {
 
     /// A hands-free check failed: at once for a limit or sign-in problem, after three in a row for server or network
     /// trouble, never for "busy" / "slow down". Each reason once, again only if it still fails minutes later.
-    fn note_probe_failure(&self, err: &LlmError) {
+    fn note_probe_failure(&self, session: u64, err: &LlmError) {
         let code = err.code().to_string();
         if code == "busy" || code == "rate_limit" {
             return;
@@ -591,7 +643,7 @@ impl ChatService {
         }
         // The listening limit's own message already says auto-answer is paused.
         let text = if code == "listening_limit" { reason } else { format!("{} {reason}", t("Auto-answer is paused.")) };
-        self.push(None, "assistant", "error", text);
+        self.push(Some(session), None, "assistant", "error", text);
     }
 
     fn reset_heard_locked(st: &mut State) {
@@ -602,7 +654,7 @@ impl ChatService {
         st.probe_failures = 0;
     }
 
-    /// A new session, or the chat was cleared: nothing heard before counts any more.
+    /// The session ended, or the chat was cleared: nothing heard before counts any more.
     pub fn reset_heard(&self) {
         Self::reset_heard_locked(&mut self.state.lock().unwrap());
     }
@@ -611,16 +663,19 @@ impl ChatService {
         compose_system_prompt(&self.deps.settings.active_prompt(), &self.deps.settings.answer_length(), &self.deps.llm.language_instruction(None))
     }
 
-    fn push(&self, id: Option<String>, role: &str, kind: &str, text: String) -> ChatMessage {
-        let message = ChatMessage { id: id.unwrap_or_else(new_id), role: role.into(), kind: kind.into(), text, timestamp: now_ms() };
-        {
+    /// Without `session`, the message belongs to the current one.
+    fn push(&self, session: Option<u64>, id: Option<String>, role: &str, kind: &str, text: String) -> ChatMessage {
+        let message = {
             let mut st = self.state.lock().unwrap();
+            let session = session.unwrap_or(st.session);
+            let message = ChatMessage { id: id.unwrap_or_else(new_id), role: role.into(), kind: kind.into(), text, timestamp: now_ms(), session };
             st.history.push(message.clone());
             if st.history.len() > MAX_HISTORY {
                 let cut = st.history.len() - MAX_HISTORY;
                 st.history.drain(..cut);
             }
-        }
+            message
+        };
         self.events.emit("message", &serde_json::to_value(&message).unwrap_or_default());
         message
     }

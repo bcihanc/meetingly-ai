@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 import { Camera, Check, CircleHelp, Copy, Eraser, FolderOpen, ListChecks, MessageSquareQuote, MessageSquareReply, Mic, PanelLeft, RefreshCw, SendHorizontal, Volume2, X } from "lucide-react"
 import {
   ANSWER_LENGTHS,
@@ -24,6 +24,7 @@ import { api, shortcutLabel } from "@/lib/api"
 import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine } from "@/lib/capture"
 import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
+import { startsNewSession } from "@/lib/meetings"
 import { cn, copyText } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
@@ -302,7 +303,9 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
   })
   useEvent("session:utterance", readHeard)
   useEvent("session:state", (s) => {
-    if (s.status === "idle") setHeard(null)
+    if (s.status === "idle" || s.status === "connecting") setHeard(null)
+    // Reconnecting after a pause: the same session, with the same last words.
+    if (s.status === "connecting") readHeard()
   })
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
@@ -327,7 +330,18 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
                 : t("Add your API key or a local model below to get answers. Listening and transcripts work without it.")}
           </p>
         )}
-        {history.map((m) => <Message key={m.id} message={m} />)}
+        {history.map((m, i) => (
+          <Fragment key={m.id}>
+            {startsNewSession(history, i) && (
+              <div className="flex items-center gap-2 px-1 py-1 text-[10.5px] text-white/35">
+                <span className="h-px flex-1 bg-white/10" />
+                {t("Earlier messages are not sent with new questions")}
+                <span className="h-px flex-1 bg-white/10" />
+              </div>
+            )}
+            <Message message={m} />
+          </Fragment>
+        ))}
         {stream && (
           <div className={ANSWER}>
             <Markdown text={stream.text} />

@@ -383,6 +383,8 @@ export interface ChatMessage {
   kind: ChatKind
   text: string
   timestamp: number
+  /** Counts up with every recording session; new questions carry only the current one's messages. Not in Electron. */
+  session?: number
 }
 
 export interface ChatChunk {

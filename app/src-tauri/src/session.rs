@@ -64,6 +64,12 @@ struct State {
     opening: bool,
 }
 
+impl State {
+    fn over_and_private(&self) -> bool {
+        self.status == "idle" && self.private
+    }
+}
+
 pub struct RecordingSession {
     deps: SessionDeps,
     state: Mutex<State>,
@@ -155,10 +161,19 @@ impl RecordingSession {
         format_transcript(&self.state.lock().unwrap().segments)
     }
 
+    /// The transcript that goes along with AI requests: none once a private session is over.
+    fn transcript_for_requests(&self) -> String {
+        let st = self.state.lock().unwrap();
+        if st.over_and_private() { String::new() } else { format_transcript(&st.segments) }
+    }
+
     /// What the Answer button answers: the last thing the other side said, or the user's own last words when the
-    /// other side is not captured.
+    /// other side is not captured. Nothing once a private session is over.
     pub fn last_to_answer(&self) -> Option<Utterance> {
         let st = self.state.lock().unwrap();
+        if st.over_and_private() {
+            return None;
+        }
         if st.hears_other_side { st.last_other.clone() } else { st.last_utterance.clone() }
     }
 
@@ -564,23 +579,30 @@ impl RecordingSession {
 
 impl SessionView for RecordingSession {
     fn transcript_text(&self) -> String {
-        self.transcript()
+        self.transcript_for_requests()
     }
     fn last_utterance(&self) -> Option<Utterance> {
         self.last_to_answer()
+    }
+    fn is_idle(&self) -> bool {
+        self.status() == "idle"
     }
 }
 
 impl TranscriptSource for RecordingSession {
     fn transcript_text(&self) -> String {
-        self.transcript()
+        self.transcript_for_requests()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{Capture, ChatDeps, ChatService};
+    use crate::llm::{Chat, Llm};
     use crate::settings::{Meta, Origin};
+    use crate::suggestions::SuggestionService;
+    use crate::test_server::{Reply, TestServer};
     use crate::transcript_files::TranscriptAutosave;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -750,6 +772,142 @@ mod tests {
         session.deps.settings.update(&json!({ "keepMeetingsLocal": true }), Origin::Local);
         assert_eq!(session.finish().await.unwrap().local_only, Some(true));
         assert!(session.is_private());
+    }
+
+    #[tokio::test]
+    async fn a_finished_private_meeting_is_not_attached_to_new_questions() {
+        for private in [true, false] {
+            let (session, socket, _m) = setup();
+            let texts = |s: &RecordingSession| (SessionView::transcript_text(s), TranscriptSource::transcript_text(s));
+            keep_local(&session, private);
+            session.start().await.unwrap();
+            said(&socket.lock().unwrap().clone().unwrap(), "The salary is confidential", "them", true);
+            let live = "Them: The salary is confidential".to_string();
+            assert_eq!(texts(&session), (live.clone(), live.clone()), "live answers use the transcript either way");
+            assert!(session.last_to_answer().is_some());
+
+            session.finish().await;
+            assert_eq!(session.transcript(), live, "the app's own window still shows it");
+            if private {
+                assert_eq!(texts(&session), (String::new(), String::new()));
+                assert_eq!(session.last_to_answer(), None);
+            } else {
+                assert_eq!(texts(&session), (live.clone(), live));
+                assert!(session.last_to_answer().is_some());
+            }
+        }
+    }
+
+    struct Wired {
+        session: Arc<RecordingSession>,
+        socket: Arc<Mutex<Option<Arc<FakeSocket>>>>,
+        chat: Arc<ChatService>,
+        server: TestServer,
+    }
+
+    /// Chat and suggestions connected to the session as in App::wire_events, with a real client and a local endpoint.
+    fn wired() -> Wired {
+        let (session, socket, _m) = setup();
+        let server = TestServer::start(vec![Reply::Text("**Noted.**")]);
+        let settings = session.deps.settings.clone();
+        settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" }, "autoAnswer": "questions" }), Origin::Local);
+        let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
+        let chat = ChatService::new(ChatDeps {
+            settings: settings.clone(),
+            llm: llm.clone(),
+            session: session.clone(),
+            capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: String::new(), width: 0, height: 0 }) })),
+            hide_for_capture: None,
+            can_auto_answer: None,
+        });
+        let suggestions = SuggestionService::new(settings, llm, session.clone(), chat.clone());
+        let (s, c, was) = (Arc::downgrade(&session), chat.clone(), Mutex::new("idle".to_string()));
+        session.events.on("state", move |_| {
+            let mut was = was.lock().unwrap();
+            let now = s.upgrade().unwrap().status();
+            crate::app::session_changed(&was, &now, &s.upgrade().unwrap(), &c, &suggestions);
+            *was = now;
+        });
+        let c = chat.clone();
+        session.events.on("utterance", move |u| {
+            if c.hear(&serde_json::from_value(u.clone()).unwrap()) {
+                tokio::spawn(c.clone().drain());
+            }
+        });
+        Wired { session, socket, chat, server }
+    }
+
+    impl Wired {
+        fn hear(&self, text: &str) {
+            said(&self.socket.lock().unwrap().clone().unwrap(), text, "them", true);
+        }
+        /// Asks in chat and returns the request that went out for it.
+        async fn ask(&self, text: &str) -> String {
+            self.chat.clone().send(text.into(), None).await;
+            self.server.requests().last().unwrap().clone()
+        }
+        fn number(&self) -> u64 {
+            self.chat.history().last().unwrap().session
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_words_of_a_private_meeting_are_not_sent_after_it_ended() {
+        let w = wired();
+        keep_local(&w.session, true);
+        w.session.start().await.unwrap();
+        w.hear("What salary did you offer?");
+        for _ in 0..200 {
+            if w.chat.history().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(w.server.requests().len(), 1, "during the meeting it is answered as usual");
+
+        w.hear("And what bonus did you promise?");
+        w.session.finish().await; // before the check of those words had a turn
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(w.server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_a_new_question_carries_follows_the_sessions() {
+        let w = wired();
+        w.session.deps.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+        let start = |private: bool| {
+            keep_local(&w.session, private);
+            w.session.start()
+        };
+
+        // A normal meeting: questions about it keep working until the next one starts.
+        start(false).await.unwrap();
+        w.hear("The launch is in May");
+        w.ask("When is it?").await;
+        let first = w.number();
+        w.session.emit_state(); // the same status again
+        w.session.pause();
+        w.session.resume();
+        w.session.finish().await;
+        let after = w.ask("Who owns it?").await;
+        assert!(after.contains("The launch is in May") && after.contains("When is it?"));
+        assert_eq!(w.number(), first);
+
+        // A private one: neither the meeting before it nor, once it ended, the meeting itself.
+        start(true).await.unwrap();
+        w.hear("The salary is confidential");
+        let during = w.ask("What was the number?").await;
+        assert!(during.contains("The salary is confidential"));
+        assert!(!during.contains("The launch is in May") && !during.contains("Who owns it?"));
+        w.session.finish().await;
+        let after = w.ask("Write a mail").await;
+        assert!(!after.contains("The salary is confidential") && !after.contains("What was the number?"), "{after}");
+
+        // Discarded instead of finished: the same.
+        start(true).await.unwrap();
+        w.ask("Another secret").await;
+        w.session.cancel();
+        assert!(!w.ask("Write a letter").await.contains("Another secret"));
     }
 
     #[tokio::test]

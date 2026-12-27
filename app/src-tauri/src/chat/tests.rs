@@ -61,6 +61,7 @@ impl ChatSettings for FakeSettings {
 #[derive(Default)]
 struct FakeSession {
     last: Mutex<Option<Utterance>>,
+    idle: AtomicBool,
 }
 
 impl SessionView for FakeSession {
@@ -69,6 +70,9 @@ impl SessionView for FakeSession {
     }
     fn last_utterance(&self) -> Option<Utterance> {
         self.last.lock().unwrap().clone()
+    }
+    fn is_idle(&self) -> bool {
+        self.idle.load(Ordering::SeqCst)
     }
 }
 
@@ -130,6 +134,10 @@ impl H {
     }
     fn ask(&self, i: usize) -> String {
         self.llm.calls.lock().unwrap()[i].messages.last().unwrap().content.clone()
+    }
+    /// Everything call `i` sent, joined.
+    fn sent(&self, i: usize) -> String {
+        self.llm.calls.lock().unwrap()[i].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n")
     }
     fn finish(&self, i: usize, reply: &str) {
         let (tx, chunk) = {
@@ -610,8 +618,171 @@ async fn asks_nothing_when_the_plan_has_no_auto_answer() {
     assert_eq!(h.calls(), 1);
 }
 
+#[tokio::test]
+async fn a_new_session_sends_none_of_the_earlier_messages() {
+    let h = setup("off");
+    h.send("old question");
+    tick().await;
+    h.finish(0, "old answer");
+    tick().await;
+    h.send("follow-up");
+    tick().await;
+    assert!(h.sent(1).contains("old question") && h.sent(1).contains("old answer"), "one session keeps its context");
+    h.finish(1, "more");
+    tick().await;
+
+    h.chat.begin_session();
+    h.send("new question");
+    tick().await;
+    assert!(!h.sent(2).contains("old question") && !h.sent(2).contains("old answer"));
+    assert_eq!(h.sent(2).matches("new question").count(), 1);
+    assert_eq!(h.chat.history().len(), 5, "the earlier messages stay on screen");
+    assert_eq!(h.chat.session_history().iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["new question"]);
+}
+
+#[tokio::test]
+async fn a_reply_that_lands_after_the_next_session_began_stays_out_of_its_requests() {
+    let h = setup("off");
+    h.send("old question");
+    tick().await;
+    h.chat.begin_session();
+    h.finish(0, "late answer");
+    tick().await;
+    let shown = h.shown.lock().unwrap().clone();
+    assert_eq!((shown[1].text.as_str(), shown[1].session), ("late answer", shown[0].session), "shown, but with its own session");
+    h.send("new question");
+    tick().await;
+    assert!(!h.sent(1).contains("late answer") && !h.sent(1).contains("old question"));
+}
+
+#[tokio::test]
+async fn a_screen_analysis_belongs_to_the_session_it_was_asked_in() {
+    let h = setup("off");
+    let slot: Arc<Mutex<Option<Arc<ChatService>>>> = Default::default();
+    let s = slot.clone();
+    let chat = ChatService::new(ChatDeps {
+        settings: h.chat.deps.settings.clone(),
+        llm: h.llm.clone(),
+        session: h.session.clone(),
+        capture: h.chat.deps.capture.clone(),
+        // The session ends while the screen is captured.
+        hide_for_capture: Some(Arc::new(move || {
+            s.lock().unwrap().as_ref().unwrap().begin_session();
+            Box::new(|| {})
+        })),
+        can_auto_answer: None,
+    });
+    *slot.lock().unwrap() = Some(chat.clone());
+    chat.clone().screenshot(None).await.unwrap();
+    assert_eq!((chat.history().len(), chat.session_history().len()), (1, 0));
+}
+
+#[tokio::test]
+async fn an_undecided_check_is_cancelled_when_the_next_session_begins() {
+    let h = setup("questions");
+    h.hear("So how would you design,");
+    tick().await;
+    let cancel = h.llm.calls.lock().unwrap()[0].cancel.clone().unwrap();
+    h.chat.begin_session();
+    assert!(cancel.is_cancelled());
+    h.finish(0, "**With a token bucket.**"); // it would have answered: too late
+    tick().await;
+    assert!(h.shown.lock().unwrap().is_empty());
+    h.hear("What is Kafka?");
+    tick().await;
+    assert_eq!(h.heard(1), "What is Kafka?", "a half-sentence is not finished by the next session");
+}
+
+#[tokio::test]
+async fn words_whose_check_has_not_started_do_not_outlive_their_session() {
+    let h = setup("questions");
+    assert!(h.chat.hear(&h.them("What salary did you offer?")));
+    h.chat.begin_session();
+    tokio::spawn(h.chat.clone().drain());
+    tick().await;
+    assert_eq!(h.calls(), 0);
+
+    // The session is over, and chat has not been told yet.
+    assert!(h.chat.hear(&h.them("What salary did you offer?")));
+    h.session.idle.store(true, Ordering::SeqCst);
+    tokio::spawn(h.chat.clone().drain());
+    tick().await;
+    assert_eq!(h.calls(), 0);
+    h.chat.reset_heard();
+
+    // The speech engine can hand on its last words just after the session ended.
+    h.hear("What salary did you offer?");
+    tick().await;
+    assert_eq!(h.calls(), 0);
+}
+
+#[tokio::test]
+async fn words_taken_for_an_answer_are_dropped_when_their_session_ends_first() {
+    let h = setup("questions");
+    h.chat.begin_session();
+    for may_decline in [true, false] {
+        // Taken in session 0, which ended before the request was put together.
+        let answer = h.chat.clone().answer_utterance("What salary did you offer?".into(), 0, may_decline);
+        let _ = tokio::time::timeout(Duration::from_millis(20), answer).await;
+    }
+    assert_eq!(h.calls(), 0);
+    assert!(h.shown.lock().unwrap().is_empty() && !h.chat.is_busy());
+}
+
+#[tokio::test]
+async fn a_typed_question_goes_once_whatever_happens_right_after_it_was_shown() {
+    // Another message comes in between: it is kept, and the question is not sent twice.
+    let h = setup("off");
+    let chat = h.chat.clone();
+    h.chat.events.on("message", move |m| {
+        if m["text"] == "Which zebra?" {
+            chat.push(None, None, "assistant", "text", "in between".into());
+        }
+    });
+    h.send("Which zebra?");
+    tick().await;
+    assert_eq!(h.sent(0).matches("Which zebra?").count(), 1);
+    assert!(h.sent(0).contains("in between"));
+
+    // A new session begins in between: the question still goes, without the earlier session's messages.
+    let h = setup("off");
+    h.send("private words");
+    tick().await;
+    h.finish(0, "private answer");
+    tick().await;
+    let chat = h.chat.clone();
+    h.chat.events.on("message", move |m| {
+        if m["text"] == "Which giraffe?" {
+            chat.begin_session();
+        }
+    });
+    h.send("Which giraffe?");
+    tick().await;
+    assert_eq!(h.sent(1).matches("Which giraffe?").count(), 1);
+    assert!(!h.sent(1).contains("private words") && !h.sent(1).contains("private answer"));
+    h.finish(1, "reply");
+    tick().await;
+    assert!(h.chat.session_history().is_empty());
+}
+
+#[tokio::test]
+async fn clearing_the_chat_stays_in_the_same_session() {
+    let h = setup("off");
+    h.chat.begin_session();
+    h.send("before");
+    tick().await;
+    h.finish(0, "reply");
+    tick().await;
+    let before = h.chat.history()[0].session;
+    h.chat.clear();
+    h.send("after");
+    tick().await;
+    assert_eq!(h.chat.history()[0].session, before);
+    assert_eq!(h.chat.session_history().len(), 1);
+}
+
 fn msg(role: &str, text: &str, kind: &str) -> ChatMessage {
-    ChatMessage { id: new_id(), role: role.into(), kind: kind.into(), text: text.into(), timestamp: 0.0 }
+    ChatMessage { id: new_id(), role: role.into(), kind: kind.into(), text: text.into(), timestamp: 0.0, session: 0 }
 }
 
 #[test]

@@ -99,6 +99,23 @@ fn suggestions_visible(settings: &Settings, status: &str) -> bool {
     settings.suggestions && status != "idle"
 }
 
+/// Chat and suggestions follow the recording session. A new one starts with an empty context. After a normal one its
+/// chat still goes along with new questions; after a private one nothing of it does.
+pub fn session_changed(was: &str, now: &str, session: &RecordingSession, chat: &ChatService, suggestions: &SuggestionService) {
+    match (was == "idle", now == "idle") {
+        (true, false) => chat.begin_session(),
+        (false, true) => {
+            if session.is_private() {
+                chat.begin_session();
+            } else {
+                chat.reset_heard();
+            }
+            suggestions.reset();
+        }
+        _ => {}
+    }
+}
+
 impl App {
     /// Builds every service and wires them together. Runs inside Tauri's setup.
     pub fn start(handle: &AppHandle, bridge: String) -> Result<Arc<App>, String> {
@@ -402,12 +419,18 @@ impl App {
         self.settings.on_change(|s, _| crate::info!("settings", "changed source={} autoAnswer={} answerLength={} audioLanguage={} outputLanguage={} stealth={}", s.audio_source, s.auto_answer, s.answer_length, s.audio_language, s.output_language, s.stealth));
         let w = self.windows.clone();
         let me = Arc::downgrade(self);
+        let last_status = Mutex::new("idle".to_string());
         self.session.events.on("state", move |state| {
             let Some(a) = me.upgrade() else { return };
+            {
+                // The status as it is now: events from two threads can arrive in the wrong order.
+                let mut was = last_status.lock().unwrap();
+                let now = a.session.status();
+                session_changed(&was, &now, &a.session, &a.chat, &a.suggestions);
+                *was = now;
+            }
             a.fit_panel();
             if state["status"] == "idle" {
-                a.suggestions.reset();
-                a.chat.reset_heard();
                 a.stop_audio();
             } else {
                 a.windows.ensure("chat");
@@ -420,8 +443,9 @@ impl App {
         self.session.events.on("utterance", move |u| {
             let Some(a) = me.upgrade() else { return };
             a.windows.broadcast("session:utterance", u.clone());
-            if let Ok(utterance) = serde_json::from_value(u.clone()) {
-                tauri::async_runtime::spawn(a.chat.clone().auto_answer(utterance));
+            // Queued here and checked later: the end of the session drops what has not been checked yet.
+            if serde_json::from_value(u.clone()).is_ok_and(|heard| a.chat.hear(&heard)) {
+                tauri::async_runtime::spawn(a.chat.clone().drain());
             }
             a.suggestions.on_utterance();
         });

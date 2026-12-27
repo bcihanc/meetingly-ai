@@ -161,11 +161,12 @@ impl SuggestionService {
         {
             let mut s = self.state.lock().unwrap();
             s.timer += 1;
+            // Also when there is nothing to forget: a run may have read the transcript and not said so yet.
+            s.generation += 1;
             if s.topic.is_empty() && s.items.is_empty() && !s.updating && s.seen_chars == 0 && !s.stopped {
                 return;
             }
-            let generation = s.generation + 1;
-            *s = State { generation, timer: s.timer, ..Default::default() };
+            *s = State { generation: s.generation, timer: s.timer, ..Default::default() };
         }
         self.emit_state();
     }
@@ -211,9 +212,14 @@ impl SuggestionService {
             if !self.enabled() {
                 return;
             }
+            // Read before the transcript: a session that ends from here on stops the run.
+            let generation = self.state.lock().unwrap().generation;
             let transcript = self.session.transcript_text();
-            let (generation, since) = {
+            let since = {
                 let mut s = self.state.lock().unwrap();
+                if s.generation != generation {
+                    return;
+                }
                 if s.updating {
                     s.again = true;
                     return;
@@ -242,10 +248,13 @@ impl SuggestionService {
                 s.last_run_at = now_ms();
                 s.seen_chars = transcript.len();
                 s.stopped = false;
-                (s.generation, since)
+                since
             };
             self.emit_state();
             let messages = self.messages(&transcript, since);
+            if self.state.lock().unwrap().generation != generation {
+                return;
+            }
             let result = self.llm.chat(messages, None, Task::Suggest, None).await;
             {
                 let mut s = self.state.lock().unwrap();
@@ -310,7 +319,7 @@ impl SuggestionService {
         let earlier: String = window.chars().take(split).collect::<String>().trim().to_string();
         let new_text: String = window.chars().skip(split).collect::<String>().trim().to_string();
         let answered: Vec<String> = {
-            let history = self.chat.history();
+            let history = self.chat.session_history();
             let users: Vec<_> = history.into_iter().filter(|m| m.role == "user").collect();
             users[users.len().saturating_sub(4)..].iter().map(|m| format!("- {}", take_chars(&m.text, 160))).collect()
         };
@@ -337,6 +346,10 @@ impl SuggestionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{ChatDeps, SessionView, Utterance};
+    use crate::llm::{LlmError, LlmResult, OnChunk};
+    use crate::settings::{Meta, Origin};
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn reads_json_with_prose_dedupes_and_caps() {
@@ -354,6 +367,98 @@ mod tests {
         let next = merge_suggestions(&prev, vec!["what is kafka?".into(), "New one?".into()]);
         assert_eq!(next[0].id, "q1");
         assert_ne!(next[1].id, "q1");
+    }
+
+    /// The AI and the session in one: records each request, and runs `on_read` whenever the transcript is read.
+    #[derive(Default)]
+    struct Fake {
+        sent: Mutex<Vec<String>>,
+        on_read: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Chat for Fake {
+        async fn chat(&self, messages: Vec<Message>, _c: Option<OnChunk>, _t: Task, _x: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
+            self.sent.lock().unwrap().push(messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n"));
+            Ok(LlmResult { text: "{\"questions\":[]}".into(), tokens: 1 })
+        }
+        async fn vision(&self, _b: &str, _p: &str, _s: Option<&str>) -> Result<LlmResult, LlmError> {
+            Ok(LlmResult::default())
+        }
+        fn language_instruction(&self, _code: Option<&str>) -> String {
+            String::new()
+        }
+    }
+
+    impl TranscriptSource for Fake {
+        fn transcript_text(&self) -> String {
+            if let Some(f) = self.on_read.lock().unwrap().as_ref() {
+                f();
+            }
+            "Them: The salary is confidential".into()
+        }
+    }
+
+    impl SessionView for Fake {
+        fn transcript_text(&self) -> String {
+            String::new()
+        }
+        fn last_utterance(&self) -> Option<Utterance> {
+            None
+        }
+        fn is_idle(&self) -> bool {
+            false
+        }
+    }
+
+    fn setup() -> (Arc<SuggestionService>, Arc<ChatService>, Arc<Fake>) {
+        let dir = std::env::temp_dir().join(format!("meetingly-suggest-{}-{}", std::process::id(), crate::chat::new_id()));
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
+        settings.update(&json!({ "ownKey": { "baseUrl": "http://localhost", "model": "m", "key": "" }, "suggestions": true }), Origin::Local);
+        let fake = Arc::new(Fake::default());
+        let chat = ChatService::new(ChatDeps {
+            settings: settings.clone(),
+            llm: fake.clone(),
+            session: fake.clone(),
+            capture: Arc::new(|| Box::pin(async { Err("no screen".into()) })),
+            hide_for_capture: None,
+            can_auto_answer: None,
+        });
+        (SuggestionService::new(settings, fake.clone(), fake.clone(), chat.clone()), chat, fake)
+    }
+
+    #[tokio::test]
+    async fn only_questions_of_this_session_count_as_answered() {
+        let (suggestions, chat, fake) = setup();
+        chat.clone().send("old question".into(), None).await;
+        chat.begin_session();
+        chat.clone().send("new question".into(), None).await;
+        suggestions.refresh().await;
+        let sent = fake.sent.lock().unwrap().last().unwrap().clone();
+        assert!(sent.contains("Already answered on screen:\n- new question") && !sent.contains("old question"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_before_the_request_goes_out_sends_nothing() {
+        // Right after the transcript was read, before anything else is known about the session.
+        let (suggestions, _chat, fake) = setup();
+        let s = suggestions.clone();
+        *fake.on_read.lock().unwrap() = Some(Box::new(move || s.reset()));
+        suggestions.clone().refresh().await;
+        assert_eq!(fake.sent.lock().unwrap().len(), 0);
+        assert_eq!(suggestions.state()["updating"], false);
+
+        // While the windows are told that a request is about to go.
+        let (suggestions, _chat, fake) = setup();
+        let s = suggestions.clone();
+        suggestions.events.on("state", move |state| {
+            if state["updating"] == true {
+                s.reset();
+            }
+        });
+        suggestions.clone().refresh().await;
+        assert_eq!(fake.sent.lock().unwrap().len(), 0);
+        assert_eq!(suggestions.state()["updating"], false);
     }
 
     #[test]

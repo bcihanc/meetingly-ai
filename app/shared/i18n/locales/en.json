@@ -53,6 +53,7 @@
  "Default microphone",
  "Discard session",
  "Downloading the speech model, {percent}%. This happens once.",
+ "Earlier messages are not sent with new questions",
  "Enter the API address, starting with https://",
  "Every session is saved as a text file in Documents/Meetingly. Meetings kept on this computer are saved in the app's own folder.",
  "Finish and save meeting",

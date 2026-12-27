@@ -102,6 +102,9 @@ impl SessionView for Session {
     fn last_utterance(&self) -> Option<Utterance> {
         self.last.lock().unwrap().clone()
     }
+    fn is_idle(&self) -> bool {
+        false
+    }
 }
 
 async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64, ms_per_char: u64) -> (usize, u64, u64, Vec<String>) {
