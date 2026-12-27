@@ -100,9 +100,27 @@ impl State {
     }
 }
 
+/// What to do when an engine does not open.
+#[derive(Clone, Copy, PartialEq)]
+enum OnFailure {
+    /// The first engine of a session: nothing was heard yet, so the session is over.
+    End,
+    /// The user can press Resume again, or Finish.
+    Pause,
+    Reconnect,
+}
+
+/// How the opening of an engine went.
+enum Opened {
+    Ready,
+    Failed(String),
+    /// The session has ended, or another engine took this one's place. Nothing was changed.
+    Superseded,
+}
+
 /// How a start went, when the engine did not fail.
 enum Begun {
-    Recording,
+    Running,
     /// Another session was running, and goes on.
     Busy { practice: bool },
     /// It was ended before its engine was ready.
@@ -277,7 +295,7 @@ impl RecordingSession {
     /// with `end_practice`.
     pub async fn start_practice(&self) -> Result<(), String> {
         match self.begin(true).await? {
-            Begun::Recording => Ok(()),
+            Begun::Running => Ok(()),
             Begun::Busy { practice: true } => Err(t("Finish the current practice first.")),
             Begun::Busy { practice: false } => Err(t("Finish the current meeting first.")),
             Begun::Ended => Err(t("Cancelled.")),
@@ -305,7 +323,6 @@ impl RecordingSession {
             st.private = false;
             st.ending = false;
             st.reconnects = 0;
-            st.reconnect_pending = false;
             st.notice = None;
             st.started_at = Some(now_ms());
             st.session
@@ -316,38 +333,12 @@ impl RecordingSession {
         self.events.emit("started", &Value::Null);
         self.emit_state();
         self.sync_privacy();
-        let opened = self.open_socket(session).await;
-        if !self.after_opening(session, &opened) {
-            return Ok(Begun::Ended);
+        match self.open_socket(session, OnFailure::End).await {
+            Opened::Ready => Ok(Begun::Running),
+            Opened::Failed(e) => Err(e),
+            Opened::Superseded if self.state.lock().unwrap().runs(session) => Ok(Begun::Running),
+            Opened::Superseded => Ok(Begun::Ended),
         }
-        opened.map(|()| Begun::Recording)
-    }
-
-    /// The engine this session waited for is ready, or failed: it records, or it is over. False when it was ended
-    /// meanwhile. Then nothing changes, because the state may be the next session's.
-    fn after_opening(&self, session: u64, opened: &Result<(), String>) -> bool {
-        {
-            let mut st = self.state.lock().unwrap();
-            if !st.runs(session) {
-                return false;
-            }
-            match opened {
-                Ok(()) => {
-                    st.status = "recording".into();
-                    st.notice = None;
-                }
-                Err(e) => {
-                    st.status = "idle".into();
-                    st.notice = Some(e.clone());
-                    st.socket = None;
-                    st.started_at = None;
-                }
-            }
-        }
-        self.emit_state();
-        // The meeting language may have changed while the engine started (the model downloads on first use).
-        self.sync_engine();
-        true
     }
 
     pub fn pause(&self) -> Value {
@@ -372,10 +363,7 @@ impl RecordingSession {
         self.emit_state();
         if !open {
             if let Some(me) = self.arc() {
-                tauri::async_runtime::spawn(async move {
-                    let opened = me.open_socket(session).await;
-                    me.after_opening(session, &opened);
-                });
+                tauri::async_runtime::spawn(async move { me.open_socket(session, OnFailure::Pause).await });
             }
         }
         self.state()
@@ -537,22 +525,7 @@ impl RecordingSession {
         // Words heard in the old language don't start an utterance together with the new ones.
         self.state.lock().unwrap().pending.clear();
         let Some(me) = self.arc() else { return };
-        tauri::async_runtime::spawn(async move {
-            let generation_before = me.state.lock().unwrap().generation;
-            match me.open_socket(session).await {
-                Ok(()) => me.sync_engine(),
-                Err(e) => {
-                    let st = me.state.lock().unwrap();
-                    // Stopped, or replaced by another start in the meantime: nothing to recover.
-                    if st.status == "idle" || st.generation != generation_before + 1 {
-                        return;
-                    }
-                    drop(st);
-                    crate::warn!("session", "could not switch the speech engine: {e}");
-                    me.schedule_reconnect(session);
-                }
-            }
-        });
+        tauri::async_runtime::spawn(async move { me.open_socket(session, OnFailure::Reconnect).await });
     }
 
     /// None for a practice: this is the only way into the archive and the text file.
@@ -592,23 +565,23 @@ impl RecordingSession {
         (if local { language.asr.clone() } else { language.deepgram.clone() }, local, key)
     }
 
-    /// Opens an engine for this session, in place of the one it has. Fails without touching anything when the session
-    /// has ended by then.
-    async fn open_socket(&self, session: u64) -> Result<(), String> {
-        let ended = || Err("the session has ended".to_string());
-        let Some(me) = self.arc() else { return Err("gone".into()) };
+    /// Opens an engine for this session, in place of the one it has, and brings the session to what follows from it.
+    async fn open_socket(&self, session: u64, on_failure: OnFailure) -> Opened {
+        let Some(me) = self.arc() else { return Opened::Superseded };
         let (language, local, key) = self.engine_choice();
         let code = crate::shared::language(&self.deps.settings.get().audio_language).code.clone();
         let generation = {
             let mut st = self.state.lock().unwrap();
             if !st.runs(session) {
-                return ended();
+                return Opened::Superseded;
             }
             if let Some(old) = st.socket.take() {
                 old.close();
             }
             st.generation += 1;
-            // The engine before this one can no longer finish them.
+            // A reconnect that still waits was for the engine before this one.
+            st.reconnect_pending = false;
+            // That engine can no longer finish them.
             st.open_sentences.clear();
             st.generation
         };
@@ -625,32 +598,64 @@ impl RecordingSession {
         };
         {
             let mut st = self.state.lock().unwrap();
-            // Nobody would close this one again.
             if st.generation != generation {
-                return ended();
+                return Opened::Superseded;
             }
             st.socket = Some(socket.clone());
             st.engine_key = key;
             st.opening = true;
         }
         let result = socket.connect().await;
-        {
+        let (opened, generation) = {
             let mut st = self.state.lock().unwrap();
-            if st.generation == generation {
+            if st.generation != generation || !st.runs(session) {
+                (Opened::Superseded, generation)
+            } else {
                 st.opening = false;
+                match result {
+                    Ok(()) => {
+                        st.reconnects = 0;
+                        st.notice = None;
+                        if st.status == "connecting" {
+                            st.status = "recording".into();
+                        }
+                        (Opened::Ready, generation)
+                    }
+                    Err(e) => {
+                        st.socket = None;
+                        // What this engine still reports, such as its end, counts no more.
+                        st.generation += 1;
+                        st.reconnect_pending = false;
+                        if on_failure != OnFailure::Reconnect {
+                            st.status = if on_failure == OnFailure::End { "idle" } else { "paused" }.into();
+                            st.notice = Some(e.clone());
+                        }
+                        if on_failure == OnFailure::End {
+                            st.started_at = None;
+                        }
+                        (Opened::Failed(e), st.generation)
+                    }
+                }
             }
-        }
-        result?;
-        {
-            let mut st = self.state.lock().unwrap();
-            if !st.runs(session) {
-                return ended();
+        };
+        match &opened {
+            Opened::Ready => {
+                self.emit_state();
+                // The meeting language may have changed while the engine started (the model downloads on first use).
+                self.sync_engine();
             }
-            st.reconnects = 0;
-            st.notice = None;
+            Opened::Failed(e) => {
+                crate::warn!("session", "could not open the speech engine: {e}");
+                socket.close();
+                self.emit_state();
+                if on_failure == OnFailure::Reconnect {
+                    self.schedule_reconnect(session, generation);
+                }
+            }
+            // It may have become ready after it was closed. Nobody else would close it now.
+            Opened::Superseded => socket.close(),
         }
-        self.emit_state();
-        Ok(())
+        opened
     }
 
     fn on_socket_event(&self, generation: u64, event: SocketEvent) {
@@ -673,20 +678,23 @@ impl RecordingSession {
                     return;
                 }
                 self.emit_state();
-                self.schedule_reconnect(session);
+                self.schedule_reconnect(session, generation);
             }
         }
     }
 
-    fn schedule_reconnect(&self, session: u64) {
+    /// `generation` is the engine that was lost. Once there is another one, there is nothing to reconnect.
+    fn schedule_reconnect(&self, session: u64, generation: u64) {
         let delay = {
             let mut st = self.state.lock().unwrap();
-            if st.reconnect_pending || !st.runs(session) {
+            if st.reconnect_pending || st.generation != generation || !st.runs(session) {
                 return;
             }
             if st.reconnects >= MAX_RECONNECTS {
+                st.status = "paused".into();
+                st.notice = Some(t("Connection lost. Press resume to reconnect."));
                 drop(st);
-                return self.set_status("paused", Some(t("Connection lost. Press resume to reconnect.")));
+                return self.emit_state();
             }
             st.reconnects += 1;
             st.reconnect_pending = true;
@@ -697,19 +705,8 @@ impl RecordingSession {
         let Some(me) = self.arc() else { return };
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
-            {
-                let mut st = me.state.lock().unwrap();
-                if !st.runs(session) {
-                    return;
-                }
-                st.reconnect_pending = false;
-            }
-            match me.open_socket(session).await {
-                Ok(()) => me.sync_engine(),
-                Err(e) => {
-                    crate::warn!("session", "reconnect failed: {e}");
-                    me.schedule_reconnect(session);
-                }
+            if me.state.lock().unwrap().generation == generation {
+                me.open_socket(session, OnFailure::Reconnect).await;
             }
         });
     }
@@ -926,6 +923,23 @@ pub(crate) mod tests {
         }
         fn get(&self, n: usize) -> Arc<FakeSocket> {
             self.0.lock().unwrap()[n].0.clone()
+        }
+        /// Engines that nobody closed: a real one is a speech process that stays until the app quits.
+        fn open(&self) -> usize {
+            self.0.lock().unwrap().iter().filter(|(s, _)| s.is_open()).count()
+        }
+        /// The newest engine stops by itself.
+        fn lose(&self) {
+            let engine = self.get(self.count() - 1);
+            engine.open.store(false, Ordering::SeqCst);
+            (engine.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false });
+        }
+        /// A meeting that records on a new engine.
+        async fn recording(&self, session: &Arc<RecordingSession>) {
+            let start = self.connecting(session, false).await;
+            self.report(self.count() - 1, Ok(())).await;
+            start.await.unwrap().unwrap();
+            assert_eq!(session.status(), "recording");
         }
         /// Engine `n` reports. The session has dealt with it when this returns.
         async fn report(&self, n: usize, result: Result<(), String>) {
@@ -1750,6 +1764,7 @@ pub(crate) mod tests {
             let answer = start.await.unwrap();
             assert_eq!(answer, if practice { Err("Cancelled.".to_string()) } else { Ok(()) });
             assert!(meetings.list().is_empty());
+            assert_eq!(engines.open(), 0, "an engine that is ready too late is closed");
         }
     }
 
@@ -1774,7 +1789,7 @@ pub(crate) mod tests {
             assert_eq!(first.await.unwrap().is_err(), practice);
             assert_eq!((session.status().as_str(), session.state()["connected"].clone()), ("recording", json!(true)), "{practice} {result:?}");
             assert_eq!(session.finish().await.expect("the meeting").full_transcript_text, "Them: The launch is in May");
-            assert_eq!(meetings.list().len(), 1);
+            assert_eq!((meetings.list().len(), engines.open()), (1, 0));
         }
     }
 
@@ -1810,7 +1825,88 @@ pub(crate) mod tests {
             engines.report(engine, result.clone()).await;
             assert_eq!(session.status(), "recording", "{result:?}");
             assert!(session.finish().await.is_some());
+            assert_eq!(engines.open(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_keeps_the_meeting_and_can_be_tried_again() {
+        let offline = "Cannot reach the Meetingly server. Check your internet connection.";
+        for finish_at_once in [false, true] {
+            let (session, engines, meetings) = SlowEngines::setup();
+            engines.recording(&session).await;
+            said(&engines.get(0), "The launch is in May.", "them", true);
+            said(&engines.get(0), "We need a price.", "you", true);
+            let started = session.state()["startedAt"].clone();
+            // The last of the five reconnects has failed.
+            session.state.lock().unwrap().reconnects = MAX_RECONNECTS;
+            engines.lose();
+            assert_eq!((session.status().as_str(), session.state()["notice"].as_str()), ("paused", Some("Connection lost. Press resume to reconnect.")));
+
+            let states = Arc::new(Mutex::new(vec![]));
+            let log = states.clone();
+            session.events.on("state", move |s| log.lock().unwrap().push(s["status"].as_str().unwrap().to_string()));
+            session.resume();
+            until("the engine", || engines.count() == 2).await;
+            engines.report(1, Err(offline.into())).await;
+            assert_eq!(session.state()["notice"], offline);
+            assert_eq!(*states.lock().unwrap(), ["connecting", "paused"], "at no moment over: chat and the page would let go of it");
+            assert_eq!(session.state()["startedAt"], started);
+            assert_eq!(session.draft().unwrap().transcript.len(), 2);
+
+            let mut text = "Them: The launch is in May.\nYou: We need a price.".to_string();
+            if !finish_at_once {
+                session.resume();
+                until("the next engine", || engines.count() == 3).await;
+                engines.report(2, Ok(())).await;
+                assert_eq!((session.status().as_str(), session.state()["notice"].clone()), ("recording", Value::Null));
+                said(&engines.get(2), "Agreed.", "them", true);
+                text += "\nThem: Agreed.";
+            }
+            assert_eq!(session.finish().await.expect("the meeting").full_transcript_text, text);
+            assert_eq!((meetings.list().len(), engines.open()), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_start_that_fails_is_over_with_the_reason() {
+        let (session, engines, _m) = SlowEngines::setup();
+        let start = engines.connecting(&session, false).await;
+        engines.report(0, Err("The speech model took too long to start.".into())).await;
+        assert_eq!(start.await.unwrap().unwrap_err(), "The speech model took too long to start.");
+        assert_eq!((session.status().as_str(), session.state()["notice"].as_str()), ("idle", Some("The speech model took too long to start.")));
+        assert_eq!((session.state()["startedAt"].clone(), engines.open()), (Value::Null, 0));
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_was_replaced_does_not_touch_the_one_after_it() {
+        // Resume opens an engine while a reconnect still waits its second: the reconnect has nothing left to do.
+        let (session, engines, _m) = SlowEngines::setup();
+        engines.recording(&session).await;
+        said(&engines.get(0), "The launch is in May.", "them", true);
+        engines.lose();
+        session.pause();
+        session.resume();
+        until("the engine", || engines.count() == 2).await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(engines.count(), 2, "one engine at a time");
+
+        // This one is lost while it opens, and a reconnect replaces it before it reports.
+        for late in [Err("stopped".to_string()), Ok(())] {
+            let replaced = engines.count() - 1;
+            assert_eq!(session.status(), "connecting");
+            session.state.lock().unwrap().reconnects = 0; // the first reconnect waits one second, later ones longer
+            engines.lose();
+            until("the reconnect", || engines.count() == replaced + 2).await;
+            engines.report(replaced, late.clone()).await;
+            assert_eq!(session.status(), "connecting", "{late:?} was not about the engine it waits for");
+        }
+        engines.report(engines.count() - 1, Ok(())).await;
+        assert_eq!((session.status().as_str(), session.state()["connected"].clone(), engines.open()), ("recording", json!(true), 1));
+
+        said(&engines.get(engines.count() - 1), "Agreed.", "them", true);
+        assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: The launch is in May. Agreed.");
+        assert_eq!(engines.open(), 0);
     }
 
     #[tokio::test]
@@ -1847,6 +1943,8 @@ pub(crate) mod tests {
         until("the reconnect", || engines.count() == 5).await;
         engines.report(4, Ok(())).await;
         assert_eq!((session.status().as_str(), session.state()["connected"].clone(), session.state()["notice"].clone()), ("recording", json!(true), Value::Null));
+        session.cancel();
+        assert_eq!(engines.open(), 0);
     }
 
     /// How long `settle` took, and how often it asked the engine for what it still held.
