@@ -6,13 +6,15 @@ import { api } from "@/lib/api"
 import { useEvent, useSettings } from "@/lib/hooks"
 import { groupByDay, markParts, meetingDuration, meetingStatus } from "@/lib/meetings"
 import { cn } from "@/lib/utils"
+import { Button } from "@/components/ui/button"
 import { Toggle } from "@/components/ui/fields"
 import { AskBox, Answers, useAsking } from "./AskMeetings"
 import { MeetingView } from "./MeetingView"
+import { PracticeView, usePractice } from "./Practice"
 
 /**
- * Stored meetings by day, with search and questions; an opened meeting takes the tab's place until Back. Memoized: the panel
- * renders many times a second while recording, for the audio levels.
+ * Stored meetings by day, with search and questions; an opened meeting takes the tab's place until Back, and a practice
+ * takes the list's place while it runs. Memoized: the panel renders many times a second while recording, for the audio levels.
  */
 export const MeetingsTab = memo(function MeetingsTab() {
   const [items, setItems] = useState<MeetingItem[] | null>(null)
@@ -21,7 +23,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const [listError, setListError] = useState<string | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   // `times` remounts the view on every open, so the same search result scrolls to its line again.
-  const [open, setOpen] = useState<{ id: string; line: number | null; times: number } | null>(null)
+  const [open, setOpen] = useState<{ id: string; line: number | null; times: number; notice?: string | null } | null>(null)
   const [changes, setChanges] = useState(0)
   useEvent("meetings:changed", () => setChanges((n) => n + 1))
 
@@ -39,7 +41,8 @@ export const MeetingsTab = memo(function MeetingsTab() {
     if (include && settings && !settings.privateModel) toggleInclude(false)
   })
 
-  const show = (id: string, line: number | null) => setOpen((last) => ({ id, line, times: (last?.times ?? 0) + 1 }))
+  const show = (id: string, line: number | null, notice?: string | null) => setOpen((last) => ({ id, line, notice, times: (last?.times ?? 0) + 1 }))
+  const practice = usePractice((id, notice) => show(id, null, notice))
   // Opened from outside (Finish); the pending id covers a panel that wasn't loaded yet when it was asked.
   useEffect(() => {
     void api.invoke("meetings:pending").then((id) => id && show(id, null))
@@ -94,19 +97,23 @@ export const MeetingsTab = memo(function MeetingsTab() {
 
   return (
     <>
-      {open && <MeetingView key={open.times} id={open.id} line={open.line} asking={asking} onBack={() => setOpen(null)} />}
+      {open && <MeetingView key={open.times} id={open.id} line={open.line} notice={open.notice} asking={asking} onBack={() => setOpen(null)} />}
       {/* Stays mounted under an opened meeting, so Back returns to the same place, the same search and the same answer. */}
-      <div className={cn("min-h-0 flex-1 flex-col", open ? "hidden" : "flex")}>
-        <div className="relative shrink-0 border-b border-white/10 p-1.5">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/35" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("Search meetings…")}
-            aria-label={t("Search meetings…")}
-            className="h-7 w-full rounded-md border border-white/[0.12] bg-white/5 pl-7 pr-2 text-[13px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none"
-          />
+      {!open && practice.shown && <PracticeView practice={practice} settings={settings} />}
+      <div className={cn("min-h-0 flex-1 flex-col", open || practice.shown ? "hidden" : "flex")}>
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-white/10 p-1.5">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/35" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("Search meetings…")}
+              aria-label={t("Search meetings…")}
+              className="h-7 w-full rounded-md border border-white/[0.12] bg-white/5 pl-7 pr-2 text-[13px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none"
+            />
+          </div>
+          <Button variant="outline" size="sm" onClick={practice.open}>{t("Practice")}</Button>
         </div>
         {[listError, searchError].map((error, i) => error && <p key={i} className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>)}
         <Answers asking={asking} hidden={!answering} onSource={(source) => show(source.meetingId, source.line)} />

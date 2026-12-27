@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowLeft, Check, Copy } from "lucide-react"
-import type { MeetingView as Meeting } from "@shared/types"
+import type { MeetingView as Meeting, PracticeFeedback } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
@@ -12,9 +12,16 @@ import { AskBox, Answers, type Asking } from "./AskMeetings"
 
 /**
  * One stored meeting: its report, then its transcript, and a question field about it. It opens at transcript line
- * `line`, or at the top. An answer about this meeting takes the place of the report and the transcript.
+ * `line`, or at the top. An answer about this meeting takes the place of the report and the transcript. A practice has
+ * its feedback in the report's place; `notice` says why it ended early.
  */
-export function MeetingView({ id, line, asking, onBack }: { id: string; line: number | null; asking: Asking; onBack: () => void }) {
+export function MeetingView({ id, line, notice, asking, onBack }: {
+  id: string
+  line: number | null
+  notice?: string | null
+  asking: Asking
+  onBack: () => void
+}) {
   // `fromAnswer`: a citation led to the line, so Back goes to the answer and not to the list.
   const [at, setAt] = useState({ line, fromAnswer: false })
   const [settings] = useSettings()
@@ -73,7 +80,7 @@ export function MeetingView({ id, line, asking, onBack }: { id: string; line: nu
             <h2 className="selectable truncate text-[12.5px] font-semibold text-white" title={meeting.title}>{meeting.title || t("Untitled meeting")}</h2>
             <p className="text-[10.5px] text-white/40">{formatDate(meeting.startTime)} · {meetingDuration(meeting.duration)}</p>
             <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
-              {meeting.summary && <CopyButton label={t("Copy report")} text={() => reportText(meeting)} />}
+              {(meeting.summary || meeting.feedback) && <CopyButton label={t("Copy report")} text={() => reportText(meeting)} />}
               {meeting.lines.length > 0 && <CopyButton label={t("Copy transcript")} text={() => transcriptText(meeting)} />}
             </div>
           </div>
@@ -83,6 +90,8 @@ export function MeetingView({ id, line, asking, onBack }: { id: string; line: nu
       {meeting === null && <p className="px-4 py-6 text-center text-[11.5px] text-white/45">{t("This meeting is no longer there.")}</p>}
       {meeting && (
         <div ref={box} className={cn("scroll selectable min-h-0 flex-1 space-y-3 px-2.5 py-2 text-[12.5px] leading-relaxed", answering && "hidden")}>
+          {/* A reason that the meeting keeps is shown with the report, not twice. */}
+          {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           <Report meeting={meeting} />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
@@ -127,14 +136,16 @@ export function MeetingView({ id, line, asking, onBack }: { id: string; line: nu
 const HEADING = "text-[10.5px] font-medium uppercase tracking-wide text-white/35"
 
 /**
- * The report, or why there is none, with the button that makes it. Only the private model may read a meeting kept on
- * this computer, so that button says where its text goes.
+ * The report, or why there is none, with the button that makes it; of a practice the same for its feedback. Only the
+ * private model may read a meeting kept on this computer, so that button says where its text goes.
  */
 function Report({ meeting }: { meeting: Meeting }) {
   const [settings] = useSettings()
   const [asking, setAsking] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const practice = meeting.kind === "practice"
+  if (meeting.feedback) return <Feedback feedback={meeting.feedback} />
   if (meeting.summary) {
     return (
       <div className="space-y-2">
@@ -153,13 +164,13 @@ function Report({ meeting }: { meeting: Meeting }) {
       </div>
     )
   }
-  if (meeting.status === "processing") return <p className="animate-pulse text-white/45">{t("Making the report…")}</p>
+  if (meeting.status === "processing") return <p className="animate-pulse text-white/45">{practice ? t("Writing the feedback…") : t("Making the report…")}</p>
   const host = settings?.privateModel?.destination
   if (meeting.localOnly && !host) {
     // Without settings it is not known yet which button belongs here.
     return settings && (
       <div className="flex flex-wrap items-center gap-2">
-        <p className="text-white/45">{t("Kept on this computer: no report.")}</p>
+        <p className="text-white/45">{practice ? t("Kept on this computer: no feedback.") : t("Kept on this computer: no report.")}</p>
         <Button variant="primary" size="sm" onClick={() => void api.invoke("panel:show", "settings")}>
           {t("Set up a private model")}
         </Button>
@@ -179,12 +190,14 @@ function Report({ meeting }: { meeting: Meeting }) {
     }
   }
   const failed = meeting.status === "failed"
-  const label = meeting.localOnly && host ? t("Make report with {host}", { host }) : failed ? t("Try again") : t("Make report")
+  const label = practice
+    ? meeting.localOnly && host ? t("Write the feedback with {host}", { host }) : t("Write the feedback")
+    : meeting.localOnly && host ? t("Make report with {host}", { host }) : failed ? t("Try again") : t("Make report")
   return (
     <div className="flex flex-wrap items-center gap-2">
       {failed && (
         <div className="w-full min-w-0">
-          <p className="text-white/45">{t("The report was not finished.")}</p>
+          {!practice && <p className="text-white/45">{t("The report was not finished.")}</p>}
           {meeting.reportError && <p className="break-words text-[11px] text-rose-300">{meeting.reportError}</p>}
         </div>
       )}
@@ -192,6 +205,45 @@ function Report({ meeting }: { meeting: Meeting }) {
         <span className="truncate">{label}</span>
       </Button>
       {error && <p className="min-w-0 flex-1 text-[11px] text-rose-300">{error}</p>}
+    </div>
+  )
+}
+
+/** What the model said about a practice: the points, then every question with what was said and a stronger answer. */
+function Feedback({ feedback }: { feedback: PracticeFeedback }) {
+  const points = [
+    { title: t("What worked"), list: feedback.worked },
+    { title: t("What to improve"), list: feedback.improve }
+  ].filter((section) => section.list.length)
+  return (
+    <div className="space-y-2">
+      {feedback.shortened && <p className="text-[11px] text-amber-200">{t("Long answers were shortened to fit the model.")}</p>}
+      {points.map(({ title, list }) => (
+        <section key={title}>
+          <h3 className={HEADING}>{title}</h3>
+          <ul className="ml-4 list-disc break-words text-white/90">
+            {list.map((entry, i) => <li key={i}>{entry}</li>)}
+          </ul>
+        </section>
+      ))}
+      {feedback.answers.map((answer, i) => (
+        <section key={i} className="space-y-1 break-words border-t border-white/10 pt-2">
+          <h3 className="font-medium text-white">{answer.question}</h3>
+          <div>
+            <h4 className={HEADING}>{t("You said")}</h4>
+            <p className={cn("whitespace-pre-wrap", answer.said ? "text-white/70" : "text-white/40")}>{answer.said || t("(no answer)")}</p>
+          </div>
+          {answer.better && (
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className={HEADING}>{t("Stronger")}</h4>
+                <CopyButton label={t("Copy")} text={() => answer.better} />
+              </div>
+              <p className="whitespace-pre-wrap text-white/90">{answer.better}</p>
+            </div>
+          )}
+        </section>
+      ))}
     </div>
   )
 }

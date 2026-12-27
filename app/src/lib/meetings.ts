@@ -1,5 +1,5 @@
 import { getLocale, t } from "@shared/i18n"
-import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView } from "@shared/types"
+import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, SettingsView } from "@shared/types"
 import { formatDuration } from "./format"
 
 /** Whether a divider goes above this message: it is the first on screen of a later recording session. */
@@ -46,6 +46,7 @@ export function meetingDuration(ms: number): string {
 
 /** What the list says about a meeting's report. */
 export function meetingStatus(item: MeetingItem): string {
+  if (item.kind === "practice") return item.status === "failed" && !item.hasReport ? t("Practice, feedback failed") : t("Practice")
   if (item.hasReport) return t("report ready")
   if (item.status === "processing") return t("making the report…")
   if (item.status === "failed") return t("report failed")
@@ -65,11 +66,25 @@ export function reportSections(summary: MeetingSummary): { title: string; text?:
   ].filter((section) => section.text || section.list?.length)
 }
 
-/** The report as plain text to paste elsewhere. */
+/** The report, or the feedback of a practice, as plain text to paste elsewhere. */
 export function reportText(view: MeetingView): string {
-  if (!view.summary) return ""
-  const sections = reportSections(view.summary).map(({ title, text, list }) => [title, ...(list ? list.map((line) => `- ${line}`) : [text])].join("\n"))
-  return [view.title, ...sections].join("\n\n")
+  const sections = view.feedback
+    ? feedbackSections(view.feedback)
+    : view.summary && reportSections(view.summary).map(({ title, text, list }) => [title, ...(list ? list.map((line) => `- ${line}`) : [text])].join("\n"))
+  return sections ? [view.title, ...sections].join("\n\n") : ""
+}
+
+function feedbackSections({ worked, improve, answers }: PracticeFeedback): string[] {
+  const points = [
+    { title: t("What worked"), list: worked },
+    { title: t("What to improve"), list: improve }
+  ].filter((section) => section.list.length)
+  return [
+    ...points.map(({ title, list }) => [title, ...list.map((line) => `- ${line}`)].join("\n")),
+    ...answers.map(({ question, said, better }) =>
+      [question, `${t("You said")}: ${said || t("(no answer)")}`, ...(better ? [`${t("Stronger")}: ${better}`] : [])].join("\n")
+    )
+  ]
 }
 
 export function transcriptText(view: MeetingView): string {
@@ -95,4 +110,54 @@ export function fileRefusal(name: string, size: number): string | null {
   if (size > 10 * 1024 * 1024) return t("The file is larger than 10 MB.")
   const lower = name.toLowerCase()
   return DOCUMENT_ENDINGS.some((ending) => lower.endsWith(ending)) ? null : t("Use a PDF, DOCX, TXT or MD file.")
+}
+
+/** What a practice may use: why it cannot start, or where it goes while meetings stay on this computer. */
+export function practiceModel({ keepMeetingsLocal, ownKey, privateModel }: Pick<SettingsView, "keepMeetingsLocal" | "ownKey" | "privateModel">): {
+  missing: string | null
+  note: string | null
+} {
+  if (!keepMeetingsLocal) return { missing: ownKey ? null : t("Add your API key or a local model first, at the bottom of the Answers tab."), note: null }
+  if (!privateModel) return { missing: t("Set a private model in Settings first."), note: null }
+  return { missing: null, note: t("This practice uses only your private model ({host}).", { host: privateModel.destination }) }
+}
+
+/** Whether the chosen input records what the computer plays instead of the user. */
+export function deafMicrophone(devices: { id: string; label: string; isMonitor: boolean }[], id: string): boolean {
+  const chosen = devices.find((device) => device.id === id)
+  return Boolean(chosen && (chosen.isMonitor || chosen.label.includes("BlackHole")))
+}
+
+/** Where an ended practice leads: to its stored meeting, or back to the form with the reason. */
+export type PracticeArrival = { open: string; notice: string | null } | { error: string }
+
+/** `previous` is the phase before `next`, so that only the end of a running practice leads anywhere. */
+export function practiceArrival(previous: PracticeState["phase"], next: PracticeState): PracticeArrival | null {
+  if (previous === "idle" || next.phase !== "idle") return null
+  if (next.meetingId) return { open: next.meetingId, notice: next.error }
+  return next.error ? { error: next.error } : null
+}
+
+/** The buttons of a running practice. */
+export function practiceControls({ phase, n, total, meetingId }: PracticeState): {
+  /** Disabled, not gone, while a question is written: the other buttons must not move under the pointer. */
+  main: { label: string; enabled: boolean } | null
+  /** "End now". */
+  end: boolean
+  /** Whether Cancel asks first. */
+  confirm: boolean
+  cancel: string
+} {
+  const next = n === total ? t("Finish") : t("Next")
+  const main = {
+    idle: null,
+    preparing: { label: next, enabled: false },
+    speaking: { label: t("Skip reading"), enabled: true },
+    answering: { label: next, enabled: true },
+    feedback: null,
+    error: { label: t("Try again"), enabled: true }
+  }[phase]
+  // From "feedback" on, also when it failed, the practice is kept whatever is pressed.
+  const kept = phase === "feedback" || meetingId !== null
+  return { main, end: phase !== "feedback", confirm: !kept && n > 1, cancel: phase === "feedback" ? t("Stop writing") : t("Cancel") }
 }

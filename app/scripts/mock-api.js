@@ -7,7 +7,10 @@ import { version } from "../package.json"
 
 const listeners = {}
 const calls = []
-const emit = (channel, payload) => listeners[channel]?.forEach((listener) => listener(payload))
+const emit = (channel, payload) => {
+  if (channel === "practice:state") sessionStorage.setItem("practice", JSON.stringify(payload))
+  listeners[channel]?.forEach((listener) => listener(payload))
+}
 
 let settings = {
   ...DEFAULT_SETTINGS,
@@ -58,8 +61,31 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     lines
   }
 })
+// Practices: p1 has its feedback, p2 lost it to an error, p3 is private and has none yet.
+const FEEDBACK = {
+  worked: ["You answered directly and kept it short."],
+  improve: ["Back your point with one example.", "Say what you want at the end."],
+  answers: [
+    { question: "Why do you want to lead this team?", said: "I have been here three years and I know the work.", better: "I have shipped our last two releases from start to end, and I want to help the others do the same." },
+    { question: "What would you change first?", said: "", better: "I would start with the review queue, because it holds every release up." },
+    { question: "What salary do you expect?", said: "Something fair.", better: "" }
+  ],
+  shortened: true
+}
+for (const [i, more] of [
+  { feedback: FEEDBACK, hasReport: true },
+  { status: "failed", reportError: "Cannot reach localhost:11434: Connection error." },
+  { status: "failed", localOnly: true }
+].entries()) {
+  meetings.splice(i, 0, {
+    id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
+    status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null,
+    lines: FEEDBACK.answers.flatMap((a, n) => [{ n: 2 * n, label: "Them", text: a.question, at: 0 }, { n: 2 * n + 1, label: "You", text: a.said || "…", at: 0 }]),
+    ...more
+  })
+}
 const stored = (id) => meetings.find((m) => m.id === id)
-const item = ({ summary, reportError, lines, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, ...rest }) => rest
 // A question with "slow" in it takes 8 seconds, one with "fail" is rejected. The sources' numbers have a gap.
 const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, line })
 const answerFor = ({ meetingId, includePrivate }) => ({
@@ -91,7 +117,7 @@ const extract = (name, base64) =>
 let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
-  Object.assign(m, { status: "completed", hasReport: true, summary: REPORT })
+  Object.assign(m, { status: "completed", hasReport: true, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: REPORT }) })
   emit("meetings:changed")
 }
 
@@ -135,6 +161,19 @@ const answers = {
     }),
   "meetings:ask-cancel": () => cancelAsk?.(),
   "meetings:ask-clear": () => cancelAsk?.(),
+  // The state is kept over a reload, as the app keeps it. "fail" in the first field refuses the start, "slow" takes 3 s.
+  "practice:state": () => JSON.parse(sessionStorage.getItem("practice") ?? "null") ?? { phase: "idle", n: 0, total: 0, question: "", voice: true, meetingId: null, error: null },
+  "practice:start": ({ who, questions }) =>
+    new Promise((resolve, reject) => {
+      emit("practice:state", { phase: "preparing", n: 1, total: questions, question: "", voice: true, meetingId: null, error: null })
+      setTimeout(
+        () => (who.includes("fail") ? (emit("practice:state", { phase: "idle", n: 0, total: 0, question: "", voice: true, meetingId: null, error: null }), reject(new Error("Finish the current meeting first."))) : resolve()),
+        who.includes("slow") ? 3000 : 300
+      )
+    }),
+  "practice:next": null,
+  "practice:finish": null,
+  "practice:cancel": null,
   "documents:list": () => changeDocuments(documents),
   "documents:extract": extract,
   "documents:add": (name, text) => changeDocuments([...documents, { id: crypto.randomUUID(), name, chars: [...text.trim()].length, enabled: true }]),

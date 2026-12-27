@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest"
-import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView } from "../shared/types"
-import { fileRefusal, groupByDay, markParts, meetingStatus, reportText, startsNewSession, transcriptText } from "../src/lib/meetings"
+import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView, PracticeFeedback, PracticeState } from "../shared/types"
+import {
+  deafMicrophone, fileRefusal, groupByDay, markParts, meetingStatus, practiceArrival, practiceControls, practiceModel, reportText,
+  startsNewSession, transcriptText
+} from "../src/lib/meetings"
 
 const inSessions = (sessions: (number | undefined)[]): ChatMessage[] =>
   sessions.map((session, i) => ({ id: String(i), role: "user", kind: "text", text: "", timestamp: 0, session }))
@@ -113,5 +116,105 @@ describe("fileRefusal", () => {
     expect(fileRefusal("cv.pdf", 10 * MB + 1)).toBe("The file is larger than 10 MB.")
     expect(fileRefusal("photo.png", 11 * MB)).toBe("The file is larger than 10 MB.")
     for (const name of ["photo.png", "pdf", "cv.doc"]) expect(fileRefusal(name, 1), name).toBe("Use a PDF, DOCX, TXT or MD file.")
+  })
+})
+
+describe("a practice in the list", () => {
+  const status = (more: Partial<MeetingItem>) => meetingStatus(item("a", new Date(), { kind: "practice", ...more }))
+  it("is named a practice where a meeting shows its report, and says when its feedback failed", () => {
+    expect(status({ hasReport: true })).toBe("Practice")
+    expect(status({ status: "processing" })).toBe("Practice")
+    expect(status({ localOnly: true })).toBe("Practice")
+    expect(status({ status: "failed" })).toBe("Practice, feedback failed")
+  })
+})
+
+const feedback: PracticeFeedback = {
+  worked: ["Short answers"], improve: ["Give an example"], shortened: false,
+  answers: [
+    { question: "Why us?", said: "I like it.", better: "I want to build it." },
+    { question: "And pay?", said: "", better: "" }
+  ]
+}
+
+describe("reportText of a practice", () => {
+  it("copies the feedback, keeps a skipped answer visible and leaves out a missing stronger one", () => {
+    expect(reportText(view({ title: "Practice: an interview", kind: "practice", feedback }))).toBe(
+      "Practice: an interview\n\nWhat worked\n- Short answers\n\nWhat to improve\n- Give an example\n\n" +
+      "Why us?\nYou said: I like it.\nStronger: I want to build it.\n\nAnd pay?\nYou said: (no answer)"
+    )
+  })
+})
+
+describe("practiceModel", () => {
+  const ownKey = { baseUrl: "http://localhost:1/v1", model: "m", hasKey: false }
+  const privateModel = { ...ownKey, contextTokens: 4096, destination: "localhost:1" }
+  it("needs the main endpoint, and only the private model while meetings stay on this computer", () => {
+    expect(practiceModel({ keepMeetingsLocal: false, ownKey, privateModel: null })).toEqual({ missing: null, note: null })
+    expect(practiceModel({ keepMeetingsLocal: false, ownKey: null, privateModel }).missing).toBe(
+      "Add your API key or a local model first, at the bottom of the Answers tab."
+    )
+    // The main key is no help when the switch is on: nothing of the practice may go there.
+    expect(practiceModel({ keepMeetingsLocal: true, ownKey, privateModel: null }).missing).toBe("Set a private model in Settings first.")
+    expect(practiceModel({ keepMeetingsLocal: true, ownKey: null, privateModel })).toEqual({
+      missing: null, note: "This practice uses only your private model (localhost:1)."
+    })
+  })
+})
+
+describe("deafMicrophone", () => {
+  const devices = [
+    { id: "a", label: "MacBook Microphone", isMonitor: false },
+    { id: "b", label: "Monitor of Built-in Audio", isMonitor: true },
+    { id: "c", label: "BlackHole 2ch", isMonitor: false }
+  ]
+  it("warns when the chosen input records the computer's sound", () => {
+    expect(["a", "b", "c", "", "gone"].map((id) => deafMicrophone(devices, id))).toEqual([false, true, true, false, false])
+  })
+})
+
+const practice = (more: Partial<PracticeState>): PracticeState => ({
+  phase: "idle", n: 0, total: 0, question: "", voice: true, meetingId: null, error: null, ...more
+})
+
+describe("practiceArrival", () => {
+  it("opens the meeting once, when a running practice ends with one", () => {
+    const done = practice({ meetingId: "m1", error: "The microphone stopped." })
+    expect(practiceArrival("feedback", done)).toEqual({ open: "m1", notice: "The microphone stopped." })
+    expect(practiceArrival("error", done)).toEqual({ open: "m1", notice: "The microphone stopped." })
+    // A repeated event, or the state read on load, must not take the user away again.
+    expect(practiceArrival("idle", done)).toBeNull()
+  })
+  it("brings the reason to the form when nothing was stored", () => {
+    expect(practiceArrival("answering", practice({ error: "Nothing was said, so nothing was saved." }))).toEqual({
+      error: "Nothing was said, so nothing was saved."
+    })
+  })
+  it("does nothing for a practice that is still running or was thrown away", () => {
+    expect(practiceArrival("preparing", practice({ phase: "error", meetingId: "m1", error: "x" }))).toBeNull()
+    expect(practiceArrival("answering", practice({}))).toBeNull()
+  })
+})
+
+describe("practiceControls", () => {
+  const controls = (more: Partial<PracticeState>) => practiceControls(practice({ n: 1, total: 3, ...more }))
+  it("names the main button by the phase, and keeps its place while a question is written", () => {
+    expect(controls({ phase: "speaking" }).main).toEqual({ label: "Skip reading", enabled: true })
+    expect(controls({ phase: "answering" }).main).toEqual({ label: "Next", enabled: true })
+    expect(controls({ phase: "answering", n: 3 }).main).toEqual({ label: "Finish", enabled: true })
+    expect(controls({ phase: "error" }).main).toEqual({ label: "Try again", enabled: true })
+    // Else "End now" would move under the pointer and a double click would end the practice.
+    expect(controls({ phase: "preparing" }).main).toEqual({ label: "Next", enabled: false })
+  })
+  it("asks before answers are thrown away", () => {
+    expect(controls({ phase: "answering" })).toMatchObject({ end: true, confirm: false, cancel: "Cancel" })
+    for (const phase of ["preparing", "speaking", "answering", "error"] as const) {
+      expect(controls({ phase, n: 2 }).confirm, phase).toBe(true)
+    }
+  })
+  it("asks nothing once the practice is kept", () => {
+    expect(controls({ phase: "feedback", n: 3 })).toEqual({ main: null, end: false, confirm: false, cancel: "Stop writing" })
+    // The feedback failed: the practice is stored already, and Cancel throws nothing away.
+    expect(controls({ phase: "error", n: 3, meetingId: "m1" })).toMatchObject({ confirm: false, cancel: "Cancel" })
   })
 })
