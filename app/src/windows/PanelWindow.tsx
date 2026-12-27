@@ -34,6 +34,7 @@ import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
 import { Select, Toggle } from "@/components/ui/fields"
 import { Markdown } from "@/components/Markdown"
+import { AboutMe, useAboutPage } from "./panel/AboutMe"
 import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
@@ -55,17 +56,28 @@ export function PanelWindow() {
     void api.invoke("windows:state").then((s) => setTab(s.panelTab))
   }, [])
   useEvent("panel:tab", setTab)
+  // The page stays mounted while it is open, so typed text survives a tab switched from outside.
+  const about = useAboutPage()
+  /** Ways out of the page ask first while it holds unsaved text. */
+  const fromAbout = (then: () => void) => (about.open && tab === "settings" ? about.leave(then) : then())
+  const hide = () => fromAbout(() => void api.invoke("windows:hide", "chat"))
+  const escape = useRef(hide)
+  escape.current = hide
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") void api.invoke("windows:hide", "chat")
+      if (e.key === "Escape") escape.current()
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
   const choose = (next: PanelTab) => {
-    setTab(next)
-    void api.invoke("panel:set-tab", next)
+    const go = () => {
+      setTab(next)
+      void api.invoke("panel:set-tab", next)
+    }
+    if (next === "settings") go()
+    else fromAbout(go)
   }
   const aiReady = Boolean(settings?.ownKey)
   const handsFree = aiReady && settings?.autoAnswer !== "off"
@@ -117,7 +129,7 @@ export function PanelWindow() {
             ) : tab === "transcript" ? (
               <Levels levels={capture.levels} />
             ) : null}
-            <Button variant="ghost" size="icon-sm" className="h-7 w-7 group-[.compact]:w-6" onClick={() => api.invoke("windows:hide", "chat")} title={t("Close (Esc)")}>
+            <Button variant="ghost" size="icon-sm" className="h-7 w-7 group-[.compact]:w-6" onClick={hide} title={t("Close (Esc)")}>
               <X className="h-3.5 w-3.5" />
             </Button>
           </div>
@@ -152,7 +164,11 @@ export function PanelWindow() {
             <div className={cn("min-h-0 flex-1 flex-col", tab === "meetings" ? "flex" : "hidden")}>
               <MeetingsTab />
             </div>
-            {tab === "settings" && settings && <SettingsTab settings={settings} update={update} />}
+            {settings && (tab === "settings" || about.open) && (
+              <div className={cn("min-h-0 flex-1 flex-col", tab === "settings" ? "flex" : "hidden")}>
+                {about.open ? <AboutMe page={about} settings={settings} update={update} /> : <SettingsTab settings={settings} update={update} onAbout={about.show} />}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -564,13 +580,17 @@ function Transcript(props: {
 const PICK = "h-7 w-[190px] shrink-0 bg-black/30 px-2 py-0 text-[11.5px]"
 
 /** What changes from one meeting to the next. */
-function SettingsTab({ settings, update }: {
+function SettingsTab({ settings, update, onAbout }: {
   settings: SettingsView
   update: (patch: Partial<SettingsView>) => Promise<void>
+  onAbout: () => void
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="scroll min-h-0 flex-1 divide-y divide-white/[0.06] px-2.5">
+        <SettingRow label={t("About me and instructions")} hint={t("Your CV, notes and instructions, used in every answer.")}>
+          <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" onClick={onAbout}>{t("Edit")}</Button>
+        </SettingRow>
         <SettingRow label={t("Meeting language")} hint={t("The language spoken in the meeting.")}>
           <Select value={settings.audioLanguage} onChange={(e) => void update({ audioLanguage: e.target.value as LanguageCode })} className={PICK} aria-label={t("Meeting language")}>
             {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}

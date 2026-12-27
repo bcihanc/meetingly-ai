@@ -75,6 +75,19 @@ const answerFor = ({ meetingId, includePrivate }) => ({
   sources: meetingId ? [source(1, meetingId, 2), source(3, meetingId, 6)] : [source(1, "m0", 1), source(3, "m3", 90)],
   leftOut: meetingId || includePrivate ? 0 : 1
 })
+// A PDF with "scan" in its name has no text, one with "slow" takes 3 seconds; text files read as they are.
+let documents = []
+const changeDocuments = (next) => (documents = next).map((d) => ({ ...d }))
+const extract = (name, base64) =>
+  new Promise((resolve, reject) => {
+    const text = /\.(txt|md)$/i.test(name)
+      ? new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)))
+      : "Ada Lovelace\n\nFive years of Rust at Analytical Engines.\n".repeat(20)
+    setTimeout(
+      () => (name.includes("scan") ? reject(new Error("This PDF has no text in it. It is probably a scan.")) : resolve({ text })),
+      name.includes("slow") ? 3000 : 400
+    )
+  })
 let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
@@ -122,6 +135,11 @@ const answers = {
     }),
   "meetings:ask-cancel": () => cancelAsk?.(),
   "meetings:ask-clear": () => cancelAsk?.(),
+  "documents:list": () => changeDocuments(documents),
+  "documents:extract": extract,
+  "documents:add": (name, text) => changeDocuments([...documents, { id: crypto.randomUUID(), name, chars: [...text.trim()].length, enabled: true }]),
+  "documents:toggle": (id, enabled) => changeDocuments(documents.map((d) => (d.id === id ? { ...d, enabled } : d))),
+  "documents:remove": (id) => changeDocuments(documents.filter((d) => d.id !== id)),
   "settings:get": () => settings,
   "settings:update": (patch) => {
     settings = { ...settings, ...patch }

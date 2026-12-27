@@ -86,3 +86,13 @@ export function markParts(text: string, query: string): { text: string; mark: bo
     .map((part, i) => ({ text: part, mark: i % 2 === 1 }))
     .filter((part) => part.text)
 }
+
+/** The file kinds that documents are read from, as the file input takes them. */
+export const DOCUMENT_ENDINGS = [".pdf", ".docx", ".txt", ".md"]
+
+/** Why a file cannot become a document, seen before it is read; the app's own messages (documents.rs). */
+export function fileRefusal(name: string, size: number): string | null {
+  if (size > 10 * 1024 * 1024) return t("The file is larger than 10 MB.")
+  const lower = name.toLowerCase()
+  return DOCUMENT_ENDINGS.some((ending) => lower.endsWith(ending)) ? null : t("Use a PDF, DOCX, TXT or MD file.")
+}

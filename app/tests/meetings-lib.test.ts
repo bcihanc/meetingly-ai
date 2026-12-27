@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView } from "../shared/types"
-import { groupByDay, markParts, meetingStatus, reportText, startsNewSession, transcriptText } from "../src/lib/meetings"
+import { fileRefusal, groupByDay, markParts, meetingStatus, reportText, startsNewSession, transcriptText } from "../src/lib/meetings"
 
 const inSessions = (sessions: (number | undefined)[]): ChatMessage[] =>
   sessions.map((session, i) => ({ id: String(i), role: "user", kind: "text", text: "", timestamp: 0, session }))
@@ -100,5 +100,18 @@ describe("markParts", () => {
   it("reads the query as text, not as a pattern", () => {
     expect(marked("what (now)?", "(now) ?")).toEqual(["now"])
     expect(marked("abc", "   ")).toEqual([])
+  })
+})
+
+describe("fileRefusal", () => {
+  const MB = 1024 * 1024
+  it("lets the kinds the app can read through, up to 10 MB", () => {
+    for (const name of ["cv.pdf", "Notes.DOCX", "a.b.txt", "readme.md"]) expect(fileRefusal(name, 10 * MB), name).toBeNull()
+  })
+  // A file that would only be refused after it was read and sent over must not be read at all.
+  it("refuses a larger file and another kind, the size first, as the app would", () => {
+    expect(fileRefusal("cv.pdf", 10 * MB + 1)).toBe("The file is larger than 10 MB.")
+    expect(fileRefusal("photo.png", 11 * MB)).toBe("The file is larger than 10 MB.")
+    for (const name of ["photo.png", "pdf", "cv.doc"]) expect(fileRefusal(name, 1), name).toBe("Use a PDF, DOCX, TXT or MD file.")
   })
 })
