@@ -426,6 +426,19 @@ mod tests {
     }
 
     #[test]
+    fn what_a_practice_was_about_shows_only_in_its_title() {
+        let mut m = meeting("a", 1.0, vec![said("them", "Why us?", 1.0), said("you", "I like it", 2.0)]);
+        m.kind = Some("practice".into());
+        m.title = "Practice: a job interview".into();
+        m.practice = Some(crate::meetings::PracticeAbout { who: "Ada Lovelace".into(), topic: "a job interview about salary".into(), use_documents: true });
+        for out in [item(&m), view(&m), json!(find(&[m.clone()], "interview"))] {
+            assert!(!out.to_string().contains("Lovelace") && !out.to_string().contains("salary"), "{out}");
+        }
+        assert_eq!(find(&[m.clone()], "interview").len(), 1, "the title is searched");
+        assert!(find(&[m.clone()], "lovelace").is_empty() && find(&[m], "salary").is_empty());
+    }
+
+    #[test]
     fn an_opened_meeting_says_why_its_report_failed() {
         let mut m = meeting("a", 1.0, vec![]);
         m.report_error = Some("Cannot reach the server".into());

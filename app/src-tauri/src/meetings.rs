@@ -220,6 +220,20 @@ mod tests {
     }
 
     #[test]
+    fn what_a_practice_was_about_is_optional_in_the_file() {
+        // From before the field, with its kind and without: read, and written back without anything new.
+        for old in [r#"{"id":"o","status":"completed"}"#, r#"{"id":"p","kind":"practice"}"#] {
+            let old: Meeting = serde_json::from_str(old).unwrap();
+            assert_eq!(old.practice, None);
+            assert!(serde_json::to_value(&old).unwrap().get("practice").is_none());
+        }
+        let about = PracticeAbout { who: "Ada".into(), topic: "sales".into(), use_documents: true };
+        let written = serde_json::to_value(Meeting { practice: Some(about.clone()), ..Default::default() }).unwrap();
+        assert_eq!(written["practice"], serde_json::json!({ "who": "Ada", "topic": "sales", "useDocuments": true }));
+        assert_eq!(serde_json::from_value::<Meeting>(written).unwrap().practice, Some(about));
+    }
+
+    #[test]
     fn the_reason_of_a_failed_report_is_optional_in_the_file() {
         let old: Meeting = serde_json::from_str(r#"{"id":"o","status":"failed"}"#).unwrap();
         assert_eq!(old.report_error, None);
