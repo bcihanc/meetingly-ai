@@ -142,7 +142,7 @@ export interface InvokeMap {
   "practice:next": () => void
   /** "End now": the feedback on the questions answered so far. */
   "practice:finish": () => void
-  /** Ends the practice without saving it. One whose feedback is being written is already saved, and stays. */
+  /** Ends the practice without saving it. Once the phase is "feedback" it is kept, and its feedback can be written later. */
   "practice:cancel": () => void
   "practice:state": () => PracticeState
 

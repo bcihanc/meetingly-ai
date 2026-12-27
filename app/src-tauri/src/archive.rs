@@ -110,7 +110,8 @@ pub(crate) fn feedback_texts(feedback: &Value) -> impl Iterator<Item = &str> {
     points.chain(better).filter_map(Value::as_str).filter(|text| !text.trim().is_empty())
 }
 
-fn has_report(m: &Meeting) -> bool {
+/// Whether there is a report, or the feedback of a practice.
+pub(crate) fn has_report(m: &Meeting) -> bool {
     if m.is_practice() {
         return m.summary.as_ref().is_some_and(|feedback| feedback_texts(feedback).next().is_some());
     }

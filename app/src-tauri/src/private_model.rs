@@ -166,7 +166,7 @@ impl PinnedModel {
 
 /// Local models may write their thinking into the reply, in front of the answer, and some servers leave out its
 /// opening tag. A reply that ends before the thinking does holds no answer.
-fn without_thinking(mut result: LlmResult) -> LlmResult {
+pub(crate) fn without_thinking(mut result: LlmResult) -> LlmResult {
     let text = result.text.trim_start();
     let opened = text.strip_prefix("<think>");
     let answer = match opened.unwrap_or(text).split_once("</think>") {

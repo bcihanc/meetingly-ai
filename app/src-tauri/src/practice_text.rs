@@ -206,6 +206,16 @@ pub fn feedback_request(material: &Material, read: &Language, spoken: &Language,
 /// What stands in front of a line: a quote or heading mark, a bullet, or a number with a point.
 static LEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\s>#*•\-–]+|\d{1,2}[.)]\s+)+").unwrap());
 
+/// What is inside the quotation marks around a whole text. None when there are none, and when the first and the last
+/// one belong to two quotations in it: then there are more marks between them.
+fn inside_quotes(text: &str) -> Option<&str> {
+    const QUOTES: [(char, &str); 7] = [('"', "\""), ('“', "”"), ('„', "“”"), ('«', "»"), ('»', "«"), ('「', "」"), ('‘', "’")];
+    QUOTES.iter().find_map(|(open, close)| {
+        let inside = text.strip_prefix(*open)?.strip_suffix(|c| close.contains(c))?;
+        (!inside.contains(|c| c == *open || close.contains(c))).then(|| inside.trim())
+    })
+}
+
 /// One line of a reply without markdown and without what models put around a question: a label like "Question 2:", in
 /// any language, a number, and quotation marks.
 fn bare(line: &str) -> String {
@@ -213,18 +223,13 @@ fn bare(line: &str) -> String {
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:(?i:question)|\p{L}+\s*#?\d{1,2}(?:\s*(?:/|of)\s*\d{1,2})?)\s*(?:[:：]\s*|$)").unwrap()
     });
-    const QUOTES: [(char, &str); 7] = [('"', "\""), ('“', "”"), ('„', "“”"), ('«', "»"), ('»', "«"), ('「', "」"), ('‘', "’")];
     let plain = line.replace(['*', '`'], "");
     let plain = EMPHASIS.replace_all(&plain, "$1$2");
     let mut text = LEAD.replace(plain.trim(), "").trim().to_string();
     loop {
         let mut next = LABEL.replace(&text, "").trim().to_string();
-        for (open, close) in QUOTES {
-            let inside = next.strip_prefix(open).and_then(|rest| rest.strip_suffix(|c| close.contains(c)));
-            // A quotation inside the question stays: then the first mark is closed before the end.
-            if let Some(inside) = inside.filter(|inside| !inside.contains(|c| c == open || close.contains(c))) {
-                next = inside.trim().to_string();
-            }
+        if let Some(inside) = inside_quotes(&next) {
+            next = inside.to_string();
         }
         if next == text {
             return text;
@@ -263,29 +268,36 @@ fn points(text: &str) -> Vec<String> {
 /// The feedback in a model's reply: { worked, improve, answers: [{ question, said, better }] }. `said` is always the
 /// transcript's. What the reply leaves out is empty.
 pub fn parse_feedback(text: &str, turns: &[(String, String)]) -> Value {
-    static HEADER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^[\s#_]*(?:(WORKED|IMPROVE)|ANSWER\s*(\d{1,2}))[\s_]*(?:\([^)]*\)\s*)?(?:[:：.–-](.*))?$").unwrap());
+    static BULLET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:[-–•*]|\d{1,2}[.)])\s+").unwrap());
+    // The name, the number of an answer, and what follows on the line.
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^[\s#*_]*(WORKED|IMPROVE|ANSWER)(?:\s*(\d{1,2}))?[\s*_]*(?:\([^)]*\)[\s*_]*)?(?:[:：.–-][*_]?(.*))?$").unwrap()
+    });
     let (mut worked, mut improve) = (String::new(), String::new());
     let mut better = vec![String::new(); turns.len()];
     let mut nowhere = String::new();
     let mut into = &mut nowhere;
     for line in text.replace("**", "").lines() {
         let mut line = line;
-        if let Some(header) = HEADER.captures(line) {
-            into = match (header.get(1), header.get(2).and_then(|n| n.as_str().parse::<usize>().ok())) {
-                (Some(name), _) if name.as_str().eq_ignore_ascii_case("WORKED") => &mut worked,
-                (Some(_), _) => &mut improve,
-                (None, n) => n.and_then(|n| better.get_mut(n.checked_sub(1)?)).unwrap_or(&mut nowhere),
-            };
-            line = header.get(3).map_or("", |rest| rest.as_str());
+        let unlisted = BULLET.replace(line, "");
+        if let Some(header) = HEADER.captures(&unlisted) {
+            let part = |i: usize| header.get(i).map_or("", |found| found.as_str());
+            let (name, number, rest) = (part(1), part(2).parse::<usize>().ok(), part(3));
+            let (listed, answer) = (unlisted.len() < line.len(), name.eq_ignore_ascii_case("ANSWER"));
+            // "- Answer 1: clear and short" is a point about that answer.
+            if answer == number.is_some() && (!listed || rest.trim().is_empty() || name.chars().all(char::is_uppercase)) {
+                into = match number {
+                    Some(n) => n.checked_sub(1).and_then(|i| better.get_mut(i)).unwrap_or(&mut nowhere),
+                    None if name.eq_ignore_ascii_case("WORKED") => &mut worked,
+                    None => &mut improve,
+                };
+                line = rest;
+            }
         }
         into.push_str(line.trim_end());
         into.push('\n');
     }
-    let unquoted = |text: &str| {
-        let text = text.trim();
-        text.strip_prefix(['"', '“']).and_then(|t| t.strip_suffix(['"', '”'])).unwrap_or(text).to_string()
-    };
+    let unquoted = |text: &str| inside_quotes(text.trim()).unwrap_or(text.trim()).to_string();
     let answers: Vec<Value> =
         turns.iter().zip(&better).map(|((question, said), better)| json!({ "question": question, "said": said, "better": unquoted(better) })).collect();
     json!({ "worked": points(&worked), "improve": points(&improve), "answers": answers })
@@ -434,6 +446,35 @@ mod tests {
         let nothing = parse_feedback("I'm sorry, I can't help with that. What worked was the answer.", &turns);
         assert_eq!((&nothing["worked"], &nothing["improve"], &nothing["answers"][0]["better"]), (&json!([]), &json!([]), &json!("")));
         assert_eq!(nothing["answers"][0]["said"], "I like the, uh, product");
+    }
+
+    #[test]
+    fn headers_are_found_in_other_dress_and_points_are_not_taken_for_them() {
+        let turns = pairs(&[("Why us?", "I like it"), ("Why now?", "It is time")]);
+        for reply in [
+            "*WORKED*\n- Answer 1: clear\n\n*IMPROVE:*\n- Numbers\n\n*ANSWER 1*\nFirst\n\n*ANSWER 2:* Second",
+            "- WORKED\n- Answer 1: clear\n- IMPROVE\n  - Numbers\n- ANSWER 1\nFirst\n- ANSWER 2: Second",
+            "1. **WORKED**\n* Answer 1: clear\n2. **IMPROVE**\n* Numbers\n3. **ANSWER 1**\nFirst\n4. **ANSWER 2:** Second",
+            "- Worked\n- Answer 1: clear\n- Improve:\n- Numbers\n- Answer 1\nFirst\n_Answer 2_\nSecond",
+        ] {
+            let feedback = parse_feedback(reply, &turns);
+            assert_eq!((&feedback["worked"], &feedback["improve"]), (&json!(["Answer 1: clear"]), &json!(["Numbers"])), "{reply}");
+            assert_eq!((feedback["answers"][0]["better"].as_str(), feedback["answers"][1]["better"].as_str()), (Some("First"), Some("Second")), "{reply}");
+        }
+    }
+
+    #[test]
+    fn only_quotation_marks_around_the_whole_answer_go() {
+        let turns = pairs(&[("Why us?", "I like it")]);
+        let better = |answer: &str| parse_feedback(&format!("ANSWER 1\n{answer}"), &turns)["answers"][0]["better"].as_str().unwrap().to_string();
+        for (answer, kept) in [
+            (r#""I use it every day.""#, "I use it every day."),
+            ("“I use it\nevery day.”", "I use it\nevery day."),
+            (r#""Agile" is how I work, and my language is "Rust""#, r#""Agile" is how I work, and my language is "Rust""#),
+            ("“Agile” is how I work, and my language is “Rust”", "“Agile” is how I work, and my language is “Rust”"),
+        ] {
+            assert_eq!(better(answer), kept);
+        }
     }
 
     #[test]

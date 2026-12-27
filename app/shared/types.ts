@@ -525,7 +525,10 @@ export interface MeetingView extends MeetingItem {
   /** Null for a practice, which has `feedback` instead. */
   summary: MeetingSummary | null
   feedback: PracticeFeedback | null
-  /** Why the last report failed; null when it did not, or when nobody knows. */
+  /**
+   * Why the last report failed; null when it did not, or when nobody knows. A practice whose feedback could not be
+   * written again keeps the old one: then `status` is "completed", and this says why nothing changed.
+   */
   reportError: string | null
   /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
   lines: { n: number; label: string; text: string; at: number }[]

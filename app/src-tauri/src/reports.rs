@@ -1,7 +1,7 @@
 //! Turns a finished meeting's transcript into a structured summary (port of electron/services/reports.ts). A meeting
 //! kept on this computer goes to the private model only, in parts when its context is small.
 
-use crate::archive::labelled;
+use crate::archive::{has_report, labelled};
 use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
@@ -166,7 +166,8 @@ impl ReportGenerator {
             self.meetings.list().into_iter().filter(|m| m.status == "processing").partition(|m| m.is_local_only() || m.is_practice());
         for m in waiting {
             if let Some(_claim) = self.running.claim(&m.id) {
-                self.meetings.update(&m.id, true, |m| m.status = "failed".into());
+                // The feedback of a practice stays while it is written again.
+                self.meetings.update(&m.id, true, |m| m.status = if m.is_practice() && has_report(m) { "completed" } else { "failed" }.into());
             }
         }
         if stuck.is_empty() {

@@ -450,6 +450,18 @@ impl RecordingSession {
     }
 
     pub fn cancel(&self) -> Value {
+        if self.state.lock().unwrap().practising() {
+            // Its words go only after everybody has heard of the end: whoever runs the practice may keep them.
+            self.end_practice();
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.practice && st.status == "idle" {
+                    st.segments.clear();
+                    st.pending.clear();
+                }
+            }
+            return self.state();
+        }
         let active = self.status() != "idle";
         self.begin_ending();
         self.teardown();
@@ -474,6 +486,11 @@ impl RecordingSession {
             return;
         }
         self.begin_ending();
+        // The last sentence may still wait for its second pass.
+        let socket = self.state.lock().unwrap().socket.clone();
+        if let Some(s) = socket {
+            s.flush();
+        }
         self.teardown();
         self.set_status("idle", None);
     }
@@ -1967,7 +1984,7 @@ pub(crate) mod tests {
         (took, flushes)
     }
 
-    fn live(engine: &FakeSocket, text: &str) {
+    pub(crate) fn live(engine: &FakeSocket, text: &str) {
         (engine.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: false, speech_final: false, confidence: 1.0, speaker: None, channel: Some("you".into()) }));
     }
 
