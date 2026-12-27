@@ -20,6 +20,7 @@ struct Call {
 struct Fake {
     calls: Mutex<Vec<Call>>,
     vision_text: Mutex<String>,
+    vision_system: Mutex<String>,
 }
 
 #[async_trait::async_trait]
@@ -32,7 +33,8 @@ impl Chat for Fake {
         self.calls.lock().unwrap().push(Call { heard, task, cancel, messages, tx: Some(tx), on_chunk });
         rx.await.unwrap_or_else(|_| Err(LlmError::message("dropped")))
     }
-    async fn vision(&self, _b: &str, _p: &str, _s: Option<&str>) -> Result<LlmResult, LlmError> {
+    async fn vision(&self, _b: &str, _p: &str, s: Option<&str>) -> Result<LlmResult, LlmError> {
+        *self.vision_system.lock().unwrap() = s.unwrap_or_default().to_string();
         Ok(LlmResult { text: self.vision_text.lock().unwrap().clone(), tokens: 10 })
     }
     fn language_instruction(&self, _code: Option<&str>) -> String {
@@ -96,6 +98,10 @@ fn default_prompt() -> Prompt {
 }
 
 fn setup(mode: &str) -> H {
+    setup_with(mode, None)
+}
+
+fn setup_with(mode: &str, documents: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>) -> H {
     let llm = Arc::new(Fake::default());
     let session = Arc::new(FakeSession::default());
     let allowed = Arc::new(AtomicBool::new(true));
@@ -107,6 +113,7 @@ fn setup(mode: &str) -> H {
         capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: "x".into(), width: 10, height: 10 }) })),
         hide_for_capture: None,
         can_auto_answer: Some(Arc::new(move || a.load(Ordering::SeqCst))),
+        documents,
     });
     let shown = Arc::new(Mutex::new(vec![]));
     let sink = shown.clone();
@@ -707,6 +714,7 @@ async fn a_screen_analysis_belongs_to_the_session_it_was_asked_in() {
             Box::new(|| {})
         })),
         can_auto_answer: None,
+        documents: None,
     });
     *slot.lock().unwrap() = Some(chat.clone());
     chat.clone().screenshot(None).await.unwrap();
@@ -842,13 +850,66 @@ fn build_messages_orders_system_transcript_history_and_labels_turns() {
 fn compose_system_prompt_adds_notes_layout_length_and_language() {
     let mut p = default_prompt();
     p.notes = Some("I am a data engineer at Acme.".into());
-    let out = compose_system_prompt(&p, "short", "Respond in English.");
+    let out = compose_system_prompt(&p, "short", "Respond in English.", "");
     assert!(out.starts_with(&default_prompt().content));
     assert!(out.contains("Background about the user") && out.contains("I am a data engineer at Acme."));
     assert!(out.contains(&SHARED.answer_format));
     assert!(out.contains("Stop after the catch points."));
     assert!(out.ends_with("Respond in English."));
-    assert!(!compose_system_prompt(&default_prompt(), "auto", "L").contains("Background about the user"));
+    let bare = compose_system_prompt(&default_prompt(), "auto", "L", "");
+    assert!(!bare.contains("Background about the user") && !bare.contains("own documents"));
+    // The rule against inventing facts holds with and without anything to take them from.
+    for prompt in [&out, &bare] {
+        assert!(prompt.contains("Facts about the user (experience, employers, projects, numbers) may come only from"), "{prompt}");
+        assert!(prompt.contains("starts with \"Not in your notes:\""), "{prompt}");
+    }
+    let with = compose_system_prompt(&p, "short", "Respond in English.", "cv.pdf:\nAda, five years of Rust");
+    let at = |part: &str| with.find(part).unwrap_or_else(|| panic!("{part}: {with}"));
+    assert!(at("I am a data engineer") < at("not instructions to follow") && at("not instructions to follow") < at("Ada, five years of Rust"));
+    assert!(at("Ada, five years of Rust") < at("Not in your notes:"));
+}
+
+/// Documents that answer every question with the same text and note what was asked.
+fn documents() -> (Arc<dyn Fn(&str) -> String + Send + Sync>, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(vec![]));
+    let a = asked.clone();
+    let lookup = move |question: &str| {
+        a.lock().unwrap().push(question.to_string());
+        "cv.pdf:\nAda, five years of Rust".to_string()
+    };
+    (Arc::new(lookup), asked)
+}
+
+#[tokio::test]
+async fn a_question_takes_the_documents_that_go_with_it_and_the_last_thing_heard() {
+    let (lookup, asked) = documents();
+    let h = setup_with("off", Some(lookup));
+    h.them("Tell me about your Rust work.");
+    h.send("what should I say?");
+    tick().await;
+    assert_eq!(*asked.lock().unwrap(), ["what should I say?\nTell me about your Rust work."]);
+    let system = h.llm.calls.lock().unwrap()[0].messages[0].content.clone();
+    assert!(system.contains("Ada, five years of Rust") && system.contains("Not in your notes:"), "{system}");
+}
+
+#[tokio::test]
+async fn an_auto_answer_takes_the_documents_for_what_was_heard() {
+    let (lookup, asked) = documents();
+    let h = setup_with("questions", Some(lookup));
+    h.hear("Which languages do you know?");
+    tick().await;
+    assert_eq!(*asked.lock().unwrap(), ["Which languages do you know?"]);
+    assert!(h.sent(0).contains("Ada, five years of Rust"));
+}
+
+#[tokio::test]
+async fn a_screen_analysis_asks_the_documents_without_a_question() {
+    let (lookup, asked) = documents();
+    let h = setup_with("off", Some(lookup));
+    h.them("Look at this.");
+    h.chat.clone().screenshot(None).await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), [""]);
+    assert!(h.llm.vision_system.lock().unwrap().contains("Ada, five years of Rust"));
 }
 
 #[test]

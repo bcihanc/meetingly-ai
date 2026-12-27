@@ -5,6 +5,7 @@ import type { CloudState } from "./cloud"
 import type {
   ChatChunk,
   ChatMessage,
+  DocumentInfo,
   Meeting,
   MeetingAnswer,
   MeetingAsk,
@@ -127,6 +128,14 @@ export interface InvokeMap {
   /** Forget the questions so far and cancel the running one, as meetings:ask-cancel does. */
   "meetings:ask-clear": () => void
 
+  /** Rust app only: the documents used as background for answers. */
+  "documents:list": () => DocumentInfo[]
+  /** The text of a PDF, DOCX, TXT or MD file, given as base64. Nothing is saved yet. */
+  "documents:extract": (name: string, base64: string) => { text: string }
+  "documents:add": (name: string, text: string) => DocumentInfo[]
+  "documents:toggle": (id: string, enabled: boolean) => DocumentInfo[]
+  "documents:remove": (id: string) => DocumentInfo[]
+
   /** Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). */
   "audio:start": (opts: { source: string; deviceId: string }) => { warnings: string[] }
   "audio:stop": () => void
@@ -221,6 +230,11 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:ask",
   "meetings:ask-cancel",
   "meetings:ask-clear",
+  "documents:list",
+  "documents:extract",
+  "documents:add",
+  "documents:toggle",
+  "documents:remove",
   "audio:start",
   "audio:stop",
   "audio:devices"

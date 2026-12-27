@@ -10,6 +10,7 @@ pub mod chat;
 mod chat_sim;
 pub mod cloud;
 pub mod deepgram;
+pub mod documents;
 pub mod events;
 pub mod fit;
 pub mod i18n;

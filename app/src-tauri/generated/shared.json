@@ -402,6 +402,11 @@
     "meetings:ask",
     "meetings:ask-cancel",
     "meetings:ask-clear",
+    "documents:list",
+    "documents:extract",
+    "documents:add",
+    "documents:toggle",
+    "documents:remove",
     "audio:start",
     "audio:stop",
     "audio:devices"

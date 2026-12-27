@@ -437,6 +437,7 @@ mod tests {
             capture: Arc::new(|| Box::pin(async { Err("no screen".into()) })),
             hide_for_capture: None,
             can_auto_answer: None,
+            documents: None,
         });
         (SuggestionService::new(settings, fake.clone(), fake.clone(), chat.clone()), chat, fake)
     }

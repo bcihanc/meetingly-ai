@@ -549,6 +549,14 @@ export interface MeetingAnswer {
 }
 
 /** Plans the relay knows. "guest" is the allowance for builds from before accounts. */
+/** A document whose text goes along with questions as background; the file itself is not kept. */
+export interface DocumentInfo {
+  id: string
+  name: string
+  chars: number
+  enabled: boolean
+}
+
 export type PlanName = "guest" | "free" | "lite" | "pro" | "unlimited"
 
 export interface PlanUsage {

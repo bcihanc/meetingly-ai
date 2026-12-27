@@ -60,6 +60,7 @@ fn world() -> World {
         capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: String::new(), width: 0, height: 0 }) })),
         hide_for_capture: None,
         can_auto_answer: None,
+        documents: None,
     });
     let suggestions = SuggestionService::new(settings.clone(), llm, session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);

@@ -122,6 +122,7 @@ async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64,
         capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: String::new(), width: 0, height: 0 }) })),
         hide_for_capture: None,
         can_auto_answer: None,
+        documents: None,
     });
     let log = Arc::new(Mutex::new(vec![]));
     let l = log.clone();

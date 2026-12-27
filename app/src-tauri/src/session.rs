@@ -901,6 +901,7 @@ pub(crate) mod tests {
             capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: String::new(), width: 0, height: 0 }) })),
             hide_for_capture: None,
             can_auto_answer: None,
+            documents: None,
         });
         let suggestions = SuggestionService::new(settings, llm, session.clone(), chat.clone());
         let late = Arc::new(AtomicBool::new(false));

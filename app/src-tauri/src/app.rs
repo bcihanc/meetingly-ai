@@ -5,6 +5,7 @@ use crate::archive;
 use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
 use crate::audio_capture::{self, AudioCapture};
 use crate::chat::{ChatDeps, ChatService};
+use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
 use crate::llm::{ai_ready, hosted_enabled, Llm};
@@ -46,6 +47,7 @@ pub struct App {
     pub private_model: Arc<PrivateModelService>,
     pub reports: Arc<ReportGenerator>,
     pub meeting_questions: Arc<MeetingQuestions>,
+    documents: Arc<DocumentStore>,
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
@@ -155,6 +157,7 @@ impl App {
         let private_model = PrivateModelService::new(settings.clone());
         let reports = ReportGenerator::new(llm.clone(), private_model.clone(), meetings.clone(), settings.clone());
         let meeting_questions = MeetingQuestions::new(llm.clone(), private_model.clone(), meetings.clone(), settings.clone());
+        let documents = Arc::new(DocumentStore::new(user_data.join("documents.json")));
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
         let refine = RefineModels::new(model_dir);
@@ -202,6 +205,7 @@ impl App {
             let w1 = windows.clone();
             let w2 = windows.clone();
             let settings_ready = settings.clone();
+            let documents = documents.clone();
             ChatService::new(ChatDeps {
                 settings: settings.clone(),
                 llm: llm.clone(),
@@ -216,6 +220,7 @@ impl App {
                     Box::new(move || w.restore_after_capture(visible))
                 })),
                 can_auto_answer: Some(Arc::new(move || ai_ready(&settings_ready.get()))),
+                documents: Some(Arc::new(move |question| documents.for_question(question, documents::ANSWER_CHARS))),
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
@@ -246,6 +251,7 @@ impl App {
             private_model,
             reports,
             meeting_questions,
+            documents,
             windows,
             asr_model,
             refine,
@@ -848,6 +854,23 @@ impl App {
             "meetings:ask-clear" => {
                 self.meeting_questions.clear();
                 ok
+            }
+            "documents:list" => Ok(json!(self.documents.list())),
+            "documents:extract" => {
+                let bytes = documents::from_base64(arg(1).as_str().unwrap_or(""))?;
+                Ok(json!({ "text": documents::extract_apart(s(0), bytes).await? }))
+            }
+            "documents:add" => {
+                self.documents.add(&s(0), &s(1))?;
+                Ok(json!(self.documents.list()))
+            }
+            "documents:toggle" => {
+                self.documents.set_enabled(&s(0), arg(1).as_bool().unwrap_or(false));
+                Ok(json!(self.documents.list()))
+            }
+            "documents:remove" => {
+                self.documents.remove(&s(0));
+                Ok(json!(self.documents.list()))
             }
             other => Err(format!("Unknown IPC channel: {other}")),
         }
