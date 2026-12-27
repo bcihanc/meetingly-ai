@@ -60,13 +60,20 @@ struct State {
     hears_other_side: bool,
     /// "Keep meetings on this computer" was on at some moment of this session. Kept after it ends.
     private: bool,
+    /// Finish or Discard has begun; the status is not "idle" yet.
+    ending: bool,
     engine_key: String,
     opening: bool,
 }
 
 impl State {
+    /// For chat and suggestions. The saved meeting still takes the words the engine hands on while the session ends.
+    fn over(&self) -> bool {
+        self.status == "idle" || self.ending
+    }
+
     fn over_and_private(&self) -> bool {
-        self.status == "idle" && self.private
+        self.over() && self.private
     }
 }
 
@@ -210,6 +217,7 @@ impl RecordingSession {
             st.last_other = None;
             st.hears_other_side = true;
             st.private = false;
+            st.ending = false;
             st.reconnects = 0;
             st.started_at = Some(now_ms());
         }
@@ -286,16 +294,24 @@ impl RecordingSession {
         }
     }
 
+    /// The first step of Finish and Discard: from here on chat hears nothing more, and no request can read a private
+    /// session's transcript. Lasts until the status is "idle".
+    fn begin_ending(&self) {
+        self.sync_privacy();
+        self.state.lock().unwrap().ending = true;
+    }
+
     /// Stop and save. None when nothing was transcribed.
     pub async fn finish(&self) -> Option<Meeting> {
         if self.status() == "idle" {
             return None;
         }
+        self.begin_ending();
         let socket = self.state.lock().unwrap().socket.clone();
         if let Some(s) = socket {
             s.flush();
         }
-        self.sync_privacy();
+        self.sync_privacy(); // the switch may have been turned on since
         let meeting = self.to_meeting(now_ms());
         self.teardown();
         self.set_status("idle", None);
@@ -332,6 +348,7 @@ impl RecordingSession {
 
     pub fn cancel(&self) -> Value {
         let active = self.status() != "idle";
+        self.begin_ending();
         self.teardown();
         {
             let mut st = self.state.lock().unwrap();
@@ -568,6 +585,9 @@ impl RecordingSession {
             let mut st = self.state.lock().unwrap();
             st.status = status.into();
             st.notice = notice;
+            if status == "idle" {
+                st.ending = false;
+            }
         }
         self.emit_state();
     }
@@ -585,7 +605,7 @@ impl SessionView for RecordingSession {
         self.last_to_answer()
     }
     fn is_idle(&self) -> bool {
-        self.status() == "idle"
+        self.state.lock().unwrap().over()
     }
 }
 
@@ -610,6 +630,17 @@ mod tests {
         sink: SocketSink,
         open: AtomicBool,
         audio: Mutex<usize>,
+        /// Runs when the session asks for the last words, and when it closes the engine.
+        at_the_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl FakeSocket {
+        fn run_at_the_end(&self) {
+            let f = self.at_the_end.lock().unwrap().clone();
+            if let Some(f) = f {
+                f();
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -627,8 +658,12 @@ mod tests {
         fn send_audio(&self, pcm16: &[u8]) {
             *self.audio.lock().unwrap() += pcm16.len();
         }
+        fn flush(&self) {
+            self.run_at_the_end();
+        }
         fn close(&self) {
             self.open.store(false, Ordering::SeqCst);
+            self.run_at_the_end();
         }
     }
 
@@ -653,7 +688,7 @@ mod tests {
             on_discarded: None,
             on_started,
             create_socket: Some(Arc::new(move |_d, _l, sink| {
-                let s = Arc::new(FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::new(0) });
+                let s = Arc::new(FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::new(0), at_the_end: Mutex::new(None) });
                 *l.lock().unwrap() = Some(s.clone());
                 s as Arc<dyn TranscriptionSocket>
             })),
@@ -806,8 +841,17 @@ mod tests {
         server: TestServer,
     }
 
-    /// Chat and suggestions connected to the session as in App::wire_events, with a real client and a local endpoint.
+    /// The checks run on the test's own thread, unlike app::utterance_heard: one starts only when the test waits.
     fn wired() -> Wired {
+        wired_to(|u, chat, _| {
+            if chat.hear(&serde_json::from_value(u.clone()).unwrap()) {
+                tokio::spawn(chat.clone().drain());
+            }
+        })
+    }
+
+    /// Chat and suggestions connected to the session as in App::wire_events, with a real client and a local endpoint.
+    fn wired_to(heard: impl Fn(&Value, &Arc<ChatService>, &Arc<SuggestionService>) + Send + Sync + 'static) -> Wired {
         let (session, socket, _m) = setup();
         let server = TestServer::start(vec![Reply::Text("**Noted.**")]);
         let settings = session.deps.settings.clone();
@@ -829,13 +873,8 @@ mod tests {
             crate::app::session_changed(&was, &now, &s.upgrade().unwrap(), &c, &g);
             *was = now;
         });
-        // On the test's own thread, unlike app::utterance_heard: a check starts only when the test waits.
-        let c = chat.clone();
-        session.events.on("utterance", move |u| {
-            if c.hear(&serde_json::from_value(u.clone()).unwrap()) {
-                tokio::spawn(c.clone().drain());
-            }
-        });
+        let (c, g) = (chat.clone(), suggestions.clone());
+        session.events.on("utterance", move |u| heard(u, &c, &g));
         Wired { session, socket, chat, suggestions, server }
     }
 
@@ -866,6 +905,71 @@ mod tests {
         w.session.finish().await; // before the check of those words had a turn
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(w.server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_words_finish_brings_out_start_no_request_in_any_mode() {
+        const RUNS: usize = 40;
+        let mut sent = vec![];
+        for mode in ["always", "questions"] {
+            let mut meetings = vec![];
+            for _ in 0..RUNS {
+                let w = wired_to(crate::app::utterance_heard);
+                w.session.deps.settings.update(&json!({ "autoAnswer": mode }), Origin::Local);
+                keep_local(&w.session, true);
+                w.session.start().await.unwrap();
+                // A long meeting: putting it together takes a while, and a request could go out meanwhile.
+                let line = Segment { text: "We talked about the plan for next year.".into(), timestamp: 0.0, confidence: 1.0, speaker: None, channel: Some("you".into()) };
+                w.session.state.lock().unwrap().segments = vec![line; 1200];
+                let socket = w.socket.lock().unwrap().clone().unwrap();
+                let s = Arc::downgrade(&socket);
+                *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "What bonus did you promise?", "them", true)));
+                let saved = w.session.finish().await.unwrap();
+                assert!(saved.full_transcript_text.ends_with("Them: What bonus did you promise?"), "the meeting keeps them");
+                meetings.push(w);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let requests: usize = meetings.iter().map(|w| w.server.requests().len()).sum();
+            let shown: usize = meetings.iter().map(|w| w.chat.history().len()).sum();
+            sent.push((mode, requests, shown));
+        }
+        assert_eq!(sent, [("always", 0, 0), ("questions", 0, 0)], "(mode, requests, messages) in {RUNS} meetings each");
+    }
+
+    #[tokio::test]
+    async fn an_ending_session_counts_as_over_before_the_engine_hands_on_its_last_words() {
+        for (private, discard) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (session, socket, meetings) = setup();
+            keep_local(&session, private);
+            session.start().await.unwrap();
+            let current = socket.lock().unwrap().clone().unwrap();
+            said(&current, "The salary is confidential", "them", true);
+            assert!(!SessionView::is_idle(&*session));
+
+            // What chat and suggestions would get while the session ends: at the flush, and when the engine closes.
+            let seen = Arc::new(Mutex::new(vec![]));
+            let (s, c, log) = (Arc::downgrade(&session), Arc::downgrade(&current), seen.clone());
+            *current.at_the_end.lock().unwrap() = Some(Arc::new(move || {
+                let s = s.upgrade().unwrap();
+                said(&c.upgrade().unwrap(), "One last thing", "them", true);
+                let nothing = SessionView::transcript_text(&*s).is_empty() && TranscriptSource::transcript_text(&*s).is_empty() && s.last_to_answer().is_none();
+                log.lock().unwrap().push((SessionView::is_idle(&*s), nothing));
+            }));
+            if discard {
+                session.cancel();
+                assert_eq!(*seen.lock().unwrap(), [(true, private)]);
+                assert!(meetings.list().is_empty());
+            } else {
+                session.finish().await;
+                assert_eq!(*seen.lock().unwrap(), [(true, private), (true, private)]);
+                assert_eq!(meetings.list()[0].full_transcript_text, "Them: The salary is confidential One last thing");
+            }
+
+            session.start().await.unwrap();
+            assert!(!SessionView::is_idle(&*session), "the next session listens again");
+            said(&socket.lock().unwrap().clone().unwrap(), "Nothing secret", "them", true);
+            assert_eq!(SessionView::transcript_text(&*session), "Them: Nothing secret");
+        }
     }
 
     #[tokio::test]

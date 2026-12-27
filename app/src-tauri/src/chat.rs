@@ -69,7 +69,7 @@ pub struct Capture {
 pub trait SessionView: Send + Sync {
     fn transcript_text(&self) -> String;
     fn last_utterance(&self) -> Option<Utterance>;
-    /// No session is running.
+    /// No session is running, or the running one has begun to end.
     fn is_idle(&self) -> bool;
 }
 
@@ -318,7 +318,7 @@ impl ChatService {
         let text = utterance.text.trim().to_string();
         {
             let mut st = self.state.lock().unwrap();
-            // The speech engine handed on its last words just after the session ended.
+            // The speech engine hands on its last words while the session ends, or just after.
             if self.deps.session.is_idle() {
                 return false;
             }
