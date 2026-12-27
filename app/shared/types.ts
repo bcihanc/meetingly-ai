@@ -4,7 +4,7 @@
 export type WindowKind = "main" | "chat"
 
 /** Tabs of the attached panel (window kind "chat"). */
-export type PanelTab = "answers" | "transcript" | "settings"
+export type PanelTab = "answers" | "transcript" | "meetings" | "settings"
 
 export type LanguageCode = "en" | "ar" | "bg" | "zh" | "hr" | "cs" | "da" | "nl" | "et" | "fi" | "fr" | "de" | "hi" | "hu" | "it" | "ja" | "ko" | "no" | "pl" | "pt" | "ro" | "ru" | "sk" | "es" | "sv" | "tr" | "uk" | "vi"
 
@@ -470,8 +470,37 @@ export interface Meeting {
   summary?: MeetingSummary
   /** Recorded with "Keep meetings on this computer": never sent anywhere, not even after the setting is turned off. */
   localOnly?: boolean
+  /** Set on a spoken practice; a recorded meeting has none. */
+  kind?: "practice"
   createdAt: number
   updatedAt: number
+}
+
+/** A meeting in the Meetings tab's list. The transcript is not part of it. */
+export interface MeetingItem {
+  id: string
+  title: string
+  startTime: number
+  /** Milliseconds. */
+  duration: number
+  status: MeetingStatus
+  hasReport: boolean
+  localOnly: boolean
+  kind: "practice" | null
+}
+
+/** One opened meeting. */
+export interface MeetingView extends MeetingItem {
+  summary: MeetingSummary | null
+  /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
+  lines: { n: number; label: string; text: string; at: number }[]
+}
+
+/** A search result: at most one for each meeting. `line` is null when only the title or the report matched. */
+export interface MeetingHit {
+  id: string
+  line: number | null
+  snippet: string
 }
 
 /** Plans the relay knows. "guest" is the allowance for builds from before accounts. */

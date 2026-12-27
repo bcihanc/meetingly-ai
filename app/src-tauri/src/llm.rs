@@ -28,6 +28,11 @@ pub fn ai_ready(settings: &Settings) -> bool {
     settings.own_key.is_some() || hosted_enabled()
 }
 
+/// What to say when `ai_ready` is false.
+pub fn no_endpoint_message() -> String {
+    t("Add your API key or a local model first, at the bottom of the Answers tab.")
+}
+
 pub fn relay_http_url() -> String {
     std::env::var("IGPT_RELAY_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| RELAY_URL.into()).trim_end_matches('/').to_string()
 }
@@ -237,7 +242,7 @@ impl Llm {
     fn route(&self, task: Task) -> Result<Route, LlmError> {
         match self.settings.get().own_key {
             None if !hosted_enabled() => {
-                Err(LlmError { own_key: true, message: t("Add your API key or a local model first, at the bottom of the Answers tab."), ..Default::default() })
+                Err(LlmError { own_key: true, message: no_endpoint_message(), ..Default::default() })
             }
             None => {
                 let mut headers = relay_identity(&self.settings);

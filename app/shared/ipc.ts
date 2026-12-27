@@ -6,6 +6,9 @@ import type {
   ChatChunk,
   ChatMessage,
   Meeting,
+  MeetingHit,
+  MeetingItem,
+  MeetingView,
   ScreenshotResult,
   SessionState,
   OwnKeyInput,
@@ -96,6 +99,18 @@ export interface InvokeMap {
   /** True once after the tray asked for the own-key form (the panel takes it when it loads). */
   "ownkey:pending": () => boolean
 
+  /** Rust app only: the stored meetings, newest first, without their transcripts. */
+  "meetings:list": () => MeetingItem[]
+  /** Meetings whose title, report and transcript hold every word of the query, newest first. */
+  "meetings:search": (query: string) => MeetingHit[]
+  "meetings:get": (id: string) => MeetingView | null
+  /** Make the report, or try again. Returns once it has started; meetings:changed brings the result. */
+  "meetings:report": (id: string) => void
+  /** Show the panel on the Meetings tab with this meeting open. */
+  "meetings:show": (id: string) => void
+  /** The meeting meetings:show asked for, once (the panel takes it when it loads). */
+  "meetings:pending": () => string | null
+
   /** Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). */
   "audio:start": (opts: { source: string; deviceId: string }) => { warnings: string[] }
   "audio:stop": () => void
@@ -117,6 +132,8 @@ export interface EventMap {
   "chat:cleared": undefined
   "suggestions:state": SuggestionsState
   "meetings:changed": undefined
+  /** Rust app only: open this meeting on the Meetings tab. */
+  "meetings:open": string
   "cloud:state": CloudState
   "plan:state": PlanState
   "update:state": UpdateState
@@ -176,6 +193,12 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "ownkey:save",
   "ownkey:clear",
   "ownkey:pending",
+  "meetings:list",
+  "meetings:search",
+  "meetings:get",
+  "meetings:report",
+  "meetings:show",
+  "meetings:pending",
   "audio:start",
   "audio:stop",
   "audio:devices"
@@ -194,6 +217,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "chat:cleared",
   "suggestions:state",
   "meetings:changed",
+  "meetings:open",
   "audio:levels",
   "cloud:state",
   "plan:state",

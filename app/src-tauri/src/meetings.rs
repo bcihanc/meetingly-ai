@@ -47,6 +47,9 @@ pub struct Meeting {
     pub summary: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_only: Option<bool>,
+    /// "practice", or none for a meeting that was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]
@@ -58,6 +61,10 @@ pub struct Meeting {
 impl Meeting {
     pub fn is_local_only(&self) -> bool {
         self.local_only == Some(true)
+    }
+
+    pub fn is_practice(&self) -> bool {
+        self.kind.as_deref() == Some("practice")
     }
 }
 
@@ -100,6 +107,11 @@ impl MeetingStore {
             *cache = Some(loaded);
         }
         f(cache.as_mut().unwrap())
+    }
+
+    /// Looks at the stored meetings without copying them. The store stays locked, so `f` must not call it.
+    pub fn read<R>(&self, f: impl FnOnce(&[Meeting]) -> R) -> R {
+        self.with_all(|all| f(all))
     }
 
     pub fn list(&self) -> Vec<Meeting> {
@@ -176,6 +188,22 @@ impl MeetingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kind_of_a_meeting_is_read_and_written_back_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("meetingly-meetings-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("meetings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, r#"[{"id":"p","startTime":2,"kind":"practice"},{"id":"o","startTime":1}]"#).unwrap();
+        let store = MeetingStore::new(file.clone());
+        assert_eq!(store.read(|all| all.iter().map(|m| m.is_practice()).collect::<Vec<_>>()), [true, false]);
+        store.update("o", false, |m| m.title = "changed".into());
+        let written: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written[0]["kind"], "practice");
+        assert!(written[1].get("kind").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn keeps_newest_first_stamps_updates_and_keeps_unknown_fields() {

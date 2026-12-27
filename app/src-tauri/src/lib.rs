@@ -2,6 +2,7 @@
 //! unchanged: bridge.js gives it the same `window.api` the Electron preload did, over Tauri commands and events.
 
 pub mod app;
+pub mod archive;
 pub mod asr;
 pub mod asr_model;
 pub mod audio_capture;
@@ -21,6 +22,7 @@ pub mod plan;
 pub mod refine_queue;
 pub mod reports;
 pub mod screen_capture;
+pub mod search;
 pub mod secret_box;
 pub mod session;
 pub mod settings;

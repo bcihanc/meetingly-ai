@@ -163,6 +163,8 @@
  "This build of Meetingly is no longer accepted by the server. Please update the app.",
  "This device was disconnected from the account in the web dashboard.",
  "This endpoint lists no models: type the model name.",
+ "This meeting could not be found.",
+ "This meeting is kept on this computer, so no report is made.",
  "Today's usage limit is reached. It resets at midnight UTC.",
  "Toggle chat",
  "Too many free answers from this network today. It resets at midnight UTC.",

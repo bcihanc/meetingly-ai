@@ -1,16 +1,18 @@
 //! Turns a finished meeting's transcript into a structured summary (port of electron/services/reports.ts).
 
-use crate::llm::{ai_ready, Chat, Message, Task};
+use crate::i18n::t;
+use crate::llm::{ai_ready, no_endpoint_message, Chat, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::settings::SettingsStore;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::sync::{Arc, LazyLock};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Relay refusals that mean "no report on this plan today", not a failure: saved without a report.
 const REPORT_LIMIT_CODES: [&str; 3] = ["reports_limit", "daily_limit", "account_required"];
 
-const SECTIONS: [(&str, &str); 8] = [
+pub(crate) const SECTIONS: [(&str, &str); 8] = [
     ("title", "TITLE"),
     ("overview", "OVERVIEW"),
     ("keyPoints", "KEY POINTS"),
@@ -25,6 +27,20 @@ pub struct ReportGenerator {
     llm: Arc<dyn Chat>,
     meetings: Arc<MeetingStore>,
     settings: Arc<SettingsStore>,
+    /// Meetings whose report is being written right now.
+    running: Arc<Mutex<HashSet<String>>>,
+}
+
+/// One meeting's place in `running`, given up when dropped.
+struct Claim {
+    running: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.id);
+    }
 }
 
 fn format_local_time(ms: f64) -> String {
@@ -81,7 +97,7 @@ pub fn parse_report(text: &str, language: &str) -> Value {
 
 impl ReportGenerator {
     pub fn new(llm: Arc<dyn Chat>, meetings: Arc<MeetingStore>, settings: Arc<SettingsStore>) -> Arc<ReportGenerator> {
-        Arc::new(ReportGenerator { llm, meetings, settings })
+        Arc::new(ReportGenerator { llm, meetings, settings, running: Default::default() })
     }
 
     /// Meetings stuck on "processing" from a previous run (crash, quit mid-report): retried once at startup.
@@ -96,7 +112,48 @@ impl ReportGenerator {
         }
     }
 
+    /// The report of a meeting that has just finished, in the background.
+    pub fn after_meeting(self: &Arc<Self>, id: &str) {
+        if self.meetings.get(id).is_some_and(|m| !m.is_local_only()) {
+            self.start(id);
+        }
+    }
+
+    /// Make report, or try again: starts it and returns; the page hears of the result through meetings:changed.
+    pub fn make(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let meeting = self.meetings.get(id).ok_or_else(|| t("This meeting could not be found."))?;
+        if meeting.is_local_only() {
+            return Err(t("This meeting is kept on this computer, so no report is made."));
+        }
+        if !ai_ready(&self.settings.get()) {
+            return Err(no_endpoint_message());
+        }
+        self.start(id);
+        Ok(())
+    }
+
+    fn claim(&self, id: &str) -> Option<Claim> {
+        self.running.lock().unwrap().insert(id.into()).then(|| Claim { running: self.running.clone(), id: id.into() })
+    }
+
+    /// Writes the report in the background, unless it is being written already.
+    fn start(self: &Arc<Self>, id: &str) {
+        let Some(claim) = self.claim(id) else { return };
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            me.write(&claim.id).await;
+        });
+    }
+
+    /// The same, waiting for it. A meeting whose report is being written already is returned as it is.
     pub async fn generate(&self, meeting_id: &str) -> Option<Meeting> {
+        match self.claim(meeting_id) {
+            Some(_claim) => self.write(meeting_id).await,
+            None => self.meetings.get(meeting_id),
+        }
+    }
+
+    async fn write(&self, meeting_id: &str) -> Option<Meeting> {
         let meeting = self.meetings.get(meeting_id)?;
         // Kept on this computer: the transcript never goes to the AI for a report.
         if meeting.is_local_only() {
@@ -197,6 +254,75 @@ mod tests {
         let meeting = reports.generate("m1").await.unwrap();
         assert_eq!((meeting.status.as_str(), meeting.title.as_str()), ("completed", "Weekly sync"));
         assert_eq!(server.requests().len(), 1);
+    }
+
+    fn save_endpoint(settings: &SettingsStore, server: &TestServer) {
+        settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("it did not happen");
+    }
+
+    #[tokio::test]
+    async fn make_starts_one_report_however_often_it_is_pressed() {
+        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nWeekly sync\n")]);
+        let (settings, meetings, reports) = services("make");
+        save_endpoint(&settings, &server);
+        meetings.update("m1", false, |m| m.status = "completed".into());
+        let done = || meetings.get("m1").unwrap().status == "completed" && meetings.get("m1").unwrap().summary.is_some();
+        reports.make("m1").unwrap();
+        reports.make("m1").unwrap(); // already in progress
+        reports.after_meeting("m1");
+        reports.generate("m1").await;
+        until(done).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(meetings.get("m1").unwrap().title, "Weekly sync");
+        // Done: it can be made again.
+        reports.make("m1").unwrap();
+        until(|| server.requests().len() == 2 && done()).await;
+    }
+
+    #[tokio::test]
+    async fn a_meeting_kept_on_this_computer_gets_no_report() {
+        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nLeaked\n")]);
+        let (settings, meetings, reports) = services("private");
+        save_endpoint(&settings, &server);
+        meetings.update("m1", false, |m| {
+            m.local_only = Some(true);
+            m.status = "completed".into();
+        });
+        assert_eq!(reports.make("m1").unwrap_err(), "This meeting is kept on this computer, so no report is made.");
+        reports.after_meeting("m1");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(server.requests().is_empty());
+        assert_eq!(meetings.get("m1").unwrap().status, "completed");
+    }
+
+    #[tokio::test]
+    async fn make_says_why_it_cannot_start() {
+        let (_, meetings, reports) = services("why");
+        meetings.update("m1", false, |m| m.status = "completed".into());
+        assert_eq!(reports.make("m1").unwrap_err(), "Add your API key or a local model first, at the bottom of the Answers tab.");
+        assert!(reports.make("nope").is_err());
+        assert_eq!(meetings.get("m1").unwrap().status, "completed");
+    }
+
+    #[tokio::test]
+    async fn after_a_meeting_the_report_is_written_in_the_background() {
+        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nWeekly sync\n")]);
+        let (settings, meetings, reports) = services("after");
+        save_endpoint(&settings, &server);
+        reports.after_meeting("m1");
+        until(|| meetings.get("m1").unwrap().status == "completed").await;
+        assert_eq!(meetings.get("m1").unwrap().title, "Weekly sync");
     }
 
     #[test]

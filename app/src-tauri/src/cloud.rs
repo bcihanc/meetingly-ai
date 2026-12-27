@@ -744,6 +744,7 @@ impl CloudSync {
             status: r["status"].as_str().unwrap_or("completed").into(),
             summary: r.get("summary").filter(|s| !s.is_null()).cloned(),
             local_only: None,
+            kind: existing.as_ref().and_then(|e| e.kind.clone()),
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(|| parse_time(r["created"].as_str().unwrap_or(""))),
             updated_at: updated,
             extra: Default::default(),

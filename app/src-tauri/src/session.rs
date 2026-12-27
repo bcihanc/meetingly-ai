@@ -85,6 +85,16 @@ pub struct RecordingSession {
     pub events: Events,
 }
 
+/// Who said a segment: You or Them when the channel is known, else the diarized speaker.
+pub fn segment_label(s: &Segment) -> Option<String> {
+    match (&s.channel, s.speaker) {
+        (Some(c), _) if c == "you" => Some("You".to_string()),
+        (Some(c), _) if c == "them" => Some("Them".to_string()),
+        (_, Some(n)) => Some(format!("Speaker {}", n + 1)),
+        _ => None,
+    }
+}
+
 /// Join segments, prefixing a speaker label (You / Them, or the diarized speaker) whenever it changes.
 pub fn format_transcript(segments: &[Segment]) -> String {
     let labelled = segments.iter().any(|s| s.channel.is_some() || s.speaker.is_some());
@@ -94,12 +104,7 @@ pub fn format_transcript(segments: &[Segment]) -> String {
     let mut lines: Vec<String> = vec![];
     let mut current: Option<String> = None;
     for s in segments {
-        let label = match (&s.channel, s.speaker) {
-            (Some(c), _) if c == "you" => "You".to_string(),
-            (Some(c), _) if c == "them" => "Them".to_string(),
-            (_, Some(n)) => format!("Speaker {}", n + 1),
-            _ => "Unknown".to_string(),
-        };
+        let label = segment_label(s).unwrap_or_else(|| "Unknown".to_string());
         if current.as_ref() != Some(&label) {
             lines.push(format!("{label}: {}", s.text));
             current = Some(label);
@@ -348,13 +353,8 @@ impl RecordingSession {
             f(&saved);
         }
         // The report runs in the background; the meeting syncs to the dashboard when it's done.
-        if !local {
-            if let Some(reports) = self.deps.reports.clone() {
-                let id = saved.id.clone();
-                tauri::async_runtime::spawn(async move {
-                    reports.generate(&id).await;
-                });
-            }
+        if let Some(reports) = &self.deps.reports {
+            reports.after_meeting(&saved.id);
         }
         Some(saved)
     }

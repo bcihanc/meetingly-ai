@@ -1,6 +1,7 @@
 //! Startup wiring and the IPC surface (port of electron/main.ts and electron/ipc/index.ts): the services, the
 //! renderer's invoke channels (shared/ipc.ts, unchanged), and the events pushed to the windows.
 
+use crate::archive;
 use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
 use crate::audio_capture::{self, AudioCapture};
 use crate::chat::{ChatDeps, ChatService};
@@ -48,6 +49,8 @@ pub struct App {
     audio: Mutex<Option<AudioCapture>>,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
     own_key_pending: AtomicBool,
+    /// The meeting `meetings:show` asked for, until the panel takes it.
+    meeting_pending: Mutex<Option<String>>,
     last_shortcuts: Mutex<String>,
 }
 
@@ -242,6 +245,7 @@ impl App {
             audio: Mutex::new(None),
             last_transcript: last_transcript.clone(),
             own_key_pending: AtomicBool::new(false),
+            meeting_pending: Mutex::new(None),
             last_shortcuts: Mutex::new(String::new()),
         });
         app.wire_events();
@@ -582,6 +586,13 @@ impl App {
         self.windows.send("chat", "ownkey:open", Value::Null);
     }
 
+    /// The panel on the Meetings tab with this meeting open.
+    fn show_meeting(&self, id: String) {
+        *self.meeting_pending.lock().unwrap() = Some(id.clone());
+        self.windows.show_panel("meetings", false);
+        self.windows.send("chat", "meetings:open", json!(id));
+    }
+
     /// Quitting mid-session saves it like Finish: the meeting and its .txt now, the report on the next start.
     pub fn quit(self: &Arc<Self>) {
         crate::info!("app", "quitting");
@@ -786,6 +797,22 @@ impl App {
                 Ok(self.settings.view())
             }
             "ownkey:pending" => Ok(json!(self.own_key_pending.swap(false, Ordering::SeqCst))),
+            "meetings:list" => Ok(self.meetings.read(|all| {
+                let mut newest: Vec<_> = all.iter().collect();
+                newest.sort_by(|a, b| b.start_time.total_cmp(&a.start_time));
+                json!(newest.into_iter().map(archive::item).collect::<Vec<_>>())
+            })),
+            "meetings:search" => Ok(self.meetings.read(|all| json!(archive::find(all, &s(0))))),
+            "meetings:get" => Ok(self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null))),
+            "meetings:report" => {
+                self.reports.make(&s(0))?;
+                ok
+            }
+            "meetings:show" => {
+                self.show_meeting(s(0));
+                ok
+            }
+            "meetings:pending" => Ok(json!(self.meeting_pending.lock().unwrap().take())),
             other => Err(format!("Unknown IPC channel: {other}")),
         }
     }

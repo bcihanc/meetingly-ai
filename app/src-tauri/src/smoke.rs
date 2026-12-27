@@ -21,7 +21,7 @@ fn shots(app: Arc<App>) {
         let dir = std::path::PathBuf::from(std::env::var("IGPT_SMOKE_SHOTS").unwrap_or_else(|_| std::env::temp_dir().join("meetingly-shots").to_string_lossy().into_owned()));
         let _ = std::fs::create_dir_all(&dir);
         tokio::time::sleep(Duration::from_secs(4)).await;
-        for tab in ["answers", "transcript", "settings"] {
+        for tab in ["answers", "transcript", "meetings", "settings"] {
             app.windows.show_panel(tab, false);
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let shot = tokio::task::spawn_blocking(|| -> Result<xcap::image::RgbaImage, String> {
