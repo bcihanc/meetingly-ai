@@ -17,6 +17,8 @@ type Emit = Arc<dyn Fn(FinalText, bool) + Send + Sync>;
 
 pub struct RefineQueue {
     waiting: Mutex<(BTreeMap<u32, FinalText>, u32)>,
+    /// Held while a line is handed on. `emit` must not call back into the queue, except for `waiting_text`.
+    handing_on: Mutex<()>,
     emit: Emit,
     timeout: Duration,
     max_waiting: usize,
@@ -28,7 +30,7 @@ impl RefineQueue {
     }
 
     pub fn with(emit: Emit, timeout: Duration, max_waiting: usize) -> Arc<RefineQueue> {
-        Arc::new(RefineQueue { waiting: Mutex::new((BTreeMap::new(), 1)), emit, timeout, max_waiting })
+        Arc::new(RefineQueue { waiting: Mutex::new((BTreeMap::new(), 1)), handing_on: Mutex::new(()), emit, timeout, max_waiting })
     }
 
     /// Starts waiting for an utterance; returns the id its second pass reports back with.
@@ -52,12 +54,11 @@ impl RefineQueue {
         };
         let me = self.clone();
         let timeout = self.timeout;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                tokio::time::sleep(timeout).await;
-                me.release(id, None);
-            });
-        }
+        // Not tokio::spawn: utterances come in on the speech worker's reader thread, which has no tokio runtime.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            me.release(id, None);
+        });
         id
     }
 
@@ -84,7 +85,13 @@ impl RefineQueue {
         }
     }
 
+    /// One at a time: the timers run on other threads, and the next line must not overtake one on its way out.
     fn release(&self, id: u32, text: Option<String>) {
+        let _turn = self.handing_on.lock().unwrap();
+        self.release_in_turn(id, text);
+    }
+
+    fn release_in_turn(&self, id: u32, text: Option<String>) {
         let channel = match self.waiting.lock().unwrap().0.get(&id) {
             Some(f) => f.channel,
             None => return,
@@ -92,7 +99,7 @@ impl RefineQueue {
         // Older utterances on the same channel go first, so a channel's lines never swap places.
         let older: Vec<u32> = self.waiting.lock().unwrap().0.iter().filter(|(k, f)| **k < id && f.channel == channel).map(|(k, _)| *k).collect();
         for o in older {
-            self.release(o, None);
+            self.release_in_turn(o, None);
         }
         let Some(f) = self.waiting.lock().unwrap().0.remove(&id) else { return };
         match text {
@@ -139,5 +146,43 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(q.size(), 0);
         assert_eq!(out.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn too_slow_also_counts_from_the_speech_workers_own_thread() {
+        let (q, out) = queue(30);
+        let held = q.clone();
+        std::thread::spawn(move || held.hold(fin(1, "live text"))).join().unwrap();
+        for _ in 0..200 {
+            if !out.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*out.lock().unwrap(), vec![("live text".to_string(), false)]);
+    }
+
+    #[tokio::test]
+    async fn a_line_still_being_handed_on_is_not_overtaken_by_the_next() {
+        let out = Arc::new(Mutex::new(vec![]));
+        let sink = out.clone();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let q = RefineQueue::with(
+            Arc::new(move |f: FinalText, _| {
+                if f.text == "one" {
+                    let _ = started.send(());
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                sink.lock().unwrap().push(f.text);
+            }),
+            Duration::from_millis(30),
+            4,
+        );
+        q.hold(fin(1, "one"));
+        has_started.recv().unwrap(); // too slow: its timer is handing it on
+        let next = q.hold(fin(1, "two"));
+        q.resolve(next, "two");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(*out.lock().unwrap(), vec!["one", "two"]);
     }
 }
