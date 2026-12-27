@@ -7,10 +7,13 @@ use base64::Engine;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 /// How much of the documents goes along with one answer.
@@ -22,6 +25,10 @@ const MAX_NAME_CHARS: usize = 200;
 const PASSAGE_CHARS: usize = 500;
 /// A file not read within this time is given up.
 const EXTRACT_LIMIT: Duration = Duration::from_secs(30);
+/// What is read back from the extraction process: the longest text in UTF-8, and a little around it.
+const MAX_OUTPUT_BYTES: u64 = MAX_TEXT_CHARS as u64 * 4 + 1024;
+/// The extraction process's exit code when the last line it wrote says why a file cannot be used.
+const REFUSED: i32 = 2;
 
 fn unreadable() -> String {
     t("This file could not be read.")
@@ -70,17 +77,64 @@ fn checked_length(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `extract` on a thread of its own: the PDF library can panic or hang on a damaged file.
+/// `extract` in a process of its own: a damaged PDF can overflow the stack of the PDF library or never leave it,
+/// and neither may take the app along.
 pub async fn extract_apart(name: String, bytes: Vec<u8>) -> Result<String, String> {
-    apart(EXTRACT_LIMIT, move || extract(&name, bytes)).await
+    let app = std::env::current_exe().map_err(|_| unreadable())?;
+    apart(worker_command(app, &name), bytes, EXTRACT_LIMIT).await
 }
 
-async fn apart(limit: Duration, work: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<String, String> {
-    // A thread that hangs cannot be stopped: it is left to run, and only its result is given up.
-    match tokio::time::timeout(limit, tokio::task::spawn_blocking(work)).await {
-        Ok(Ok(result)) => result,
+fn worker_command(app: PathBuf, name: &str) -> Command {
+    let mut command = Command::new(app);
+    command.arg("--extract-text").arg(name);
+    command
+}
+
+/// Gives the file to the worker and takes its answer. It is killed at the limit, or when the call is dropped.
+async fn apart(mut command: Command, bytes: Vec<u8>, limit: Duration) -> Result<String, String> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let answer = async {
+        let mut child = command.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?.take(MAX_OUTPUT_BYTES + 1);
+        let mut out = String::new();
+        // At once, so that neither side waits on a full pipe. Dropping stdin ends the input.
+        let (sent, read) = tokio::join!(async move { stdin.write_all(&bytes).await }, stdout.read_to_string(&mut out));
+        if read.ok()? as u64 > MAX_OUTPUT_BYTES {
+            return None;
+        }
+        match child.wait().await.ok()?.code()? {
+            0 if sent.is_ok() => Some(Ok(out)),
+            // The worker knows no interface language: its line is the English text, which is the key.
+            REFUSED => Some(Err(t(out.lines().last()?))),
+            _ => None,
+        }
+    };
+    match tokio::time::timeout(limit, answer).await {
+        Ok(Some(result)) => result,
         _ => Err(unreadable()),
     }
+}
+
+/// The `--extract-text <file name>` process: the file on stdin, its text on stdout. A file that cannot be used ends
+/// it with code 2 and one line saying why. Nothing of the app is started, and nothing else is written.
+pub fn worker(name: &str) -> ! {
+    let mut bytes = vec![];
+    let result = std::io::stdin()
+        .lock()
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())
+        .and_then(|_| extract(name, bytes));
+    let (output, code) = match result {
+        Ok(text) => (text, 0),
+        Err(why) => (why, REFUSED),
+    };
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout.write_all(output.as_bytes()).and_then(|_| stdout.flush());
+    std::process::exit(if written.is_ok() { code } else { 1 })
 }
 
 /// UTF-8, UTF-16 with its mark, and otherwise Windows-1254, which old Turkish text files are in.
@@ -368,7 +422,6 @@ impl DocumentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     const UNREADABLE: &str = "This file could not be read.";
 
@@ -396,27 +449,42 @@ mod tests {
         zipped("word/document.xml", xml.as_bytes())
     }
 
-    /// A valid one-page PDF with nothing on the page, like a scan without its picture.
-    fn blank_pdf() -> Vec<u8> {
-        let objects = [
-            "<</Type/Catalog/Pages 2 0 R>>",
-            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
-            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Resources<<>>/Contents 4 0 R>>",
-            "<</Length 0>>\nstream\n\nendstream",
-        ];
+    /// A valid PDF of these objects, the first of them the catalog.
+    fn pdf(objects: &[&str]) -> Vec<u8> {
         let mut pdf = String::from("%PDF-1.4\n");
         let mut offsets = vec![];
         for (i, object) in objects.iter().enumerate() {
             offsets.push(pdf.len());
             pdf += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
         }
-        let xref = pdf.len();
-        pdf += "xref\n0 5\n0000000000 65535 f \n";
+        let (xref, size) = (pdf.len(), objects.len() + 1);
+        pdf += &format!("xref\n0 {size}\n0000000000 65535 f \n");
         for at in offsets {
             pdf += &format!("{at:010} 00000 n \n");
         }
-        pdf += &format!("trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
+        pdf += &format!("trailer\n<</Size {size}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
         pdf.into_bytes()
+    }
+
+    /// One page with nothing on it, like a scan without its picture.
+    fn blank_pdf() -> Vec<u8> {
+        pdf(&[
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Resources<<>>/Contents 4 0 R>>",
+            "<</Length 0>>\nstream\n\nendstream",
+        ])
+    }
+
+    /// A page with a drawing that draws itself: the PDF library follows it until its stack overflows.
+    fn self_drawing_pdf() -> Vec<u8> {
+        pdf(&[
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Resources<</XObject<</X 5 0 R>>>>/Contents 4 0 R>>",
+            "<</Length 5>>\nstream\n/X Do\nendstream",
+            "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Resources<</XObject<</X 5 0 R>>>>/Length 5>>\nstream\n/X Do\nendstream",
+        ])
     }
 
     #[test]
@@ -507,16 +575,76 @@ mod tests {
         assert_eq!(from_base64("!!!!").unwrap_err(), UNREADABLE);
     }
 
+    const WORKER: &str = "MEETINGLY_TEST_EXTRACT";
+    /// What the test harness writes before the test it runs.
+    const HARNESS: &str = "\nrunning 1 test\n";
+
+    /// Not a test: `cargo test --lib` builds no app executable, so the tests below start their own as the worker.
+    #[test]
+    #[ignore]
+    fn worker_entry() {
+        let Ok(name) = std::env::var(WORKER) else { return };
+        if let Some(mark) = name.strip_prefix("hang:") {
+            std::fs::write(format!("{mark}.started"), "").unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+            std::fs::write(format!("{mark}.survived"), "").unwrap();
+            std::process::exit(0);
+        }
+        worker(&name)
+    }
+
+    fn test_worker(name: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["documents::tests::worker_entry", "--exact", "--ignored"]).env(WORKER, name);
+        command
+    }
+
+    async fn through_worker(name: &str, bytes: Vec<u8>) -> Result<String, String> {
+        let out = apart(test_worker(name), bytes, Duration::from_secs(30)).await?;
+        Ok(out.strip_prefix(HARNESS).unwrap_or_else(|| panic!("{out:?}")).to_string())
+    }
+
     #[tokio::test]
-    async fn a_crash_or_a_hang_while_reading_becomes_an_error() {
-        let second = Duration::from_secs(1);
-        assert_eq!(apart(second, || panic!("inside the PDF library")).await.unwrap_err(), UNREADABLE);
-        let slow = apart(Duration::from_millis(20), || {
-            std::thread::sleep(Duration::from_millis(300));
-            Ok("late".into())
-        });
-        assert_eq!(slow.await.unwrap_err(), UNREADABLE);
-        assert_eq!(extract_apart("a.txt".into(), b"Ada".to_vec()).await.unwrap(), "Ada");
+    async fn the_worker_process_gives_the_same_text_and_the_same_messages() {
+        for f in ["cv-tr.pdf", "cv-tr.docx"] {
+            assert_eq!(through_worker(f, fixture(f)).await, extract(f, fixture(f)), "{f}");
+        }
+        // More than a pipe holds, both ways.
+        let long = "ğ".repeat(1_000_000);
+        assert_eq!(through_worker("a.txt", long.clone().into_bytes()).await, Ok(long));
+        for (name, bytes) in [("a.exe", b"MZ".to_vec()), ("scan.pdf", blank_pdf()), ("a.txt", vec![b' '; MAX_FILE_BYTES + 10])] {
+            let here = extract(name, bytes.clone()).unwrap_err();
+            assert_eq!(through_worker(name, bytes).await, Err(here), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pdf_that_crashes_the_reader_fails_only_that_import() {
+        // It does crash the process that reads it, rather than being refused by it.
+        let mut child = test_worker("a.pdf").into_std();
+        let mut child = child.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&self_drawing_pdf()).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!matches!(status.code(), Some(0 | REFUSED)), "{status}");
+
+        assert_eq!(through_worker("a.pdf", self_drawing_pdf()).await.unwrap_err(), UNREADABLE);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_never_ends_is_killed_at_the_limit() {
+        let mark = tmp("hang").with_file_name("worker");
+        let name = format!("hang:{}", mark.display());
+        let result = apart(test_worker(&name), b"x".to_vec(), Duration::from_secs(2)).await;
+        assert_eq!(result.unwrap_err(), UNREADABLE);
+        assert!(mark.with_extension("started").exists(), "the worker must have run");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!mark.with_extension("survived").exists(), "it was left running");
+    }
+
+    #[test]
+    fn the_app_executable_is_started_as_the_worker_with_the_file_name() {
+        let command = worker_command("meetingly".into(), "Özgeçmiş.pdf");
+        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), ["--extract-text", "Özgeçmiş.pdf"]);
     }
 
     #[test]

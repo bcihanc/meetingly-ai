@@ -93,6 +93,8 @@ fn dev_tool(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
         // The same executable is also the speech worker (asr/mod.rs).
         Some("--asr-worker") => asr::worker_main(),
+        // And the one that reads a document, so that a broken file cannot close the app (documents.rs).
+        Some("--extract-text") => documents::worker(args.get(2).map_or("", String::as_str)),
         Some("--audio-spike") => run(audio_spike::run(&args[2..]), "audio spike"),
         Some("--asr-spike") => run(asr_spike::run(&args[2..]), "asr spike"),
         Some("--chat-sim") => run(chat_sim::run(&args[2..]), "chat simulator"),
