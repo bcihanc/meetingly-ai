@@ -177,7 +177,7 @@ impl SuggestionService {
             return false;
         }
         if let Some(action) = SHARED.quick_actions.iter().find(|a| a.id == id) {
-            tokio::spawn(self.chat.clone().send(t(&action.label), Some(action.prompt.clone())));
+            tauri::async_runtime::spawn(self.chat.clone().send(t(&action.label), Some(action.prompt.clone())));
             return true;
         }
         let item = {
@@ -188,7 +188,7 @@ impl SuggestionService {
             item
         };
         self.emit_state();
-        tokio::spawn(self.chat.clone().send(item.text, None));
+        tauri::async_runtime::spawn(self.chat.clone().send(item.text, None));
         true
     }
 
@@ -199,7 +199,7 @@ impl SuggestionService {
             s.timer
         };
         let me = self.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             if me.state.lock().unwrap().timer == ticket {
                 me.run(false).await;

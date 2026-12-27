@@ -116,6 +116,16 @@ pub fn session_changed(was: &str, now: &str, session: &RecordingSession, chat: &
     }
 }
 
+/// A finished utterance, on whichever thread the speech engine handed it on: the on-device one reads its worker on a
+/// plain thread, where tokio::spawn panics.
+pub fn utterance_heard(utterance: &Value, chat: &Arc<ChatService>, suggestions: &Arc<SuggestionService>) {
+    // Queued here and checked later: the end of the session drops what has not been checked yet.
+    if serde_json::from_value(utterance.clone()).is_ok_and(|heard| chat.hear(&heard)) {
+        tauri::async_runtime::spawn(chat.clone().drain());
+    }
+    suggestions.on_utterance();
+}
+
 impl App {
     /// Builds every service and wires them together. Runs inside Tauri's setup.
     pub fn start(handle: &AppHandle, bridge: String) -> Result<Arc<App>, String> {
@@ -443,11 +453,7 @@ impl App {
         self.session.events.on("utterance", move |u| {
             let Some(a) = me.upgrade() else { return };
             a.windows.broadcast("session:utterance", u.clone());
-            // Queued here and checked later: the end of the session drops what has not been checked yet.
-            if serde_json::from_value(u.clone()).is_ok_and(|heard| a.chat.hear(&heard)) {
-                tauri::async_runtime::spawn(a.chat.clone().drain());
-            }
-            a.suggestions.on_utterance();
+            utterance_heard(u, &a.chat, &a.suggestions);
         });
         let w2 = w.clone();
         self.suggestions.events.on("state", move |s| w2.broadcast("suggestions:state", s.clone()));

@@ -254,7 +254,7 @@ impl RecordingSession {
         } else {
             self.set_status("connecting", None);
             if let Some(me) = self.arc() {
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     match me.open_socket().await {
                         Ok(()) => {
                             me.set_status("recording", None);
@@ -313,7 +313,7 @@ impl RecordingSession {
         if !local {
             if let Some(reports) = self.deps.reports.clone() {
                 let id = saved.id.clone();
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     reports.generate(&id).await;
                 });
             }
@@ -361,7 +361,7 @@ impl RecordingSession {
         // Words heard in the old language don't start an utterance together with the new ones.
         self.state.lock().unwrap().pending.clear();
         let Some(me) = self.arc() else { return };
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let generation_before = me.state.lock().unwrap().generation;
             match me.open_socket().await {
                 Ok(()) => me.sync_engine(),
@@ -499,7 +499,7 @@ impl RecordingSession {
         };
         self.emit_state();
         let Some(me) = self.arc() else { return };
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
             me.state.lock().unwrap().reconnect_pending = false;
             if me.status() == "idle" {
@@ -802,6 +802,7 @@ mod tests {
         session: Arc<RecordingSession>,
         socket: Arc<Mutex<Option<Arc<FakeSocket>>>>,
         chat: Arc<ChatService>,
+        suggestions: Arc<SuggestionService>,
         server: TestServer,
     }
 
@@ -821,20 +822,21 @@ mod tests {
             can_auto_answer: None,
         });
         let suggestions = SuggestionService::new(settings, llm, session.clone(), chat.clone());
-        let (s, c, was) = (Arc::downgrade(&session), chat.clone(), Mutex::new("idle".to_string()));
+        let (s, c, g, was) = (Arc::downgrade(&session), chat.clone(), suggestions.clone(), Mutex::new("idle".to_string()));
         session.events.on("state", move |_| {
             let mut was = was.lock().unwrap();
             let now = s.upgrade().unwrap().status();
-            crate::app::session_changed(&was, &now, &s.upgrade().unwrap(), &c, &suggestions);
+            crate::app::session_changed(&was, &now, &s.upgrade().unwrap(), &c, &g);
             *was = now;
         });
+        // On the test's own thread, unlike app::utterance_heard: a check starts only when the test waits.
         let c = chat.clone();
         session.events.on("utterance", move |u| {
             if c.hear(&serde_json::from_value(u.clone()).unwrap()) {
                 tokio::spawn(c.clone().drain());
             }
         });
-        Wired { session, socket, chat, server }
+        Wired { session, socket, chat, suggestions, server }
     }
 
     impl Wired {
@@ -857,18 +859,30 @@ mod tests {
         keep_local(&w.session, true);
         w.session.start().await.unwrap();
         w.hear("What salary did you offer?");
-        for _ in 0..200 {
-            if w.chat.history().len() == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until("the answer", || w.chat.history().len() == 2).await;
         assert_eq!(w.server.requests().len(), 1, "during the meeting it is answered as usual");
 
         w.hear("And what bonus did you promise?");
         w.session.finish().await; // before the check of those words had a turn
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(w.server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn words_from_the_speech_thread_are_checked_and_read_for_suggestions() {
+        let w = wired();
+        w.session.deps.settings.update(&json!({ "suggestions": true }), Origin::Local);
+        w.session.start().await.unwrap();
+        // Enough text for a first suggestion, in an utterance that is still open.
+        said(&w.socket.lock().unwrap().clone().unwrap(), &"We ship in May and need a price. ".repeat(4), "them", false);
+        let (chat, suggestions) = (w.chat.clone(), w.suggestions.clone());
+        let heard = json!({ "text": "What is your price?", "speaker": null, "channel": "them", "timestamp": 0.0 });
+        on_a_plain_thread(move || crate::app::utterance_heard(&heard, &chat, &suggestions));
+        // Suggestions wait two seconds for more words.
+        until("both requests", || w.server.requests().len() == 2).await;
+        let sent = w.server.requests();
+        assert!(sent.iter().any(|r| r.contains("Heard in the meeting: \\\"What is your price?")));
+        assert!(sent.iter().any(|r| r.contains("NEW since your last suggestions")));
     }
 
     #[tokio::test]
@@ -1004,17 +1018,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The speech worker reports, and the global shortcuts arrive, on threads that are not tokio's.
+    fn on_a_plain_thread(f: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(f).join().expect("no panic on a plain thread");
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("waited 5 seconds for {what}");
+    }
+
     #[tokio::test]
     async fn an_engine_that_closes_on_its_own_is_reconnected() {
         let (session, socket, _m) = setup();
         session.start().await.unwrap();
         let first = socket.lock().unwrap().clone().unwrap();
-        (first.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false });
+        let closed = first.clone();
+        on_a_plain_thread(move || (closed.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false }));
         assert!(session.state()["notice"].as_str().unwrap().contains("reconnecting (1/5)"));
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        until("the new engine", || session.state()["notice"].is_null()).await;
         let second = socket.lock().unwrap().clone().unwrap();
         assert!(!Arc::ptr_eq(&first, &second) && second.is_open());
-        assert_eq!(session.state()["notice"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn the_listen_shortcut_resumes_after_the_engine_is_gone() {
+        let (session, socket, _m) = setup();
+        session.start().await.unwrap();
+        session.pause();
+        let first = socket.lock().unwrap().clone().unwrap();
+        first.close();
+        let s = session.clone();
+        on_a_plain_thread(move || {
+            s.resume();
+        });
+        until("recording", || session.status() == "recording").await;
+        let second = socket.lock().unwrap().clone().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second) && second.is_open());
+    }
+
+    #[tokio::test]
+    async fn a_new_meeting_language_reopens_the_engine_from_any_thread() {
+        let (session, socket, _m) = setup();
+        session.start().await.unwrap();
+        let first = socket.lock().unwrap().clone().unwrap();
+        session.deps.settings.update(&json!({ "audioLanguage": "tr" }), Origin::Local);
+        let s = session.clone();
+        on_a_plain_thread(move || s.sync_engine());
+        until("the new engine", || socket.lock().unwrap().as_ref().is_some_and(|now| !Arc::ptr_eq(&first, now) && now.is_open())).await;
     }
 
     #[test]
