@@ -527,7 +527,17 @@ assert_eq!(meeting.transcript[0].channel.as_deref(), Some("them")); // the quest
 
 ## Baseline
 
-Filled in by Task 1.
+Measured on 2026-12-27 on macOS arm64 (Node 24.22.2, cargo 1.97.0), before any change. Nothing failed.
+
+| Command | Pass | Fail | Skipped | Time |
+|---|---|---|---|---|
+| `npm run typecheck` | clean | 0 | - | 5 s |
+| `npm test` | 151 tests in 17 files | 0 | 0 | 3 s |
+| `cargo test --lib`, first build | 76 | 0 | 0 ignored | 92 s |
+| `cargo test --lib`, warm | 76 | 0 | 0 ignored | 2 s |
+| `cd relay && npm test` | 46 | 0 | 0 | 2 s |
+
+`npm install`, `npm ci` and the builds left the lock files unchanged.
 
 ## Not tested
 
