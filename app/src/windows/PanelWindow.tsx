@@ -558,7 +558,7 @@ function Transcript(props: {
         </div>
       )}
       <div className="flex items-center gap-1 border-t border-white/10 p-1.5">
-        <Select value={source} onChange={(e) => onSource(e.target.value as AudioSource)} className="h-7 min-w-0 flex-1 bg-black/30 px-2 py-0 text-[11px]" title={t("What to transcribe")}>
+        <Select value={source} onChange={(e) => onSource(e.target.value as AudioSource)} className="h-7 min-w-0 flex-[3] bg-black/30 px-1 py-0 text-[11px]" title={t("What to transcribe")}>
           {(Object.keys(AUDIO_SOURCE_LABELS) as AudioSource[]).map((s) => <option key={s} value={s}>{t(AUDIO_SOURCE_LABELS[s])}</option>)}
         </Select>
         {source !== "system" && <MicPicker value={deviceId} onChange={onDevice} />}
@@ -736,7 +736,7 @@ function MicPicker({ value, onChange, className }: { value: string; onChange: (i
   const refresh = () => void listAudioInputs().then(setDevices).catch(() => setDevices([]))
   useEffect(refresh, [])
   return (
-    <Select value={value} onChange={(e) => onChange(e.target.value)} onFocus={refresh} className={className ?? "h-7 min-w-0 flex-1 bg-black/30 px-2 py-0 text-[11px]"} title={t("Microphone")}>
+    <Select value={value} onChange={(e) => onChange(e.target.value)} onFocus={refresh} className={className ?? "h-7 min-w-0 flex-[2] bg-black/30 px-1 py-0 text-[11px]"} title={t("Microphone")}>
       <option value="">{t("Default microphone")}</option>
       {devices.map((d) => (
         <option key={d.id} value={d.id}>

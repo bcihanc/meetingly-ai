@@ -80,7 +80,7 @@ export function MeetingView({ id, line, notice, asking, onBack }: {
             <h2 className="selectable truncate text-[12.5px] font-semibold text-white" title={meeting.title}>{meeting.title || t("Untitled meeting")}</h2>
             <p className="text-[10.5px] text-white/40">{formatDate(meeting.startTime)} · {meetingDuration(meeting.duration)}</p>
             <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
-              {(meeting.summary || meeting.feedback) && <CopyButton label={t("Copy report")} text={() => reportText(meeting)} />}
+              {(meeting.summary || meeting.feedback) && <CopyButton label={meeting.feedback ? t("Copy feedback") : t("Copy report")} text={() => reportText(meeting)} />}
               {meeting.lines.length > 0 && <CopyButton label={t("Copy transcript")} text={() => transcriptText(meeting)} />}
             </div>
           </div>

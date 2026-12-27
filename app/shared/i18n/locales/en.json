@@ -61,6 +61,7 @@
  "Context size",
  "Conversation memory",
  "Copy",
+ "Copy feedback",
  "Copy report",
  "Copy transcript",
  "Could not download the speech model: {error}",
