@@ -117,12 +117,16 @@ const answers = {
   // An address outside this computer asks first; a model named "broken" fails its check.
   "private:save": ({ baseUrl, key, model, contextTokens, confirmed }) => {
     const url = baseUrl.trim().replace(/\/+$/, "")
-    const { host, hostname } = new URL(url)
-    if (!confirmed && (!/^(localhost|127\.0\.0\.1|192\.168\..*)$/.test(hostname) || model.endsWith("cloud"))) return { confirmHost: host, settings }
+    const { protocol, host, hostname } = new URL(url)
+    const local = /^(localhost|127\.0\.0\.1|192\.168\..*)$/.test(hostname)
+    const cloud = model.toLowerCase().endsWith("cloud")
+    const destination = cloud && local ? "Ollama's cloud" : host
+    if (!confirmed && (!local || cloud)) return { confirmHost: destination, unencrypted: !local && protocol === "http:", settings }
     if (model === "broken") throw new Error(`Error invoking remote method 'private:save': Error: ${host} answered 404: check the API address and the model name (broken).`)
     const hasKey = Boolean(key) || Boolean(settings.privateModel?.hasKey && settings.privateModel.baseUrl === url)
     const size = Math.min(Math.max(contextTokens ?? 4096, 2048), 1_000_000)
-    return { confirmHost: null, settings: answers["settings:update"]({ privateModel: { baseUrl: url, model, hasKey, contextTokens: size } }) }
+    const privateModel = { baseUrl: url, model, hasKey, contextTokens: size, destination }
+    return { confirmHost: null, unencrypted: false, settings: answers["settings:update"]({ privateModel }) }
   },
   "private:clear": () => answers["settings:update"]({ privateModel: null }),
   "audio:devices": [],

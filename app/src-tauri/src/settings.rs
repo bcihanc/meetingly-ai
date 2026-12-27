@@ -327,7 +327,8 @@ impl SettingsStore {
             None => Value::Null,
         };
         v["privateModel"] = match &s.private_model {
-            Some(m) => json!({ "baseUrl": m.base_url, "model": m.model, "hasKey": !m.key.is_empty(), "contextTokens": m.context_tokens }),
+            Some(m) => json!({ "baseUrl": m.base_url, "model": m.model, "hasKey": !m.key.is_empty(), "contextTokens": m.context_tokens,
+                "destination": crate::private_model::destination(&m.base_url, &m.model) }),
             None => Value::Null,
         };
         v["version"] = json!(self.meta.version);
@@ -512,7 +513,7 @@ mod tests {
         let store = SettingsStore::new(file.clone(), meta());
         store.update(&json!({ "privateModel": { "baseUrl": "http://localhost:11434/v1", "model": "m", "key": "enc:hidden", "contextTokens": 100 } }), Origin::Local);
         let v = store.view();
-        assert_eq!(v["privateModel"], json!({ "baseUrl": "http://localhost:11434/v1", "model": "m", "hasKey": true, "contextTokens": 2048 }));
+        assert_eq!(v["privateModel"], json!({ "baseUrl": "http://localhost:11434/v1", "model": "m", "hasKey": true, "contextTokens": 2048, "destination": "localhost:11434" }));
         assert!(!v.to_string().contains("enc:hidden"));
         assert_eq!(SettingsStore::new(file, meta()).get().private_model.unwrap().key, "enc:hidden", "kept across a restart");
         store.update(&json!({ "privateModel": null }), Origin::Local);

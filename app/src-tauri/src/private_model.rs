@@ -16,7 +16,22 @@ use url::{Host, Url};
 /// Whether text sent to this model goes beyond this computer and the local network. An address that cannot be read
 /// counts as leaving, and so does an Ollama "cloud" model, which runs on Ollama's servers from a local address.
 pub fn leaves_this_network(base_url: &str, model: &str) -> bool {
-    model.trim().to_lowercase().ends_with("cloud") || !is_local_address(base_url)
+    is_cloud_model(model) || !is_local_address(base_url)
+}
+
+/// An Ollama "cloud" model: the server passes the request on to Ollama's own servers.
+fn is_cloud_model(model: &str) -> bool {
+    model.trim().to_lowercase().ends_with("cloud")
+}
+
+/// Where the text ends up, in words for the user: the server's host, except that a cloud model on a server of this
+/// network sends it on to Ollama.
+pub fn destination(base_url: &str, model: &str) -> String {
+    if is_cloud_model(model) && is_local_address(base_url) {
+        t("Ollama's cloud")
+    } else {
+        host_of(base_url)
+    }
 }
 
 fn is_local_address(base_url: &str) -> bool {
@@ -72,8 +87,9 @@ pub struct PrivateModelInput {
 #[derive(Debug, PartialEq)]
 pub enum Saved {
     Done,
-    /// Nothing was sent or saved: ask the user first.
-    Confirm { host: String },
+    /// Nothing was sent or saved: ask the user first. `host` is the destination; `unencrypted` says the text would
+    /// cross other networks as plain HTTP.
+    Confirm { host: String, unencrypted: bool },
 }
 
 pub struct PrivateModelService {
@@ -99,7 +115,8 @@ impl PrivateModelService {
     pub async fn save(&self, input: PrivateModelInput) -> Result<Saved, String> {
         let (base_url, model) = own_key::address_and_model(&input.base_url, input.model.as_deref())?;
         if !input.confirmed && leaves_this_network(&base_url, &model) {
-            return Ok(Saved::Confirm { host: host_of(&base_url) });
+            let plain = base_url.to_lowercase().starts_with("http://");
+            return Ok(Saved::Confirm { host: destination(&base_url, &model), unencrypted: plain && !is_local_address(&base_url) });
         }
         let key = self.key_for(&input.key, &base_url)?;
         // A local model may have to load before its first answer.
@@ -136,8 +153,9 @@ pub struct PinnedModel {
 }
 
 impl PinnedModel {
+    /// Where this model's text goes, as `destination` names it.
     pub fn host(&self) -> String {
-        host_of(&self.route.url)
+        destination(&self.route.url, &self.route.model)
     }
 
     pub fn context_tokens(&self) -> u32 {
@@ -313,15 +331,35 @@ mod tests {
         let server = TestServer::start(vec![Reply::Text("OK")]);
         let settings = temp_settings("confirm");
         let service = PrivateModelService::new(settings.clone());
-        let host = crate::own_key::host_of(&server.url);
         // An Ollama "cloud" model on this computer still runs somewhere else.
-        assert_eq!(service.save(input(&server.url, "big-cloud", false)).await.unwrap(), Saved::Confirm { host });
+        let confirm = Saved::Confirm { host: "Ollama's cloud".into(), unencrypted: false };
+        assert_eq!(service.save(input(&server.url, "big-cloud", false)).await.unwrap(), confirm);
         assert!(server.requests().is_empty() && settings.get().private_model.is_none());
         assert_eq!(service.save(input(&server.url, "big-cloud", true)).await.unwrap(), Saved::Done);
         assert_eq!(server.requests().len(), 1);
         assert_eq!(settings.view()["privateModel"]["model"], "big-cloud");
+        assert_eq!(settings.view()["privateModel"]["destination"], "Ollama's cloud");
+        assert_eq!(service.pin().unwrap().host(), "Ollama's cloud");
         service.clear();
         assert_eq!(settings.view()["privateModel"], Value::Null);
+    }
+
+    #[test]
+    fn the_destination_is_where_the_text_ends_up() {
+        assert_eq!(destination("http://localhost:11434/v1", "gpt-oss:120b-cloud"), "Ollama's cloud");
+        assert_eq!(destination("http://192.168.1.20:8080/v1", "llama3.1"), "192.168.1.20:8080");
+        assert_eq!(destination("https://llm.example.com/v1", "llama3.1"), "llm.example.com");
+        // The text reaches that server first, whatever it calls its model.
+        assert_eq!(destination("https://llm.example.com/v1", "my-cloud"), "llm.example.com");
+    }
+
+    #[tokio::test]
+    async fn an_unencrypted_connection_out_of_the_network_is_said() {
+        let service = PrivateModelService::new(temp_settings("plain"));
+        for (url, unencrypted) in [("http://llm.example.com/v1", true), ("HTTP://llm.example.com/v1", true), ("https://llm.example.com/v1", false)] {
+            let confirm = Saved::Confirm { host: "llm.example.com".into(), unencrypted };
+            assert_eq!(service.save(input(url, "m", false)).await.unwrap(), confirm, "{url}");
+        }
     }
 
     #[tokio::test]

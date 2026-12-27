@@ -28,7 +28,7 @@ import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine }
 import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
 import { speakerText, startsNewSession } from "@/lib/meetings"
-import { cn, copyText, hostOf } from "@/lib/utils"
+import { cn, copyText } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
 import { Select, Toggle } from "@/components/ui/fields"
@@ -640,7 +640,7 @@ function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
       <SettingRow
         label={t("Private model")}
         hint={t("Makes reports and answers questions about meetings kept on this computer.")}
-        detail={current ? t("{model} at {host}", { model: current.model, host: hostOf(current.baseUrl) }) : undefined}
+        detail={current ? t("{model} at {destination}", { model: current.model, destination: current.destination }) : undefined}
       >
         {!open && (
           <div className="flex shrink-0 gap-1">

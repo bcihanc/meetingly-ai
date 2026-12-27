@@ -806,11 +806,11 @@ impl App {
             }
             "private:save" => {
                 let input: PrivateModelInput = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
-                let confirm_host = match self.private_model.save(input).await? {
-                    Saved::Done => None,
-                    Saved::Confirm { host } => Some(host),
+                let (confirm_host, unencrypted) = match self.private_model.save(input).await? {
+                    Saved::Done => (None, false),
+                    Saved::Confirm { host, unencrypted } => (Some(host), unencrypted),
                 };
-                Ok(json!({ "confirmHost": confirm_host, "settings": self.settings.view() }))
+                Ok(json!({ "confirmHost": confirm_host, "unencrypted": unencrypted, "settings": self.settings.view() }))
             }
             "private:clear" => {
                 self.private_model.clear();

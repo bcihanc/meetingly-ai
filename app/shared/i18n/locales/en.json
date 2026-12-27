@@ -108,6 +108,7 @@
  "Off",
  "Off: just the transcript, nothing is sent to the AI for them.",
  "Ollama",
+ "Ollama's cloud",
  "On Linux, pick the \"Monitor of …\" input device in Settings to capture system audio.",
  "On this computer (private, free)",
  "Open saved transcripts",
@@ -172,6 +173,7 @@
  "The account service is unavailable. Try again in a minute.",
  "The code expired before the browser confirmed it.",
  "The code expired. Start again.",
+ "The connection is not encrypted.",
  "The key stays on this computer.",
  "The language spoken in the meeting.",
  "The live transcript shows here while listening.",
@@ -236,7 +238,7 @@
  "{host} says you are over your rate limit or out of credits.",
  "{label} (system audio)",
  "{minutes} min",
- "{model} at {host}",
+ "{model} at {destination}",
  "{s}s",
  "{title}: not captured"
 ]

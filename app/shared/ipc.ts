@@ -98,8 +98,8 @@ export interface InvokeMap {
   "ownkey:save": (input: OwnKeyInput) => SettingsView
   "ownkey:clear": () => SettingsView
   "private:models": (input: OwnKeyInput) => string[]
-  /** A confirmHost means nothing was sent or saved: the text would leave this network for that host. */
-  "private:save": (input: PrivateModelInput) => { confirmHost: string | null; settings: SettingsView }
+  /** A confirmHost means nothing was sent or saved: the text would leave this network for that destination. */
+  "private:save": (input: PrivateModelInput) => { confirmHost: string | null; unencrypted: boolean; settings: SettingsView }
   "private:clear": () => SettingsView
   /** True once after the tray asked for the own-key form (the panel takes it when it loads). */
   "ownkey:pending": () => boolean

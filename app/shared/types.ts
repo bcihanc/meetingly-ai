@@ -220,6 +220,8 @@ export interface PrivateModel extends OwnKey {
 
 export interface PrivateModelView extends OwnKeyView {
   contextTokens: number
+  /** Where the text ends up: the host, or Ollama's cloud for a cloud model on this network. */
+  destination: string
 }
 
 export interface PrivateModelInput extends OwnKeyInput {

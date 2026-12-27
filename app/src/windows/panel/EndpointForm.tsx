@@ -17,7 +17,7 @@ export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PR
   current: OwnKeyView | null
   defaultBaseUrl?: string
   onModels: (input: OwnKeyInput) => Promise<string[]>
-  onSave: (input: OwnKeyInput & { confirmed?: boolean }) => Promise<{ confirmHost: string | null } | void>
+  onSave: (input: OwnKeyInput & { confirmed?: boolean }) => Promise<{ confirmHost: string | null; unencrypted: boolean } | void>
   onClose?: () => void
   children?: ReactNode
 }) {
@@ -30,7 +30,7 @@ export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PR
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // What waits for a yes; any edit drops it, so the yes is always to the host that was named.
-  const [confirm, setConfirm] = useState<{ host: string; input: OwnKeyInput } | null>(null)
+  const [confirm, setConfirm] = useState<{ host: string; unencrypted: boolean; input: OwnKeyInput } | null>(null)
   const keepsSavedKey = Boolean(current?.hasKey && current.baseUrl === baseUrl.trim().replace(/\/+$/, ""))
 
   const loadModels = async (url = baseUrl, apiKey = key) => {
@@ -55,7 +55,7 @@ export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PR
     setConfirm(null)
     try {
       const answer = await onSave(confirmed ? { ...input, confirmed } : input)
-      if (answer?.confirmHost) setConfirm({ host: answer.confirmHost, input })
+      if (answer?.confirmHost) setConfirm({ host: answer.confirmHost, unencrypted: answer.unencrypted, input })
       else onClose?.()
     } catch (err) {
       setError(invokeError(err))
@@ -123,6 +123,7 @@ export function EndpointForm({ title, note, current, defaultBaseUrl = OWN_KEY_PR
       {confirm && (
         <p role="alert" className="mt-1.5 break-words rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
           {t("Text from private meetings will leave this computer and go to {host}. Use it anyway?", { host: confirm.host })}
+          {confirm.unencrypted && <span className="block">{t("The connection is not encrypted.")}</span>}
         </p>
       )}
       <div className="mt-1.5 flex items-center gap-1">
