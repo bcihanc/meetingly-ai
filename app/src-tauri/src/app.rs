@@ -841,6 +841,10 @@ impl App {
                 let ask: Ask = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
                 self.meeting_questions.ask(ask).await
             }
+            "meetings:ask-cancel" => {
+                self.meeting_questions.cancel();
+                ok
+            }
             "meetings:ask-clear" => {
                 self.meeting_questions.clear();
                 ok

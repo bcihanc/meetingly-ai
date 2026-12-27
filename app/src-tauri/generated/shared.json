@@ -400,6 +400,7 @@
     "meetings:show",
     "meetings:pending",
     "meetings:ask",
+    "meetings:ask-cancel",
     "meetings:ask-clear",
     "audio:start",
     "audio:stop",

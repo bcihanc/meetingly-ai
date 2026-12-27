@@ -57,7 +57,7 @@ pub struct MeetingQuestions {
 
 #[derive(Default)]
 struct State {
-    /// Cancelled, under the state's lock, by the next question and by `clear`.
+    /// Cancelled, under the state's lock, by the next question, `cancel` and `clear`.
     running: CancellationToken,
     thread: Option<Thread>,
 }
@@ -435,7 +435,7 @@ pub fn clean_citations(text: &str, count: usize) -> String {
     citations(text, count).0
 }
 
-/// What a question returns that `clear` or the next question has stopped.
+/// What a question returns that `cancel`, `clear` or the next question has stopped.
 pub fn cancelled() -> String {
     t("Cancelled.")
 }
@@ -450,6 +450,11 @@ impl MeetingQuestions {
         let mut st = self.state.lock().unwrap();
         st.running.cancel();
         st.thread = None;
+    }
+
+    /// Cancels the question that is running; the thread stays for the next one.
+    pub fn cancel(&self) {
+        self.state.lock().unwrap().running.cancel();
     }
 
     /// Answers with { text, sources, leftOut } (MeetingAnswer in shared/types.ts). It cancels the question before it.
@@ -1196,6 +1201,26 @@ mod tests {
         let asked = model.asked.lock().unwrap();
         assert_eq!([&asked[1], &asked[2], &asked[3]].map(|m| m.len()), [2, 2, 4]);
         assert_eq!(asked[3][1].content, "third");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_question_leaves_the_thread_as_it_was() {
+        let (model, questions) = waiting(Waiting { go: Some(Semaphore::new(1)), ..Default::default() });
+        questions.ask(about_all("first")).await.unwrap();
+        let second = tokio::spawn({
+            let (questions, ask) = (questions.clone(), about_all("second"));
+            async move { questions.ask(ask).await }
+        });
+        crate::session::tests::until("the request", || model.asked.lock().unwrap().len() == 2).await;
+        questions.cancel();
+        assert_eq!(second.await.unwrap().unwrap_err(), "Cancelled.");
+
+        model.go.as_ref().unwrap().add_permits(1);
+        questions.ask(about_all("third")).await.unwrap();
+        let asked = model.asked.lock().unwrap();
+        assert_eq!(asked[2].len(), 4);
+        assert_eq!([&asked[2][1], &asked[2][2]].map(|m| m.content.as_str()), ["first", "Late."]);
+        assert!(!asked[2].iter().any(|m| m.content.contains("second")));
     }
 
     #[tokio::test]

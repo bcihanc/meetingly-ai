@@ -55,6 +55,13 @@ export function useAsking() {
     }
   }
 
+  /** Cancels the question that is running; the answers before it stay. */
+  const cancel = () => {
+    turn.current++
+    setChat((c) => ({ ...c, pending: null }))
+    void api.invoke("meetings:ask-cancel")
+  }
+
   /** Forgets the conversation and cancels the question that is running. */
   const clear = () => {
     turn.current++
@@ -65,7 +72,7 @@ export function useAsking() {
   /** Whether this scope has something to show in place of what is under it. */
   const shows = (scope: string) => chat.scope === scope && (chat.exchanges.length > 0 || chat.pending !== null)
 
-  return { chat, drafts, setDraft, ask, clear, shows }
+  return { chat, drafts, setDraft, ask, cancel, clear, shows }
 }
 
 export type Asking = ReturnType<typeof useAsking>
@@ -112,7 +119,7 @@ export function Answers({ asking, hidden, onSource }: { asking: Asking; hidden: 
               })}
             </ul>
           )}
-          {answer.leftOut > 0 && <p className="text-[11px] text-white/40">{t("{n} private meetings were left out", { n: answer.leftOut })}</p>}
+          {answer.leftOut > 0 && <p className="text-[11px] text-white/40">{t("Private meetings left out: {n}", { n: answer.leftOut })}</p>}
         </div>
       ))}
       {pending !== null && (
@@ -175,7 +182,7 @@ export function AskBox({
         />
         {/* Keys, so that a click on one button cannot reach the one that takes its place. */}
         {running ? (
-          <Button key="cancel" variant="secondary" size="sm" onClick={asking.clear}>{t("Cancel")}</Button>
+          <Button key="cancel" variant="secondary" size="sm" onClick={asking.cancel}>{t("Cancel")}</Button>
         ) : (
           <>
             {asking.shows(scope) && (

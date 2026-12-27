@@ -122,7 +122,9 @@ export interface InvokeMap {
    * meetingId or includePrivate starts again. A new question cancels the one that is running.
    */
   "meetings:ask": (ask: MeetingAsk) => MeetingAnswer
-  /** Forget the questions so far and cancel the running one, which then fails with "Cancelled.". */
+  /** Cancel the running question, which then fails with "Cancelled."; the questions before it stay. */
+  "meetings:ask-cancel": () => void
+  /** Forget the questions so far and cancel the running one, as meetings:ask-cancel does. */
   "meetings:ask-clear": () => void
 
   /** Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). */
@@ -217,6 +219,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:show",
   "meetings:pending",
   "meetings:ask",
+  "meetings:ask-cancel",
   "meetings:ask-clear",
   "audio:start",
   "audio:stop",

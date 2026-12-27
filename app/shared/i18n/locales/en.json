@@ -132,6 +132,7 @@
  "Pause",
  "Pick or type a model",
  "Previously selected device (unplugged)",
+ "Private meetings left out: {n}",
  "Private model",
  "Questions heard in the meeting are answered automatically. Click to turn off.",
  "Questions show up here as the conversation goes.",
@@ -263,7 +264,6 @@
  "{label} (system audio)",
  "{minutes} min",
  "{model} at {destination}, context size {size}",
- "{n} private meetings were left out",
  "{s}s",
  "{title}: not captured"
 ]

@@ -120,6 +120,7 @@ const answers = {
         ask.question.includes("slow") ? 8000 : 600
       )
     }),
+  "meetings:ask-cancel": () => cancelAsk?.(),
   "meetings:ask-clear": () => cancelAsk?.(),
   "settings:get": () => settings,
   "settings:update": (patch) => {
