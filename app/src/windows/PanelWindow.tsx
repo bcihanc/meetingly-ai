@@ -111,7 +111,7 @@ export function PanelWindow() {
                 <PanelLeft className="h-3.5 w-3.5" />
               </Button>
             )}
-            {tab === "answers" ? (
+            {tab === "answers" && !session.practice ? (
               <button
                 type="button"
                 disabled={!aiReady}

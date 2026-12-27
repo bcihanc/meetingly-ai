@@ -50,7 +50,7 @@ struct State {
     started_at: Option<f64>,
     notice: Option<String>,
     socket: Option<Arc<dyn TranscriptionSocket>>,
-    /// Counts the sessions: words that arrive after the next one began are not its own.
+    /// Counts the sessions. Whoever waits, for an engine or a timer, sees by it that its own session is over.
     session: u64,
     /// Bumped for every engine opened: events from an older one are ignored.
     generation: u64,
@@ -84,6 +84,11 @@ impl State {
         self.status == "idle" || self.ending
     }
 
+    /// This very session has not ended.
+    fn runs(&self, session: u64) -> bool {
+        self.session == session && !self.over()
+    }
+
     /// No request may carry the words of this session.
     fn withheld(&self) -> bool {
         self.practice || (self.over() && self.private)
@@ -93,6 +98,15 @@ impl State {
     fn practising(&self) -> bool {
         self.practice && self.status != "idle"
     }
+}
+
+/// How a start went, when the engine did not fail.
+enum Begun {
+    Recording,
+    /// Another session was running, and goes on.
+    Busy { practice: bool },
+    /// It was ended before its engine was ready.
+    Ended,
 }
 
 pub struct RecordingSession {
@@ -262,19 +276,19 @@ impl RecordingSession {
     /// Records a practice conversation: the microphone only, for the caller to read with `segments_from`. It ends
     /// with `end_practice`.
     pub async fn start_practice(&self) -> Result<(), String> {
-        if self.begin(true).await? {
-            Ok(())
-        } else {
-            Err(t("Finish the current meeting first."))
+        match self.begin(true).await? {
+            Begun::Recording => Ok(()),
+            Begun::Busy { practice: true } => Err(t("Finish the current practice first.")),
+            Begun::Busy { practice: false } => Err(t("Finish the current meeting first.")),
+            Begun::Ended => Err(t("Cancelled.")),
         }
     }
 
-    /// False when a session is running already.
-    async fn begin(&self, practice: bool) -> Result<bool, String> {
-        {
+    async fn begin(&self, practice: bool) -> Result<Begun, String> {
+        let session = {
             let mut st = self.state.lock().unwrap();
             if st.status != "idle" {
-                return Ok(false);
+                return Ok(Begun::Busy { practice: st.practice });
             }
             // Taken in the same step, so of two starts at once only one goes on, and a practice stays one.
             st.status = "connecting".into();
@@ -291,31 +305,49 @@ impl RecordingSession {
             st.private = false;
             st.ending = false;
             st.reconnects = 0;
+            st.reconnect_pending = false;
+            st.notice = None;
             st.started_at = Some(now_ms());
-        }
+            st.session
+        };
         if let Some(f) = &self.deps.on_started {
             f();
         }
         self.events.emit("started", &Value::Null);
-        self.set_status("connecting", None);
+        self.emit_state();
         self.sync_privacy();
-        match self.open_socket().await {
-            Ok(()) => {
-                self.set_status("recording", None);
-                // The meeting language may have changed while the engine started (the model downloads on first use).
-                self.sync_engine();
-                Ok(true)
+        let opened = self.open_socket(session).await;
+        if !self.after_opening(session, &opened) {
+            return Ok(Begun::Ended);
+        }
+        opened.map(|()| Begun::Recording)
+    }
+
+    /// The engine this session waited for is ready, or failed: it records, or it is over. False when it was ended
+    /// meanwhile. Then nothing changes, because the state may be the next session's.
+    fn after_opening(&self, session: u64, opened: &Result<(), String>) -> bool {
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.runs(session) {
+                return false;
             }
-            Err(e) => {
-                {
-                    let mut st = self.state.lock().unwrap();
+            match opened {
+                Ok(()) => {
+                    st.status = "recording".into();
+                    st.notice = None;
+                }
+                Err(e) => {
+                    st.status = "idle".into();
+                    st.notice = Some(e.clone());
                     st.socket = None;
                     st.started_at = None;
                 }
-                self.set_status("idle", Some(e.clone()));
-                Err(e)
             }
         }
+        self.emit_state();
+        // The meeting language may have changed while the engine started (the model downloads on first use).
+        self.sync_engine();
+        true
     }
 
     pub fn pause(&self) -> Value {
@@ -326,32 +358,36 @@ impl RecordingSession {
     }
 
     pub fn resume(&self) -> Value {
-        if self.status() != "paused" || self.is_practice() {
-            return self.state();
-        }
-        let open = self.state.lock().unwrap().socket.as_ref().map_or(false, |s| s.is_open());
-        if open {
-            self.set_status("recording", None);
-        } else {
-            self.set_status("connecting", None);
+        let (open, session) = {
+            let mut st = self.state.lock().unwrap();
+            if st.status != "paused" || st.ending || st.practice {
+                drop(st);
+                return self.state();
+            }
+            let open = st.socket.as_ref().map_or(false, |s| s.is_open());
+            st.status = if open { "recording" } else { "connecting" }.into();
+            st.notice = None;
+            (open, st.session)
+        };
+        self.emit_state();
+        if !open {
             if let Some(me) = self.arc() {
                 tauri::async_runtime::spawn(async move {
-                    match me.open_socket().await {
-                        Ok(()) => {
-                            me.set_status("recording", None);
-                            me.sync_engine();
-                        }
-                        Err(e) => me.set_status("idle", Some(e)),
-                    }
+                    let opened = me.open_socket(session).await;
+                    me.after_opening(session, &opened);
                 });
             }
         }
         self.state()
     }
 
-    /// While muted the engine hears silence, which also makes it finish the sentence before. Until the next start.
+    /// While muted the engine hears silence, which also makes it finish the sentence before. Only in a practice, so
+    /// that a late call cannot silence a meeting.
     pub fn set_muted(&self, muted: bool) {
-        self.state.lock().unwrap().muted = muted;
+        let mut st = self.state.lock().unwrap();
+        if st.practising() {
+            st.muted = muted;
+        }
     }
 
     /// Capture delivers 16 kHz stereo PCM16: left = microphone (you), right = system audio (them).
@@ -488,7 +524,7 @@ impl RecordingSession {
 
     /// Settings changed: when the meeting language (or the engine) differs from the running engine's, it reopens.
     pub fn sync_engine(&self) {
-        {
+        let session = {
             let st = self.state.lock().unwrap();
             if st.status != "recording" && st.status != "paused" {
                 return;
@@ -496,13 +532,14 @@ impl RecordingSession {
             if st.opening || st.reconnect_pending || self.engine_choice().2 == st.engine_key {
                 return;
             }
-        }
+            st.session
+        };
         // Words heard in the old language don't start an utterance together with the new ones.
         self.state.lock().unwrap().pending.clear();
         let Some(me) = self.arc() else { return };
         tauri::async_runtime::spawn(async move {
             let generation_before = me.state.lock().unwrap().generation;
-            match me.open_socket().await {
+            match me.open_socket(session).await {
                 Ok(()) => me.sync_engine(),
                 Err(e) => {
                     let st = me.state.lock().unwrap();
@@ -512,7 +549,7 @@ impl RecordingSession {
                     }
                     drop(st);
                     crate::warn!("session", "could not switch the speech engine: {e}");
-                    me.schedule_reconnect();
+                    me.schedule_reconnect(session);
                 }
             }
         });
@@ -555,12 +592,18 @@ impl RecordingSession {
         (if local { language.asr.clone() } else { language.deepgram.clone() }, local, key)
     }
 
-    async fn open_socket(&self) -> Result<(), String> {
+    /// Opens an engine for this session, in place of the one it has. Fails without touching anything when the session
+    /// has ended by then.
+    async fn open_socket(&self, session: u64) -> Result<(), String> {
+        let ended = || Err("the session has ended".to_string());
         let Some(me) = self.arc() else { return Err("gone".into()) };
         let (language, local, key) = self.engine_choice();
         let code = crate::shared::language(&self.deps.settings.get().audio_language).code.clone();
         let generation = {
             let mut st = self.state.lock().unwrap();
+            if !st.runs(session) {
+                return ended();
+            }
             if let Some(old) = st.socket.take() {
                 old.close();
             }
@@ -582,6 +625,10 @@ impl RecordingSession {
         };
         {
             let mut st = self.state.lock().unwrap();
+            // Nobody would close this one again.
+            if st.generation != generation {
+                return ended();
+            }
             st.socket = Some(socket.clone());
             st.engine_key = key;
             st.opening = true;
@@ -596,6 +643,9 @@ impl RecordingSession {
         result?;
         {
             let mut st = self.state.lock().unwrap();
+            if !st.runs(session) {
+                return ended();
+            }
             st.reconnects = 0;
             st.notice = None;
         }
@@ -623,15 +673,15 @@ impl RecordingSession {
                     return;
                 }
                 self.emit_state();
-                self.schedule_reconnect();
+                self.schedule_reconnect(session);
             }
         }
     }
 
-    fn schedule_reconnect(&self) {
+    fn schedule_reconnect(&self, session: u64) {
         let delay = {
             let mut st = self.state.lock().unwrap();
-            if st.reconnect_pending {
+            if st.reconnect_pending || !st.runs(session) {
                 return;
             }
             if st.reconnects >= MAX_RECONNECTS {
@@ -647,15 +697,18 @@ impl RecordingSession {
         let Some(me) = self.arc() else { return };
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
-            me.state.lock().unwrap().reconnect_pending = false;
-            if me.status() == "idle" {
-                return;
+            {
+                let mut st = me.state.lock().unwrap();
+                if !st.runs(session) {
+                    return;
+                }
+                st.reconnect_pending = false;
             }
-            match me.open_socket().await {
+            match me.open_socket(session).await {
                 Ok(()) => me.sync_engine(),
                 Err(e) => {
                     crate::warn!("session", "reconnect failed: {e}");
-                    me.schedule_reconnect();
+                    me.schedule_reconnect(session);
                 }
             }
         });
@@ -769,6 +822,7 @@ pub(crate) mod tests {
     use crate::transcript_files::TranscriptAutosave;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
+    use tokio::sync::oneshot;
 
     pub(crate) struct FakeSocket {
         sink: SocketSink,
@@ -778,6 +832,8 @@ pub(crate) mod tests {
         stereo: AtomicBool,
         /// Runs when the session asks for the last words, and when it closes the engine.
         pub(crate) at_the_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        /// What `connect` waits for; without it the engine is ready at once.
+        start: Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
     }
 
     /// The newest engine the session opened.
@@ -785,13 +841,17 @@ pub(crate) mod tests {
 
     pub(crate) fn fake_sockets(last: LastSocket) -> CreateSocket {
         Arc::new(move |_d, _l, sink| {
-            let s = Arc::new(FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), at_the_end: Mutex::new(None) });
+            let s = Arc::new(FakeSocket::new(sink));
             *last.lock().unwrap() = Some(s.clone());
             s as Arc<dyn TranscriptionSocket>
         })
     }
 
     impl FakeSocket {
+        fn new(sink: SocketSink) -> FakeSocket {
+            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), at_the_end: Mutex::new(None), start: Mutex::new(None) }
+        }
+
         fn run_at_the_end(&self) {
             let f = self.at_the_end.lock().unwrap().clone();
             if let Some(f) = f {
@@ -809,6 +869,10 @@ pub(crate) mod tests {
             self.stereo.load(Ordering::SeqCst)
         }
         async fn connect(&self) -> Result<(), String> {
+            let start = self.start.lock().unwrap().take();
+            if let Some(start) = start {
+                start.await.unwrap()?;
+            }
             self.open.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -835,10 +899,53 @@ pub(crate) mod tests {
     type Hook = Option<Arc<dyn Fn() + Send + Sync>>;
 
     fn setup_hooked(on_started: Hook, on_discarded: Hook) -> (Arc<RecordingSession>, LastSocket, Arc<MeetingStore>) {
+        let last = LastSocket::default();
+        let (session, meetings) = setup_engines(on_started, on_discarded, fake_sockets(last.clone()));
+        (session, last, meetings)
+    }
+
+    /// The engines in the order the session opened them. Each starts, or fails to, when the test says so.
+    #[derive(Clone, Default)]
+    struct SlowEngines(Arc<Mutex<Vec<(Arc<FakeSocket>, Option<oneshot::Sender<Result<(), String>>>)>>>);
+
+    impl SlowEngines {
+        fn setup() -> (Arc<RecordingSession>, SlowEngines, Arc<MeetingStore>) {
+            let engines = SlowEngines::default();
+            let opened = engines.clone();
+            let create: CreateSocket = Arc::new(move |_d, _l, sink| {
+                let (start, started) = oneshot::channel();
+                let s = Arc::new(FakeSocket { start: Mutex::new(Some(started)), ..FakeSocket::new(sink) });
+                opened.0.lock().unwrap().push((s.clone(), Some(start)));
+                s
+            });
+            let (session, meetings) = setup_engines(None, None, create);
+            (session, engines, meetings)
+        }
+        fn count(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+        fn get(&self, n: usize) -> Arc<FakeSocket> {
+            self.0.lock().unwrap()[n].0.clone()
+        }
+        /// Engine `n` reports. The session has dealt with it when this returns.
+        async fn report(&self, n: usize, result: Result<(), String>) {
+            self.0.lock().unwrap()[n].1.take().unwrap().send(result).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        /// Starts a session, up to the moment where it waits for its engine.
+        async fn connecting(&self, session: &Arc<RecordingSession>, practice: bool) -> tokio::task::JoinHandle<Result<(), String>> {
+            let (s, before) = (session.clone(), self.count());
+            let start = tokio::spawn(async move { if practice { s.start_practice().await } else { s.start().await.map(|_| ()) } });
+            until("the engine", || self.count() > before).await;
+            assert_eq!(session.status(), "connecting");
+            start
+        }
+    }
+
+    fn setup_engines(on_started: Hook, on_discarded: Hook, create_socket: CreateSocket) -> (Arc<RecordingSession>, Arc<MeetingStore>) {
         let dir = std::env::temp_dir().join(format!("meetingly-session-{}-{}", std::process::id(), crate::chat::new_id()));
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "win32".into(), locale: "en".into() }));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
-        let last = LastSocket::default();
         let session = RecordingSession::new(SessionDeps {
             settings,
             meetings: meetings.clone(),
@@ -849,9 +956,9 @@ pub(crate) mod tests {
             on_finished: None,
             on_discarded,
             on_started,
-            create_socket: Some(fake_sockets(last.clone())),
+            create_socket: Some(create_socket),
         });
-        (session, last, meetings)
+        (session, meetings)
     }
 
     pub(crate) fn said(socket: &FakeSocket, text: &str, channel: &str, speech_final: bool) {
@@ -1492,6 +1599,7 @@ pub(crate) mod tests {
 
         // The shortcut, the toolbar and the page's own pause are for meetings.
         session.start_practice().await.unwrap();
+        assert_eq!(session.start_practice().await.unwrap_err(), "Finish the current practice first.");
         session.start().await.unwrap();
         session.pause();
         session.resume();
@@ -1617,8 +1725,128 @@ pub(crate) mod tests {
             let engine = socket.lock().unwrap().clone().unwrap();
             session.send_audio(&[1; 8]);
             assert_eq!(*engine.audio.lock().unwrap(), vec![1; 8], "a new session starts unmuted");
+            session.set_muted(true); // a practice that is already gone mutes late
+            session.send_audio(&[1; 8]);
+            assert_eq!(*engine.audio.lock().unwrap(), vec![1; 16], "a meeting is never silenced");
             session.cancel();
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ended_while_its_engine_opened_stays_ended() {
+        for (practice, result) in [(true, Ok(())), (true, Err("stopped".to_string())), (false, Ok(())), (false, Err("stopped".to_string()))] {
+            let (session, engines, meetings) = SlowEngines::setup();
+            let start = engines.connecting(&session, practice).await;
+            if practice { session.end_practice() } else { drop(session.cancel()) }
+            let states = Arc::new(Mutex::new(vec![]));
+            let log = states.clone();
+            session.events.on("state", move |s| log.lock().unwrap().push(s.clone()));
+
+            engines.report(0, result.clone()).await;
+            assert_eq!(session.status(), "idle", "{practice} {result:?}");
+            assert!(session.state()["notice"].is_null(), "ending it was no failure");
+            assert!(states.lock().unwrap().is_empty(), "the page would open the microphone: {states:?}");
+            // For a meeting nobody waits for an answer other than the state.
+            let answer = start.await.unwrap();
+            assert_eq!(answer, if practice { Err("Cancelled.".to_string()) } else { Ok(()) });
+            assert!(meetings.list().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_of_the_session_before_leaves_the_next_one_alone() {
+        for (practice, late, result) in [(true, false, Err("stopped".to_string())), (true, true, Ok(())), (false, false, Ok(())), (false, true, Err("stopped".to_string()))] {
+            let (session, engines, meetings) = SlowEngines::setup();
+            let first = engines.connecting(&session, practice).await;
+            session.cancel(); // the X in the toolbar
+            let second = engines.connecting(&session, false).await;
+            if late {
+                // The first engine reports while the meeting still waits for its own.
+                engines.report(0, result.clone()).await;
+                assert_eq!(session.status(), "connecting", "{practice} {result:?}");
+            }
+            engines.report(1, Ok(())).await;
+            assert_eq!(second.await.unwrap(), Ok(()));
+            said(&engines.get(1), "The launch is in May", "them", true);
+            if !late {
+                engines.report(0, result.clone()).await;
+            }
+            assert_eq!(first.await.unwrap().is_err(), practice);
+            assert_eq!((session.status().as_str(), session.state()["connected"].clone()), ("recording", json!(true)), "{practice} {result:?}");
+            assert_eq!(session.finish().await.expect("the meeting").full_transcript_text, "Them: The launch is in May");
+            assert_eq!(meetings.list().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_waits_for_its_engine_follows_the_same_rule() {
+        for result in [Ok(()), Err("stopped".to_string())] {
+            let (session, engines, _m) = SlowEngines::setup();
+            let resuming = || async {
+                let n = engines.count();
+                let start = engines.connecting(&session, false).await;
+                engines.report(n, Ok(())).await;
+                start.await.unwrap().unwrap();
+                session.pause();
+                engines.get(n).close();
+                session.resume();
+                until("the next engine", || engines.count() == n + 2).await;
+                assert_eq!(session.status(), "connecting");
+                session.cancel();
+                n + 1
+            };
+            // Ended, and nothing after it.
+            let engine = resuming().await;
+            engines.report(engine, result.clone()).await;
+            assert_eq!(session.status(), "idle", "{result:?}");
+            assert!(session.state()["notice"].is_null());
+
+            // Ended, and a meeting after it.
+            let engine = resuming().await;
+            let next = engines.connecting(&session, false).await;
+            engines.report(engine + 1, Ok(())).await;
+            next.await.unwrap().unwrap();
+            said(&engines.get(engine + 1), "The launch is in May", "them", true);
+            engines.report(engine, result.clone()).await;
+            assert_eq!(session.status(), "recording", "{result:?}");
+            assert!(session.finish().await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_of_the_session_before_leaves_the_next_one_alone() {
+        let lost = |engine: &FakeSocket| (engine.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false });
+        // The engine is lost, the session is ended and a meeting starts: all before the first reconnect, a second later.
+        let (session, engines, _m) = SlowEngines::setup();
+        let first = engines.connecting(&session, false).await;
+        engines.report(0, Ok(())).await;
+        first.await.unwrap().unwrap();
+        lost(&engines.get(0));
+        session.cancel();
+        let next = engines.connecting(&session, false).await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(engines.count(), 2, "the meeting keeps the engine it waits for");
+        engines.report(1, Ok(())).await;
+        next.await.unwrap().unwrap();
+        assert_eq!(session.status(), "recording");
+
+        // This time the reconnect already waits for its engine.
+        lost(&engines.get(1));
+        until("the reconnect", || engines.count() == 3).await;
+        session.cancel();
+        let next = engines.connecting(&session, false).await;
+        engines.report(3, Ok(())).await;
+        next.await.unwrap().unwrap();
+        engines.report(2, Err("stopped".into())).await;
+        assert!(session.state()["notice"].is_null(), "{}", session.state());
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!((engines.count(), session.status().as_str()), (4, "recording"));
+
+        // Its own reconnects still work.
+        lost(&engines.get(3));
+        until("the reconnect", || engines.count() == 5).await;
+        engines.report(4, Ok(())).await;
+        assert_eq!((session.status().as_str(), session.state()["connected"].clone(), session.state()["notice"].clone()), ("recording", json!(true), Value::Null));
     }
 
     /// How long `settle` took, and how often it asked the engine for what it still held.

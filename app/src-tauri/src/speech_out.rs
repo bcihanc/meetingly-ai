@@ -2,11 +2,12 @@
 //! PowerShell on Windows, speech-dispatcher's `spd-say` on Linux. The text never passes through a shell.
 
 use base64::Engine as _;
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 /// The voices that macOS counts as jokes: instruments, robots and whispers. Older names included.
@@ -16,6 +17,8 @@ const NOVELTY: [&str; 19] = [
 ];
 /// English has many voices, and the first ones in the list are old.
 const ENGLISH: [&str; 2] = ["Samantha", "Daniel"];
+/// Reading the list of voices takes well under a second.
+const LIST_LIMIT: Duration = Duration::from_secs(5);
 
 #[async_trait::async_trait]
 pub trait Voice: Send + Sync {
@@ -26,28 +29,27 @@ pub trait Voice: Send + Sync {
 
 #[derive(Default)]
 pub struct SystemVoice {
-    /// What `say -v ?` printed (macOS). Read once.
-    voices: OnceCell<String>,
+    /// The lists of voices, each read once: under the language it was asked for on Linux, and under "" on macOS, where
+    /// one list has them all.
+    listings: Mutex<HashMap<&'static str, String>>,
 }
 
 #[async_trait::async_trait]
 impl Voice for SystemVoice {
     async fn speak(&self, text: &str, language: &str, cancel: CancellationToken) -> bool {
-        let locale = &crate::shared::language(language).asr;
+        let locale = crate::shared::language(language).asr.as_str();
         if cfg!(target_os = "macos") {
-            match self.voice_for(language).await {
+            match self.say_voice(language, &cancel).await {
                 Some(voice) => run(say(&voice), text.as_bytes(), &cancel).await,
-                None => {
-                    crate::info!("voice", "no voice for {language}");
-                    false
-                }
+                None => false,
             }
         } else if cfg!(windows) {
             // As base64, because Windows PowerShell reads its input in the console's own encoding.
             let text = base64::engine::general_purpose::STANDARD.encode(text);
             run(powershell(locale), text.as_bytes(), &cancel).await
         } else {
-            let spoken = run(spd_say(locale, text), b"", &cancel).await;
+            let Some(language) = self.spd_language(locale, &cancel).await else { return false };
+            let spoken = run(spd_say(language, text), b"", &cancel).await;
             if !spoken && cancel.is_cancelled() {
                 // The speech service goes on without the program that asked it to speak.
                 let stop = Command::new("spd-say").arg("-S").stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -59,15 +61,73 @@ impl Voice for SystemVoice {
 }
 
 impl SystemVoice {
-    async fn voice_for(&self, language: &str) -> Option<String> {
-        let read = || async {
-            match Command::new("say").args(["-v", "?"]).stdin(Stdio::null()).output().await {
-                Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-                other => Err(crate::warn!("voice", "cannot list the voices: {:?}", other.map(|out| out.status))),
+    async fn say_voice(&self, language: &str, cancel: &CancellationToken) -> Option<String> {
+        let mut list = Command::new("say");
+        list.args(["-v", "?"]);
+        let voice = pick_voice(&self.listing("", list, cancel).await?, language);
+        if voice.is_none() {
+            crate::info!("voice", "no voice for {language}");
+        }
+        voice
+    }
+
+    /// The code under which speech-dispatcher has a voice for the language. Without one it would read the text with
+    /// whatever voice is its default.
+    async fn spd_language(&self, locale: &'static str, cancel: &CancellationToken) -> Option<&'static str> {
+        let language = locale.split('-').next()?;
+        // espeak-ng, the usual engine, has Chinese under "cmn".
+        let codes = if language == "zh" { vec![language, "cmn"] } else { vec![language] };
+        for code in codes {
+            // With "-l" it lists the engine that would read this language.
+            let mut list = Command::new("spd-say");
+            list.args(["-l", code, "-L"]);
+            if spd_lists(&self.listing(code, list, cancel).await?, code) {
+                return Some(code);
             }
-        };
-        // A failure is not kept: the next question tries again.
-        pick_voice(self.voices.get_or_try_init(read).await.ok()?, language)
+        }
+        crate::info!("voice", "no voice for {language}");
+        None
+    }
+
+    /// A failure is not kept: the next question tries again.
+    async fn listing(&self, asked: &'static str, command: Command, cancel: &CancellationToken) -> Option<String> {
+        if let Some(kept) = self.listings.lock().unwrap().get(asked) {
+            return Some(kept.clone());
+        }
+        let listing = output_of(command, LIST_LIMIT, cancel).await?;
+        self.listings.lock().unwrap().insert(asked, listing.clone());
+        Some(listing)
+    }
+}
+
+/// Whether the output of `spd-say -L` has a voice of the language. Its lines are name, language and variant, each
+/// filled up with spaces on the left to 25 characters. Names hold single spaces.
+fn spd_lists(listing: &str, language: &str) -> bool {
+    listing
+        .lines()
+        .filter_map(|line| line.trim_start().split_once("        ")?.1.split_whitespace().next())
+        .any(|code| code.split('-').next() == Some(language))
+}
+
+/// What the program prints. None when it fails, when it takes longer than `limit`, and when cancelled; it is killed
+/// then.
+async fn output_of(mut command: Command, limit: Duration, cancel: &CancellationToken) -> Option<String> {
+    command.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let out = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        out = tokio::time::timeout(limit, command.output()) => out,
+    };
+    match out {
+        Ok(Ok(out)) if out.status.success() => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(other) => {
+            crate::warn!("voice", "cannot list the voices: {:?}", other.map(|out| out.status));
+            None
+        }
+        Err(_) => {
+            crate::warn!("voice", "listing the voices took too long");
+            None
+        }
     }
 }
 
@@ -118,9 +178,8 @@ fn powershell(locale: &str) -> Command {
     command
 }
 
-/// Takes the text as an argument, waits for the end, and does not tell whether there is a voice for the language.
-fn spd_say(locale: &str, text: &str) -> Command {
-    let language = locale.split('-').next().unwrap_or(locale);
+/// Takes the text as an argument, and waits for the end.
+fn spd_say(language: &str, text: &str) -> Command {
     let mut command = Command::new("spd-say");
     command.args(["-w", "-l", language, "--", text]);
     command
@@ -251,7 +310,7 @@ Zarvox              en_US    # Hello! My name is Zarvox.
     fn the_text_is_never_part_of_a_command_line_that_is_interpreted() {
         assert_eq!(arguments(&say("Bad News")), ["-v", "Bad News", "-f", "-"]);
         // spd-say takes the text as one argument; after "--" it cannot be an option.
-        assert_eq!(arguments(&spd_say("nb-NO", "--stop $(reboot)")), ["-w", "-l", "nb", "--", "--stop $(reboot)"]);
+        assert_eq!(arguments(&spd_say("nb", "--stop $(reboot)")), ["-w", "-l", "nb", "--", "--stop $(reboot)"]);
 
         let args = arguments(&powershell("tr-TR"));
         assert_eq!(args[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
@@ -262,13 +321,57 @@ Zarvox              en_US    # Hello! My name is Zarvox.
         assert!(!script.contains('"'), "quotes would have to be escaped once more: {script}");
     }
 
+    /// As `spd-say -L` prints it (say.c of speech-dispatcher), with names and codes that espeak-ng has.
+    fn spd_listing(voices: &[(&str, &str, &str)]) -> String {
+        [("NAME", "LANGUAGE", "VARIANT")].iter().chain(voices).map(|(name, language, variant)| format!("{name:>25}{language:>25}{variant:>25}\n")).collect()
+    }
+
+    fn espeak() -> String {
+        spd_listing(&[
+            ("Afrikaans", "af", "none"),
+            ("Chinese (Mandarin, latin as English)", "cmn", "none"),
+            ("English (Great Britain)", "en-GB", "Mr serious"),
+            ("English (Great Britain)", "en-GB", "Half-LifeAnnouncementSystem"),
+            ("Norwegian Bokmål", "nb", "none"),
+            ("Lancaster tr it", "en-GB-X-GBCLAN", "none"),
+            ("Portuguese (Brazil)", "pt-BR", "(null)"),
+        ])
+    }
+
+    fn kept(listings: &[(&'static str, &str)]) -> SystemVoice {
+        SystemVoice { listings: Mutex::new(listings.iter().map(|(asked, text)| (*asked, text.to_string())).collect()) }
+    }
+
+    #[test]
+    fn the_languages_of_the_linux_voices_are_read() {
+        for tag in ["af", "cmn", "en", "nb", "pt"] {
+            assert!(spd_lists(&espeak(), tag), "{tag}");
+        }
+        for tag in ["tr", "it", "zh", "no"] {
+            assert!(!spd_lists(&espeak(), tag), "{tag}");
+        }
+        assert!(!spd_lists("Failed to get voice list.\n", "to"));
+    }
+
+    #[tokio::test]
+    async fn the_linux_voice_is_asked_for_by_the_code_it_has() {
+        let never = CancellationToken::new();
+        let (turkish, none, all) = (spd_listing(&[("Turkish", "tr", "none")]), "Failed to get voice list.\n", espeak());
+        let system = kept(&[("tr", &turkish), ("zh", none), ("cmn", &all), ("nb", &all), ("hu", &all), ("fi", none)]);
+        assert_eq!(system.spd_language("tr-TR", &never).await, Some("tr"));
+        assert_eq!(system.spd_language("zh-CN", &never).await, Some("cmn"));
+        assert_eq!(system.spd_language("nb-NO", &never).await, Some("nb"));
+        assert_eq!(system.spd_language("hu-HU", &never).await, None);
+        assert_eq!(system.spd_language("fi-FI", &never).await, None);
+    }
+
     #[tokio::test]
     async fn a_language_without_a_voice_is_not_spoken() {
-        if !cfg!(target_os = "macos") {
-            return;
+        if cfg!(windows) {
+            return; // PowerShell looks for the voice itself.
         }
-        let voice = SystemVoice { voices: OnceCell::new_with(Some("Samantha            en_US    # Hello\n".into())) };
-        assert!(!voice.speak("Merhaba", "tr", CancellationToken::new()).await);
+        let system = kept(&[("", "Samantha            en_US    # Hello\n"), ("tr", &espeak())]);
+        assert!(!system.speak("Merhaba", "tr", CancellationToken::new()).await);
     }
 
     #[cfg(unix)]
@@ -285,6 +388,18 @@ Zarvox              en_US    # Hello! My name is Zarvox.
 
         fn temp(name: &str) -> PathBuf {
             std::env::temp_dir().join(format!("meetingly-voice-{}-{name}", crate::chat::new_id()))
+        }
+
+        fn alive(pid: &str) -> bool {
+            std::process::Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success()
+        }
+
+        #[tokio::test]
+        async fn a_list_of_voices_is_read_unless_the_program_fails() {
+            let (file, never, limit) = (temp("none"), CancellationToken::new(), Duration::from_secs(5));
+            assert_eq!(output_of(sh("echo 'Yelda tr_TR'", &file), limit, &never).await.as_deref(), Some("Yelda tr_TR\n"));
+            assert_eq!(output_of(sh("echo 'Yelda tr_TR'; exit 1", &file), limit, &never).await, None);
+            assert_eq!(output_of(Command::new("/nowhere/say"), limit, &never).await, None);
         }
 
         #[tokio::test]
@@ -311,12 +426,27 @@ Zarvox              en_US    # Hello! My name is Zarvox.
             assert!(!run(sh("echo $$ > \"$1\"; exec sleep 30", &file), b"text", &cancel).await);
             assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
             let pid = std::fs::read_to_string(&file).unwrap();
-            let alive = std::process::Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success();
-            assert!(!alive, "process {pid} still runs");
+            assert!(!alive(&pid), "process {pid} still runs");
             let _ = std::fs::remove_file(&file);
+
+            // Reading the list of voices stops in the same way, and by itself after a while.
+            for (limit, cancelled_after) in [(Duration::from_secs(30), 200), (Duration::from_millis(200), 30_000)] {
+                let (cancel, file, began) = (CancellationToken::new(), temp("list"), Instant::now());
+                let stop = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(cancelled_after)).await;
+                    stop.cancel();
+                });
+                assert_eq!(output_of(sh("echo $$ > \"$1\"; exec sleep 30", &file), limit, &cancel).await, None);
+                assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+                let pid = std::fs::read_to_string(&file).unwrap();
+                crate::session::tests::until("the end of the process", || !alive(&pid)).await;
+                let _ = std::fs::remove_file(&file);
+            }
 
             // Cancelled before it began: nothing is started.
             assert!(!run(sh("echo > \"$1\"", &file), b"text", &cancel).await);
+            assert_eq!(output_of(sh("echo > \"$1\"", &file), Duration::from_secs(5), &cancel).await, None);
             assert!(!file.exists());
         }
     }
@@ -331,7 +461,7 @@ Zarvox              en_US    # Hello! My name is Zarvox.
             ("tr", "Merhaba! Şu an çalıştığın projede en çok hangi güçlükle karşılaştın, ve onu nasıl çözdün?"),
             ("en", "Hello! What was the hardest problem in your current project, and how did you solve it?"),
         ] {
-            let voice = system.voice_for(language).await.expect("a voice for the language");
+            let voice = system.say_voice(language, &CancellationToken::new()).await.expect("a voice for the language");
             let file = std::env::temp_dir().join(format!("meetingly-voice-{}-{language}.aiff", crate::chat::new_id()));
             let mut command = say(&voice);
             command.arg("-o").arg(&file);
