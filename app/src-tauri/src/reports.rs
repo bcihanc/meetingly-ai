@@ -2,7 +2,7 @@
 //! kept on this computer goes to the private model only, in parts when its context is small.
 
 use crate::archive::labelled;
-use crate::fit::{estimate_tokens, shorten_to_fit, split_to_fit, RESERVED_TOKENS};
+use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, no_endpoint_message, Chat, LlmError, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
@@ -278,20 +278,24 @@ async fn report(meeting: &Meeting, writer: &Writer, language: &str) -> Result<Va
 }
 
 /// What the report request carries instead of a transcript that is too long for it: notes on its parts, made one
-/// after the other, and shorter notes on those while they are too long as well. None when the transcript fits.
+/// after the other, and shorter notes on those while they are too long as well. None when the transcript fits. It
+/// gives up after a round that saves less than a tenth: another one would only cost more requests.
 async fn notes(transcript: &str, writer: &Writer, language: &str) -> Result<Option<String>, LlmError> {
     let mut notes: Option<String> = None;
     let Some(room) = writer.room else { return Ok(notes) };
     // At most a quarter of the room, so that every round leaves a third or less. Long words take three tokens.
     let words = NOTE_WORDS.min(room / 4 / 3);
+    let mut before = usize::MAX;
     for round in 0.. {
         let text = notes.as_deref().unwrap_or(transcript);
-        if estimate_tokens(text) <= room {
+        let size = estimate_tokens(text);
+        if size <= room {
             break;
         }
-        if round == NOTE_ROUNDS {
+        if round == NOTE_ROUNDS || size > before / 10 * 9 {
             return Err(LlmError::message("the notes do not get short enough"));
         }
+        before = size;
         let what = if round == 0 { "a meeting transcript" } else { "the notes on a meeting" };
         let parts = split_to_fit(text, room);
         let mut written = vec![];
@@ -302,8 +306,7 @@ async fn notes(transcript: &str, writer: &Writer, language: &str) -> Result<Opti
             if reply.trim().is_empty() {
                 return Err(LlmError::message("a part of the meeting got no notes"));
             }
-            // Never longer than the part, so a round does not need more requests than the one before.
-            written.push(shorten_to_fit(reply.trim(), estimate_tokens(part)));
+            written.push(reply.trim().to_string());
             speaker = part.lines().rev().map(|line| labelled(line).0).find(|label| !label.is_empty()).unwrap_or(speaker);
         }
         notes = Some(written.join("\n\n"));
@@ -482,15 +485,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notes_that_do_not_shrink_end_as_failed_after_four_rounds() {
-        // Every note is longer than the part it is about.
-        let p = private("private-endless", &"Them: a few words\n".repeat(400), 2048, vec![Reply::Text(leak("blah ".repeat(2000)))]);
-        let parts = split_to_fit(&p.meetings.get("m1").unwrap().full_transcript_text, 2048 - RESERVED_TOKENS).len();
-        let meeting = p.report().await;
-        assert_eq!(meeting.status, "failed");
-        assert!(meeting.summary.is_none());
+    async fn notes_that_do_not_shrink_cost_one_request_for_each_part() {
+        // Longer than the part they are about, and only a little shorter than it.
+        for words in [2000, 270] {
+            let p = private("private-endless", &"Them: a few words\n".repeat(400), 2048, vec![Reply::Text(leak("blah ".repeat(words)))]);
+            let parts = split_to_fit(&p.meetings.get("m1").unwrap().full_transcript_text, 2048 - RESERVED_TOKENS).len();
+            let meeting = p.report().await;
+            assert_eq!((meeting.status.as_str(), meeting.summary), ("failed", None));
+            assert_eq!((p.asked().len(), parts), (5, 5), "{words} words: no second round");
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_that_shrink_too_slowly_end_as_failed_after_four_rounds() {
+        // Every round leaves about 85 percent.
+        let p = private("private-slow", &format!("Them: {}", "word ".repeat(11_000)), 2048, vec![Reply::Text(leak("four words a line\n".repeat(77)))]);
+        assert_eq!(p.report().await.status, "failed");
         assert_eq!(p.asked().iter().filter(|a| a.contains("part 1 of ")).count(), 4, "four rounds");
-        assert!(p.asked().len() <= 4 * (parts + 1), "{} requests for {parts} parts: a round is not longer than the one before", p.asked().len());
+    }
+
+    #[tokio::test]
+    async fn notes_that_fit_are_enough_however_little_they_shrink() {
+        // Two parts, with notes that only just fit together.
+        let transcript = "Them: a few words\n".repeat(92);
+        let reply = leak(format!("**TITLE:**\nPlan\n{}", "word ".repeat(155)));
+        let p = private("private-close", &transcript, 2048, vec![Reply::Text(reply)]);
+        assert!(2 * estimate_tokens(reply) * 10 > estimate_tokens(&transcript) * 9 && estimate_tokens(&transcript) > 548);
+        assert_eq!(p.report().await.status, "completed");
+        assert_eq!(p.asked().len(), 3);
     }
 
     #[tokio::test]

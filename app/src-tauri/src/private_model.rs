@@ -164,12 +164,17 @@ impl PinnedModel {
     }
 }
 
-/// Local models may write their thinking into the reply, in front of the answer. A reply that ends before the
-/// thinking does holds no answer.
+/// Local models may write their thinking into the reply, in front of the answer, and some servers leave out its
+/// opening tag. A reply that ends before the thinking does holds no answer.
 fn without_thinking(mut result: LlmResult) -> LlmResult {
-    if let Some(thinking) = result.text.trim_start().strip_prefix("<think>") {
-        result.text = thinking.split_once("</think>").map(|(_, answer)| answer.trim_start().to_string()).unwrap_or_default();
-    }
+    let text = result.text.trim_start();
+    let opened = text.strip_prefix("<think>");
+    let answer = match opened.unwrap_or(text).split_once("</think>") {
+        Some((thinking, answer)) if opened.is_some() || !thinking.contains("<think>") => answer.trim_start(),
+        None if opened.is_some() => "",
+        _ => return result,
+    };
+    result.text = answer.to_string();
     result
 }
 
@@ -301,6 +306,8 @@ mod tests {
             ("<think>\nThe user wants…\n</think>\n\n**TITLE:**\nPlan", "**TITLE:**\nPlan"),
             ("\n<think></think>Yes", "Yes"),
             ("<think>It was cut off while thin", ""),
+            // Some servers leave out the opening tag.
+            ("The user wants…\n</think>\n\nYes, <think> is a tag", "Yes, <think> is a tag"),
             ("The tag <think> is part </think> of this answer", "The tag <think> is part </think> of this answer"),
         ] {
             let server = TestServer::start(vec![Reply::Text(reply)]);

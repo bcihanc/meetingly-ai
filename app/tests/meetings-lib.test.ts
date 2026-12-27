@@ -78,14 +78,15 @@ describe("transcriptText", () => {
 
 describe("meetingStatus", () => {
   const status = (more: Partial<MeetingItem>) => meetingStatus(item("a", new Date(), more))
-  it("says a private meeting without a report stays on this computer, whatever its status", () => {
-    expect(status({ localOnly: true })).toBe("on this computer")
-    expect(status({ localOnly: true, status: "failed" })).toBe("on this computer")
+  it("names the state of the report, also for a private meeting", () => {
+    for (const localOnly of [true, false]) {
+      expect(status({ localOnly, hasReport: true })).toBe("report ready")
+      expect(status({ localOnly, status: "processing" })).toBe("making the report…")
+      expect(status({ localOnly, status: "failed" })).toBe("report failed")
+    }
   })
-  it("names the state of the report", () => {
-    expect(status({ hasReport: true, localOnly: true })).toBe("report ready")
-    expect(status({ status: "processing" })).toBe("making the report…")
-    expect(status({ status: "failed" })).toBe("report failed")
+  it("says that a private meeting nobody asked a report for stays on this computer", () => {
+    expect(status({ localOnly: true })).toBe("on this computer")
     expect(status({})).toBe("")
   })
 })

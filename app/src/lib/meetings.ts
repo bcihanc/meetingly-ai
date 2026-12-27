@@ -46,10 +46,10 @@ export function meetingDuration(ms: number): string {
 
 /** What the list says about a meeting's report. */
 export function meetingStatus(item: MeetingItem): string {
-  if (item.localOnly && !item.hasReport) return t("on this computer")
-  if (item.status === "processing") return t("making the report…")
   if (item.hasReport) return t("report ready")
-  return item.status === "failed" ? t("report failed") : ""
+  if (item.status === "processing") return t("making the report…")
+  if (item.status === "failed") return t("report failed")
+  return item.localOnly ? t("on this computer") : ""
 }
 
 /** The report's sections that have something in them, in reading order. */

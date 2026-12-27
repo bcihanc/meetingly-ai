@@ -126,7 +126,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
                     <button key={item.id} type="button" onClick={() => show(item.id, null)} className={cn(ROW, "flex items-baseline gap-2")}>
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-white/90" title={title(item)}>{title(item)}</span>
                       <span className="shrink-0 text-[11px] tabular-nums text-white/40">{meetingDuration(item.duration)}</span>
-                      <span className={cn("w-[34%] max-w-[150px] shrink-0 truncate text-right text-[11px]", item.status === "failed" && !item.localOnly ? "text-rose-300/80" : "text-white/40")} title={status}>
+                      <span className={cn("w-[34%] max-w-[150px] shrink-0 truncate text-right text-[11px]", item.status === "failed" && !item.hasReport ? "text-rose-300/80" : "text-white/40")} title={status}>
                         {status}
                       </span>
                     </button>
