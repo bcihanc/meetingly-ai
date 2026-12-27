@@ -1,0 +1,1557 @@
+//! A practice conversation: the app asks a question aloud, the user answers aloud and presses Next, and at the end one
+//! request writes the feedback. One task walks through the questions. The page's buttons, the session and the
+//! settings only cancel tokens that this task waits on, so a second press does nothing more than the first.
+//! Event: "state" (PracticeState in shared/types.ts).
+
+use crate::archive::feedback_texts;
+use crate::documents::{DocumentStore, ANSWER_CHARS};
+use crate::events::Events;
+use crate::fit::RESERVED_TOKENS;
+use crate::i18n::t;
+use crate::llm::{ai_ready, answer_language, describe_relay_error, describe_without_quotes, no_endpoint_message, Chat, Task};
+use crate::meeting_questions::cancelled;
+use crate::meetings::{now_ms, Meeting, MeetingStore, PracticeAbout, Segment};
+use crate::practice_text::{clean_question, feedback_request, parse_feedback, question_request, stored_meeting, summary_of, turns_of, Material, Turn, MAX_ABOUT_CHARS};
+use crate::private_model::{PinnedModel, PrivateModelService};
+use crate::reports::{Claim, Running};
+use crate::session::RecordingSession;
+use crate::settings::SettingsStore;
+use crate::speech_out::Voice;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tauri::async_runtime::JoinHandle;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+const MAX_QUESTIONS: u8 = 8;
+/// How long quitting waits for the voice to stop.
+const STOP_LIMIT: Duration = Duration::from_secs(3);
+
+pub struct PracticeDeps {
+    pub session: Arc<RecordingSession>,
+    /// The main endpoint: for a practice that is not private.
+    pub llm: Arc<dyn Chat>,
+    pub private: Arc<PrivateModelService>,
+    pub meetings: Arc<MeetingStore>,
+    pub settings: Arc<SettingsStore>,
+    pub documents: Arc<DocumentStore>,
+    pub voice: Arc<dyn Voice>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeInput {
+    pub who: String,
+    pub topic: String,
+    pub questions: u8,
+    /// The background notes of the active prompt and the documents.
+    pub use_documents: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Timing {
+    /// An answer is complete when nothing came in for this long after Next, and at the latest after `settle`.
+    quiet: Duration,
+    settle: Duration,
+    /// The room still echoes for a moment when the voice has ended.
+    after_voice: Duration,
+}
+
+const TIMING: Timing = Timing { quiet: Duration::from_millis(600), settle: Duration::from_secs(4), after_voice: Duration::from_millis(400) };
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Idle,
+    Preparing,
+    Speaking,
+    Answering,
+    Feedback,
+    Error,
+}
+
+/// What the page shows.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct View {
+    phase: Phase,
+    n: usize,
+    total: usize,
+    question: String,
+    voice: bool,
+    meeting_id: Option<String>,
+    error: Option<String>,
+}
+
+impl Default for View {
+    fn default() -> View {
+        View { phase: Phase::Idle, n: 0, total: 0, question: String::new(), voice: true, meeting_id: None, error: None }
+    }
+}
+
+struct Run {
+    about: PracticeAbout,
+    total: usize,
+    /// The practice is given up, or done: whatever still runs for it stops.
+    over: CancellationToken,
+    /// No more questions; the feedback comes next. Also cancelled by `over`.
+    end: CancellationToken,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// The practice before this one may still hold the session.
+    Waiting,
+    /// The speech engine is not ready yet.
+    Starting,
+    Recording,
+    /// The session has ended, or is about to, and does not matter to this practice any more.
+    Recorded,
+}
+
+/// The practice that is running.
+struct Current {
+    run: Arc<Run>,
+    stage: Stage,
+    /// The session has been seen with this practice. When it is then seen without it, it was ended from outside.
+    begun: bool,
+    /// What Next cancels: it stops the voice, ends the answer or repeats the request that failed.
+    step: CancellationToken,
+    /// Cancelled when the practice turns private: stops the question request that is with the main model.
+    main_request: CancellationToken,
+    /// Set as soon as the practice is private, and then kept: its model, or why there is none.
+    private: Option<Result<Arc<PinnedModel>, String>>,
+    /// Why it ended, when it was not the user.
+    why: Option<String>,
+}
+
+impl Current {
+    /// What happens to the session happens to this practice.
+    fn holds_session(&self) -> bool {
+        matches!(self.stage, Stage::Starting | Stage::Recording)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    view: View,
+    current: Option<Current>,
+    /// The newest practice's task. The next one waits for its end, so that only one of them holds the session.
+    task: Option<JoinHandle<()>>,
+}
+
+/// Who gets a request, and how many tokens it may have.
+struct Model {
+    chat: Arc<dyn Chat>,
+    budget: usize,
+}
+
+impl Model {
+    fn private(pinned: Arc<PinnedModel>) -> Model {
+        Model { budget: (pinned.context_tokens() as usize).saturating_sub(RESERVED_TOKENS), chat: pinned }
+    }
+}
+
+pub struct PracticeService {
+    deps: PracticeDeps,
+    timing: Timing,
+    state: Mutex<State>,
+    /// The stored practices whose feedback is being written.
+    running: Running,
+    me: Weak<PracticeService>,
+    pub events: Events,
+}
+
+fn nothing_said() -> String {
+    t("Nothing was said, so nothing was saved.")
+}
+
+impl PracticeService {
+    pub fn new(deps: PracticeDeps) -> Arc<Self> {
+        Self::with_timing(deps, TIMING)
+    }
+
+    pub(crate) fn with_timing(deps: PracticeDeps, timing: Timing) -> Arc<Self> {
+        let service = Arc::new_cyclic(|me| PracticeService {
+            deps,
+            timing,
+            state: Default::default(),
+            running: Default::default(),
+            me: me.clone(),
+            events: Default::default(),
+        });
+        let me = service.me.clone();
+        service.deps.session.events.on("state", move |_| {
+            if let Some(me) = me.upgrade() {
+                me.session_changed();
+            }
+        });
+        let me = service.me.clone();
+        service.deps.settings.on_change(move |settings, _| {
+            if let Some(me) = me.upgrade().filter(|_| settings.keep_meetings_local) {
+                me.kept_local();
+            }
+        });
+        service
+    }
+
+    pub fn state(&self) -> Value {
+        json!(self.state.lock().unwrap().view)
+    }
+
+    fn emit_state(&self) {
+        self.events.emit("state", &self.state());
+    }
+
+    /// Starts a practice and returns when it records. The questions follow in the background.
+    pub async fn start(&self, input: PracticeInput) -> Result<(), String> {
+        let cut = |text: &str| text.trim().chars().take(MAX_ABOUT_CHARS).collect::<String>();
+        let about = PracticeAbout { who: cut(&input.who), topic: cut(&input.topic), use_documents: input.use_documents };
+        if about.topic.is_empty() {
+            return Err(t("Say what the conversation is about first."));
+        }
+        let busy = || t("Finish the current practice first.");
+        if self.state.lock().unwrap().current.is_some() {
+            return Err(busy());
+        }
+        let settings = self.deps.settings.get();
+        let private = if settings.keep_meetings_local {
+            Some(Ok(self.deps.private.pin()?))
+        } else if ai_ready(&settings) {
+            None
+        } else {
+            return Err(no_endpoint_message());
+        };
+        let me = self.me.upgrade().ok_or_else(cancelled)?;
+        let over = CancellationToken::new();
+        let run = Arc::new(Run { about, total: input.questions.clamp(1, MAX_QUESTIONS) as usize, end: over.child_token(), over });
+        let (begun, has_begun) = oneshot::channel();
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.current.is_some() {
+                return Err(busy());
+            }
+            st.view = View { phase: Phase::Preparing, n: 1, total: run.total, ..Default::default() };
+            st.current = Some(Current {
+                run: run.clone(),
+                stage: Stage::Waiting,
+                begun: false,
+                step: run.end.child_token(),
+                main_request: CancellationToken::new(),
+                private,
+                why: None,
+            });
+            let before = st.task.take();
+            st.task = Some(tauri::async_runtime::spawn(me.practise(run, before, begun)));
+        }
+        self.emit_state();
+        has_begun.await.unwrap_or_else(|_| Err(cancelled()))
+    }
+
+    /// Ends the answer, stops the voice, or repeats the request that failed.
+    pub fn next(&self) {
+        let st = self.state.lock().unwrap();
+        if let Some(current) = st.current.as_ref().filter(|_| matches!(st.view.phase, Phase::Speaking | Phase::Answering | Phase::Error)) {
+            current.step.cancel();
+        }
+    }
+
+    /// "End now": goes on to the feedback with the questions answered so far.
+    pub fn finish(&self) {
+        let left = {
+            let st = self.state.lock().unwrap();
+            let Some(current) = &st.current else { return };
+            let view = match current.stage {
+                Stage::Waiting | Stage::Starting => Some(View { error: Some(nothing_said()), ..Default::default() }),
+                // Its feedback has failed, and the user leaves it at that.
+                Stage::Recorded if st.view.phase == Phase::Error => Some(View { meeting_id: st.view.meeting_id.clone(), ..Default::default() }),
+                Stage::Recording | Stage::Recorded => None,
+            };
+            view.map(|view| (current.run.clone(), view))
+        };
+        match left {
+            Some((run, view)) => self.close(&run, view),
+            None => self.end(None),
+        }
+    }
+
+    /// Ends the practice without saving it. One that is stored already, because its feedback comes next, stays.
+    pub fn cancel(&self) {
+        let run = self.state.lock().unwrap().current.as_ref().map(|c| c.run.clone());
+        if let Some(run) = run {
+            self.close(&run, View::default());
+        }
+    }
+
+    /// `cancel`, and waits until the voice is silent and the session has ended.
+    pub async fn stop(&self) {
+        self.cancel();
+        let task = self.state.lock().unwrap().task.take();
+        if let Some(task) = task {
+            let _ = tokio::time::timeout(STOP_LIMIT, task).await;
+        }
+    }
+
+    /// The page could not open the microphone. Does nothing when no practice listens.
+    pub fn microphone_failed(&self, why: &str) {
+        self.end(Some(why.into()));
+    }
+
+    /// Reads or changes the state of this practice. None when it is over.
+    fn with<R>(&self, run: &Run, f: impl FnOnce(&mut Current, &mut View) -> R) -> Option<R> {
+        let mut st = self.state.lock().unwrap();
+        let State { view, current, .. } = &mut *st;
+        let current = current.as_mut().filter(|c| std::ptr::eq(&*c.run, run))?;
+        Some(f(current, view))
+    }
+
+    /// The practice is over and leaves this view.
+    fn close(&self, run: &Run, view: View) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.current.as_ref().is_some_and(|c| std::ptr::eq(&*c.run, run)) {
+                return;
+            }
+            st.current = None;
+            st.view = view;
+            run.over.cancel();
+        }
+        self.emit_state();
+    }
+
+    /// No more questions. `why` is given when it was not the user.
+    fn end(&self, why: Option<String>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let State { view, current, .. } = &mut *st;
+            let Some(current) = current.as_mut().filter(|c| c.holds_session() && !c.run.end.is_cancelled()) else { return };
+            current.run.end.cancel();
+            current.why = why.clone();
+            view.phase = Phase::Feedback;
+            view.error = why;
+        }
+        self.emit_state();
+    }
+
+    /// Goes to the next phase, and returns the token that Next cancels in it. None when the practice is over and, while
+    /// it records, when no more questions are to come.
+    fn enter(&self, run: &Run, change: impl FnOnce(&mut View)) -> Option<CancellationToken> {
+        let step = self.with(run, |current, view| {
+            let until = if current.stage == Stage::Recorded { &run.over } else { &run.end };
+            if until.is_cancelled() {
+                return None;
+            }
+            change(view);
+            current.step = until.child_token();
+            Some(current.step.clone())
+        })??;
+        self.emit_state();
+        Some(step)
+    }
+
+    /// The X in the toolbar and Finish end the session without a word to this service, and the session pauses itself
+    /// when the speech engine is lost for good.
+    fn session_changed(&self) {
+        let status = self.deps.session.status();
+        let live = status != "idle" && self.deps.session.is_practice();
+        let gone = {
+            let mut st = self.state.lock().unwrap();
+            let Some(current) = st.current.as_mut().filter(|c| c.holds_session()) else { return };
+            current.begun |= live;
+            (current.begun && !live).then(|| current.run.clone())
+        };
+        if let Some(run) = gone {
+            self.close(&run, View::default());
+        } else if live && status == "paused" {
+            self.end(self.deps.session.state()["notice"].as_str().map(String::from));
+        }
+    }
+
+    /// "Keep meetings on this computer" is on. Before the session records, the first question request looks at it.
+    fn kept_local(&self) {
+        let run = self.state.lock().unwrap().current.as_ref().filter(|c| c.stage == Stage::Recording).map(|c| c.run.clone());
+        if let Some(run) = run {
+            self.pin_if_private(&run);
+        }
+    }
+
+    /// Gives a practice that has turned private its model, for good, and stops the request that is still with the main
+    /// one. Without a private model the practice ends.
+    fn pin_if_private(&self, run: &Run) {
+        let session = &self.deps.session;
+        // The setting too, because the session hears of a change a moment later.
+        let private = self.deps.settings.get().keep_meetings_local || (session.is_practice() && session.is_private());
+        if !private || self.with(run, |current, _| current.private.is_some()) != Some(false) {
+            return;
+        }
+        let pinned = self.deps.private.pin();
+        let why = pinned.as_ref().err().cloned();
+        let first = self.with(run, |current, _| {
+            if current.private.is_some() {
+                return false;
+            }
+            current.private = Some(pinned);
+            current.main_request.cancel();
+            true
+        });
+        if let (Some(true), Some(why)) = (first, why) {
+            self.end(Some(why));
+        }
+    }
+
+    /// One practice from its start to its feedback.
+    async fn practise(self: Arc<Self>, run: Arc<Run>, before: Option<JoinHandle<()>>, begun: oneshot::Sender<Result<(), String>>) {
+        if let Some(before) = before {
+            let _ = before.await;
+        }
+        self.with(&run, |current, _| current.stage = Stage::Starting);
+        let started = now_ms();
+        let result = self.begin(&run).await;
+        let records = result.is_ok();
+        if !records {
+            self.close(&run, View::default());
+        }
+        let _ = begun.send(result);
+        let turns = if records { self.converse(&run).await } else { vec![] };
+        let recorded = self.with(&run, |current, _| current.stage = Stage::Recorded).is_some();
+        // Only this task ends the session, and the next practice waits for it, so this cannot end another one.
+        self.deps.session.end_practice();
+        if recorded {
+            self.conclude(&run, turns, started).await;
+        }
+    }
+
+    async fn begin(&self, run: &Run) -> Result<(), String> {
+        let session = self.deps.session.clone();
+        let mut starting = Box::pin(async move { session.start_practice().await });
+        tokio::select! {
+            biased;
+            result = &mut starting => result?,
+            _ = run.over.cancelled() => {
+                // The session has begun, since it was polled first. The engine may take long to report: whatever it
+                // says closes it.
+                tauri::async_runtime::spawn(starting);
+                return Err(cancelled());
+            }
+        }
+        self.deps.session.set_muted(true);
+        self.with(run, |current, _| current.stage = Stage::Recording).ok_or_else(cancelled)
+    }
+
+    /// Asks the questions one after the other, until the last answer or an earlier end.
+    async fn converse(&self, run: &Run) -> Vec<Turn> {
+        let mut turns: Vec<Turn> = vec![];
+        // Where the newest answer begins in what the session has heard.
+        let mut from = 0;
+        for n in 1..=run.total {
+            let question = self.question(run, n, &turns).await;
+            if let Some(last) = turns.last_mut() {
+                // With what the engine handed on late. The microphone has been shut since Next.
+                last.answer = self.heard(from);
+            }
+            let Some(question) = question else { break };
+            let asked_at = now_ms();
+            let voice = self.speak(run, &question).await;
+            from = self.deps.session.segment_count();
+            self.listen(run, n, voice).await;
+            turns.push(Turn { question, asked_at, answer: self.heard(from) });
+            if run.end.is_cancelled() {
+                break;
+            }
+        }
+        turns
+    }
+
+    /// What the user has said from there on. Sound from the computer itself is not theirs.
+    fn heard(&self, from: usize) -> Vec<Segment> {
+        let said = self.deps.session.segments_from(from).into_iter().filter(|s| s.channel.as_deref() != Some("them") && !s.text.trim().is_empty());
+        said.map(|s| Segment { channel: Some("you".into()), speaker: None, ..s }).collect()
+    }
+
+    /// Gets question `n` from the model, and again after an error when Next asks for it. None when no question is to
+    /// come any more.
+    async fn question(&self, run: &Run, n: usize, turns: &[Turn]) -> Option<String> {
+        let turns: Vec<(String, String)> = turns.iter().map(Turn::pair).collect();
+        loop {
+            self.enter(run, |view| *view = View { phase: Phase::Preparing, n, total: run.total, ..Default::default() })?;
+            let why = match self.request_question(run, n, &turns).await? {
+                Ok(reply) => match clean_question(&reply) {
+                    Some(question) => return Some(question),
+                    None => t("The model gave no question. Try again, or use another model."),
+                },
+                Err(why) => why,
+            };
+            crate::warn!("practice", "question {n} failed: {why}");
+            let again = self.enter(run, |view| {
+                view.phase = Phase::Error;
+                view.error = Some(why);
+            })?;
+            again.cancelled().await;
+        }
+    }
+
+    async fn request_question(&self, run: &Run, n: usize, turns: &[(String, String)]) -> Option<Result<String, String>> {
+        loop {
+            // Made before the look at the switch: when the switch is turned on after that look, this is cancelled.
+            let turned_private = CancellationToken::new();
+            self.with(run, |current, _| current.main_request = turned_private.clone())?;
+            self.pin_if_private(run);
+            let model = match self.with(run, |current, _| current.private.clone())? {
+                Some(pinned) => Model::private(pinned.ok()?),
+                None => self.main_model(),
+            };
+            let language = answer_language(&self.deps.settings, Some(&self.deps.settings.get().audio_language));
+            let background = self.background(&run.about, model.budget);
+            let request = question_request(&Material { about: &run.about, background: &background, turns }, n, run.total, &language, model.budget);
+            tokio::select! {
+                biased;
+                _ = run.end.cancelled() => return None,
+                _ = turned_private.cancelled() => continue,
+                reply = model.chat.chat(request, None, Task::Answer, None) => return Some(reply.map(|r| r.text).map_err(|e| describe_relay_error(&e))),
+            }
+        }
+    }
+
+    /// Reads the question aloud, and waits until the last sound of it is gone. False when it could not be read.
+    async fn speak(&self, run: &Run, question: &str) -> bool {
+        let shown = self.enter(run, |view| {
+            view.phase = Phase::Speaking;
+            view.question = question.into();
+        });
+        let Some(stop) = shown else { return true };
+        let language = self.deps.settings.get().audio_language;
+        if !self.deps.voice.speak(question, &language, stop.clone()).await && !stop.is_cancelled() {
+            return false;
+        }
+        tokio::select! {
+            _ = run.end.cancelled() => {}
+            _ = tokio::time::sleep(self.timing.after_voice) => {}
+        }
+        true
+    }
+
+    /// Opens the microphone until Next, or until the end, and waits for the last words.
+    async fn listen(&self, run: &Run, n: usize, voice: bool) {
+        // Before it is shown, so that the first word is not lost.
+        self.deps.session.set_muted(false);
+        let shown = self.enter(run, |view| {
+            view.phase = Phase::Answering;
+            view.voice = voice;
+        });
+        let Some(next) = shown else { return self.deps.session.set_muted(true) };
+        next.cancelled().await;
+        self.deps.session.set_muted(true);
+        // Shown at once, because the last words can take a while.
+        self.enter(run, |view| {
+            if n == run.total {
+                view.phase = Phase::Feedback;
+            } else {
+                *view = View { phase: Phase::Preparing, n: n + 1, total: run.total, ..Default::default() };
+            }
+        });
+        tokio::select! {
+            _ = run.over.cancelled() => {}
+            _ = self.deps.session.settle(self.timing.quiet, self.timing.settle) => {}
+        }
+    }
+
+    /// Stores the conversation, and then gets its feedback.
+    async fn conclude(&self, run: &Run, mut turns: Vec<Turn>, started: f64) {
+        // The switch may have been turned on since the last request.
+        self.pin_if_private(run);
+        let Some((private, why)) = self.with(run, |current, _| (current.private.clone(), current.why.clone())) else { return };
+        if run.end.is_cancelled() && turns.last().is_some_and(|turn| turn.answer.is_empty()) {
+            turns.pop();
+        }
+        let refused = private.as_ref().and_then(|pinned| pinned.as_ref().err().cloned());
+        let why = refused.clone().or(why);
+        if turns.iter().all(|turn| turn.answer.is_empty()) {
+            return self.close(run, View { error: why.or_else(|| Some(nothing_said())), ..Default::default() });
+        }
+
+        let mut meeting = stored_meeting(&run.about, &turns, started, now_ms(), self.deps.settings.get().audio_language, private.is_some());
+        let id = meeting.id.clone();
+        if refused.is_some() {
+            meeting.status = "failed".into();
+            meeting.report_error = refused.clone();
+        }
+        self.deps.meetings.save(meeting, false);
+        if refused.is_none() {
+            let model = private.and_then(Result::ok).map_or_else(|| self.main_model(), Model::private);
+            // Unless the Meetings tab has it written meanwhile: then the meeting itself shows how that goes.
+            while let Some(claim) = self.running.claim(&id).filter(|_| !self.has_feedback(&id)) {
+                let Err(failed) = self.write(&claim, &model, &run.over).await else { break };
+                drop(claim);
+                let shown = self.enter(run, |view| {
+                    view.phase = Phase::Error;
+                    view.meeting_id = Some(id.clone());
+                    view.error = Some(failed);
+                });
+                let Some(again) = shown else { return };
+                again.cancelled().await;
+                let shown = self.enter(run, |view| {
+                    view.phase = Phase::Feedback;
+                    view.meeting_id = None;
+                    view.error = why.clone();
+                });
+                if shown.is_none() {
+                    return;
+                }
+            }
+        }
+        self.close(run, View { meeting_id: Some(id), error: why, ..Default::default() });
+    }
+
+    fn has_feedback(&self, id: &str) -> bool {
+        self.deps.meetings.read(|all| all.iter().any(|m| m.id == id && m.summary.as_ref().is_some_and(|s| feedback_texts(s).next().is_some())))
+    }
+
+    fn main_model(&self) -> Model {
+        Model { chat: self.deps.llm.clone(), budget: usize::MAX }
+    }
+
+    /// What the user's notes and documents hold on the subject, when the practice may use them.
+    fn background(&self, about: &PracticeAbout, budget: usize) -> String {
+        if !about.use_documents {
+            return String::new();
+        }
+        let notes = self.deps.settings.active_prompt().notes.unwrap_or_default();
+        // The background gets a third of the budget, at three characters for a token: so in a small one the best
+        // passages go along, and not all of them cut short.
+        let documents = self.deps.documents.for_question(&format!("{} {}", about.who, about.topic), budget.min(ANSWER_CHARS));
+        format!("{notes}\n{documents}")
+    }
+
+    /// Writes the feedback of a stored practice, or tries again: starts it and returns. The page hears of the result
+    /// through meetings:changed.
+    pub fn write_feedback(&self, meeting_id: &str) -> Result<(), String> {
+        let meeting = self.deps.meetings.get(meeting_id).filter(Meeting::is_practice).ok_or_else(|| t("This meeting could not be found."))?;
+        let model = if meeting.is_local_only() {
+            Model::private(self.deps.private.pin()?)
+        } else if ai_ready(&self.deps.settings.get()) {
+            self.main_model()
+        } else {
+            return Err(no_endpoint_message());
+        };
+        // Unless it is being written already.
+        let Some(claim) = self.running.claim(meeting_id) else { return Ok(()) };
+        let me = self.me.upgrade().ok_or_else(cancelled)?;
+        tauri::async_runtime::spawn(async move { me.write(&claim, &model, &CancellationToken::new()).await });
+        Ok(())
+    }
+
+    /// Writes the feedback of a stored practice from what is stored. When that fails, the practice keeps the reason, in
+    /// words that quote nothing of it. When it is cancelled, there is no reason to keep.
+    async fn write(&self, claim: &Claim, model: &Model, cancel: &CancellationToken) -> Result<(), String> {
+        let (id, meetings) = (claim.id.as_str(), &self.deps.meetings);
+        let begun = meetings.update(id, false, |m| {
+            m.status = "processing".into();
+            m.report_error = None;
+        });
+        let Some(meeting) = begun else { return Err(t("This meeting could not be found.")) };
+        let failed = |why: Option<String>| {
+            meetings.update(id, false, |m| {
+                m.status = "failed".into();
+                m.report_error = why;
+            });
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                failed(None);
+                return Err(cancelled());
+            }
+            result = self.feedback(&meeting, model) => result,
+        };
+        match result {
+            Ok(summary) => {
+                meetings.update(id, false, |m| {
+                    m.status = "completed".into();
+                    m.report_error = None;
+                    m.summary = Some(summary);
+                });
+                Ok(())
+            }
+            Err(why) => {
+                failed(Some(why.clone()));
+                Err(why)
+            }
+        }
+    }
+
+    async fn feedback(&self, meeting: &Meeting, model: &Model) -> Result<Value, String> {
+        let turns = turns_of(meeting);
+        if turns.iter().all(|(_, answer)| answer.is_empty()) {
+            return Err(t("This meeting has no transcript."));
+        }
+        let about = meeting.practice.clone().unwrap_or_else(|| PracticeAbout { topic: meeting.title.clone(), ..Default::default() });
+        let code = self.deps.settings.get().output_language;
+        let language = answer_language(&self.deps.settings, Some(&code));
+        let background = self.background(&about, model.budget);
+        let (request, shortened) = feedback_request(&Material { about: &about, background: &background, turns: &turns }, &language, model.budget);
+        let reply = model.chat.chat(request, None, Task::Report, None).await.map_err(|e| {
+            crate::error!("practice", "the feedback failed: {}", e.message);
+            describe_without_quotes(&e)
+        })?;
+        summary_of(parse_feedback(&reply.text, &turns), shortened, &code)
+            .ok_or_else(|| t("The model's answer was not feedback. Try again, or use another model."))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::llm::Llm;
+    use crate::meetings::PracticeAbout;
+    use crate::session::tests::{fake_sockets, keep_local, lose_for_good, said, until, FakeSocket, LastSocket};
+    use crate::session::{CreateSocket, SessionDeps};
+    use crate::settings::{Meta, Origin};
+    use crate::test_server::{Reply, TestServer};
+    use crate::transcription::TranscriptionSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Semaphore;
+
+    /// Speaks in no time. While `held` it goes on until it is released or cancelled.
+    pub(crate) struct FakeVoice {
+        exists: AtomicBool,
+        held: AtomicBool,
+        /// Goes on for a moment after it was cancelled.
+        slow_to_stop: AtomicBool,
+        release: Semaphore,
+        speaking: AtomicBool,
+        /// (text, language)
+        spoken: Mutex<Vec<(String, String)>>,
+    }
+
+    impl FakeVoice {
+        pub(crate) fn new() -> Arc<FakeVoice> {
+            Arc::new(FakeVoice {
+                exists: AtomicBool::new(true),
+                held: AtomicBool::new(false),
+                slow_to_stop: AtomicBool::new(false),
+                release: Semaphore::new(0),
+                speaking: AtomicBool::new(false),
+                spoken: Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Voice for FakeVoice {
+        async fn speak(&self, text: &str, language: &str, cancel: CancellationToken) -> bool {
+            self.spoken.lock().unwrap().push((text.into(), language.into()));
+            if !self.held.load(Ordering::SeqCst) {
+                return self.exists.load(Ordering::SeqCst);
+            }
+            self.speaking.store(true, Ordering::SeqCst);
+            let ended = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                released = self.release.acquire() => {
+                    released.unwrap().forget();
+                    true
+                }
+            };
+            if !ended && self.slow_to_stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            self.speaking.store(false, Ordering::SeqCst);
+            ended
+        }
+    }
+
+    pub(crate) const QUICK: Timing = Timing { quiet: Duration::from_millis(20), settle: Duration::from_millis(500), after_voice: Duration::from_millis(20) };
+
+    struct Rehearsal {
+        settings: Arc<SettingsStore>,
+        meetings: Arc<MeetingStore>,
+        documents: Arc<DocumentStore>,
+        session: Arc<RecordingSession>,
+        socket: LastSocket,
+        voice: Arc<FakeVoice>,
+        practice: Arc<PracticeService>,
+        main: TestServer,
+        private: TestServer,
+        /// Every state that the page was told.
+        states: Arc<Mutex<Vec<Value>>>,
+    }
+
+    const FEEDBACK: &str = "**WORKED:**\n- Clear\n\n**IMPROVE:**\n- Add numbers\n\n**ANSWER 1:**\nThe first one, better\n\n**ANSWER 2:**\nThe second one, better";
+    const NOTHING_SAID: &str = "Nothing was said, so nothing was saved.";
+    const NO_PRIVATE_MODEL: &str = "Set a private model in Settings first.";
+
+    /// A saved own key and no private model.
+    fn rehearsal(main: Vec<Reply>) -> Rehearsal {
+        rehearsal_with(main, vec![Reply::Text("Unused?")], QUICK, None)
+    }
+
+    fn rehearsal_with(main: Vec<Reply>, private: Vec<Reply>, timing: Timing, create_socket: Option<CreateSocket>) -> Rehearsal {
+        let dir = std::env::temp_dir().join(format!("meetingly-practice-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
+        let (main, private) = (TestServer::start(main), TestServer::start(private));
+        settings.update(&json!({ "ownKey": { "baseUrl": main.url, "model": "m", "key": "" } }), Origin::Local);
+        let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
+        let socket = LastSocket::default();
+        let session = RecordingSession::new(SessionDeps {
+            settings: settings.clone(),
+            meetings: meetings.clone(),
+            reports: None,
+            asr_model: None,
+            refine: None,
+            cloud_transcription: Arc::new(|| false),
+            on_finished: None,
+            on_discarded: None,
+            on_started: None,
+            create_socket: Some(create_socket.unwrap_or_else(|| fake_sockets(socket.clone()))),
+        });
+        let voice = FakeVoice::new();
+        let deps = PracticeDeps {
+            session: session.clone(),
+            llm: Arc::new(Llm::new(settings.clone())),
+            private: PrivateModelService::new(settings.clone()),
+            meetings: meetings.clone(),
+            settings: settings.clone(),
+            documents: documents.clone(),
+            voice: voice.clone(),
+        };
+        let practice = PracticeService::with_timing(deps, timing);
+        let states = Arc::new(Mutex::new(vec![]));
+        let log = states.clone();
+        practice.events.on("state", move |s| log.lock().unwrap().push(s.clone()));
+        Rehearsal { settings, meetings, documents, session, socket, voice, practice, main, private, states }
+    }
+
+    fn input(topic: &str, questions: u8) -> PracticeInput {
+        PracticeInput { who: "Ada".into(), topic: topic.into(), questions, use_documents: false }
+    }
+
+    impl Rehearsal {
+        fn set_private_model(&self, server: &TestServer, context: u32) {
+            self.settings.update(&json!({ "privateModel": { "baseUrl": server.url, "model": "m", "key": "", "contextTokens": context } }), Origin::Local);
+        }
+
+        async fn start(&self, questions: u8) -> Result<(), String> {
+            self.practice.start(input("a job interview", questions)).await
+        }
+
+        fn engine(&self) -> Arc<FakeSocket> {
+            self.socket.lock().unwrap().clone().unwrap()
+        }
+
+        fn say(&self, text: &str) {
+            said(&self.engine(), text, "you", true);
+        }
+
+        /// What the engine gets of the captured sound.
+        fn hears(&self) -> Vec<u8> {
+            self.engine().audio.lock().unwrap().clear();
+            self.session.send_audio(&[1; 8]);
+            let audio = self.engine().audio.lock().unwrap().clone();
+            audio
+        }
+
+        fn is_at(&self, phase: &str, n: usize) -> bool {
+            let s = self.practice.state();
+            s["phase"] == phase && s["n"] == n
+        }
+
+        async fn at(&self, phase: &str, n: usize) {
+            until(&format!("{phase} {n} after {}", self.practice.state()), || self.is_at(phase, n)).await;
+        }
+
+        /// Answers question `n`, and presses Next.
+        async fn answer(&self, n: usize, text: &str) {
+            self.at("answering", n).await;
+            if !text.is_empty() {
+                self.say(text);
+            }
+            self.practice.next();
+        }
+
+        async fn speaks(&self) {
+            until("the voice", || self.voice.speaking.load(Ordering::SeqCst)).await;
+        }
+
+        async fn has_asked(&self, requests: usize) {
+            until("the request", || self.main.requests().len() == requests).await;
+        }
+
+        async fn ended(&self) -> Value {
+            until("the end", || self.practice.state()["phase"] == "idle").await;
+            self.practice.state()
+        }
+
+        /// The only stored meeting.
+        fn stored(&self) -> Meeting {
+            let mut all = self.meetings.list();
+            assert_eq!(all.len(), 1, "{all:?}");
+            all.remove(0)
+        }
+
+        fn turns(&self) -> Vec<(String, String)> {
+            turns_of(&self.stored())
+        }
+
+        /// Nothing runs any more, and the microphone is free.
+        async fn is_over(&self) {
+            until("the session", || self.session.status() == "idle").await;
+            until("the silence", || !self.voice.speaking.load(Ordering::SeqCst)).await;
+            assert_eq!(self.practice.state()["phase"], "idle");
+        }
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(q, a)| (q.to_string(), a.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn three_questions_and_their_feedback_make_a_practice() {
+        let r = rehearsal(vec![Reply::Text("**Question 1:** Neden biz?"), Reply::Text("Neden şimdi?"), Reply::Text("Neden sen?"), Reply::Text(FEEDBACK)]);
+        r.settings.update(&json!({ "audioLanguage": "tr", "outputLanguage": "de" }), Origin::Local);
+        let (seen, store) = (Arc::new(Mutex::new(vec![])), Arc::downgrade(&r.meetings));
+        let log = seen.clone();
+        r.meetings.on_changed(move |_| log.lock().unwrap().push(store.upgrade().unwrap().list().remove(0).status));
+
+        r.start(3).await.unwrap();
+        assert_eq!((r.session.status().as_str(), r.session.is_practice()), ("recording", true));
+        r.answer(1, "I like the product").await;
+        r.answer(2, "The timing is right").await;
+        r.at("answering", 3).await;
+        assert!(r.meetings.list().is_empty(), "nothing is stored before the end");
+        r.answer(3, "I led the migration").await;
+        let state = r.ended().await;
+
+        let meeting = r.stored();
+        assert_eq!(meeting.kind.as_deref(), Some("practice"));
+        assert_eq!(meeting.transcript[0].channel.as_deref(), Some("them"));
+        assert_eq!(r.turns(), pairs(&[("Neden biz?", "I like the product"), ("Neden şimdi?", "The timing is right"), ("Neden sen?", "I led the migration")]));
+        assert_eq!((meeting.title.as_str(), meeting.status.as_str(), meeting.language.as_str(), meeting.local_only), ("Practice: a job interview", "completed", "tr", None));
+        assert_eq!(meeting.practice, Some(PracticeAbout { who: "Ada".into(), topic: "a job interview".into(), use_documents: false }));
+        assert_eq!(state, json!({ "phase": "idle", "n": 0, "total": 0, "question": "", "voice": true, "meetingId": meeting.id, "error": null }));
+        assert_eq!(seen.lock().unwrap().first().map(String::as_str), Some("processing"), "stored before the feedback");
+
+        let view = crate::archive::view(&meeting);
+        assert_eq!((view["hasReport"].clone(), view["feedback"]["worked"].clone(), view["feedback"]["shortened"].clone()), (json!(true), json!(["Clear"]), json!(false)));
+        assert_eq!(view["feedback"]["answers"][1], json!({ "question": "Neden şimdi?", "said": "The timing is right", "better": "The second one, better" }));
+        assert_eq!(view["feedback"]["answers"][2]["better"], "");
+        let summary = meeting.summary.unwrap();
+        assert_eq!((summary["overview"].as_str(), summary["language"].as_str()), (Some("Clear; Add numbers"), Some("de")));
+
+        let sent = r.main.requests();
+        assert_eq!(sent.len(), 4, "3 questions and 1 feedback");
+        assert!(!sent[0].contains("I like the product") && sent[1].contains("I like the product") && sent[2].contains("The timing is right"));
+        assert!(sent[..3].iter().all(|b| b.contains("Respond in Turkish") && b.contains("Ada")));
+        assert!(sent[3].contains("Respond in German") && sent[3].contains("I led the migration") && sent[3].contains("Ada"));
+        assert_eq!(*r.voice.spoken.lock().unwrap(), pairs(&[("Neden biz?", "tr"), ("Neden şimdi?", "tr"), ("Neden sen?", "tr")]));
+        assert!(r.private.requests().is_empty());
+
+        // What the page was told, one after the other.
+        let mut phases: Vec<String> = r.states.lock().unwrap().iter().map(|s| format!("{} {}", s["phase"].as_str().unwrap(), s["n"])).collect();
+        phases.dedup();
+        let expected = ["preparing 1", "speaking 1", "answering 1", "preparing 2", "speaking 2", "answering 2", "preparing 3", "speaking 3", "answering 3", "feedback 3", "idle 0"];
+        assert_eq!(phases, expected);
+    }
+
+    #[tokio::test]
+    async fn words_heard_outside_an_answer_are_in_none() {
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)]);
+        r.voice.held.store(true, Ordering::SeqCst);
+        r.start(2).await.unwrap();
+        for n in 1..=2 {
+            r.speaks().await;
+            assert!(r.is_at("speaking", n));
+            assert_eq!(r.hears(), [0; 8], "the engine must not hear the voice");
+            r.say(&format!("Echo {n}"));
+            r.voice.release.add_permits(1);
+            r.at("answering", n).await;
+            assert_eq!(r.hears(), [1; 8]);
+            r.say(&format!("Answer {n}"));
+            said(&r.engine(), "from the loudspeaker", "them", true);
+            r.practice.next();
+            until("the end of the answer", || !r.is_at("answering", n)).await;
+            assert_eq!(r.hears(), [0; 8]);
+        }
+        r.ended().await;
+        assert_eq!(r.turns(), pairs(&[("Why us?", "Answer 1"), ("Why now?", "Answer 2")]));
+        assert!(r.main.requests().iter().all(|b| !b.contains("Echo") && !b.contains("loudspeaker")));
+    }
+
+    #[tokio::test]
+    async fn next_pressed_twice_moves_one_question() {
+        let slow = Timing { after_voice: Duration::from_millis(300), ..QUICK };
+        let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], slow, None);
+        r.voice.held.store(true, Ordering::SeqCst);
+        r.start(2).await.unwrap();
+        r.speaks().await;
+        // It stops the voice; the presses after it must not skip the question.
+        r.practice.next();
+        r.practice.next();
+        until("the silence", || !r.voice.speaking.load(Ordering::SeqCst)).await;
+        r.practice.next();
+        r.at("answering", 1).await;
+        assert_eq!(r.practice.state()["voice"], true, "stopped is not missing");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(r.is_at("answering", 1), "{}", r.practice.state());
+
+        r.say("I like the product");
+        r.practice.next();
+        r.practice.next();
+        r.at("preparing", 2).await;
+        r.practice.next();
+        r.speaks().await;
+        assert!(r.is_at("speaking", 2));
+        r.practice.next();
+        // Nothing is said to the last one.
+        r.answer(2, "").await;
+        r.practice.next();
+        r.ended().await;
+        assert!(r.states.lock().unwrap().iter().all(|s| s["n"].as_u64().unwrap() <= 2));
+        assert_eq!(r.turns(), pairs(&[("Why us?", "I like the product"), ("Why now?", "")]));
+        assert_eq!(r.main.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_question_stays_empty_and_the_practice_goes_on() {
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)]);
+        r.start(2).await.unwrap();
+        r.answer(1, "").await;
+        r.answer(2, "It is time").await;
+        r.ended().await;
+        assert_eq!(r.turns(), pairs(&[("Why us?", ""), ("Why now?", "It is time")]));
+        assert!(r.main.requests()[1].contains("ANSWER 1: (no answer)"));
+    }
+
+    #[tokio::test]
+    async fn when_nothing_was_said_nothing_is_saved() {
+        for now in [false, true] {
+            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text("Leaked?")]);
+            r.start(2).await.unwrap();
+            r.answer(1, "").await;
+            r.at("answering", 2).await;
+            if now { r.practice.finish() } else { r.practice.next() }
+            let state = r.ended().await;
+            assert_eq!((state["error"].as_str(), state["meetingId"].clone()), (Some(NOTHING_SAID), Value::Null));
+            assert!(r.meetings.list().is_empty());
+            assert_eq!(r.main.requests().len(), 2, "no feedback on nothing");
+            r.is_over().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_model_a_practice_does_not_start() {
+        // Kept on this computer, and the main key is no way out.
+        let r = rehearsal(vec![Reply::Text("Leaked?")]);
+        r.settings.update(&json!({ "keepMeetingsLocal": true }), Origin::Local);
+        assert_eq!(r.start(3).await.unwrap_err(), NO_PRIVATE_MODEL);
+        r.settings.update(&json!({ "keepMeetingsLocal": false, "ownKey": null }), Origin::Local);
+        assert_eq!(r.start(3).await.unwrap_err(), "Add your API key or a local model first, at the bottom of the Answers tab.");
+        assert!(r.main.requests().is_empty() && r.private.requests().is_empty());
+        assert!(r.states.lock().unwrap().is_empty() && r.socket.lock().unwrap().is_none(), "the microphone was never asked for");
+        assert_eq!(r.practice.state()["phase"], "idle");
+    }
+
+    #[tokio::test]
+    async fn a_private_practice_stays_with_the_model_it_began_with() {
+        let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)], QUICK, None);
+        let other = TestServer::start(vec![Reply::Text("Leaked?")]);
+        r.set_private_model(&r.private, 4096);
+        r.settings.update(&json!({ "keepMeetingsLocal": true }), Origin::Local);
+        r.start(2).await.unwrap();
+        r.at("answering", 1).await;
+        r.set_private_model(&other, 4096);
+        r.settings.update(&json!({ "keepMeetingsLocal": false }), Origin::Local);
+        r.answer(1, "SECRET words").await;
+        r.answer(2, "SECRET too").await;
+        r.ended().await;
+        let meeting = r.stored();
+        assert_eq!((meeting.local_only, meeting.status.as_str()), (Some(true), "completed"));
+        assert_eq!((r.private.requests().len(), r.main.requests().len(), other.requests().len()), (3, 0, 0));
+
+        // Written again: still a private model, the one there is now.
+        r.practice.write_feedback(&meeting.id).unwrap();
+        until("the request", || other.requests().len() == 1).await;
+        assert!(r.main.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn turned_private_midway_it_leaves_the_main_model_for_good() {
+        let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Leaked?")], vec![Reply::Text("Why now?"), Reply::Text("Why you?"), Reply::Text(FEEDBACK)], QUICK, None);
+        r.set_private_model(&r.private, 4096);
+        let other = TestServer::start(vec![Reply::Text("Leaked?")]);
+        r.start(3).await.unwrap();
+        r.at("answering", 1).await;
+        keep_local(&r.session, true);
+        // It has its model from this moment on.
+        r.set_private_model(&other, 4096);
+        keep_local(&r.session, false);
+        for (n, words) in [(1, "SECRET one"), (2, "SECRET two"), (3, "SECRET three")] {
+            r.answer(n, words).await;
+        }
+        r.ended().await;
+        assert_eq!((r.main.requests().len(), r.private.requests().len(), other.requests().len()), (1, 3, 0));
+        assert_eq!((r.stored().local_only, r.stored().status.as_str()), (Some(true), "completed"));
+    }
+
+    #[tokio::test]
+    async fn a_request_to_the_main_model_stops_when_the_practice_turns_private() {
+        // The client sends a request once more after an error, 600 ms later: by then the practice is private.
+        for held in [Reply::Status(500), Reply::Never] {
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), held, Reply::Text("Leaked?")], vec![Reply::Text("Why now?")], QUICK, None);
+            r.set_private_model(&r.private, 4096);
+            r.start(2).await.unwrap();
+            r.answer(1, "I like the product").await;
+            r.has_asked(2).await;
+            keep_local(&r.session, true);
+            r.at("answering", 2).await;
+            assert_eq!(r.practice.state()["question"], "Why now?");
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!((r.main.requests().len(), r.private.requests().len()), (2, 1));
+            r.practice.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn turned_private_without_a_private_model_it_stops_and_keeps_what_was_said() {
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Leaked?")]);
+        r.start(3).await.unwrap();
+        r.at("answering", 1).await;
+        r.say("SECRET words");
+        keep_local(&r.session, true);
+        let state = r.ended().await;
+        let meeting = r.stored();
+        assert_eq!((state["error"].as_str(), state["meetingId"].as_str()), (Some(NO_PRIVATE_MODEL), Some(meeting.id.as_str())));
+        assert_eq!((meeting.local_only, meeting.status.as_str(), meeting.report_error.as_deref()), (Some(true), "failed", Some(NO_PRIVATE_MODEL)));
+        assert_eq!(r.turns(), pairs(&[("Why us?", "SECRET words")]));
+        assert_eq!(r.main.requests().len(), 1);
+        r.is_over().await;
+
+        // The button says the same until there is a model. The switch does not matter any more.
+        keep_local(&r.session, false);
+        assert_eq!(r.practice.write_feedback(&meeting.id).unwrap_err(), NO_PRIVATE_MODEL);
+        assert_eq!(r.stored(), meeting);
+        r.set_private_model(&r.private, 4096);
+        r.practice.write_feedback(&meeting.id).unwrap();
+        until("the private request", || r.private.requests().len() == 1).await;
+        assert_eq!(r.main.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_question_that_failed_is_asked_for_again_with_all_answers() {
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Status(401), Reply::Text("**Question 2:**"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)]);
+        r.start(2).await.unwrap();
+        r.answer(1, "I like the product").await;
+        r.at("error", 2).await;
+        assert!(r.practice.state()["error"].as_str().unwrap().contains("rejected the API key"), "{}", r.practice.state());
+        r.practice.next();
+        until("the empty reply", || r.practice.state()["error"].as_str().is_some_and(|e| e.starts_with("The model gave no question"))).await;
+        assert!(r.is_at("error", 2));
+        r.practice.next();
+        r.answer(2, "It is time").await;
+        assert_eq!(r.ended().await["error"], Value::Null);
+        assert_eq!(r.turns(), pairs(&[("Why us?", "I like the product"), ("Why now?", "It is time")]));
+        assert!(r.main.requests()[1..].iter().all(|b| b.contains("I like the product")));
+
+        // Ended instead: the answers so far still count.
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Status(401), Reply::Text(FEEDBACK)]);
+        r.start(2).await.unwrap();
+        r.answer(1, "I like the product").await;
+        r.at("error", 2).await;
+        r.practice.finish();
+        assert_eq!(r.ended().await["error"], Value::Null);
+        assert_eq!((r.turns(), r.stored().status.as_str()), (pairs(&[("Why us?", "I like the product")]), "completed"));
+    }
+
+    #[tokio::test]
+    async fn a_feedback_that_failed_leaves_the_practice_stored() {
+        for way in ["next", "finish", "cancel"] {
+            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Status(401), Reply::Text("I would rather not."), Reply::Text(FEEDBACK)]);
+            r.start(1).await.unwrap();
+            r.answer(1, "I like the product").await;
+            r.at("error", 1).await;
+            let (state, meeting) = (r.practice.state(), r.stored());
+            assert_eq!((meeting.status.as_str(), state["meetingId"].as_str(), state["error"].as_str()), ("failed", Some(meeting.id.as_str()), meeting.report_error.as_deref()));
+            assert!(meeting.report_error.as_ref().unwrap().contains("rejected the API key"));
+            assert_eq!(r.session.status(), "idle", "nobody listens any more");
+            let refused = || r.stored().report_error.is_some_and(|e| e.starts_with("The model's answer was not feedback"));
+            if way == "next" {
+                r.practice.next();
+                until("the second failure", refused).await;
+                r.at("error", 1).await;
+                r.practice.next();
+                assert_eq!(r.ended().await["meetingId"], meeting.id);
+            } else {
+                if way == "finish" { r.practice.finish() } else { r.practice.cancel() }
+                assert_eq!((r.practice.state()["phase"].as_str(), r.practice.state()["error"].clone()), (Some("idle"), Value::Null));
+                assert_eq!(r.practice.state()["meetingId"], if way == "finish" { json!(meeting.id) } else { Value::Null });
+                r.practice.stop().await;
+                assert_eq!(r.stored(), meeting, "leaving it changes nothing");
+                // The button in the Meetings tab.
+                r.practice.write_feedback(&meeting.id).unwrap();
+                until("the second failure", refused).await;
+                until("its end", || !r.practice.running.has(&meeting.id)).await;
+                r.practice.write_feedback(&meeting.id).unwrap();
+            }
+            until("the feedback", || r.stored().status == "completed").await;
+            assert_eq!((r.stored().report_error, crate::archive::view(&r.stored())["feedback"]["worked"].clone()), (None, json!(["Clear"])));
+            assert_eq!(r.main.requests().len(), 4);
+            assert!(r.main.requests()[3].contains("I like the product") && r.main.requests()[3].contains("Ada"), "rebuilt from what is stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn end_now_keeps_the_questions_answered_so_far() {
+        for (at, expected) in [
+            ("answering, said", pairs(&[("Why us?", "I like the product"), ("Why now?", "It is time")])),
+            ("answering", pairs(&[("Why us?", "I like the product")])),
+            ("speaking", pairs(&[("Why us?", "I like the product")])),
+            ("preparing", pairs(&[("Why us?", "I like the product and the people")])),
+        ] {
+            let second = if at == "preparing" { Reply::Never } else { Reply::Text("Why now?") };
+            let r = rehearsal(vec![Reply::Text("Why us?"), second, Reply::Text(FEEDBACK)]);
+            r.start(3).await.unwrap();
+            r.at("answering", 1).await;
+            r.voice.held.store(at == "speaking", Ordering::SeqCst);
+            r.answer(1, "I like the product").await;
+            match at {
+                "preparing" => {
+                    r.has_asked(2).await;
+                    r.say("and the people"); // the engine was slow with it
+                }
+                "speaking" => r.speaks().await,
+                _ => r.at("answering", 2).await,
+            }
+            if at == "answering, said" {
+                r.say("It is time");
+            }
+            r.practice.finish();
+            assert_eq!(r.practice.state()["phase"], "feedback");
+            r.practice.finish();
+            r.practice.next();
+            assert_eq!(r.ended().await["error"], Value::Null, "{at}");
+            assert_eq!(r.turns(), expected, "{at}");
+            assert_eq!((r.stored().status.as_str(), r.main.requests().len()), ("completed", 3), "{at}");
+            r.is_over().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_practice_that_is_given_up_leaves_nothing() {
+        for way in ["cancel", "the X", "Finish", "quit"] {
+            for at in ["preparing", "speaking", "answering", "settling", "error"] {
+                let what = format!("{way} while {at}");
+                let second = match at {
+                    "preparing" => Reply::Never,
+                    "error" => Reply::Status(401),
+                    _ => Reply::Text("Why now?"),
+                };
+                let r = rehearsal(vec![Reply::Text("Why us?"), second, Reply::Text("Why them?")]);
+                r.start(3).await.unwrap();
+                r.at("answering", 1).await;
+                r.voice.held.store(at == "speaking", Ordering::SeqCst);
+                r.answer(1, "I like the product").await;
+                match at {
+                    "preparing" => r.has_asked(2).await,
+                    "speaking" => r.speaks().await,
+                    "error" => r.at("error", 2).await,
+                    "answering" => r.at("answering", 2).await,
+                    _ => r.answer(2, "It is time").await,
+                }
+                match way {
+                    "cancel" => r.practice.cancel(),
+                    "the X" => drop(r.session.cancel()),
+                    "Finish" => assert!(r.session.finish().await.is_none()),
+                    _ => {
+                        r.practice.stop().await;
+                        assert!(!r.voice.speaking.load(Ordering::SeqCst) && r.session.status() == "idle", "{what}: the app may go now");
+                    }
+                }
+                let nothing = json!({ "phase": "idle", "n": 0, "total": 0, "question": "", "voice": true, "meetingId": null, "error": null });
+                assert_eq!(r.practice.state(), nothing, "{what}");
+                r.is_over().await;
+
+                // A meeting that follows at once has the microphone for itself, and nothing comes back.
+                r.session.start().await.unwrap();
+                r.say("The launch is in May");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(r.hears(), [1; 8], "{what}");
+                assert_eq!((r.session.status().as_str(), r.practice.state()), ("recording", nothing), "{what}");
+                assert!(r.meetings.list().is_empty(), "{what}");
+                assert_eq!(r.session.finish().await.unwrap().full_transcript_text, "You: The launch is in May");
+                // Neither does another practice find anything of this one.
+                r.voice.held.store(false, Ordering::SeqCst);
+                r.start(3).await.unwrap();
+                r.at("answering", 1).await;
+                assert!(!r.main.requests().last().unwrap().contains("I like the product"));
+                r.practice.cancel();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn giving_up_during_the_feedback_keeps_the_practice() {
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Never, Reply::Text(FEEDBACK)]);
+        r.start(1).await.unwrap();
+        r.answer(1, "I like the product").await;
+        r.has_asked(2).await;
+        assert!(r.is_at("feedback", 1));
+        assert_eq!(r.start(3).await.unwrap_err(), "Finish the current practice first.");
+        // The button in the Meetings tab meanwhile: it is being written already.
+        r.practice.write_feedback(&r.stored().id).unwrap();
+        r.practice.cancel();
+        assert_eq!(r.practice.state()["phase"], "idle");
+        until("the end of the request", || r.stored().status == "failed").await;
+        assert_eq!((r.stored().report_error, r.turns()), (None, pairs(&[("Why us?", "I like the product")])));
+        until("its end", || !r.practice.running.has(&r.stored().id)).await;
+        r.practice.write_feedback(&r.stored().id).unwrap();
+        until("the feedback", || r.stored().status == "completed").await;
+        assert_eq!(r.main.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_meeting_during_the_feedback_goes_on() {
+        // The repeat after the error comes 600 ms later.
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Status(500), Reply::Text(FEEDBACK)]);
+        r.start(1).await.unwrap();
+        r.answer(1, "I like the product").await;
+        r.has_asked(2).await;
+        r.session.start().await.unwrap();
+        r.say("The launch is in May");
+        let state = r.ended().await;
+        assert_eq!((state["meetingId"].as_str(), r.stored().status.as_str()), (Some(r.stored().id.as_str()), "completed"));
+        assert_eq!(r.turns(), pairs(&[("Why us?", "I like the product")]));
+        assert_eq!((r.session.status().as_str(), r.hears()), ("recording", vec![1; 8]));
+        assert_eq!(r.session.finish().await.unwrap().full_transcript_text, "You: The launch is in May");
+    }
+
+    #[tokio::test]
+    async fn one_practice_at_a_time_and_none_during_a_meeting() {
+        let r = rehearsal(vec![Reply::Text("Why us?")]);
+        r.session.start().await.unwrap();
+        assert_eq!(r.start(3).await.unwrap_err(), "Finish the current meeting first.");
+        assert_eq!((r.session.status().as_str(), r.practice.state()["phase"].as_str()), ("recording", Some("idle")));
+        r.say("The launch is in May");
+        assert_eq!(r.session.finish().await.unwrap().full_transcript_text, "You: The launch is in May");
+
+        r.start(3).await.unwrap();
+        r.at("answering", 1).await;
+        let before = r.practice.state();
+        assert_eq!(r.start(5).await.unwrap_err(), "Finish the current practice first.");
+        assert_eq!((r.practice.state(), r.session.status().as_str()), (before, "recording"));
+        for _ in 0..20 {
+            // Without waiting for the old one to be gone.
+            r.practice.cancel();
+            r.start(3).await.unwrap();
+        }
+        r.at("answering", 1).await;
+        r.practice.cancel();
+        assert!(r.practice.start(input(" \n", 3)).await.is_err(), "about nothing");
+        r.is_over().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_practice_waits_until_the_old_one_is_silent() {
+        let r = rehearsal(vec![Reply::Text("Why us?")]);
+        r.voice.held.store(true, Ordering::SeqCst);
+        r.voice.slow_to_stop.store(true, Ordering::SeqCst);
+        r.start(3).await.unwrap();
+        r.speaks().await;
+        r.practice.cancel();
+        let practice = r.practice.clone();
+        let next = tokio::spawn(async move { practice.start(input("sales", 5)).await });
+        until("the next practice", || r.is_at("preparing", 1)).await;
+        assert!(r.voice.speaking.load(Ordering::SeqCst));
+        // The old session still reports, such as a reconnect: that is not about the next practice.
+        r.session.events.emit("state", &r.session.state());
+        r.voice.held.store(false, Ordering::SeqCst);
+        assert_eq!(next.await.unwrap(), Ok(()));
+        assert!(!r.voice.speaking.load(Ordering::SeqCst));
+        r.at("answering", 1).await;
+        assert_eq!((r.practice.state()["total"].clone(), r.hears()), (json!(5), vec![1; 8]));
+        r.practice.cancel();
+        r.is_over().await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_engine_ends_the_practice_with_what_was_said() {
+        let lost = "Connection lost. Press resume to reconnect.";
+        for words in ["I like the product", ""] {
+            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)]);
+            r.start(3).await.unwrap();
+            r.at("answering", 1).await;
+            if !words.is_empty() {
+                r.say(words);
+            }
+            lose_for_good(&r.session, &r.engine());
+            let state = r.ended().await;
+            assert_eq!(state["error"], lost);
+            r.is_over().await;
+            if words.is_empty() {
+                assert!(r.meetings.list().is_empty());
+            } else {
+                assert_eq!(state["meetingId"], r.stored().id);
+                assert_eq!((r.turns(), r.stored().status.as_str()), (pairs(&[("Why us?", words)]), "completed"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_microphone_that_does_not_open_ends_the_practice() {
+        let r = rehearsal(vec![Reply::Text("Why us?")]);
+        r.start(3).await.unwrap();
+        r.practice.microphone_failed("No microphone");
+        let state = r.ended().await;
+        assert_eq!((state["error"].as_str(), state["meetingId"].clone()), (Some("No microphone"), Value::Null));
+        r.is_over().await;
+        assert!(r.meetings.list().is_empty());
+
+        // A new start clears it. Without a practice it is not the practice's error.
+        r.start(3).await.unwrap();
+        assert_eq!(r.practice.state()["error"], Value::Null);
+        r.practice.cancel();
+        r.practice.microphone_failed("No microphone");
+        r.is_over().await;
+        r.session.start().await.unwrap();
+        r.practice.microphone_failed("No microphone");
+        assert_eq!((r.session.status().as_str(), r.practice.state()["error"].clone()), ("recording", Value::Null));
+    }
+
+    #[tokio::test]
+    async fn without_a_voice_the_question_is_only_shown() {
+        // At once: there is no voice to wait out.
+        let slow = Timing { after_voice: Duration::from_secs(60), ..QUICK };
+        let r = rehearsal_with(vec![Reply::Text("Why us?")], vec![Reply::Text("Unused?")], slow, None);
+        r.voice.exists.store(false, Ordering::SeqCst);
+        r.start(2).await.unwrap();
+        r.at("answering", 1).await;
+        let state = r.practice.state();
+        assert_eq!((state["voice"].clone(), state["question"].as_str()), (json!(false), Some("Why us?")));
+        r.practice.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_documents_go_along_only_when_asked_for() {
+        for use_documents in [true, false] {
+            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)]);
+            r.settings.update(&json!({ "prompts": [{ "id": "p", "name": "P", "content": "Help.", "notes": "NOTES-7" }], "activePromptId": "p" }), Origin::Local);
+            r.documents.add("cv.pdf", "RUST-9 for five years").unwrap();
+            r.practice.start(PracticeInput { use_documents, ..input("a job interview", 1) }).await.unwrap();
+            r.answer(1, "I like the product").await;
+            r.ended().await;
+            r.practice.write_feedback(&r.stored().id).unwrap();
+            r.has_asked(3).await;
+            for body in r.main.requests() {
+                assert_eq!((body.contains("NOTES-7"), body.contains("RUST-9")), (use_documents, use_documents), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_answers_are_shortened_for_a_small_private_model() {
+        let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)], QUICK, None);
+        r.set_private_model(&r.private, 2048);
+        r.settings.update(&json!({ "keepMeetingsLocal": true }), Origin::Local);
+        r.start(1).await.unwrap();
+        let long = format!("start {}end", "word ".repeat(1500));
+        r.answer(1, &long).await;
+        r.ended().await;
+        let view = crate::archive::view(&r.stored());
+        assert_eq!((view["feedback"]["shortened"].clone(), view["feedback"]["answers"][0]["said"].as_str()), (json!(true), Some(long.as_str())));
+        assert!(!r.private.requests()[1].contains(&long) && r.private.requests()[1].len() < 4000);
+        assert!(r.main.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn feedback_is_written_for_stored_practices_only() {
+        let r = rehearsal(vec![Reply::Never]);
+        r.meetings.save(Meeting { id: "m".into(), full_transcript_text: "Them: hi".into(), ..Default::default() }, false);
+        for id in ["m", "nope"] {
+            assert_eq!(r.practice.write_feedback(id).unwrap_err(), "This meeting could not be found.");
+        }
+        // A record that does not say what it was about.
+        let segment = |channel: &str, text: &str| Segment { text: text.into(), channel: Some(channel.into()), ..Default::default() };
+        r.meetings.save(Meeting { id: "p".into(), kind: Some("practice".into()), title: "Practice: sales".into(), transcript: vec![segment("them", "Why us?"), segment("you", "It works")], ..Default::default() }, false);
+        r.practice.write_feedback("p").unwrap();
+        r.practice.write_feedback("p").unwrap();
+        r.has_asked(1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(r.main.requests().len(), 1, "one at a time");
+        assert!(r.main.requests()[0].contains("TOPIC: Practice: sales"));
+        assert_eq!(r.meetings.get("p").unwrap().status, "processing");
+        // No model any more: the reason, and nothing changes.
+        r.settings.update(&json!({ "ownKey": null }), Origin::Local);
+        assert!(r.practice.write_feedback("p").unwrap_err().starts_with("Add your API key"));
+    }
+
+    /// An engine that is not ready before it is closed, and takes its time then, like one whose model is downloaded.
+    struct SlowEngine(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl TranscriptionSocket for SlowEngine {
+        fn is_open(&self) -> bool {
+            false
+        }
+        fn stereo(&self) -> bool {
+            true
+        }
+        async fn connect(&self) -> Result<(), String> {
+            self.0.notified().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Err("stopped".into())
+        }
+        fn send_audio(&self, _pcm16: &[u8]) {}
+        fn flush(&self) {}
+        fn close(&self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_practice_can_be_given_up_while_the_speech_engine_starts() {
+        for way in ["cancel", "End now", "the X"] {
+            let create: CreateSocket = Arc::new(|_, _, _| Arc::new(SlowEngine(Default::default())));
+            let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Leaked?")], QUICK, Some(create));
+            let practice = r.practice.clone();
+            let starting = tokio::spawn(async move { practice.start(input("sales", 3)).await });
+            until("the engine", || r.session.status() == "connecting").await;
+            assert!(r.is_at("preparing", 1));
+            let began = std::time::Instant::now();
+            match way {
+                "cancel" => r.practice.cancel(),
+                "End now" => r.practice.finish(),
+                _ => drop(r.session.cancel()),
+            }
+            assert_eq!(starting.await.unwrap().unwrap_err(), "Cancelled.", "{way}");
+            assert!(began.elapsed() < Duration::from_millis(400), "it does not wait for the engine");
+            assert_eq!((r.practice.state()["phase"].as_str(), r.session.status().as_str()), (Some("idle"), "idle"), "{way}");
+            assert_eq!(r.practice.state()["error"].as_str(), (way == "End now").then_some(NOTHING_SAID));
+            assert!(r.main.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_start_is_the_error_of_the_start() {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl TranscriptionSocket for Broken {
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn stereo(&self) -> bool {
+                true
+            }
+            async fn connect(&self) -> Result<(), String> {
+                Err("The speech model took too long to start.".into())
+            }
+            fn send_audio(&self, _pcm16: &[u8]) {}
+            fn flush(&self) {}
+            fn close(&self) {}
+        }
+        let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Leaked?")], QUICK, Some(Arc::new(|_, _, _| Arc::new(Broken))));
+        assert_eq!(r.start(3).await.unwrap_err(), "The speech model took too long to start.");
+        assert_eq!((r.practice.state()["phase"].as_str(), r.practice.state()["error"].clone()), (Some("idle"), Value::Null));
+        assert!(r.main.requests().is_empty());
+    }
+}

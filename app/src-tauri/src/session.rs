@@ -824,7 +824,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeSocket {
         sink: SocketSink,
         open: AtomicBool,
-        audio: Mutex<Vec<u8>>,
+        pub(crate) audio: Mutex<Vec<u8>>,
         /// False: an engine that takes both sides mixed into one stream.
         stereo: AtomicBool,
         /// Runs when the session asks for the last words, and when it closes the engine.
@@ -1032,6 +1032,13 @@ pub(crate) mod tests {
         // An engine that mixes both sides gives no channel.
         (current().sink)(SocketEvent::Transcript(TranscriptEvent { text: "And the deadline?".into(), is_final: true, speech_final: true, confidence: 1.0, speaker: None, channel: None }));
         assert_eq!(answered().as_deref(), Some("And the deadline?"));
+    }
+
+    /// The engine is gone, and no reconnect has worked.
+    pub(crate) fn lose_for_good(session: &RecordingSession, engine: &FakeSocket) {
+        session.state.lock().unwrap().reconnects = MAX_RECONNECTS;
+        engine.open.store(false, Ordering::SeqCst);
+        (engine.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false });
     }
 
     pub(crate) fn keep_local(session: &RecordingSession, on: bool) {

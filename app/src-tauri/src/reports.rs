@@ -37,8 +37,7 @@ pub struct ReportGenerator {
     private: Arc<PrivateModelService>,
     meetings: Arc<MeetingStore>,
     settings: Arc<SettingsStore>,
-    /// Meetings whose report is being written right now.
-    running: Arc<Mutex<HashSet<String>>>,
+    running: Running,
 }
 
 /// The model that writes one report. It is picked once, for the meeting whose text it gets.
@@ -48,15 +47,32 @@ struct Writer {
     room: Option<usize>,
 }
 
-/// One meeting's place in `running`, given up when dropped.
-struct Claim {
-    running: Arc<Mutex<HashSet<String>>>,
-    id: String,
+/// The meetings whose report, or feedback, is being written right now: one writer for each.
+#[derive(Clone, Default)]
+pub(crate) struct Running(Arc<Mutex<HashSet<String>>>);
+
+/// One meeting's place among them, given up when dropped.
+pub(crate) struct Claim {
+    running: Running,
+    pub(crate) id: String,
+}
+
+impl Running {
+    /// None while somebody else writes it.
+    pub(crate) fn claim(&self, id: &str) -> Option<Claim> {
+        self.0.lock().unwrap().insert(id.into()).then(|| Claim { running: self.clone(), id: id.into() })
+    }
+
+    /// False only after everybody has heard of the end.
+    #[cfg(test)]
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.0.lock().unwrap().contains(id)
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.running.lock().unwrap().remove(&self.id);
+        self.running.0.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -143,12 +159,13 @@ impl ReportGenerator {
     }
 
     /// Meetings stuck on "processing" from a previous run (crash, quit mid-report): retried once at startup. A private
-    /// one is not: nothing of it is sent without the user, so it waits for the button.
+    /// one is not: nothing of it is sent without the user, so it waits for the button. So does a practice, whose
+    /// feedback is not written here.
     pub async fn resume_unfinished(&self) {
-        let (private, stuck): (Vec<Meeting>, Vec<Meeting>) =
-            self.meetings.list().into_iter().filter(|m| m.status == "processing").partition(|m| m.is_local_only());
-        for m in private {
-            if let Some(_claim) = self.claim(&m.id) {
+        let (waiting, stuck): (Vec<Meeting>, Vec<Meeting>) =
+            self.meetings.list().into_iter().filter(|m| m.status == "processing").partition(|m| m.is_local_only() || m.is_practice());
+        for m in waiting {
+            if let Some(_claim) = self.running.claim(&m.id) {
                 self.meetings.update(&m.id, true, |m| m.status = "failed".into());
             }
         }
@@ -179,17 +196,17 @@ impl ReportGenerator {
 
     /// The report of a meeting that has just finished, in the background.
     pub fn after_meeting(self: &Arc<Self>, id: &str) {
-        let Some(claim) = self.claim(id) else { return };
+        let Some(claim) = self.running.claim(id) else { return };
         let me = self.clone();
         tauri::async_runtime::spawn(async move { me.run(&claim).await });
     }
 
     /// Make report, or try again: starts it and returns; the page hears of the result through meetings:changed.
     pub fn make(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let meeting = self.meetings.get(id).ok_or_else(|| t("This meeting could not be found."))?;
+        let meeting = self.recorded(id).ok_or_else(|| t("This meeting could not be found."))?;
         let writer = self.writer_for(&meeting)?;
         // Unless it is being written already.
-        let Some(claim) = self.claim(id) else { return Ok(()) };
+        let Some(claim) = self.running.claim(id) else { return Ok(()) };
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             me.write(meeting, writer).await;
@@ -198,26 +215,26 @@ impl ReportGenerator {
         Ok(())
     }
 
-    fn claim(&self, id: &str) -> Option<Claim> {
-        self.running.lock().unwrap().insert(id.into()).then(|| Claim { running: self.running.clone(), id: id.into() })
+    /// The stored meeting, unless it is a practice: that one gets feedback (practice.rs) and never a report.
+    fn recorded(&self, id: &str) -> Option<Meeting> {
+        self.meetings.get(id).filter(|m| !m.is_practice())
     }
 
-    /// Whether this meeting's report is being written: false only after everybody has heard of its end.
     #[cfg(test)]
     pub(crate) fn is_running(&self, id: &str) -> bool {
-        self.running.lock().unwrap().contains(id)
+        self.running.has(id)
     }
 
     /// The same, waiting for it. A meeting whose report is being written already is returned as it is.
     pub async fn generate(&self, meeting_id: &str) -> Option<Meeting> {
-        if let Some(claim) = self.claim(meeting_id) {
+        if let Some(claim) = self.running.claim(meeting_id) {
             self.run(&claim).await;
         }
         self.meetings.get(meeting_id)
     }
 
     async fn run(&self, claim: &Claim) {
-        let Some(meeting) = self.meetings.get(&claim.id) else { return };
+        let Some(meeting) = self.recorded(&claim.id) else { return };
         match self.writer_for(&meeting) {
             Ok(writer) => self.write(meeting, writer).await,
             // The meeting and transcript are saved without a report. A private meeting was saved like that at once.
@@ -566,6 +583,28 @@ mod tests {
         assert_eq!(p.meetings.get("m1").unwrap(), Meeting { status: "failed".into(), ..before });
         assert_eq!(*quiet.lock().unwrap(), [true]);
         assert!(p.main.requests().is_empty() && p.model.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_practice_never_gets_a_report() {
+        for local_only in [Some(true), None] {
+            let p = private("practice", "Them: Why us?\nYou: I like it", 4096, vec![Reply::Text("**TITLE:**\nx")]);
+            p.meetings.update("m1", false, |m| {
+                m.kind = Some("practice".into());
+                m.local_only = local_only;
+                m.status = "processing".into();
+            });
+            let before = p.meetings.get("m1").unwrap();
+            assert!(p.reports.make("m1").is_err());
+            p.reports.after_meeting("m1");
+            until(|| !p.reports.is_running("m1")).await;
+            assert_eq!(p.report().await, before);
+
+            // One whose feedback a quit cut short waits for the button too.
+            p.reports.resume_unfinished().await;
+            assert_eq!(p.meetings.get("m1").unwrap(), Meeting { status: "failed".into(), ..before });
+            assert!(p.main.requests().is_empty() && p.model.requests().is_empty());
+        }
     }
 
     #[tokio::test]

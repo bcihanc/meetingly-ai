@@ -15,9 +15,11 @@ use crate::meetings::MeetingStore;
 use crate::own_key::{OwnKeyInput, OwnKeyService};
 use crate::private_model::{PrivateModelInput, PrivateModelService, Saved};
 use crate::plan::PlanService;
+use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, Settings, SettingsStore};
+use crate::speech_out::SystemVoice;
 use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
@@ -47,6 +49,7 @@ pub struct App {
     pub private_model: Arc<PrivateModelService>,
     pub reports: Arc<ReportGenerator>,
     pub meeting_questions: Arc<MeetingQuestions>,
+    pub practice: Arc<PracticeService>,
     documents: Arc<DocumentStore>,
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
@@ -228,6 +231,15 @@ impl App {
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
+        let practice = PracticeService::new(PracticeDeps {
+            session: session.clone(),
+            llm: llm.clone(),
+            private: private_model.clone(),
+            meetings: meetings.clone(),
+            settings: settings.clone(),
+            documents: documents.clone(),
+            voice: Arc::new(SystemVoice::default()),
+        });
         let opener = handle.clone();
         let cloud = CloudSync::new(
             settings.clone(),
@@ -255,6 +267,7 @@ impl App {
             private_model,
             reports,
             meeting_questions,
+            practice,
             documents,
             windows,
             asr_model,
@@ -483,6 +496,8 @@ impl App {
             a.windows.broadcast("session:utterance", u.clone());
             utterance_heard(u, &a.session, &a.chat, &a.suggestions);
         });
+        let w11 = w.clone();
+        self.practice.events.on("state", move |s| w11.broadcast("practice:state", s.clone()));
         let w2 = w.clone();
         self.suggestions.events.on("state", move |s| w2.broadcast("suggestions:state", s.clone()));
         let w3 = w.clone();
@@ -611,7 +626,8 @@ impl App {
         self.windows.send("chat", "meetings:open", json!(id));
     }
 
-    /// Quitting mid-session saves it like Finish: the meeting and its .txt now, the report on the next start.
+    /// Quitting mid-session saves it like Finish: the meeting and its .txt now, the report on the next start. A practice
+    /// ends unsaved, and its voice stops.
     pub fn quit(self: &Arc<Self>) {
         crate::info!("app", "quitting");
         self.windows.set_quitting();
@@ -619,6 +635,7 @@ impl App {
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             me.stop_audio();
+            me.practice.stop().await;
             if std::env::var("IGPT_SMOKE").is_ok() {
                 me.session.cancel();
             } else {
@@ -751,7 +768,8 @@ impl App {
                     Arc::new(move |mic, sys| {
                         let _ = handle.emit_to(target.as_str(), "audio:levels", json!({ "microphone": mic, "system": sys }));
                     }),
-                )?;
+                )
+                .inspect_err(|why| self.practice.microphone_failed(why))?;
                 let warnings = capture.warnings.clone();
                 self.session.set_hears_other_side(capture.captures_system);
                 *self.audio.lock().unwrap() = Some(capture);
@@ -839,7 +857,11 @@ impl App {
             "meetings:search" => Ok(self.meetings.read(|all| json!(archive::find(all, &s(0))))),
             "meetings:get" => Ok(self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null))),
             "meetings:report" => {
-                self.reports.make(&s(0))?;
+                if self.meetings.read(|all| all.iter().any(|m| m.id == s(0) && m.is_practice())) {
+                    self.practice.write_feedback(&s(0))?;
+                } else {
+                    self.reports.make(&s(0))?;
+                }
                 ok
             }
             "meetings:show" => {
@@ -859,6 +881,24 @@ impl App {
                 self.meeting_questions.clear();
                 ok
             }
+            "practice:start" => {
+                let input: PracticeInput = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
+                self.practice.start(input).await?;
+                ok
+            }
+            "practice:next" => {
+                self.practice.next();
+                ok
+            }
+            "practice:finish" => {
+                self.practice.finish();
+                ok
+            }
+            "practice:cancel" => {
+                self.practice.cancel();
+                ok
+            }
+            "practice:state" => Ok(self.practice.state()),
             "documents:list" => Ok(json!(self.documents.list())),
             "documents:extract" => {
                 let bytes = documents::from_base64(arg(1).as_str().unwrap_or(""))?;

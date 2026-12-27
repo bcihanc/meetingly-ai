@@ -19,6 +19,8 @@ import type {
   Settings,
   SettingsView,
   PlanState,
+  PracticeInput,
+  PracticeState,
   SuggestionsState,
   TranscriptEvent,
   UpdateState,
@@ -112,7 +114,10 @@ export interface InvokeMap {
   /** Meetings whose title, report and transcript hold every word of the query, newest first. */
   "meetings:search": (query: string) => MeetingHit[]
   "meetings:get": (id: string) => MeetingView | null
-  /** Make the report, or try again. Returns once it has started; meetings:changed brings the result. */
+  /**
+   * Make the report, or the feedback of a practice, or try again. Returns once it has started; meetings:changed brings
+   * the result.
+   */
   "meetings:report": (id: string) => void
   /** Show the panel on the Meetings tab with this meeting open. */
   "meetings:show": (id: string) => void
@@ -127,6 +132,19 @@ export interface InvokeMap {
   "meetings:ask-cancel": () => void
   /** Forget the questions so far and cancel the running one, as meetings:ask-cancel does. */
   "meetings:ask-clear": () => void
+
+  /**
+   * Rust app only: a practice conversation. Returns when it records; practice:state brings what follows. It is
+   * refused during a meeting and without a model that may be used.
+   */
+  "practice:start": (input: PracticeInput) => void
+  /** Ends the answer, stops the voice, or repeats the request that failed; does nothing in the other phases. */
+  "practice:next": () => void
+  /** "End now": the feedback on the questions answered so far. */
+  "practice:finish": () => void
+  /** Ends the practice without saving it. One whose feedback is being written is already saved, and stays. */
+  "practice:cancel": () => void
+  "practice:state": () => PracticeState
 
   /** Rust app only: the documents used as background for answers. */
   "documents:list": () => DocumentInfo[]
@@ -159,6 +177,8 @@ export interface EventMap {
   "meetings:changed": undefined
   /** Rust app only: open this meeting on the Meetings tab. */
   "meetings:open": string
+  /** Rust app only. */
+  "practice:state": PracticeState
   "cloud:state": CloudState
   "plan:state": PlanState
   "update:state": UpdateState
@@ -230,6 +250,11 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:ask",
   "meetings:ask-cancel",
   "meetings:ask-clear",
+  "practice:start",
+  "practice:next",
+  "practice:finish",
+  "practice:cancel",
+  "practice:state",
   "documents:list",
   "documents:extract",
   "documents:add",
@@ -254,6 +279,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "suggestions:state",
   "meetings:changed",
   "meetings:open",
+  "practice:state",
   "audio:levels",
   "cloud:state",
   "plan:state",

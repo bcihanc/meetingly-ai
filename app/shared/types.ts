@@ -490,6 +490,7 @@ export interface Meeting {
   fullTranscriptText: string
   language: LanguageCode
   status: MeetingStatus
+  /** Of a practice it is the feedback (PracticeFeedback), with an `overview` line for the list and the search. */
   summary?: MeetingSummary
   /** Why the last report failed, in the interface language. Rust app only. */
   reportError?: string
@@ -500,6 +501,8 @@ export interface Meeting {
   localOnly?: boolean
   /** Set on a spoken practice; a recorded meeting has none. */
   kind?: "practice"
+  /** What the practice was about, for writing its feedback again. */
+  practice?: { who: string; topic: string; useDocuments: boolean }
   createdAt: number
   updatedAt: number
 }
@@ -517,13 +520,56 @@ export interface MeetingItem {
   kind: "practice" | null
 }
 
-/** One opened meeting. */
+/** One opened meeting. `hasReport` also stands for a practice's feedback. */
 export interface MeetingView extends MeetingItem {
+  /** Null for a practice, which has `feedback` instead. */
   summary: MeetingSummary | null
+  feedback: PracticeFeedback | null
   /** Why the last report failed; null when it did not, or when nobody knows. */
   reportError: string | null
   /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
   lines: { n: number; label: string; text: string; at: number }[]
+}
+
+/** What the model says about a practice. */
+export interface PracticeFeedback {
+  worked: string[]
+  improve: string[]
+  /** In the order they were asked. `said` is empty for a skipped question, `better` when the model left it out. */
+  answers: { question: string; said: string; better: string }[]
+  /** The private model got the answers shortened, because they did not fit its context size. */
+  shortened: boolean
+}
+
+/** What a practice conversation is started with. */
+export interface PracticeInput {
+  who: string
+  topic: string
+  /** 3, 5 or 8. */
+  questions: number
+  /** Use the active prompt's background notes and the documents. */
+  useDocuments: boolean
+}
+
+/** The practice conversation that is running, or how the last one ended. */
+export interface PracticeState {
+  /**
+   * "preparing" while a question is written, "speaking" while it is read aloud, "answering" while the user talks,
+   * "feedback" while the last words are heard and the feedback is written. In "error" a request failed: Next repeats
+   * it, and nothing that was said is lost.
+   */
+  phase: "idle" | "preparing" | "speaking" | "answering" | "feedback" | "error"
+  /** The question it is at, from 1. */
+  n: number
+  total: number
+  /** Empty while it is being written. */
+  question: string
+  /** False when the question could not be read aloud and is only shown. */
+  voice: boolean
+  /** The stored practice: when it is done, and in "error" when only its feedback is missing. */
+  meetingId: string | null
+  /** Why a request failed, or why the practice ended without the user. */
+  error: string | null
 }
 
 /** A search result: at most one for each meeting. `line` is null when only the title or the report matched. */

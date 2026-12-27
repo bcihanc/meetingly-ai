@@ -20,6 +20,15 @@ pub struct Segment {
     pub channel: Option<String>,
 }
 
+/// What a practice was about, in the user's words. Its feedback can be written again from this and the transcript.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PracticeAbout {
+    pub who: String,
+    pub topic: String,
+    pub use_documents: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Meeting {
@@ -53,6 +62,8 @@ pub struct Meeting {
     /// "practice", or none for a meeting that was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice: Option<PracticeAbout>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]

@@ -167,11 +167,16 @@ fn without_brackets(text: &str) -> String {
     text.replace(['[', '【', '［'], "(").replace([']', '】', '］'], ")")
 }
 
-/// A text of a meeting as the request quotes it: on one line and without the marks that the request is built from, so
-/// that it can pass neither for another passage nor for the user's question.
+/// A text as a request quotes it: on one line and without the capitalised `marks` that the request is built from, so
+/// that it cannot pass for another part of the request.
+pub(crate) fn without_marks(text: &str, marks: &[&str]) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    marks.iter().fold(line, |line, mark| line.replace(mark, &mark.to_lowercase()))
+}
+
+/// A text of a meeting, which can pass neither for another passage nor for the user's question.
 fn quoted(text: &str) -> String {
-    let line = without_brackets(&text.split_whitespace().collect::<Vec<_>>().join(" "));
-    ["MEETINGS", "PASSAGES", "QUESTION:"].iter().fold(line, |line, mark| line.replace(mark, &mark.to_lowercase()))
+    without_marks(&without_brackets(text), &["MEETINGS", "PASSAGES", "QUESTION:"])
 }
 
 fn summary(m: &Meeting) -> String {

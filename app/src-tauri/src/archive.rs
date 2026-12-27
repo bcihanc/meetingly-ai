@@ -95,7 +95,7 @@ pub fn lines(m: &Meeting) -> Vec<Line> {
     out
 }
 
-/// Every text of the report, in the order the sections are shown.
+/// Every text of the report, in the order the sections are shown. Of a practice's feedback it is the overview.
 pub(crate) fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
     SECTIONS.iter().filter_map(|(key, _)| m.summary.as_ref()?.get(*key)).flat_map(|v| match v {
         Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
@@ -103,8 +103,33 @@ pub(crate) fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
     })
 }
 
+/// What the model said in a practice's feedback: what worked, what to improve, and the stronger answers.
+pub(crate) fn feedback_texts(feedback: &Value) -> impl Iterator<Item = &str> {
+    let points = ["worked", "improve"].into_iter().filter_map(|key| feedback[key].as_array()).flatten();
+    let better = feedback["answers"].as_array().into_iter().flatten().map(|answer| &answer["better"]);
+    points.chain(better).filter_map(Value::as_str).filter(|text| !text.trim().is_empty())
+}
+
 fn has_report(m: &Meeting) -> bool {
+    if m.is_practice() {
+        return m.summary.as_ref().is_some_and(|feedback| feedback_texts(feedback).next().is_some());
+    }
     report_texts(m).any(|t| !t.trim().is_empty())
+}
+
+/// The feedback of a practice with every field present, whatever the stored record holds.
+fn feedback(m: &Meeting) -> Value {
+    let Some(stored) = m.summary.as_ref().filter(|_| m.is_practice() && has_report(m)) else { return Value::Null };
+    let texts = |key: &str| stored[key].as_array().map(|l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let answer = |a: &Value| {
+        let text = |key: &str| a[key].as_str().unwrap_or("");
+        json!({ "question": text("question"), "said": text("said"), "better": text("better") })
+    };
+    json!({
+        "worked": texts("worked"), "improve": texts("improve"),
+        "answers": stored["answers"].as_array().map(|l| l.iter().map(answer).collect::<Vec<_>>()).unwrap_or_default(),
+        "shortened": stored["shortened"].as_bool().unwrap_or(false)
+    })
 }
 
 /// The report with every section present, whatever the stored record holds.
@@ -133,10 +158,12 @@ pub fn item(m: &Meeting) -> Value {
     })
 }
 
-/// One opened meeting: the list entry, the report or why it failed, and the numbered transcript.
+/// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, and the numbered
+/// transcript.
 pub fn view(m: &Meeting) -> Value {
     let mut out = item(m);
-    out["summary"] = report(m);
+    out["summary"] = if m.is_practice() { Value::Null } else { report(m) };
+    out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["lines"] = json!(lines(m));
     out
@@ -366,10 +393,36 @@ mod tests {
         assert_eq!((item(&m)["hasReport"].clone(), view(&m)["summary"].clone()), (json!(false), Value::Null));
         m.summary = Some(json!({ "decisions": ["Ship it"] }));
         m.local_only = Some(true);
-        m.kind = Some("practice".into());
         let v = view(&m);
-        assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["kind"].clone()), (json!(true), json!(true), json!("practice")));
+        assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["feedback"].clone()), (json!(true), json!(true), Value::Null));
         assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr" }));
+    }
+
+    #[test]
+    fn a_practice_opens_with_its_feedback_instead_of_a_report() {
+        let mut m = meeting("a", 1.0, vec![said("them", "Why us?", 1.0), said("you", "I like it", 2.0)]);
+        m.kind = Some("practice".into());
+        let shown = |m: &Meeting| {
+            let v = view(m);
+            assert_eq!((v["kind"].clone(), v["summary"].clone()), (json!("practice"), Value::Null));
+            (v["hasReport"].clone(), v["feedback"].clone())
+        };
+        assert_eq!(shown(&m), (json!(false), Value::Null));
+
+        let feedback = json!({ "worked": ["Clear"], "improve": ["Add numbers"], "answers": [{ "question": "Why us?", "said": "I like it", "better": "I use it daily" }], "shortened": true });
+        let mut stored = feedback.clone();
+        for (key, value) in [("overview", json!("Clear; Add numbers")), ("generatedAt", json!(5)), ("language", json!("en"))] {
+            stored[key] = value;
+        }
+        m.summary = Some(stored);
+        assert_eq!(shown(&m), (json!(true), feedback));
+        assert_eq!(find(&[m.clone()], "numbers")[0]["snippet"], "Clear; Add numbers");
+
+        // Whatever the record holds, the page gets every field; and what was said is no feedback.
+        m.summary = Some(json!({ "answers": [{ "better": "Daily" }, 7] }));
+        assert_eq!(shown(&m), (json!(true), json!({ "worked": [], "improve": [], "answers": [{ "question": "", "said": "", "better": "Daily" }, { "question": "", "said": "", "better": "" }], "shortened": false })));
+        m.summary = Some(json!({ "overview": "", "worked": [], "answers": [{ "question": "Why us?", "said": "I like it", "better": " " }] }));
+        assert_eq!(shown(&m), (json!(false), Value::Null));
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub mod meeting_questions;
 pub mod meetings;
 pub mod own_key;
 pub mod plan;
+pub mod practice;
+pub mod practice_text;
 #[cfg(test)]
 mod privacy_tests;
 pub mod private_model;

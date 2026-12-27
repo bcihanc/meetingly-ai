@@ -1,11 +1,15 @@
 //! Where the text of a private meeting goes once it has ended: the real settings, stores, session, chat, suggestions,
-//! reports and questions about the meetings, wired as in App, with one test server as the main endpoint and one as the private model.
+//! reports, questions about the meetings and practice, wired as in App, with one test server as the main endpoint and
+//! one as the private model.
 
 use crate::app::utterance_heard;
 use crate::chat::{Capture, ChatDeps, ChatService};
+use crate::documents::DocumentStore;
 use crate::llm::{Chat, Llm};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
+use crate::practice::tests::{FakeVoice, QUICK};
+use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::private_model::PrivateModelService;
 use crate::reports::ReportGenerator;
 use crate::session::tests::{connect, fake_sockets, keep_local, said, until, LastSocket};
@@ -30,6 +34,7 @@ struct World {
     suggestions: Arc<SuggestionService>,
     reports: Arc<ReportGenerator>,
     questions: Arc<MeetingQuestions>,
+    practice: Arc<PracticeService>,
 }
 
 fn world() -> World {
@@ -39,7 +44,7 @@ fn world() -> World {
     let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
     let private = PrivateModelService::new(settings.clone());
     let reports = ReportGenerator::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
-    let questions = MeetingQuestions::new(llm.clone(), private, meetings.clone(), settings.clone());
+    let questions = MeetingQuestions::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
     let socket = LastSocket::default();
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
@@ -62,9 +67,11 @@ fn world() -> World {
         can_auto_answer: None,
         documents: None,
     });
-    let suggestions = SuggestionService::new(settings.clone(), llm, session.clone(), chat.clone());
+    let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
-    World { settings, meetings, session, socket, chat, suggestions, reports, questions }
+    let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
+    let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents, voice: FakeVoice::new() }, QUICK);
+    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice }
 }
 
 impl World {
@@ -318,6 +325,77 @@ async fn a_practice_sends_none_of_its_words_and_leaves_no_meeting() {
     w.hear("The launch is in May");
     until("the auto-answer", || main.requests().len() == 3).await;
     assert!(main.requests()[2].contains("The launch is in May") && !main.requests()[2].contains("SECRET-42"));
+}
+
+#[tokio::test]
+async fn a_private_practice_reaches_only_the_private_model() {
+    const FEEDBACK: &str = "WORKED\n- SECRET-42 was clear\n\nIMPROVE\n- Name the year\n\nANSWER 1\nI earned SECRET-42.";
+    let main = TestServer::start(vec![Reply::Text("**Noted.**")]);
+    // The first feedback fails, with its repeat.
+    let private = TestServer::start(vec![Reply::Text("What did you earn?"), Reply::Text("Why was SECRET-42 so low?"), Reply::Status(500), Reply::Status(500), Reply::Text(FEEDBACK)]);
+    let w = world();
+    w.set("ownKey", &main);
+    w.set("privateModel", &private);
+    w.settings.update(&json!({ "autoAnswer": "always", "suggestions": true }), Origin::Local);
+    w.meetings.save(Meeting { id: "m".into(), title: "Launch".into(), status: "completed".into(), full_transcript_text: "Them: We earned a lot in May".into(), ..Default::default() }, false);
+
+    keep_local(&w.session, true);
+    w.practice.start(PracticeInput { who: "SECRET Ada".into(), topic: "SECRET salary talk".into(), questions: 2, use_documents: false }).await.unwrap();
+    let at = |phase: &'static str, n: usize| {
+        let practice = w.practice.clone();
+        async move { until(&format!("{phase} {n}"), || practice.state()["phase"] == phase && practice.state()["n"] == n).await }
+    };
+    // From here on it is off: the practice stays private.
+    keep_local(&w.session, false);
+    let words = "SECRET-42 is what I earned, and I led the migration there for two years. ".repeat(3);
+    for n in 1..=2 {
+        at("answering", n).await;
+        said(&w.socket.lock().unwrap().clone().unwrap(), &words, "you", true);
+        assert!(!w.chat.clone().answer_last().await);
+        w.suggestions.clone().refresh().await;
+        w.ask(&main, &format!("What about parental leave in year {n}?")).await;
+        w.practice.next();
+    }
+    at("error", 2).await;
+    let ended = Instant::now();
+    assert_eq!((main.requests().len(), private.requests().len()), (2, 4));
+    let practice = w.private_meeting();
+    assert!(practice.is_practice() && practice.status == "failed" && practice.full_transcript_text.contains("SECRET-42"));
+
+    // The app was closed during the feedback and starts again.
+    w.practice.stop().await;
+    w.meetings.update(&practice.id, true, |m| m.status = "processing".into());
+    let restarted = ReportGenerator::new(Arc::new(Llm::new(w.settings.clone())), PrivateModelService::new(w.settings.clone()), w.meetings.clone(), w.settings.clone());
+    restarted.resume_unfinished().await;
+    assert_eq!(w.private_meeting().status, "failed");
+    // No report by any other way either.
+    w.reports.after_meeting(&practice.id);
+    assert!(w.reports.make(&practice.id).is_err());
+
+    // The feedback, written again from what is stored.
+    w.practice.write_feedback(&practice.id).unwrap();
+    until("the feedback", || w.private_meeting().summary.is_some()).await;
+    assert_eq!((main.requests().len(), private.requests().len()), (2, 5));
+    assert!(private.requests().iter().all(|b| b.contains("SECRET Ada")));
+
+    // Chat, suggestions, and questions about the meetings: all of them, with the private ones, and the practice itself.
+    w.ask(&main, "Write a mail").await;
+    assert!(!w.chat.clone().answer_last().await);
+    w.suggestions.clone().refresh().await;
+    let question = "How much was earned?";
+    w.ask_meetings(question, None, false).await.unwrap();
+    assert_eq!((main.requests().len(), private.requests().len()), (4, 5));
+    w.ask_meetings(question, None, true).await.unwrap();
+    w.ask_meetings(question, Some(&practice.id), false).await.unwrap();
+    assert_eq!((main.requests().len(), private.requests().len()), (4, 7));
+    assert!(!private.requests()[5].contains("SECRET-42") && private.requests()[6].contains("SECRET-42"), "a practice is no meeting to ask about");
+
+    // Suggestions wait two seconds for more words.
+    tokio::time::sleep(Duration::from_millis(2600).saturating_sub(ended.elapsed())).await;
+    assert_eq!(main.requests().len(), 4);
+    for body in main.requests() {
+        assert!(!body.contains("SECRET"), "it reached the main endpoint: {body}");
+    }
 }
 
 #[tokio::test]
