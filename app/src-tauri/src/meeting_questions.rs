@@ -884,6 +884,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_follow_up_keeps_the_exchange_before_it_in_a_small_context() {
+        // Every line matches, so the passages alone would fill any room.
+        let lines: Vec<String> = (0..150).map(|i| format!("{i} and who said that offer {}", "talk ".repeat(50))).collect();
+        let long = private(reported(meeting("p", 1, &lines.iter().map(String::as_str).collect::<Vec<_>>()), &"long words ".repeat(100)));
+        let w = world(vec![long], vec![Reply::Text("x")], vec![Reply::Text("Ann offered 80 units [1].")]);
+        assert_eq!(w.settings.get().private_model.unwrap().context_tokens, 4096);
+        for ask in [with_private as fn(&str) -> Ask, |question| about("p", question)] {
+            let before = w.counts().1;
+            w.ask(ask("What was the offer?")).await;
+            w.ask(ask("and who said that?")).await;
+            let body = w.private.requests()[before + 1].clone();
+            let sent = messages(&body);
+            assert_eq!(sent[..sent.len() - 1], [Message::new("user", "What was the offer?"), Message::new("assistant", "Ann offered 80 units.")]);
+            assert!(sent.last().unwrap().content.ends_with("QUESTION: and who said that?"));
+            let whole: Value = serde_json::from_str(&body).unwrap();
+            let size = size_of(&serde_json::from_value::<Vec<Message>>(whole["messages"].clone()).unwrap());
+            let budget = 4096 - RESERVED_TOKENS;
+            assert!(size <= budget && size > budget * 8 / 10, "{size} of {budget} tokens: it fits, and the passages fill it");
+        }
+        assert_eq!(w.counts(), (0, 4));
+    }
+
+    #[tokio::test]
     async fn what_is_missing_is_said_before_anything_is_sent() {
         let w = world(vec![], vec![Reply::Text("x")], vec![Reply::Text("x")]);
         let refused = |ask: Ask| async { w.questions.ask(ask).await.unwrap_err() };
