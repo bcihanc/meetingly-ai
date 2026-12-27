@@ -11,6 +11,7 @@ mod chat_sim;
 pub mod cloud;
 pub mod deepgram;
 pub mod events;
+pub mod fit;
 pub mod i18n;
 pub mod llm;
 pub mod local_asr;
@@ -19,6 +20,8 @@ pub mod logger;
 pub mod meetings;
 pub mod own_key;
 pub mod plan;
+#[cfg(test)]
+mod privacy_tests;
 pub mod private_model;
 pub mod refine_queue;
 pub mod reports;

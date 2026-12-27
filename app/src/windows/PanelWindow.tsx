@@ -609,7 +609,12 @@ function SettingsTab({ settings, update }: {
         <SettingRow label={t("Suggested questions")} hint={t("Off: just the transcript, nothing is sent to the AI for them.")}>
           <Toggle checked={settings.suggestions} onChange={(on) => void update({ suggestions: on })} label={t("Suggested questions")} />
         </SettingRow>
-        <SettingRow label={t("Keep meetings on this computer")} hint={t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. No report is made.")}>
+        <SettingRow
+          label={t("Keep meetings on this computer")}
+          hint={settings.privateModel
+            ? t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. The report is made by your private model ({host}).", { host: settings.privateModel.destination })
+            : t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. No report is made.")}
+        >
           <Toggle checked={settings.keepMeetingsLocal} onChange={(on) => void update({ keepMeetingsLocal: on })} label={t("Keep meetings on this computer")} />
         </SettingRow>
         <PrivateModelRow current={settings.privateModel} />
@@ -697,8 +702,8 @@ function SettingRow({ label, hint, detail, children }: { label: string; hint?: s
     <div className="flex min-h-[40px] items-center gap-3 py-1.5">
       <div className="min-w-0 flex-1">
         <div className="truncate text-[12px] font-medium text-white/90" title={label}>{label}</div>
-        {hint && <p className="line-clamp-3 text-[10.5px] leading-snug text-white/40">{hint}</p>}
-        {detail && <p className="truncate text-[11px] text-sky-200/70" title={detail}>{detail}</p>}
+        {hint && <p className="line-clamp-6 text-[10.5px] leading-snug text-white/40">{hint}</p>}
+        {detail && <p className="line-clamp-3 break-words text-[11px] text-sky-200/70" title={detail}>{detail}</p>}
       </div>
       {children}
     </div>

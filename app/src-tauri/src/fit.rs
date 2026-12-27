@@ -1,0 +1,228 @@
+//! Making text fit a model with a small context: how much room it takes, cutting it into parts, and shortening it.
+//! It knows no app types.
+
+use regex::Regex;
+use std::sync::LazyLock;
+
+/// Tokens of a model's context that stay free for the instructions and the reply.
+pub const RESERVED_TOKENS: usize = 1500;
+
+const CHARS_PER_TOKEN: usize = 3;
+const GAP: &str = " … ";
+
+/// Chinese, Japanese and Korean, their punctuation included: one token for each character.
+fn is_dense(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{9fff}' | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Characters by kind. Unlike tokens, sizes of neighbouring texts can be added up.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    dense: usize,
+    other: usize,
+}
+
+impl Size {
+    fn of(text: &str) -> Size {
+        text.chars().fold(Size::default(), Size::with)
+    }
+
+    fn with(self, c: char) -> Size {
+        if is_dense(c) {
+            Size { dense: self.dense + 1, ..self }
+        } else {
+            Size { other: self.other + 1, ..self }
+        }
+    }
+
+    fn plus(self, next: Size) -> Size {
+        Size { dense: self.dense + next.dense, other: self.other + next.other }
+    }
+
+    fn tokens(self) -> usize {
+        self.dense + self.other.div_ceil(CHARS_PER_TOKEN)
+    }
+}
+
+/// How many tokens a text takes, estimated on the safe side for most languages.
+pub fn estimate_tokens(text: &str) -> usize {
+    Size::of(text).tokens()
+}
+
+/// Up to the end of each sentence, with the white space after it.
+fn sentences(text: &str) -> Vec<&str> {
+    static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[.!?…]["'»”’)\]]*\s+|[。！？]["'»”’)\]」』）]*\s*"#).unwrap());
+    let mut from = 0;
+    let ends: Vec<usize> = END.find_iter(text).map(|m| m.end()).chain([text.len()]).collect();
+    ends.into_iter().map(|end| &text[std::mem::replace(&mut from, end)..end]).filter(|s| !s.is_empty()).collect()
+}
+
+/// Stretches of one word that is too long for a part.
+fn chunks(word: &str, max_tokens: usize) -> Vec<&str> {
+    let (mut out, mut from, mut size) = (vec![], 0, Size::default());
+    for (at, c) in word.char_indices() {
+        size = size.with(c);
+        if at > from && size.tokens() > max_tokens {
+            out.push(&word[from..at]);
+            (from, size) = (at, Size::default().with(c));
+        }
+    }
+    out.push(&word[from..]);
+    out
+}
+
+/// Consecutive pieces that each fit, as large as possible: whole lines, else sentences, else words, else chunks.
+fn pieces(text: &str, max_tokens: usize) -> Vec<&str> {
+    let fits = |s: &str| estimate_tokens(s.trim()) <= max_tokens;
+    let mut out = vec![];
+    for line in text.split_inclusive('\n') {
+        if fits(line) {
+            out.push(line);
+            continue;
+        }
+        for sentence in sentences(line) {
+            if fits(sentence) {
+                out.push(sentence);
+                continue;
+            }
+            for word in sentence.split_inclusive(char::is_whitespace) {
+                if fits(word) {
+                    out.push(word);
+                } else {
+                    out.extend(chunks(word, max_tokens));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Cuts a text into parts of at most `max_tokens`, in order and with nothing lost but the white space at the cuts.
+/// It cuts between lines. A line that does not fit is cut between sentences, a sentence between words, and only a
+/// word that does not fit alone is cut inside.
+pub fn split_to_fit(text: &str, max_tokens: usize) -> Vec<String> {
+    let mut parts: Vec<String> = vec![];
+    let (mut from, mut at, mut size) = (0, 0, Size::default());
+    for piece in pieces(text, max_tokens) {
+        if size.plus(Size::of(piece.trim_end())).tokens() > max_tokens {
+            parts.push(text[from..at].trim().to_string());
+            (from, size) = (at, Size::default());
+        }
+        at += piece.len();
+        size = size.plus(Size::of(piece));
+    }
+    parts.push(text[from..].trim().to_string());
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// The longest start of the characters that takes at most `max_tokens`, in bytes, at the end of a word if there is
+/// one in its second half.
+fn reach(chars: impl Iterator<Item = char>, max_tokens: usize) -> usize {
+    let (mut size, mut end, mut word_end, mut whole) = (Size::default(), 0, 0, true);
+    for c in chars {
+        size = size.with(c);
+        if c.is_whitespace() {
+            word_end = end;
+        }
+        if size.tokens() > max_tokens {
+            whole = false;
+            break;
+        }
+        end += c.len_utf8();
+    }
+    if !whole && word_end * 2 > end { word_end } else { end }
+}
+
+/// A text of at most `max_tokens`: one that is too long keeps its start and its end, with " … " for the gap.
+pub fn shorten_to_fit(text: &str, max_tokens: usize) -> String {
+    if estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let room = max_tokens.saturating_sub(estimate_tokens(GAP));
+    let start = reach(text.chars(), room.div_ceil(2));
+    let end = text.len() - reach(text.chars().rev(), room / 2);
+    format!("{}{GAP}{}", text[..start].trim_end(), text[end..].trim_start())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything but the white space, to see that a split loses nothing and adds nothing.
+    fn solid(text: &str) -> String {
+        text.split_whitespace().collect()
+    }
+
+    fn assert_split(text: &str, max: usize) -> Vec<String> {
+        let parts = split_to_fit(text, max);
+        assert!(parts.iter().all(|p| estimate_tokens(p) <= max && !p.trim().is_empty()), "{parts:?}");
+        assert_eq!(solid(&parts.join(" ")), solid(text));
+        parts
+    }
+
+    #[test]
+    fn a_token_is_three_characters_or_one_chinese_japanese_or_korean() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcdef"), 2);
+        assert_eq!(estimate_tokens("abcdefg"), 3);
+        assert_eq!(estimate_tokens("会議"), 2);
+        assert_eq!(estimate_tokens("カナ、가격。"), 6);
+        assert_eq!(estimate_tokens("会議 ok"), 3);
+        assert_eq!(estimate_tokens("şğıçöü"), 2); // characters, not bytes
+    }
+
+    #[test]
+    fn an_hour_from_one_speaker_splits_between_words() {
+        let one_line = format!("Them: {}", "word ".repeat(11_000)); // an hour from one speaker
+        let parts = split_to_fit(&one_line, 2596);
+        assert!(parts.iter().all(|p| estimate_tokens(p) <= 2596));
+        assert_eq!(parts.join(" ").split_whitespace().count(), 11_001); // nothing lost, no word cut
+        assert_eq!(parts.len(), 55_006 / 3 / 2596 + 1, "the parts are filled");
+    }
+
+    #[test]
+    fn it_cuts_between_lines_then_sentences_then_words() {
+        assert_eq!(assert_split("Them: one two\nYou: three\nThem: four", 9), ["Them: one two\nYou: three", "Them: four"]);
+        // The second line fits a part of its own, so it stays whole.
+        assert_eq!(assert_split("You: ok\nThem: one two three", 8), ["You: ok", "Them: one two three"]);
+        // This one does not: its first sentence still goes with the line before it.
+        assert_eq!(assert_split("You: ok\nThem: Yes. We ship it in May. Is that all?", 9), ["You: ok\nThem: Yes.", "We ship it in May.", "Is that all?"]);
+        assert_eq!(assert_split("one two three four five", 3), ["one two", "three", "four five"]);
+        assert_eq!(assert_split("会議です。次は価格の話です。", 9), ["会議です。", "次は価格の話です。"]);
+        assert_eq!(assert_split("He said \"stop.\" Then he left.", 6), ["He said \"stop.\"", "Then he left."]);
+        assert_eq!(assert_split("version 1.25 is out", 4), ["version 1.25", "is out"]); // no sentence ends there
+    }
+
+    #[test]
+    fn only_a_word_longer_than_a_part_is_cut() {
+        assert_eq!(assert_split("a verylongword b", 3), ["a", "verylongw", "ord b"]);
+        assert_eq!(assert_split(&"価".repeat(25), 10).len(), 3);
+        assert_eq!(assert_split(&"🙂é".repeat(20), 1).len(), 14);
+    }
+
+    #[test]
+    fn a_text_that_fits_stays_as_it_is_and_an_empty_one_has_no_parts() {
+        assert_eq!(split_to_fit("Them: hello\n\nYou: hi", 100), ["Them: hello\n\nYou: hi"]);
+        assert!(split_to_fit(" \n ", 100).is_empty() && split_to_fit("", 0).is_empty());
+        assert_eq!(split_to_fit("ab", 0).concat(), "ab"); // no room at all: still an end
+    }
+
+    #[test]
+    fn shortening_keeps_the_start_and_the_end() {
+        assert_eq!(shorten_to_fit("short enough", 4), "short enough");
+        let text = (1..=1000).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+        let short = shorten_to_fit(&text, 100);
+        assert!(estimate_tokens(&short) <= 100 && estimate_tokens(&short) > 90, "{short}");
+        let (start, end) = short.split_once(" … ").unwrap();
+        assert!(text.starts_with(&format!("{start} ")) && text.ends_with(&format!(" {end}")), "whole words: {short}");
+        assert!(start.len().abs_diff(end.len()) < 10);
+
+        for max in 0..12 {
+            for text in ["会議の価格はまだ決まっていません", "averyveryverylongwordwithoutanyspaces", "a b c d e f g h i j k l m n o p q r s t"] {
+                let short = shorten_to_fit(text, max);
+                assert!(estimate_tokens(&short) <= max.max(1), "{max}: {short}");
+            }
+        }
+    }
+}

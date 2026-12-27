@@ -343,7 +343,7 @@ impl RecordingSession {
         self.teardown();
         self.set_status("idle", None);
         let mut saved = meeting?;
-        // Private: no report (it would send the transcript to the AI) and never synced.
+        // Private: never synced, and only the private model may read it. Without one it stays as it is.
         let local = saved.is_local_only();
         if local {
             saved.status = "completed".into();
@@ -641,7 +641,7 @@ impl TranscriptSource for RecordingSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::chat::{Capture, ChatDeps, ChatService};
     use crate::llm::{Chat, Llm};
@@ -651,12 +651,23 @@ mod tests {
     use crate::transcript_files::TranscriptAutosave;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct FakeSocket {
+    pub(crate) struct FakeSocket {
         sink: SocketSink,
         open: AtomicBool,
         audio: Mutex<usize>,
         /// Runs when the session asks for the last words, and when it closes the engine.
-        at_the_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        pub(crate) at_the_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    }
+
+    /// The newest engine the session opened.
+    pub(crate) type LastSocket = Arc<Mutex<Option<Arc<FakeSocket>>>>;
+
+    pub(crate) fn fake_sockets(last: LastSocket) -> CreateSocket {
+        Arc::new(move |_d, _l, sink| {
+            let s = Arc::new(FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::new(0), at_the_end: Mutex::new(None) });
+            *last.lock().unwrap() = Some(s.clone());
+            s as Arc<dyn TranscriptionSocket>
+        })
     }
 
     impl FakeSocket {
@@ -692,16 +703,15 @@ mod tests {
         }
     }
 
-    fn setup() -> (Arc<RecordingSession>, Arc<Mutex<Option<Arc<FakeSocket>>>>, Arc<MeetingStore>) {
+    fn setup() -> (Arc<RecordingSession>, LastSocket, Arc<MeetingStore>) {
         setup_with(None)
     }
 
-    fn setup_with(on_started: Option<Arc<dyn Fn() + Send + Sync>>) -> (Arc<RecordingSession>, Arc<Mutex<Option<Arc<FakeSocket>>>>, Arc<MeetingStore>) {
+    fn setup_with(on_started: Option<Arc<dyn Fn() + Send + Sync>>) -> (Arc<RecordingSession>, LastSocket, Arc<MeetingStore>) {
         let dir = std::env::temp_dir().join(format!("meetingly-session-{}-{}", std::process::id(), crate::chat::new_id()));
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "win32".into(), locale: "en".into() }));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
-        let last: Arc<Mutex<Option<Arc<FakeSocket>>>> = Arc::new(Mutex::new(None));
-        let l = last.clone();
+        let last = LastSocket::default();
         let session = RecordingSession::new(SessionDeps {
             settings,
             meetings: meetings.clone(),
@@ -712,16 +722,12 @@ mod tests {
             on_finished: None,
             on_discarded: None,
             on_started,
-            create_socket: Some(Arc::new(move |_d, _l, sink| {
-                let s = Arc::new(FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::new(0), at_the_end: Mutex::new(None) });
-                *l.lock().unwrap() = Some(s.clone());
-                s as Arc<dyn TranscriptionSocket>
-            })),
+            create_socket: Some(fake_sockets(last.clone())),
         });
         (session, last, meetings)
     }
 
-    fn said(socket: &FakeSocket, text: &str, channel: &str, speech_final: bool) {
+    pub(crate) fn said(socket: &FakeSocket, text: &str, channel: &str, speech_final: bool) {
         (socket.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: true, speech_final, confidence: 1.0, speaker: None, channel: Some(channel.into()) }));
     }
 
@@ -780,7 +786,7 @@ mod tests {
         assert_eq!(answered().as_deref(), Some("And the deadline?"));
     }
 
-    fn keep_local(session: &RecordingSession, on: bool) {
+    pub(crate) fn keep_local(session: &RecordingSession, on: bool) {
         session.deps.settings.update(&json!({ "keepMeetingsLocal": on }), Origin::Local);
         session.sync_privacy(); // what the settings listener in App::start does
     }
@@ -860,7 +866,7 @@ mod tests {
 
     struct Wired {
         session: Arc<RecordingSession>,
-        socket: Arc<Mutex<Option<Arc<FakeSocket>>>>,
+        socket: LastSocket,
         chat: Arc<ChatService>,
         suggestions: Arc<SuggestionService>,
         server: TestServer,
@@ -897,11 +903,22 @@ mod tests {
             can_auto_answer: None,
         });
         let suggestions = SuggestionService::new(settings, llm, session.clone(), chat.clone());
-        let (s, c, g, was) = (Arc::downgrade(&session), chat.clone(), suggestions.clone(), Mutex::new("idle".to_string()));
         let late = Arc::new(AtomicBool::new(false));
-        let busy_elsewhere = late.clone();
+        connect(&session, &chat, &suggestions, late.clone(), heard);
+        Wired { session, socket, chat, suggestions, server, late }
+    }
+
+    /// The listeners App::wire_events adds for chat and suggestions.
+    pub(crate) fn connect(
+        session: &Arc<RecordingSession>,
+        chat: &Arc<ChatService>,
+        suggestions: &Arc<SuggestionService>,
+        late: Arc<AtomicBool>,
+        heard: impl Fn(&Value, &Arc<ChatService>, &Arc<SuggestionService>) + Send + Sync + 'static,
+    ) {
+        let (s, c, g, was) = (Arc::downgrade(session), chat.clone(), suggestions.clone(), Mutex::new("idle".to_string()));
         session.events.on("state", move |_| {
-            if busy_elsewhere.load(Ordering::SeqCst) {
+            if late.load(Ordering::SeqCst) {
                 return;
             }
             let mut was = was.lock().unwrap();
@@ -913,7 +930,6 @@ mod tests {
         session.events.on("started", move |_| crate::app::session_started(&c, &g));
         let (c, g) = (chat.clone(), suggestions.clone());
         session.events.on("utterance", move |u| heard(u, &c, &g));
-        Wired { session, socket, chat, suggestions, server, late }
     }
 
     impl Wired {
@@ -1215,7 +1231,7 @@ mod tests {
         std::thread::spawn(f).join().expect("no panic on a plain thread");
     }
 
-    async fn until(what: &str, done: impl Fn() -> bool) {
+    pub(crate) async fn until(what: &str, done: impl Fn() -> bool) {
         for _ in 0..500 {
             if done() {
                 return;

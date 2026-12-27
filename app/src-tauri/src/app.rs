@@ -150,7 +150,8 @@ impl App {
 
         let llm = Arc::new(Llm::new(settings.clone()));
         let meetings = Arc::new(MeetingStore::new(user_data.join("meetings.json")));
-        let reports = ReportGenerator::new(llm.clone(), meetings.clone(), settings.clone());
+        let private_model = PrivateModelService::new(settings.clone());
+        let reports = ReportGenerator::new(llm.clone(), private_model.clone(), meetings.clone(), settings.clone());
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
         let refine = RefineModels::new(model_dir);
@@ -227,7 +228,6 @@ impl App {
             }),
         );
         let own_key = Arc::new(OwnKeyService::new(settings.clone()));
-        let private_model = PrivateModelService::new(settings.clone());
 
         let app = Arc::new(App {
             handle: handle.clone(),

@@ -4,7 +4,7 @@ import type { MeetingView as Meeting } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
-import { useEvent } from "@/lib/hooks"
+import { useEvent, useSettings } from "@/lib/hooks"
 import { meetingDuration, reportSections, reportText, speakerText, transcriptText } from "@/lib/meetings"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -91,8 +91,12 @@ export function MeetingView({ id, line, onBack }: { id: string; line: number | n
 
 const HEADING = "text-[10.5px] font-medium uppercase tracking-wide text-white/35"
 
-/** The report, or why there is none, with the button that makes it. */
+/**
+ * The report, or why there is none, with the button that makes it. Only the private model may read a meeting kept on
+ * this computer, so that button says where its text goes.
+ */
 function Report({ meeting }: { meeting: Meeting }) {
+  const [settings] = useSettings()
   const [asking, setAsking] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -114,8 +118,19 @@ function Report({ meeting }: { meeting: Meeting }) {
       </div>
     )
   }
-  if (meeting.localOnly) return <p className="text-white/45">{t("Kept on this computer: no report.")}</p>
   if (meeting.status === "processing") return <p className="animate-pulse text-white/45">{t("Making the report…")}</p>
+  const host = settings?.privateModel?.destination
+  if (meeting.localOnly && !host) {
+    // Without settings it is not known yet which button belongs here.
+    return settings && (
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-white/45">{t("Kept on this computer: no report.")}</p>
+        <Button variant="primary" size="sm" onClick={() => void api.invoke("panel:show", "settings")}>
+          {t("Set up a private model")}
+        </Button>
+      </div>
+    )
+  }
 
   const make = async () => {
     setAsking(true)
@@ -128,10 +143,13 @@ function Report({ meeting }: { meeting: Meeting }) {
       setAsking(false)
     }
   }
+  const failed = meeting.status === "failed"
+  const label = meeting.localOnly && host ? t("Make report with {host}", { host }) : failed ? t("Try again") : t("Make report")
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Button variant="primary" size="sm" disabled={asking} onClick={() => void make()}>
-        {meeting.status === "failed" ? t("Try again") : t("Make report")}
+      {failed && meeting.localOnly && <p className="text-white/45">{t("The report was not finished.")}</p>}
+      <Button variant="primary" size="sm" className="max-w-full" disabled={asking} onClick={() => void make()} title={label}>
+        <span className="truncate">{label}</span>
       </Button>
       {error && <p className="min-w-0 flex-1 text-[11px] text-rose-300">{error}</p>}
     </div>

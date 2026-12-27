@@ -164,14 +164,23 @@ impl PinnedModel {
     }
 }
 
+/// Local models may write their thinking into the reply, in front of the answer. A reply that ends before the
+/// thinking does holds no answer.
+fn without_thinking(mut result: LlmResult) -> LlmResult {
+    if let Some(thinking) = result.text.trim_start().strip_prefix("<think>") {
+        result.text = thinking.split_once("</think>").map(|(_, answer)| answer.trim_start().to_string()).unwrap_or_default();
+    }
+    result
+}
+
 #[async_trait::async_trait]
 impl Chat for PinnedModel {
     async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, _task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
-        chat_over(&self.http, &self.route, policy(Task::Report), messages, on_chunk, cancel).await
+        chat_over(&self.http, &self.route, policy(Task::Report), messages, on_chunk, cancel).await.map(without_thinking)
     }
 
     async fn vision(&self, base64_jpeg: &str, prompt: &str, system: Option<&str>) -> Result<LlmResult, LlmError> {
-        vision_over(&self.http, &self.route, policy(Task::Report), base64_jpeg, prompt, system).await
+        vision_over(&self.http, &self.route, policy(Task::Report), base64_jpeg, prompt, system).await.map(without_thinking)
     }
 
     fn language_instruction(&self, code: Option<&str>) -> String {
@@ -284,6 +293,23 @@ mod tests {
         assert!(second.requests().is_empty());
         assert_eq!(pinned.context_tokens(), 4096);
         assert_eq!(pinned.host(), crate::own_key::host_of(&first.url));
+    }
+
+    #[tokio::test]
+    async fn thinking_in_front_of_the_answer_is_left_out() {
+        for (reply, text) in [
+            ("<think>\nThe user wants…\n</think>\n\n**TITLE:**\nPlan", "**TITLE:**\nPlan"),
+            ("\n<think></think>Yes", "Yes"),
+            ("<think>It was cut off while thin", ""),
+            ("The tag <think> is part </think> of this answer", "The tag <think> is part </think> of this answer"),
+        ] {
+            let server = TestServer::start(vec![Reply::Text(reply)]);
+            let settings = temp_settings("think");
+            set(&settings, "privateModel", &server.url, "");
+            let model = PrivateModelService::new(settings).pin().unwrap();
+            assert_eq!(ask(&model).await.unwrap(), text);
+            assert_eq!(model.vision("aGk=", "what is this", None).await.unwrap().text, text);
+        }
     }
 
     #[tokio::test]

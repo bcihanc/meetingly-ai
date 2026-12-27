@@ -195,9 +195,9 @@ export interface Settings {
   /** Show suggested questions on the left of the panel while listening. */
   suggestions: boolean
   /**
-   * Meetings stay on this computer: transcription runs here, no report is made, meetings don't sync to the account,
-   * and the .txt is written to the app's own folder instead of Documents/Meetingly. During the meeting, answers,
-   * suggestions and screen analysis still go to the AI. Not synced.
+   * Meetings stay on this computer: transcription runs here, meetings don't sync to the account, the .txt is written
+   * to the app's own folder instead of Documents/Meetingly, and only the private model may make the report. During the
+   * meeting, answers, suggestions and screen analysis still go to the main AI. Not synced.
    */
   keepMeetingsLocal: boolean
   stealth: boolean
@@ -489,7 +489,10 @@ export interface Meeting {
   language: LanguageCode
   status: MeetingStatus
   summary?: MeetingSummary
-  /** Recorded with "Keep meetings on this computer": never sent anywhere, not even after the setting is turned off. */
+  /**
+   * Recorded with "Keep meetings on this computer": after its end only the private model may get its text, also once
+   * the setting is turned off.
+   */
   localOnly?: boolean
   /** Set on a spoken practice; a recorded meeting has none. */
   kind?: "practice"

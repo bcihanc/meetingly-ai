@@ -45,8 +45,8 @@ fn pieces(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Splits "Them: hi" as format_transcript wrote it; a line without such a start has no label.
-fn labelled(line: &str) -> (&str, &str) {
-    static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(You|Them|Speaker \d+):").unwrap());
+pub(crate) fn labelled(line: &str) -> (&str, &str) {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(You|Them|Speaker \d+|Unknown):").unwrap());
     match LABEL.captures(line) {
         Some(c) => (c.get(1).unwrap().as_str(), &line[c.get(0).unwrap().end()..]),
         None => ("", line),
@@ -285,8 +285,8 @@ mod tests {
         assert_eq!(lines(&old).len(), 2);
         assert_eq!(labels_and_texts(&old), pairs(&[("Them", "hi"), ("You", "hello")]));
         assert_eq!(lines(&old)[1].at, 7.0);
-        let other = imported("Speaker 12: hey\r\n\r\nNote: not a speaker\nUnknowable: no\n");
-        assert_eq!(labels_and_texts(&other), pairs(&[("Speaker 12", "hey"), ("", "Note: not a speaker"), ("", "Unknowable: no")]));
+        let other = imported("Speaker 12: hey\r\n\r\nNote: not a speaker\nUnknowable: no\nUnknown: hm\n");
+        assert_eq!(labels_and_texts(&other), pairs(&[("Speaker 12", "hey"), ("", "Note: not a speaker"), ("", "Unknowable: no"), ("Unknown", "hm")]));
         assert_eq!(labels_and_texts(&imported("just some words")), pairs(&[("", "just some words")]));
         assert!(lines(&imported("")).is_empty());
     }

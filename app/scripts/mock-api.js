@@ -79,6 +79,7 @@ const answers = {
   "meetings:get": (id) => structuredClone(stored(id) ?? null),
   "meetings:report": (id) => {
     const m = stored(id)
+    if (m.localOnly && !settings.privateModel) throw new Error("Set a private model in Settings to make this report.")
     m.status = "processing"
     emit("meetings:changed")
     setTimeout(() => finishReport(m), 1500)
@@ -141,7 +142,7 @@ const answers = {
   "chat:screenshot": null,
   "chat:send": null,
   "panel:set-tab": null,
-  "panel:show": null,
+  "panel:show": (tab) => emit("panel:tab", tab),
   "panel:toggle": null,
   "session:audio": null,
   "session:cancel": null,

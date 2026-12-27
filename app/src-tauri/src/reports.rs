@@ -1,8 +1,12 @@
-//! Turns a finished meeting's transcript into a structured summary (port of electron/services/reports.ts).
+//! Turns a finished meeting's transcript into a structured summary (port of electron/services/reports.ts). A meeting
+//! kept on this computer goes to the private model only, in parts when its context is small.
 
+use crate::archive::labelled;
+use crate::fit::{estimate_tokens, shorten_to_fit, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
-use crate::llm::{ai_ready, no_endpoint_message, Chat, Message, Task};
+use crate::llm::{ai_ready, no_endpoint_message, Chat, LlmError, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
+use crate::private_model::PrivateModelService;
 use crate::settings::SettingsStore;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -11,6 +15,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 /// Relay refusals that mean "no report on this plan today", not a failure: saved without a report.
 const REPORT_LIMIT_CODES: [&str; 3] = ["reports_limit", "daily_limit", "account_required"];
+
+/// How often a long private meeting is turned into notes, and those into shorter ones, before its report fails.
+const NOTE_ROUNDS: usize = 4;
+const NOTE_WORDS: usize = 150;
 
 pub(crate) const SECTIONS: [(&str, &str); 8] = [
     ("title", "TITLE"),
@@ -24,11 +32,20 @@ pub(crate) const SECTIONS: [(&str, &str); 8] = [
 ];
 
 pub struct ReportGenerator {
+    /// The main endpoint: for meetings that are not private.
     llm: Arc<dyn Chat>,
+    private: Arc<PrivateModelService>,
     meetings: Arc<MeetingStore>,
     settings: Arc<SettingsStore>,
     /// Meetings whose report is being written right now.
     running: Arc<Mutex<HashSet<String>>>,
+}
+
+/// The model that writes one report. It is picked once, for the meeting whose text it gets.
+struct Writer {
+    model: Arc<dyn Chat>,
+    /// How many tokens of the meeting fit in one request; None sends it whole.
+    room: Option<usize>,
 }
 
 /// One meeting's place in `running`, given up when dropped.
@@ -49,14 +66,29 @@ fn format_local_time(ms: f64) -> String {
         .unwrap_or_default()
 }
 
-pub fn build_report_prompt(meeting: &Meeting) -> String {
+/// `notes`, when given, stand in for the transcript.
+pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>) -> String {
     let minutes = ((meeting.duration / 60_000.0).round() as i64).max(1);
     let headers: Vec<String> = SECTIONS[2..].iter().map(|(_, h)| format!("**{h}:**")).collect();
+    let when = format_local_time(meeting.start_time);
+    let source = match notes {
+        None => format!("Analyze this meeting transcript ({minutes} min, {when}).\n\nTRANSCRIPT:\n\"\"\"\n{}\n\"\"\"", meeting.full_transcript_text),
+        Some(notes) => format!(
+            "Analyze this meeting ({minutes} min, {when}). Its transcript was too long for one request, so you get notes on its consecutive parts, in order.\n\nNOTES:\n\"\"\"\n{notes}\n\"\"\""
+        ),
+    };
     format!(
-        "Analyze this meeting transcript ({minutes} min, {}).\n\nTRANSCRIPT:\n\"\"\"\n{}\n\"\"\"\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
-        format_local_time(meeting.start_time),
-        meeting.full_transcript_text,
+        "{source}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
         headers.join("\n")
+    )
+}
+
+/// Asks for notes on one part of a text. `speaker` is who is talking where the part begins, when the cut fell into
+/// their words.
+fn build_notes_prompt(what: &str, part: &str, (n, of): (usize, usize), speaker: &str, words: usize) -> String {
+    let middle = if speaker.is_empty() { String::new() } else { format!(" It begins in the middle of what \"{speaker}\" said.") };
+    format!(
+        "Below is part {n} of {of} of {what}.{middle} Write notes on it, at most {words} words. Keep names, numbers, decisions and promises, with who made them. Reply with the notes only.\n\nPART {n}:\n\"\"\"\n{part}\n\"\"\""
     )
 }
 
@@ -95,14 +127,31 @@ pub fn parse_report(text: &str, language: &str) -> Value {
     out
 }
 
+/// A report needs at least one of the headers it was asked for, on a line of its own or with a colon, and some text.
+fn is_report(reply: &str, summary: &Value) -> bool {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        let names: Vec<&str> = SECTIONS.iter().map(|(_, name)| *name).collect();
+        Regex::new(&format!(r"(?im)^[\s*#_\d.)-]*(?:{})[*_]*[ \t\r]*(?::|$)", names.join("|"))).unwrap()
+    });
+    let filled = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty()) || v.as_array().is_some_and(|l| !l.is_empty());
+    HEADER.is_match(reply) && SECTIONS.iter().any(|(key, _)| filled(&summary[*key]))
+}
+
 impl ReportGenerator {
-    pub fn new(llm: Arc<dyn Chat>, meetings: Arc<MeetingStore>, settings: Arc<SettingsStore>) -> Arc<ReportGenerator> {
-        Arc::new(ReportGenerator { llm, meetings, settings, running: Default::default() })
+    pub fn new(llm: Arc<dyn Chat>, private: Arc<PrivateModelService>, meetings: Arc<MeetingStore>, settings: Arc<SettingsStore>) -> Arc<ReportGenerator> {
+        Arc::new(ReportGenerator { llm, private, meetings, settings, running: Default::default() })
     }
 
-    /// Meetings stuck on "processing" from a previous run (crash, quit mid-report): retried once at startup.
+    /// Meetings stuck on "processing" from a previous run (crash, quit mid-report): retried once at startup. A private
+    /// one is not: nothing of it is sent without the user, so it waits for the button.
     pub async fn resume_unfinished(&self) {
-        let stuck: Vec<Meeting> = self.meetings.list().into_iter().filter(|m| m.status == "processing" && !m.is_local_only()).collect();
+        let (private, stuck): (Vec<Meeting>, Vec<Meeting>) =
+            self.meetings.list().into_iter().filter(|m| m.status == "processing").partition(|m| m.is_local_only());
+        for m in private {
+            if let Some(_claim) = self.claim(&m.id) {
+                self.meetings.update(&m.id, true, |m| m.status = "failed".into());
+            }
+        }
         if stuck.is_empty() {
             return;
         }
@@ -112,23 +161,40 @@ impl ReportGenerator {
         }
     }
 
+    /// The model that may read this meeting, or what is missing. A private meeting never gets the main one.
+    fn writer_for(&self, meeting: &Meeting) -> Result<Writer, String> {
+        if meeting.is_local_only() {
+            if self.settings.get().private_model.is_none() {
+                return Err(t("Set a private model in Settings to make this report."));
+            }
+            let pinned = self.private.pin()?;
+            let room = (pinned.context_tokens() as usize).saturating_sub(RESERVED_TOKENS);
+            return Ok(Writer { model: pinned, room: Some(room) });
+        }
+        if !ai_ready(&self.settings.get()) {
+            return Err(no_endpoint_message());
+        }
+        Ok(Writer { model: self.llm.clone(), room: None })
+    }
+
     /// The report of a meeting that has just finished, in the background.
     pub fn after_meeting(self: &Arc<Self>, id: &str) {
-        if self.meetings.get(id).is_some_and(|m| !m.is_local_only()) {
-            self.start(id);
-        }
+        let Some(claim) = self.claim(id) else { return };
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move { me.run(&claim).await });
     }
 
     /// Make report, or try again: starts it and returns; the page hears of the result through meetings:changed.
     pub fn make(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let meeting = self.meetings.get(id).ok_or_else(|| t("This meeting could not be found."))?;
-        if meeting.is_local_only() {
-            return Err(t("This meeting is kept on this computer, so no report is made."));
-        }
-        if !ai_ready(&self.settings.get()) {
-            return Err(no_endpoint_message());
-        }
-        self.start(id);
+        let writer = self.writer_for(&meeting)?;
+        // Unless it is being written already.
+        let Some(claim) = self.claim(id) else { return Ok(()) };
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            me.write(meeting, writer).await;
+            drop(claim);
+        });
         Ok(())
     }
 
@@ -136,53 +202,44 @@ impl ReportGenerator {
         self.running.lock().unwrap().insert(id.into()).then(|| Claim { running: self.running.clone(), id: id.into() })
     }
 
-    /// Writes the report in the background, unless it is being written already.
-    fn start(self: &Arc<Self>, id: &str) {
-        let Some(claim) = self.claim(id) else { return };
-        let me = self.clone();
-        tauri::async_runtime::spawn(async move {
-            me.write(&claim.id).await;
-        });
-    }
-
     /// The same, waiting for it. A meeting whose report is being written already is returned as it is.
     pub async fn generate(&self, meeting_id: &str) -> Option<Meeting> {
-        match self.claim(meeting_id) {
-            Some(_claim) => self.write(meeting_id).await,
-            None => self.meetings.get(meeting_id),
+        if let Some(claim) = self.claim(meeting_id) {
+            self.run(&claim).await;
+        }
+        self.meetings.get(meeting_id)
+    }
+
+    async fn run(&self, claim: &Claim) {
+        let Some(meeting) = self.meetings.get(&claim.id) else { return };
+        match self.writer_for(&meeting) {
+            Ok(writer) => self.write(meeting, writer).await,
+            // The meeting and transcript are saved without a report. A private meeting was saved like that at once.
+            Err(why) => {
+                crate::info!("reports", "no report: {why}");
+                if !meeting.is_local_only() {
+                    self.meetings.update(&meeting.id, false, |m| m.status = "completed".into());
+                }
+            }
         }
     }
 
-    async fn write(&self, meeting_id: &str) -> Option<Meeting> {
-        let meeting = self.meetings.get(meeting_id)?;
-        // Kept on this computer: the transcript never goes to the AI for a report.
-        if meeting.is_local_only() {
-            return Some(meeting);
-        }
+    async fn write(&self, meeting: Meeting, writer: Writer) {
+        let id = meeting.id.as_str();
         if meeting.full_transcript_text.trim().is_empty() {
-            self.meetings.update(meeting_id, false, |m| m.status = "failed".into());
-            return self.meetings.get(meeting_id);
+            self.meetings.update(id, false, |m| m.status = "failed".into());
+            return;
         }
-        // Nowhere to send it: the meeting and transcript are saved without a report.
-        if !ai_ready(&self.settings.get()) {
-            self.meetings.update(meeting_id, false, |m| m.status = "completed".into());
-            return self.meetings.get(meeting_id);
-        }
-        self.meetings.update(meeting_id, false, |m| {
+        self.meetings.update(id, false, |m| {
             m.status = "processing".into();
             m.summary = None;
         });
         let language = self.settings.get().output_language;
-        let messages = vec![
-            Message::new("system", format!("You are an expert meeting analyst. {}", crate::shared::language(&language).instruction)),
-            Message::new("user", build_report_prompt(&meeting)),
-        ];
-        match self.llm.chat(messages, None, Task::Report, None).await {
-            Ok(res) => {
-                let summary = parse_report(&res.text, &language);
+        match report(&meeting, &writer, &language).await {
+            Ok(summary) => {
                 let title = summary["title"].as_str().unwrap_or("").to_string();
                 // Written onto the stored copy, never an old snapshot (sync may have changed it meanwhile).
-                self.meetings.update(meeting_id, false, |m| {
+                self.meetings.update(id, false, |m| {
                     if !title.is_empty() {
                         m.title = title;
                     }
@@ -193,18 +250,65 @@ impl ReportGenerator {
             Err(err) if REPORT_LIMIT_CODES.contains(&err.code()) => {
                 // The plan's reports for today are used up: the meeting and transcript are saved without a report.
                 crate::info!("reports", "no report: {}", err.code());
-                self.meetings.update(meeting_id, false, |m| {
+                self.meetings.update(id, false, |m| {
                     m.status = "completed".into();
                     m.summary = None;
                 });
             }
             Err(err) => {
                 crate::error!("reports", "generation failed: {}", err.message);
-                self.meetings.update(meeting_id, false, |m| m.status = "failed".into());
+                self.meetings.update(id, false, |m| m.status = "failed".into());
             }
         }
-        self.meetings.get(meeting_id)
     }
+}
+
+/// Every request of one report goes through here, to the writer's model.
+async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, LlmError> {
+    let system = format!("You are an expert meeting analyst. {}", crate::shared::language(language).instruction);
+    let messages = vec![Message::new("system", system), Message::new("user", prompt)];
+    writer.model.chat(messages, None, Task::Report, None).await.map(|reply| reply.text)
+}
+
+async fn report(meeting: &Meeting, writer: &Writer, language: &str) -> Result<Value, LlmError> {
+    let notes = notes(&meeting.full_transcript_text, writer, language).await?;
+    let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref())).await?;
+    let summary = parse_report(&reply, language);
+    if is_report(&reply, &summary) { Ok(summary) } else { Err(LlmError::message("the reply is not a report")) }
+}
+
+/// What the report request carries instead of a transcript that is too long for it: notes on its parts, made one
+/// after the other, and shorter notes on those while they are too long as well. None when the transcript fits.
+async fn notes(transcript: &str, writer: &Writer, language: &str) -> Result<Option<String>, LlmError> {
+    let mut notes: Option<String> = None;
+    let Some(room) = writer.room else { return Ok(notes) };
+    // At most a quarter of the room, so that every round leaves a third or less. Long words take three tokens.
+    let words = NOTE_WORDS.min(room / 4 / 3);
+    for round in 0.. {
+        let text = notes.as_deref().unwrap_or(transcript);
+        if estimate_tokens(text) <= room {
+            break;
+        }
+        if round == NOTE_ROUNDS {
+            return Err(LlmError::message("the notes do not get short enough"));
+        }
+        let what = if round == 0 { "a meeting transcript" } else { "the notes on a meeting" };
+        let parts = split_to_fit(text, room);
+        let mut written = vec![];
+        let mut speaker = "";
+        for (i, part) in parts.iter().enumerate() {
+            let cut_into = if round == 0 && labelled(part).0.is_empty() { speaker } else { "" };
+            let reply = ask(writer, language, build_notes_prompt(what, part, (i + 1, parts.len()), cut_into, words)).await?;
+            if reply.trim().is_empty() {
+                return Err(LlmError::message("a part of the meeting got no notes"));
+            }
+            // Never longer than the part, so a round does not need more requests than the one before.
+            written.push(shorten_to_fit(reply.trim(), estimate_tokens(part)));
+            speaker = part.lines().rev().map(|line| labelled(line).0).find(|label| !label.is_empty()).unwrap_or(speaker);
+        }
+        notes = Some(written.join("\n\n"));
+    }
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -234,7 +338,7 @@ mod tests {
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), meta));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
         meetings.save(Meeting { id: "m1".into(), full_transcript_text: "Them: hello".into(), status: "processing".into(), ..Default::default() }, false);
-        let reports = ReportGenerator::new(Arc::new(Llm::new(settings.clone())), meetings.clone(), settings.clone());
+        let reports = ReportGenerator::new(Arc::new(Llm::new(settings.clone())), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
         (settings, meetings, reports)
     }
 
@@ -290,20 +394,161 @@ mod tests {
         until(|| server.requests().len() == 2 && done()).await;
     }
 
-    #[tokio::test]
-    async fn a_meeting_kept_on_this_computer_gets_no_report() {
-        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nLeaked\n")]);
-        let (settings, meetings, reports) = services("private");
-        save_endpoint(&settings, &server);
+    /// "m1" as a private meeting with this transcript, a main endpoint that must stay silent, and a private model.
+    struct Private {
+        main: TestServer,
+        model: TestServer,
+        settings: Arc<SettingsStore>,
+        meetings: Arc<MeetingStore>,
+        reports: Arc<ReportGenerator>,
+    }
+
+    fn private(tag: &str, transcript: &str, context: usize, replies: Vec<Reply>) -> Private {
+        let (settings, meetings, reports) = services(tag);
+        let (main, model) = (TestServer::start(vec![Reply::Text("**TITLE:**\nLeaked\n")]), TestServer::start(replies));
+        save_endpoint(&settings, &main);
+        settings.update(&json!({ "privateModel": { "baseUrl": model.url, "model": "m", "key": "", "contextTokens": context } }), Origin::Local);
         meetings.update("m1", false, |m| {
             m.local_only = Some(true);
             m.status = "completed".into();
+            m.full_transcript_text = transcript.into();
         });
-        assert_eq!(reports.make("m1").unwrap_err(), "This meeting is kept on this computer, so no report is made.");
-        reports.after_meeting("m1");
+        Private { main, model, settings, meetings, reports }
+    }
+
+    impl Private {
+        /// Runs the report to its end; the main endpoint gets nothing, whatever happens.
+        async fn report(&self) -> Meeting {
+            let meeting = self.reports.generate("m1").await.unwrap();
+            assert!(self.main.requests().is_empty());
+            meeting
+        }
+        /// What the private model was asked, one text for each request.
+        fn asked(&self) -> Vec<String> {
+            let text = |body: &String| serde_json::from_str::<Value>(body).unwrap()["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
+            self.model.requests().iter().map(text).collect()
+        }
+    }
+
+    fn leak(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn a_short_private_meeting_takes_one_request_to_the_private_model() {
+        let p = private("private-short", "Them: The budget is 40 units", 4096, vec![Reply::Text("**TITLE:**\nThe budget\n\n**DECISIONS:**\n- 40 units")]);
+        p.reports.make("m1").unwrap();
+        until(|| p.meetings.get("m1").unwrap().summary.is_some()).await;
+        let meeting = p.meetings.get("m1").unwrap();
+        assert_eq!((meeting.status.as_str(), meeting.title.as_str()), ("completed", "The budget"));
+        assert_eq!(meeting.local_only, Some(true));
+        assert_eq!(p.asked().len(), 1);
+        assert!(p.asked()[0].contains("TRANSCRIPT:\n\"\"\"\nThem: The budget is 40 units\n\"\"\""));
+        assert!(p.main.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_hour_from_one_speaker_becomes_notes_and_then_one_report() {
+        let hour = format!("Them: {}", "word ".repeat(11_000));
+        let parts = split_to_fit(&hour, 4096 - RESERVED_TOKENS).len();
+        let mut replies: Vec<Reply> = (1..=parts).map(|i| Reply::Text(leak(format!("Ann promised {i} units")))).collect();
+        replies.push(Reply::Text("**TITLE:**\nThe hour"));
+        let p = private("private-hour", &hour, 4096, replies);
+        assert_eq!(p.report().await.title, "The hour");
+        let asked = p.asked();
+        assert_eq!(asked.len(), parts + 1);
+        assert!(asked.iter().all(|a| estimate_tokens(a) <= 4096 - 1000), "room is left for the reply");
+        for (i, ask) in asked[..parts].iter().enumerate() {
+            assert!(ask.contains(&format!("part {} of {parts} ", i + 1)) && ask.contains("at most 150 words"), "{}", &ask[..400]);
+            // The label is in the first part only, so the later ones are told who speaks.
+            assert_eq!(ask.contains("begins in the middle of what \"Them\" said"), i > 0);
+        }
+        let last = &asked[parts];
+        let all: Vec<String> = (1..=parts).map(|i| format!("Ann promised {i} units")).collect();
+        assert!(last.contains(&all.join("\n\n")) && last.contains("notes on its consecutive parts"));
+        assert!(last.contains("**ACTION ITEMS:**") && last.ends_with("**TOPICS:**"));
+        assert!(!last.contains("word word") && !last.contains("TRANSCRIPT:"));
+    }
+
+    #[tokio::test]
+    async fn an_hour_fits_the_smallest_context_too() {
+        // As long as the notes may be here, in long words; a report as well, because it is the answer to every request.
+        let reply = leak(format!("**TITLE:**\nThe hour\n{}", "promised ".repeat(43)));
+        let p = private("private-small", &format!("Them: {}", "word ".repeat(11_000)), 2048, vec![Reply::Text(reply)]);
+        let meeting = p.report().await;
+        assert_eq!((meeting.status.as_str(), meeting.title.as_str()), ("completed", "The hour"));
+        assert!(p.asked()[0].contains("at most 45 words"));
+        assert!(p.asked().iter().all(|a| estimate_tokens(a) <= 1100));
+    }
+
+    #[tokio::test]
+    async fn notes_that_do_not_shrink_end_as_failed_after_four_rounds() {
+        // Every note is longer than the part it is about.
+        let p = private("private-endless", &"Them: a few words\n".repeat(400), 2048, vec![Reply::Text(leak("blah ".repeat(2000)))]);
+        let parts = split_to_fit(&p.meetings.get("m1").unwrap().full_transcript_text, 2048 - RESERVED_TOKENS).len();
+        let meeting = p.report().await;
+        assert_eq!(meeting.status, "failed");
+        assert!(meeting.summary.is_none());
+        assert_eq!(p.asked().iter().filter(|a| a.contains("part 1 of ")).count(), 4, "four rounds");
+        assert!(p.asked().len() <= 4 * (parts + 1), "{} requests for {parts} parts: a round is not longer than the one before", p.asked().len());
+    }
+
+    #[tokio::test]
+    async fn a_part_without_notes_ends_as_failed() {
+        // A report without that part would look complete.
+        let p = private("private-empty", &"Them: a few words\n".repeat(1000), 4096, vec![Reply::Text("Ann promised"), Reply::Text("<think>so much to"), Reply::Text("**TITLE:**\nHalf")]);
+        assert_eq!(p.report().await.status, "failed");
+        assert_eq!(p.asked().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_private_model_a_private_meeting_gets_no_report() {
+        let p = private("private-none", "Them: hello", 4096, vec![Reply::Text("**TITLE:**\nx")]);
+        let before = p.meetings.get("m1").unwrap();
+        p.settings.update(&json!({ "privateModel": null }), Origin::Local);
+        assert_eq!(p.reports.make("m1").unwrap_err(), "Set a private model in Settings to make this report.");
+        p.reports.after_meeting("m1");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(server.requests().is_empty());
-        assert_eq!(meetings.get("m1").unwrap().status, "completed");
+        assert_eq!(p.meetings.get("m1").unwrap(), before);
+        assert!(p.main.requests().is_empty() && p.model.requests().is_empty());
+
+        // A model whose key cannot be opened: the button says where to repair it.
+        p.settings.update(&json!({ "privateModel": { "baseUrl": p.model.url, "model": "m", "key": "enc:AAAA" } }), Origin::Local);
+        assert!(p.reports.make("m1").unwrap_err().ends_with("Re-enter it in Settings, under Private model."));
+        assert_eq!(p.meetings.get("m1").unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_private_report_interrupted_by_a_quit_waits_for_the_button() {
+        let p = private("private-quit", "Them: hello", 4096, vec![Reply::Text("**TITLE:**\nx")]);
+        p.meetings.update("m1", false, |m| m.status = "processing".into());
+        let before = p.meetings.get("m1").unwrap();
+        let quiet = Arc::new(Mutex::new(vec![]));
+        let seen = quiet.clone();
+        p.meetings.on_changed(move |q| seen.lock().unwrap().push(q));
+        p.reports.resume_unfinished().await;
+        assert_eq!(p.meetings.get("m1").unwrap(), Meeting { status: "failed".into(), ..before });
+        assert_eq!(*quiet.lock().unwrap(), [true]);
+        assert!(p.main.requests().is_empty() && p.model.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_no_report_counts_as_failed() {
+        for reply in ["I'm sorry, I can't give you an overview of this meeting.", "", "**TITLE:**\n\n**OVERVIEW:**\n"] {
+            let p = private("no-report", "Them: hello", 4096, vec![Reply::Text(reply)]);
+            let meeting = p.report().await;
+            assert_eq!((meeting.status.as_str(), meeting.title.as_str(), meeting.summary), ("failed", "", None), "{reply}");
+
+            let server = TestServer::start(vec![Reply::Text(reply)]);
+            let (settings, _, reports) = services("no-report-main");
+            save_endpoint(&settings, &server);
+            assert_eq!(reports.generate("m1").await.unwrap().status, "failed", "{reply}");
+        }
+        for reply in ["## Title\nPlan", "title: Plan", "Sure!\r\n\r\n**Title**:\r\nPlan"] {
+            let p = private("report", "Them: hello", 4096, vec![Reply::Text(reply)]);
+            let meeting = p.report().await;
+            assert_eq!((meeting.status.as_str(), meeting.title.trim()), ("completed", "Plan"), "{reply}");
+        }
     }
 
     #[tokio::test]
@@ -328,7 +573,7 @@ mod tests {
     #[test]
     fn the_prompt_carries_the_transcript_and_every_header() {
         let m = Meeting { full_transcript_text: "Them: hello".into(), duration: 125_000.0, ..Default::default() };
-        let p = build_report_prompt(&m);
+        let p = build_report_prompt(&m, None);
         assert!(p.starts_with("Analyze this meeting transcript (2 min, "));
         assert!(p.contains("\"\"\"\nThem: hello\n\"\"\""));
         assert!(p.ends_with("**TOPICS:**"));
