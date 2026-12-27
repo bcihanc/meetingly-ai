@@ -18,7 +18,81 @@ let settings = {
   shortcutConflicts: []
 }
 
+// 200 stored meetings, newest first: meeting 0 has a full report, 1 is private, 2 is old (no speakers),
+// 3 is long, 4 has a report being made and 5 a failed one; after that the statuses repeat.
+const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
+const SAID = ["Shall we start with the pricing?", "I can send the offer on Friday.", "The release moves to next week.", "Who takes the follow-up?"]
+const REPORT = {
+  title: "Weekly sync",
+  overview: "The team went through the pricing offer and moved the release by a week.",
+  keyPoints: ["The offer covers two years", "Testing needs three more days"],
+  decisions: ["Release on the 8th", "Send the offer on Friday"],
+  actionItems: ["Ann: write the offer", "Ben: update the release notes"],
+  nextSteps: ["Meet again on Monday"],
+  followUpQuestions: ["Does the discount apply to renewals?"],
+  topics: ["pricing", "release"],
+  generatedAt: Date.now(),
+  language: "en"
+}
+const meetings = Array.from({ length: 200 }, (_, i) => {
+  const status = i === 4 ? "processing" : i === 5 ? "failed" : i > 5 && i % 9 === 0 ? "failed" : "completed"
+  const hasReport = i === 0 || (i > 5 && status === "completed" && i % 3 !== 0)
+  const startTime = Date.now() - i * 7 * 3_600_000
+  const lines = Array.from({ length: i === 3 ? 150 : 8 }, (_, n) => ({
+    n,
+    label: i === 2 ? "" : ["Them", "You", "Speaker 2", "Unknown"][i === 3 ? n % 4 : n % 2],
+    text: i === 3 ? `${n}. ${SAID.join(" ")}`.repeat(1 + (n % 3)) : SAID[n % SAID.length],
+    at: startTime + n * 20_000
+  }))
+  return {
+    id: `m${i}`,
+    title: i === 2 ? "Imported meeting from the old app" : TITLES[i % TITLES.length],
+    startTime,
+    duration: i === 1 ? 45_000 : (3 + (i % 57)) * 60_000,
+    status,
+    hasReport,
+    localOnly: i === 1,
+    kind: null,
+    summary: hasReport ? REPORT : null,
+    lines
+  }
+})
+const stored = (id) => meetings.find((m) => m.id === id)
+const item = ({ summary, lines, ...rest }) => rest
+let pending = null
+const finishReport = (m) => {
+  Object.assign(m, { status: "completed", hasReport: true, summary: REPORT })
+  emit("meetings:changed")
+}
+
 const answers = {
+  "meetings:list": () => meetings.map(item),
+  "meetings:search": (query) => {
+    const word = query.trim().toLowerCase()
+    return meetings.flatMap((m) => {
+      const line = m.lines.find((l) => l.text.toLowerCase().includes(word))
+      if (line) return [{ id: m.id, line: line.n, snippet: line.text.slice(0, 160) }]
+      return m.title.toLowerCase().includes(word) ? [{ id: m.id, line: null, snippet: m.title }] : []
+    })
+  },
+  // A copy each time, as over the real bridge.
+  "meetings:get": (id) => structuredClone(stored(id) ?? null),
+  "meetings:report": (id) => {
+    const m = stored(id)
+    m.status = "processing"
+    emit("meetings:changed")
+    setTimeout(() => finishReport(m), 1500)
+  },
+  "meetings:show": (id) => {
+    pending = id
+    emit("panel:tab", "meetings")
+    emit("meetings:open", id)
+  },
+  "meetings:pending": () => {
+    const id = pending
+    pending = null
+    return id
+  },
   "settings:get": () => settings,
   "settings:update": (patch) => {
     settings = { ...settings, ...patch }

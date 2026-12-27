@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import type { ChatMessage } from "../shared/types"
-import { startsNewSession } from "../src/lib/meetings"
+import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView } from "../shared/types"
+import { groupByDay, markParts, meetingStatus, reportText, startsNewSession, transcriptText } from "../src/lib/meetings"
 
 const inSessions = (sessions: (number | undefined)[]): ChatMessage[] =>
   sessions.map((session, i) => ({ id: String(i), role: "user", kind: "text", text: "", timestamp: 0, session }))
@@ -19,5 +19,85 @@ describe("startsNewSession", () => {
   })
   it("reads a message without a number as the first session", () => {
     expect(dividers([undefined, undefined, 1])).toEqual([2])
+  })
+})
+
+const item = (id: string, start: Date, more: Partial<MeetingItem> = {}): MeetingItem => ({
+  id, title: id, startTime: start.getTime(), duration: 60_000, status: "completed", hasReport: false, localOnly: false, kind: null, ...more
+})
+
+describe("groupByDay", () => {
+  const now = new Date(2026, 11, 27, 0, 10).getTime()
+  const groups = (items: MeetingItem[]) => groupByDay(items, now).map((g) => [g.label, g.items.map((i) => i.id)])
+
+  it("splits at midnight, not 24 hours back: Today, Yesterday, then dates", () => {
+    const items = [
+      item("a", new Date(2026, 11, 27, 0, 5)),
+      item("b", new Date(2026, 11, 26, 23, 55)),
+      item("c", new Date(2026, 11, 26, 0, 0)),
+      item("d", new Date(2026, 11, 25, 23, 59)),
+      item("e", new Date(2025, 11, 25, 12, 0))
+    ]
+    expect(groups(items)).toEqual([
+      ["Today", ["a"]],
+      ["Yesterday", ["b", "c"]],
+      ["Fri, Dec 25", ["d"]],
+      ["Thu, Dec 25, 2025", ["e"]]
+    ])
+  })
+  it("has no groups for an empty archive", () => {
+    expect(groups([])).toEqual([])
+  })
+})
+
+const report: MeetingSummary = {
+  title: "Weekly sync", overview: "We met.", keyPoints: [], decisions: ["Ship Friday"], actionItems: [], nextSteps: ["Call Ann"],
+  followUpQuestions: [], topics: ["release"], generatedAt: 0, language: "en"
+}
+const view = (more: Partial<MeetingView> = {}): MeetingView => ({
+  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, lines: [], ...more
+})
+
+describe("reportText", () => {
+  it("leaves out empty sections and keeps the reading order", () => {
+    expect(reportText(view({ summary: report }))).toBe(
+      "Weekly sync\n\nSummary\nWe met.\n\nDecisions\n- Ship Friday\n\nNext steps\n- Call Ann\n\nTopics\n- release"
+    )
+  })
+  it("is empty without a report", () => {
+    expect(reportText(view())).toBe("")
+  })
+})
+
+describe("transcriptText", () => {
+  it("writes one plain line each, with the speaker where the meeting has one", () => {
+    const lines = ["You", "Speaker 2", "Unknown", ""].map((label, n) => ({ n, label, text: `t${n}`, at: 0 }))
+    expect(transcriptText(view({ lines }))).toBe("You: t0\nSpeaker 2: t1\nUnknown: t2\nt3")
+  })
+})
+
+describe("meetingStatus", () => {
+  const status = (more: Partial<MeetingItem>) => meetingStatus(item("a", new Date(), more))
+  it("says a private meeting without a report stays on this computer, whatever its status", () => {
+    expect(status({ localOnly: true })).toBe("on this computer")
+    expect(status({ localOnly: true, status: "failed" })).toBe("on this computer")
+  })
+  it("names the state of the report", () => {
+    expect(status({ hasReport: true, localOnly: true })).toBe("report ready")
+    expect(status({ status: "processing" })).toBe("making the report…")
+    expect(status({ status: "failed" })).toBe("report failed")
+    expect(status({})).toBe("")
+  })
+})
+
+describe("markParts", () => {
+  const marked = (text: string, query: string) => markParts(text, query).filter((p) => p.mark).map((p) => p.text)
+  it("marks the query's words where a word starts, ignoring case", () => {
+    expect(marked("Pricing and repricing: the PRICE", "pric the")).toEqual(["Pric", "the", "PRIC"])
+    expect(markParts("a plain line", "plain").map((p) => p.text).join("")).toBe("a plain line")
+  })
+  it("reads the query as text, not as a pattern", () => {
+    expect(marked("what (now)?", "(now) ?")).toEqual(["now"])
+    expect(marked("abc", "   ")).toEqual([])
   })
 })

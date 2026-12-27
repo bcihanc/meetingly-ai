@@ -1,0 +1,145 @@
+import { useEffect, useState } from "react"
+import { Search } from "lucide-react"
+import type { MeetingHit, MeetingItem } from "@shared/types"
+import { getLocale, t } from "@shared/i18n"
+import { api } from "@/lib/api"
+import { useEvent } from "@/lib/hooks"
+import { groupByDay, markParts, meetingDuration, meetingStatus } from "@/lib/meetings"
+import { cn } from "@/lib/utils"
+import { MeetingView } from "./MeetingView"
+
+/** Stored meetings by day, with search; an opened meeting takes the tab's place until Back. */
+export function MeetingsTab() {
+  const [items, setItems] = useState<MeetingItem[] | null>(null)
+  const [query, setQuery] = useState("")
+  const [found, setFound] = useState<{ query: string; hits: MeetingHit[] } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  // `times` remounts the view on every open, so the same search result scrolls to its line again.
+  const [open, setOpen] = useState<{ id: string; line: number | null; times: number } | null>(null)
+  const [changes, setChanges] = useState(0)
+  useEvent("meetings:changed", () => setChanges((n) => n + 1))
+
+  const show = (id: string, line: number | null) => setOpen((last) => ({ id, line, times: (last?.times ?? 0) + 1 }))
+  // Opened from outside (Finish); the pending id covers a panel that wasn't loaded yet when it was asked.
+  useEffect(() => {
+    void api.invoke("meetings:pending").then((id) => id && show(id, null))
+  }, [])
+  useEvent("meetings:open", (id) => {
+    show(id, null)
+    void api.invoke("meetings:pending")
+  })
+
+  // Each effect drops the answer of the request before it, so a slow old one never replaces a newer one.
+  useEffect(() => {
+    let stale = false
+    api.invoke("meetings:list").then(
+      (list) => {
+        if (stale) return
+        setItems(list)
+        setError(null)
+      },
+      (err: Error) => !stale && setError(err.message)
+    )
+    return () => {
+      stale = true
+    }
+  }, [changes])
+  useEffect(() => {
+    if (!query.trim()) {
+      setFound(null)
+      return
+    }
+    let stale = false
+    const timer = setTimeout(() => {
+      api.invoke("meetings:search", query).then(
+        (hits) => {
+          if (stale) return
+          setFound({ query, hits })
+          setError(null)
+        },
+        (err: Error) => !stale && setError(err.message)
+      )
+    }, 200)
+    return () => {
+      stale = true
+      clearTimeout(timer)
+    }
+  }, [query, changes])
+
+  const byId = new Map(items?.map((item) => [item.id, item]))
+  const searching = query.trim() !== ""
+
+  return (
+    <>
+      {open && <MeetingView key={open.times} id={open.id} line={open.line} onBack={() => setOpen(null)} />}
+      {/* Stays mounted under an opened meeting, so Back returns to the same place and the same search. */}
+      <div className={cn("min-h-0 flex-1 flex-col", open ? "hidden" : "flex")}>
+        <div className="relative shrink-0 border-b border-white/10 p-1.5">
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/35" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t("Search meetings…")}
+            aria-label={t("Search meetings…")}
+            className="h-7 w-full rounded-md border border-white/[0.12] bg-white/5 pl-7 pr-2 text-[13px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none"
+          />
+        </div>
+        {error && <p className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>}
+        <div className="scroll min-h-0 flex-1 px-1 pb-1">
+          {searching ? (
+            found?.hits.length === 0 ? (
+              <Empty text={t("No meetings match your search.")} />
+            ) : (
+              found?.hits.map((hit) => {
+                const item = byId.get(hit.id)
+                if (!item) return null
+                return (
+                  <button key={hit.id} type="button" onClick={() => show(hit.id, hit.line)} className={cn(ROW, "mt-0.5 block")}>
+                    <span className="flex items-baseline gap-2">
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] text-white/90">{title(item)}</span>
+                      <span className="shrink-0 text-[11px] text-white/40">{new Date(item.startTime).toLocaleDateString(getLocale(), { month: "short", day: "numeric" })}</span>
+                    </span>
+                    <span className="line-clamp-2 break-words text-[11.5px] leading-snug text-white/50">
+                      {markParts(hit.snippet, found.query).map((part, i) =>
+                        part.mark ? <mark key={i} className="rounded-sm bg-amber-300/25 text-amber-100">{part.text}</mark> : part.text
+                      )}
+                    </span>
+                  </button>
+                )
+              })
+            )
+          ) : items?.length === 0 ? (
+            <Empty text={t("No meetings yet. Press Listen, then Finish to save one.")} />
+          ) : (
+            groupByDay(items ?? [], Date.now()).map((group) => (
+              <section key={group.label}>
+                <h3 className="px-1.5 pb-0.5 pt-2 text-[10.5px] font-medium uppercase tracking-wide text-white/35">{group.label}</h3>
+                {group.items.map((item) => {
+                  const status = meetingStatus(item)
+                  return (
+                    <button key={item.id} type="button" onClick={() => show(item.id, null)} className={cn(ROW, "flex items-baseline gap-2")}>
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] text-white/90" title={title(item)}>{title(item)}</span>
+                      <span className="shrink-0 text-[11px] tabular-nums text-white/40">{meetingDuration(item.duration)}</span>
+                      <span className={cn("w-[34%] max-w-[150px] shrink-0 truncate text-right text-[11px]", item.status === "failed" && !item.localOnly ? "text-rose-300/80" : "text-white/40")} title={status}>
+                        {status}
+                      </span>
+                    </button>
+                  )
+                })}
+              </section>
+            ))
+          )}
+        </div>
+      </div>
+    </>
+  )
+}
+
+const ROW = "w-full rounded-md px-1.5 py-1 text-left transition-colors hover:bg-white/[0.07]"
+
+const title = (item: MeetingItem) => item.title || t("Untitled meeting")
+
+function Empty({ text }: { text: string }) {
+  return <p className="px-4 py-6 text-center text-[11.5px] leading-relaxed text-white/45">{text}</p>
+}

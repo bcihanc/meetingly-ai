@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useRef, useState } from "react"
-import { Camera, Check, CircleHelp, Copy, Eraser, FolderOpen, ListChecks, MessageSquareQuote, MessageSquareReply, Mic, PanelLeft, RefreshCw, SendHorizontal, Volume2, X } from "lucide-react"
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { Camera, Check, CircleHelp, Copy, Eraser, FolderOpen, ListChecks, MessageSquareQuote, MessageSquareReply, Mic, PanelLeft, RefreshCw, SendHorizontal, Volume2, X, Zap } from "lucide-react"
 import {
   ANSWER_LENGTHS,
   ANSWER_MEMORY_MINUTES,
@@ -25,16 +25,17 @@ import { api, shortcutLabel } from "@/lib/api"
 import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine } from "@/lib/capture"
 import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
-import { startsNewSession } from "@/lib/meetings"
+import { speakerText, startsNewSession } from "@/lib/meetings"
 import { cn, copyText } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
 import { Select, Toggle } from "@/components/ui/fields"
 import { Markdown } from "@/components/Markdown"
 import { KeyBar } from "./panel/KeyBar"
+import { MeetingsTab } from "./panel/MeetingsTab"
 
 /**
- * The panel attached under the toolbar: answers, the live transcript and settings as tabs, with
+ * The panel attached under the toolbar: answers, the live transcript, meetings and settings as tabs, with
  * suggested questions on the left while listening. It also owns audio capture, which keeps
  * running on every tab and while hidden.
  */
@@ -66,25 +67,27 @@ export function PanelWindow() {
   const handsFree = aiReady && settings?.autoAnswer !== "off"
   const rail = suggestionsVisible(settings, session.status)
   const dragToolbar = useDragToolbar()
+  const header = useCompactHeader()
 
   return (
     <div className="flex h-screen w-full flex-col p-1">
       <div className="glass flex h-full w-full flex-col overflow-hidden">
-        <header {...dragToolbar} className="flex h-9 shrink-0 cursor-grab select-none items-center gap-1 border-b border-white/10 pl-1 pr-1">
-          <div className="no-drag flex items-center rounded-md bg-white/[0.04] p-0.5">
+        <header ref={header} {...dragToolbar} className="group flex h-9 shrink-0 cursor-grab select-none items-center gap-1 border-b border-white/10 pl-1 pr-1">
+          <div className="no-drag flex items-center rounded-md bg-white/[0.04] p-0.5 group-[.compact]:min-w-0">
             <TabButton active={tab === "answers"} onClick={() => choose("answers")}>{t("Answers")}</TabButton>
             <TabButton active={tab === "transcript"} onClick={() => choose("transcript")}>
               {t("Transcript")}
               {session.status === "recording" && <span className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />}
             </TabButton>
+            <TabButton active={tab === "meetings"} onClick={() => choose("meetings")}>{t("Meetings")}</TabButton>
             <TabButton active={tab === "settings"} onClick={() => choose("settings")}>{t("Settings")}</TabButton>
           </div>
-          <div className="no-drag ml-auto flex items-center gap-0.5">
+          <div className="no-drag ml-auto flex shrink-0 items-center gap-0.5">
             {session.status !== "idle" && settings && (
               <Button
                 variant={rail ? "secondary" : "ghost"}
                 size="icon-sm"
-                className="h-7 w-7"
+                className="h-7 w-7 group-[.compact]:w-6"
                 onClick={() => void update({ suggestions: !settings.suggestions })}
                 title={rail ? t("Hide suggested questions") : t("Show suggested questions")}
               >
@@ -96,18 +99,20 @@ export function PanelWindow() {
                 type="button"
                 disabled={!aiReady}
                 onClick={() => update({ autoAnswer: handsFree ? "off" : "questions" })}
+                aria-label={handsFree ? t("Auto-answer on") : t("Auto-answer off")}
                 title={!aiReady ? t("Add your API key first") : handsFree ? t("Questions heard in the meeting are answered automatically. Click to turn off.") : t("Click to answer questions from the meeting automatically.")}
                 className={cn(
-                  "h-6 rounded-full px-2 text-[11px] font-medium transition-colors disabled:opacity-40",
+                  "flex h-6 items-center whitespace-nowrap rounded-full px-2 text-[11px] font-medium transition-colors disabled:opacity-40 group-[.compact]:px-1",
                   handsFree ? "bg-sky-500/80 text-white hover:bg-sky-400/80" : "text-white/55 enabled:hover:bg-white/10 enabled:hover:text-white"
                 )}
               >
-                {handsFree ? t("Auto-answer on") : t("Auto-answer off")}
+                <Zap className="hidden h-3.5 w-3.5 group-[.compact]:block" />
+                <span className="group-[.compact]:hidden">{handsFree ? t("Auto-answer on") : t("Auto-answer off")}</span>
               </button>
             ) : tab === "transcript" ? (
               <Levels levels={capture.levels} />
             ) : null}
-            <Button variant="ghost" size="icon-sm" className="h-7 w-7" onClick={() => api.invoke("windows:hide", "chat")} title={t("Close (Esc)")}>
+            <Button variant="ghost" size="icon-sm" className="h-7 w-7 group-[.compact]:w-6" onClick={() => api.invoke("windows:hide", "chat")} title={t("Close (Esc)")}>
               <X className="h-3.5 w-3.5" />
             </Button>
           </div>
@@ -120,7 +125,7 @@ export function PanelWindow() {
         <div className="flex min-h-0 flex-1">
           {rail && <Suggestions state={suggestions} aiReady={aiReady} onOff={() => void update({ suggestions: false })} />}
           <div className="flex min-w-0 flex-1 flex-col">
-            {/* Both tabs stay mounted: a reply keeps streaming and scroll positions survive tab switches. */}
+            {/* These tabs stay mounted: a reply keeps streaming and scroll positions survive tab switches. */}
             <div className={cn("min-h-0 flex-1 flex-col", tab === "answers" ? "flex" : "hidden")}>
               <Answers listening={session.status !== "idle"} handsFree={handsFree} aiReady={aiReady} />
             </div>
@@ -138,6 +143,9 @@ export function PanelWindow() {
                 suggestions={settings?.suggestions ?? false}
                 onSuggestions={(on) => void update({ suggestions: on })}
               />
+            </div>
+            <div className={cn("min-h-0 flex-1 flex-col", tab === "meetings" ? "flex" : "hidden")}>
+              <MeetingsTab />
             </div>
             {tab === "settings" && settings && <SettingsTab settings={settings} update={update} />}
           </div>
@@ -184,17 +192,40 @@ function useDragToolbar() {
   }
 }
 
+/**
+ * Marks the header "compact" while its full labels don't fit, whatever the language and width: then the tabs
+ * lose padding, the auto-answer button shows only its icon and the audio meters lose their bars.
+ */
+function useCompactHeader() {
+  const ref = useRef<HTMLElement>(null)
+  const fit = () => {
+    const el = ref.current
+    if (!el) return
+    el.classList.remove("compact")
+    el.classList.toggle("compact", el.scrollWidth > el.clientWidth)
+  }
+  useLayoutEffect(fit)
+  useEffect(() => {
+    const observer = new ResizeObserver(fit)
+    observer.observe(ref.current!)
+    // The bundled font can arrive after the first measure and widens the labels.
+    void document.fonts.ready.then(fit)
+    return () => observer.disconnect()
+  }, [])
+  return ref
+}
+
 function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button
       type="button"
       onClick={onClick}
       className={cn(
-        "flex h-6 items-center rounded px-2.5 text-[12px] font-medium transition-colors",
+        "flex h-6 shrink-0 items-center whitespace-nowrap rounded px-2.5 text-[12px] font-medium transition-colors group-[.compact]:min-w-0 group-[.compact]:shrink group-[.compact]:px-1 group-[.compact]:text-[11.5px]",
         active ? "bg-white/[0.12] text-white shadow-sm" : "text-white/50 hover:text-white/80"
       )}
     >
-      {children}
+      <span className="truncate">{children}</span>
     </button>
   )
 }
@@ -441,12 +472,6 @@ interface Turn {
   texts: string[]
 }
 
-/** Speaker labels stay English as data (the model and saved meetings read them); translate them on screen. */
-function speakerText(label: string): string {
-  const numbered = label.match(/^Speaker (\d+)$/)
-  return numbered ? t("Speaker {n}", { n: numbered[1] }) : t(label)
-}
-
 /** Consecutive lines from the same side become one turn, like a chat. */
 function toTurns(lines: TranscriptLine[]): Turn[] {
   const turns: Turn[] = []
@@ -661,7 +686,7 @@ function Meter({ icon, level, title }: { icon: React.ReactNode; level: number | 
   return (
     <div className={cn("flex items-center gap-1", active ? "text-white/70" : "text-white/25")} title={active ? `${title}: ${pct}%` : t("{title}: not captured", { title })}>
       {icon}
-      <div className="h-1 w-9 overflow-hidden rounded-full bg-white/10">
+      <div className="h-1 w-9 overflow-hidden rounded-full bg-white/10 group-[.compact]:hidden">
         <div className={cn("h-full rounded-full transition-[width] duration-100", pct > 70 ? "bg-rose-400" : "bg-emerald-400")} style={{ width: `${active ? Math.max(pct, 2) : 0}%` }} />
       </div>
     </div>
