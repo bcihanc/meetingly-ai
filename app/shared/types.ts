@@ -190,8 +190,9 @@ export interface Settings {
   /** Show suggested questions on the left of the panel while listening. */
   suggestions: boolean
   /**
-   * Nothing from a meeting leaves this computer: transcription runs here, no report is made and meetings don't sync
-   * to the account (only the .txt in Documents/Meetingly). Answers the user asks for still go to the AI. Not synced.
+   * Meetings stay on this computer: transcription runs here, no report is made, meetings don't sync to the account,
+   * and the .txt is written to the app's own folder instead of Documents/Meetingly. During the meeting, answers,
+   * suggestions and screen analysis still go to the AI. Not synced.
    */
   keepMeetingsLocal: boolean
   stealth: boolean

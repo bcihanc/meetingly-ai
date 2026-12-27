@@ -117,9 +117,11 @@ impl TranscriptAutosave {
 
     /// Writes the transcript so far, when something was heard since the last write or its folder changed.
     pub fn save(&self) -> std::io::Result<()> {
+        // Locked before the session is read: a save that waited would write what the session was before it turned
+        // private, or before it ended. The session never calls in here while it holds its own lock.
+        let mut st = self.state.lock().unwrap();
         let draft = self.draft.lock().unwrap().clone();
         let Some(m) = draft.and_then(|d| d()) else { return Ok(()) };
-        let mut st = self.state.lock().unwrap();
         let folder = self.folder(&m);
         if m.transcript.len() == st.1 && st.0.as_deref().map_or(true, |p| p.parent() == Some(folder)) {
             return Ok(());
@@ -173,6 +175,40 @@ mod tests {
         let text = std::fs::read_to_string(&renamed).unwrap();
         assert!(text.starts_with("Renamed\r\n") && text.contains("Them: hi\r\n"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_started_before_the_session_turned_private_cannot_bring_the_file_back() {
+        let root = std::env::temp_dir().join(format!("meetingly-tx-late-{}-{}", std::process::id(), crate::chat::new_id()));
+        let (dir, private_dir) = (root.join("documents"), root.join("private"));
+        let count = |d: &Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
+        let meeting = Arc::new(Mutex::new(Meeting {
+            title: "Weekly sync".into(),
+            transcript: vec![crate::meetings::Segment { text: "hi".into(), timestamp: 0.0, confidence: 1.0, speaker: None, channel: None }],
+            ..Default::default()
+        }));
+        let autosave = TranscriptAutosave::new(dir.clone(), private_dir.clone());
+        let (read, was_read) = std::sync::mpsc::channel();
+        let m = meeting.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        autosave.set_draft(Arc::new(move || {
+            let draft = m.lock().unwrap().clone();
+            // The one-minute save is held up right after it read the session.
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                read.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Some(draft)
+        }));
+
+        let minute = autosave.clone();
+        let minute = std::thread::spawn(move || minute.save().unwrap());
+        was_read.recv().unwrap();
+        meeting.lock().unwrap().local_only = Some(true);
+        autosave.save().unwrap(); // what follow_privacy does
+        minute.join().unwrap();
+        assert_eq!((count(&dir), count(&private_dir)), (0, 1));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
