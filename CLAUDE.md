@@ -72,8 +72,9 @@ CI runs the typecheck, vitest and relay tests on pull requests. The Rust tests r
 - Quit the installed app first. Only one instance runs, so `cargo run` may just bring the installed one forward.
 - The relay, account sync and the plan are off unless `IGPT_RELAY_URL` is set; `IGPT_CLOUD_URL` then names another account service. Without it, AI requests go to the profile's `ownKey` endpoint, or are refused in the app when there is none. `IGPT_SMOKE=1` sends one such request.
 - The app updates itself only from the feed in `MEETINGLY_UPDATE_URL`.
-- `ok: true` in `SMOKE_REPORT` only means both windows showed and the chat holds a message, even an error. Transcription runs only with `IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav>`; read `utterances`, `listenError` and `chat.kind`.
-- `MEETINGLY_MODEL_DIR` points a throwaway profile at speech models that are already downloaded (over 1 GB). Without models the app downloads them at start, from Hugging Face first and from the original project's server when that fails.
+- `ok: true` in `SMOKE_REPORT` only means both windows showed and the chat holds a message, even an error. Transcription runs only with `IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav>`; read `utterances`, `listenError` and `chat.kind`. The run discards the meeting.
+- `IGPT_SMOKE_FINISH=1` with a WAV finishes the session at the file's last sample instead and reports the stored `meeting`, with its report when the profile has a model for it. Use a profile with `"keepMeetingsLocal": true`, or the .txt goes to the real `Documents/Meetingly`.
+- `MEETINGLY_MODEL_DIR` points a throwaway profile at speech models that are already downloaded (over 1 GB). Without models the app downloads them at start (with `IGPT_SMOKE`, when it listens), from Hugging Face first and from the original project's server when that fails.
 - `app/scripts/publish-release.sh`, `app/scripts/publish-rust.sh` and `relay/deploy.sh` write to the live server over ssh.
 
 ## Generated files

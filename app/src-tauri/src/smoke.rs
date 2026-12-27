@@ -2,8 +2,13 @@
 //! the given profile, waits for both windows, plays a speech file through on-device transcription as the other side
 //! of a call (no microphone), asks the AI once, takes a screenshot, prints SMOKE_REPORT {json} and quits.
 //!   IGPT_SMOKE=1 IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav> MEETINGLY_USER_DATA=<temp dir> meetingly.exe
+//! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
+//! is finished with its last sample, and the report holds the stored meeting. Its text file goes to the real
+//! Documents/Meetingly, unless the profile keeps meetings on this computer.
 
 use crate::app::App;
+use crate::archive;
+use crate::llm::ai_ready;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +52,22 @@ fn shots(app: Arc<App>) {
     });
 }
 
+/// Finish while somebody is still speaking. The stored meeting as the Meetings tab gets it, with its report when one
+/// is made.
+async fn finish_meeting(app: &App) -> Value {
+    let Some(saved) = app.session.finish().await else { return Value::Null };
+    let settings = app.settings.get();
+    let gets_report = if saved.is_local_only() { settings.private_model.is_some() } else { ai_ready(&settings) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let Some(stored) = app.meetings.get(&saved.id) else { return Value::Null };
+        if !gets_report || stored.summary.is_some() || stored.status == "failed" || Instant::now() >= deadline {
+            return archive::view(&stored);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub fn start(app: Arc<App>) {
     if std::env::var("IGPT_SMOKE").as_deref() == Ok("shots") {
         return shots(app);
@@ -70,8 +91,13 @@ pub fn start(app: Arc<App>) {
                 match app.session.start().await {
                     Ok(_) => {
                         report["listenStartMs"] = json!(t0.elapsed().as_millis() as u64);
+                        let finish = std::env::var("IGPT_SMOKE_FINISH").as_deref() == Ok("1");
                         let mut samples = speech;
-                        samples.extend(std::iter::repeat(0).take(16_000 * 2));
+                        if !finish {
+                            samples.extend(std::iter::repeat(0).take(16_000 * 2));
+                        }
+                        // A chunk is 100 ms long. Faster, the engine would still be behind when the session is finished.
+                        let pace = Duration::from_millis(if finish { 100 } else { 20 });
                         for chunk in samples.chunks(1600) {
                             let mut stereo = Vec::with_capacity(chunk.len() * 4);
                             for &s in chunk {
@@ -79,16 +105,21 @@ pub fn start(app: Arc<App>) {
                                 stereo.extend_from_slice(&s.to_le_bytes());
                             }
                             app.session.send_audio(&stereo);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            tokio::time::sleep(pace).await;
                         }
-                        let deadline = Instant::now() + Duration::from_secs(20);
-                        while heard.lock().unwrap().is_empty() && Instant::now() < deadline {
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        if finish {
+                            report["meeting"] = finish_meeting(&app).await;
+                            report["utterances"] = json!(heard.lock().unwrap().clone());
+                        } else {
+                            let deadline = Instant::now() + Duration::from_secs(20);
+                            while heard.lock().unwrap().is_empty() && Instant::now() < deadline {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            report["utterances"] = json!(heard.lock().unwrap().clone());
+                            report["transcript"] = json!(app.session.transcript());
+                            // Discard: the smoke run leaves no meeting and no transcript file behind.
+                            app.session.cancel();
                         }
-                        report["utterances"] = json!(heard.lock().unwrap().clone());
-                        report["transcript"] = json!(app.session.transcript());
-                        // Discard: the smoke run leaves no meeting and no transcript file behind.
-                        app.session.cancel();
                     }
                     Err(e) => report["listenError"] = json!(e),
                 }
@@ -96,7 +127,7 @@ pub fn start(app: Arc<App>) {
             None => report["listen"] = json!("skipped (no IGPT_SMOKE_WAV)"),
         }
 
-        // One AI request through the relay (signed out: the relay's own answer, worded for the user).
+        // One AI request, to the profile's own endpoint; without one the answer says what is missing.
         let t0 = Instant::now();
         app.chat.clone().send("Reply with the word OK.".into(), None).await;
         let last = app.chat.history().last().cloned();
