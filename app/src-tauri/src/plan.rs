@@ -1,8 +1,9 @@
 //! The account's plan and today's usage as the relay counts it, GET /v1/usage (port of electron/services/plan.ts).
 //! Refreshed every 5 minutes and whenever something may have changed it. Events: "state".
+//! Without IGPT_RELAY_URL there is no plan: nothing is requested and the state stays "unknown".
 
 use crate::events::Events;
-use crate::llm::{relay_http_url, relay_identity, APP_TOKEN};
+use crate::llm::{hosted_enabled, relay_http_url, relay_identity, APP_TOKEN};
 use crate::settings::SettingsStore;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,9 @@ impl PlanService {
 
     /// Refresh a moment from now; repeated calls within the delay collapse into one request.
     pub fn refresh_soon(self: &Arc<Self>, delay: Duration) {
+        if !hosted_enabled() {
+            return;
+        }
         let ticket = {
             let mut p = self.pending.lock().unwrap();
             *p += 1;
@@ -69,6 +73,9 @@ impl PlanService {
     }
 
     pub async fn refresh(&self) -> Value {
+        if !hosted_enabled() {
+            return self.state();
+        }
         // With the user's own key, answers never touch the relay: no plan, no counts.
         if self.settings.get().own_key.is_some() {
             self.set(json!({ "status": "own-key" }));

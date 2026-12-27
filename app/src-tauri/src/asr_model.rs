@@ -1,5 +1,5 @@
 //! Speech model files (port of electron/services/asrModel.ts and refine.ts): found in <userData>/models or
-//! downloaded once (our mirror first, then Hugging Face), resumable, checked against their SHA-256.
+//! downloaded once (Hugging Face first, then the project's server), resumable, checked against their SHA-256.
 
 use crate::i18n::tv;
 use futures_util::StreamExt;
@@ -18,7 +18,7 @@ pub struct ModelSpec {
 
 impl ModelSpec {
     fn urls(&self) -> [String; 2] {
-        [format!("https://meetinglyai.com/download/models/{}", self.file), format!("https://huggingface.co/handy-computer/{}/resolve/main/{}", self.repo, self.file)]
+        [format!("https://huggingface.co/handy-computer/{}/resolve/main/{}", self.repo, self.file), format!("https://meetinglyai.com/download/models/{}", self.file)]
     }
 }
 
@@ -272,6 +272,13 @@ mod tests {
         assert_eq!(refine_model_for("ru").unwrap().file, PARAKEET.file);
         assert_eq!(refine_model_for("ja").unwrap().file, QWEN.file);
         assert!(refine_model_for("ar").is_none() && refine_model_for("no").is_none());
+    }
+
+    #[test]
+    fn hugging_face_comes_first_and_the_project_server_is_the_fallback() {
+        let [first, fallback] = ASR_MODEL.urls();
+        assert!(first.starts_with("https://huggingface.co/"));
+        assert!(fallback.starts_with("https://meetinglyai.com/download/models/"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Turns a finished meeting's transcript into a structured summary (port of electron/services/reports.ts).
 
-use crate::llm::{Chat, Message, Task};
+use crate::llm::{ai_ready, Chat, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::settings::SettingsStore;
 use regex::Regex;
@@ -106,6 +106,11 @@ impl ReportGenerator {
             self.meetings.update(meeting_id, false, |m| m.status = "failed".into());
             return self.meetings.get(meeting_id);
         }
+        // Nowhere to send it: the meeting and transcript are saved without a report.
+        if !ai_ready(&self.settings.get()) {
+            self.meetings.update(meeting_id, false, |m| m.status = "completed".into());
+            return self.meetings.get(meeting_id);
+        }
         self.meetings.update(meeting_id, false, |m| {
             m.status = "processing".into();
             m.summary = None;
@@ -148,6 +153,9 @@ impl ReportGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::Llm;
+    use crate::settings::Origin;
+    use crate::test_server::{Reply, TestServer};
 
     #[test]
     fn parses_sections_bullets_and_tolerates_markdown() {
@@ -160,6 +168,35 @@ mod tests {
         assert_eq!(r["actionItems"], json!(["Send CV"]));
         assert_eq!(r["nextSteps"], json!([]));
         assert_eq!(r["topics"], json!(["hiring"]));
+    }
+
+    fn services(tag: &str) -> (Arc<SettingsStore>, Arc<MeetingStore>, Arc<ReportGenerator>) {
+        let dir = std::env::temp_dir().join(format!("meetingly-reports-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let meta = crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() };
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), meta));
+        let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        meetings.save(Meeting { id: "m1".into(), full_transcript_text: "Them: hello".into(), status: "processing".into(), ..Default::default() }, false);
+        let reports = ReportGenerator::new(Arc::new(Llm::new(settings.clone())), meetings.clone(), settings.clone());
+        (settings, meetings, reports)
+    }
+
+    #[tokio::test]
+    async fn without_an_endpoint_the_meeting_is_saved_without_a_report() {
+        let (_, _, reports) = services("none");
+        let meeting = reports.generate("m1").await.unwrap();
+        assert_eq!(meeting.status, "completed");
+        assert!(meeting.summary.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_saved_endpoint_writes_the_report() {
+        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nWeekly sync\n")]);
+        let (settings, _, reports) = services("own");
+        settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+        let meeting = reports.generate("m1").await.unwrap();
+        assert_eq!((meeting.status.as_str(), meeting.title.as_str()), ("completed", "Weekly sync"));
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub mod settings;
 pub mod shared;
 pub mod smoke;
 pub mod suggestions;
+#[cfg(test)]
+pub mod test_server;
 pub mod transcript_files;
 pub mod transcription;
 pub mod updater;

@@ -1,9 +1,10 @@
-//! Chat and vision through the relay, or straight to the user's own OpenAI-compatible endpoint (port of
-//! electron/services/llm.ts). Both speak the OpenAI wire format; streaming is server-sent events.
+//! Chat and vision straight to the user's own OpenAI-compatible endpoint, or through the hosted relay when
+//! IGPT_RELAY_URL is set (port of electron/services/llm.ts). Both speak the OpenAI wire format; streaming is
+//! server-sent events.
 
 use crate::i18n::{t, tv};
 use crate::own_key::{describe_own_key_error, reasoning_for};
-use crate::settings::{OwnKey, SettingsStore};
+use crate::settings::{OwnKey, Settings, SettingsStore};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,6 +17,16 @@ pub const RELAY_URL: &str = "https://aiprimetech.io/igpt";
 pub const APP_TOKEN: &str = "igpt_v1_7Qm3xLk9pZ2vT8nR4wYb6Hd1Fs5Ja0Ce";
 /// The wire format needs a model name; the relay ignores it and picks one per task.
 const RELAY_MODEL: &str = "relay";
+
+/// The hosted relay, account and plan services are used only when IGPT_RELAY_URL is set.
+pub fn hosted_enabled() -> bool {
+    std::env::var("IGPT_RELAY_URL").is_ok_and(|s| !s.is_empty())
+}
+
+/// Whether there is anywhere to send an AI request.
+pub fn ai_ready(settings: &Settings) -> bool {
+    settings.own_key.is_some() || hosted_enabled()
+}
 
 pub fn relay_http_url() -> String {
     std::env::var("IGPT_RELAY_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| RELAY_URL.into()).trim_end_matches('/').to_string()
@@ -225,6 +236,9 @@ impl Llm {
     /// Read per request: the own key can be set or removed at any time.
     fn route(&self, task: Task) -> Result<Route, LlmError> {
         match self.settings.get().own_key {
+            None if !hosted_enabled() => {
+                Err(LlmError { own_key: true, message: t("Add your API key or a local model first, at the bottom of the Answers tab."), ..Default::default() })
+            }
             None => {
                 let mut headers = relay_identity(&self.settings);
                 headers.push(("X-Meetingly-Task".into(), task.header().into()));
@@ -385,6 +399,8 @@ impl Chat for Llm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Origin;
+    use crate::test_server::{Reply, TestServer};
 
     fn relay(code: &str, plan: Option<&str>, limit: f64) -> LlmError {
         LlmError {
@@ -409,6 +425,35 @@ mod tests {
         assert_eq!(describe_relay_error(&LlmError { network: true, ..Default::default() }), "Cannot reach the Meetingly server. Check your internet connection.");
         let own = LlmError { own_key: true, message: "api.openai.com rejected the API key.".into(), status: Some(401), ..Default::default() };
         assert_eq!(describe_relay_error(&own), "api.openai.com rejected the API key.");
+    }
+
+    fn temp_settings(tag: &str) -> Arc<SettingsStore> {
+        let file = std::env::temp_dir().join(format!("meetingly-llm-{tag}-{}", std::process::id())).join("settings.json");
+        let _ = std::fs::remove_file(&file);
+        Arc::new(SettingsStore::new(file, crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }))
+    }
+
+    #[tokio::test]
+    async fn without_an_endpoint_nothing_is_sent() {
+        let settings = temp_settings("none");
+        assert!(!ai_ready(&settings.get()));
+        let llm = Llm::new(settings);
+        let refused = "Add your API key or a local model first, at the bottom of the Answers tab.";
+        let err = llm.chat(vec![Message::new("user", "hi")], None, Task::Answer, None).await.unwrap_err();
+        assert_eq!(describe_relay_error(&err), refused);
+        let err = llm.vision("aGk=", "what is this", None).await.unwrap_err();
+        assert_eq!(describe_relay_error(&err), refused);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_without_a_key_counts_as_saved() {
+        let server = TestServer::start(vec![Reply::Text("OK")]);
+        let settings = temp_settings("keyless");
+        settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+        assert!(ai_ready(&settings.get()));
+        let llm = Llm::new(settings);
+        assert_eq!(llm.chat(vec![Message::new("user", "hi")], None, Task::Answer, None).await.unwrap().text, "OK");
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]

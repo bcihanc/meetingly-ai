@@ -6,7 +6,7 @@ use crate::audio_capture::{self, AudioCapture};
 use crate::chat::{ChatDeps, ChatService};
 use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
-use crate::llm::Llm;
+use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{Level, Logger};
 use crate::meetings::MeetingStore;
 use crate::own_key::{OwnKeyInput, OwnKeyService};
@@ -74,6 +74,10 @@ const EDITABLE: [&str; 14] = [
     "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "suggestions",
     "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
 ];
+
+/// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
+const HOSTED_CHANNELS: [&str; 7] =
+    ["cloud:link-start", "cloud:link-cancel", "cloud:unlink", "cloud:open-web", "cloud:sync-now", "plan:refresh", "plan:upgrade"];
 
 /// Account identity and credentials only change through their own flows (port of ipc/guard.ts).
 fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
@@ -155,7 +159,7 @@ impl App {
         let chat = {
             let w1 = windows.clone();
             let w2 = windows.clone();
-            let plan = plan.clone();
+            let settings_ready = settings.clone();
             ChatService::new(ChatDeps {
                 settings: settings.clone(),
                 llm: llm.clone(),
@@ -169,7 +173,7 @@ impl App {
                     }
                     Box::new(move || w.restore_after_capture(visible))
                 })),
-                can_auto_answer: Some(Arc::new(move || plan.auto_answer_allowed())),
+                can_auto_answer: Some(Arc::new(move || ai_ready(&settings_ready.get()))),
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
@@ -229,11 +233,13 @@ impl App {
         // A meeting left mid-report by a crash or a quit would sit on "processing" forever.
         let reports = self.reports.clone();
         tauri::async_runtime::spawn(async move { reports.resume_unfinished().await });
-        // Reconnect to the linked account, if any. Never blocks startup.
-        let cloud = self.cloud.clone();
-        tauri::async_runtime::spawn(async move { cloud.start().await });
-        if !smoke {
-            self.plan.start();
+        if hosted_enabled() {
+            // Reconnect to the linked account, if any. Never blocks startup.
+            let cloud = self.cloud.clone();
+            tauri::async_runtime::spawn(async move { cloud.start().await });
+            if !smoke {
+                self.plan.start();
+            }
         }
         // While listening, the transcript so far is saved every minute.
         let autosave = self.autosave.clone();
@@ -308,7 +314,7 @@ impl App {
         let mut failed = vec![];
         for (action, accelerator) in self.settings.get().shortcuts {
             let accelerator = accelerator.trim().to_string();
-            if accelerator.is_empty() {
+            if accelerator.is_empty() || (action == "dashboard" && !hosted_enabled()) {
                 continue;
             }
             let me = Arc::downgrade(self);
@@ -485,14 +491,16 @@ impl App {
                 &item("transcript", "Live transcript")?,
                 &item("transcripts", "Open saved transcripts")?,
                 &PredefinedMenuItem::separator(h)?,
-                &item("web", "Open web dashboard")?,
-                &item("guide", "Guide")?,
                 &item("ownkey", "Use your own API key…")?,
                 &item("logs", "Open the log folder")?,
                 &PredefinedMenuItem::separator(h)?,
                 &item("quit", "Quit Meetingly")?,
             ],
         )?;
+        if hosted_enabled() {
+            // After the separator that follows "Open saved transcripts".
+            menu.insert_items(&[&item("web", "Open web dashboard")?, &item("guide", "Guide")?], 5)?;
+        }
         let key = self.settings.get().shortcuts.get("showToolbar").cloned().unwrap_or_default().replace("CommandOrControl", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
         let me = Arc::downgrade(self);
         let icon = h.default_window_icon().cloned();
@@ -568,6 +576,9 @@ impl App {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         let s = |i: usize| arg(i).as_str().unwrap_or("").to_string();
         let ok = Ok(Value::Null);
+        if HOSTED_CHANNELS.contains(&channel) && !hosted_enabled() {
+            return Err(format!("{channel}: the hosted service is off"));
+        }
         match channel {
             "settings:get" => Ok(self.settings.view()),
             "settings:update" => {

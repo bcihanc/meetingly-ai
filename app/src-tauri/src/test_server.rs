@@ -1,0 +1,108 @@
+//! A local AI endpoint for the tests: it records every request body and answers with the replies it was given.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+pub enum Reply {
+    /// The assistant's answer: JSON, or server-sent events when the request asks to stream.
+    Text(&'static str),
+    Status(u16),
+    Redirect(String),
+}
+
+pub struct TestServer {
+    /// The API address to save as an own endpoint; ends in /v1.
+    pub url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestServer {
+    /// Each request takes the next reply; the last one repeats.
+    pub fn start(replies: Vec<Reply>) -> TestServer {
+        assert!(!replies.is_empty(), "a test server needs a reply");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a test port");
+        let url = format!("http://{}/v1", listener.local_addr().expect("local address"));
+        let requests: Arc<Mutex<Vec<String>>> = Default::default();
+        let replies = Arc::new(replies);
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (seen, replies) = (seen.clone(), replies.clone());
+                std::thread::spawn(move || serve(stream, &seen, &replies));
+            }
+        });
+        TestServer { url, requests }
+    }
+
+    /// The bodies received so far, oldest first.
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Answers the requests of one connection, one request per connection (`Connection: close`).
+fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, replies: &[Reply]) {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let index = {
+        let mut seen = seen.lock().unwrap();
+        seen.push(body.clone());
+        (seen.len() - 1).min(replies.len() - 1)
+    };
+    let (status, headers, payload) = match &replies[index] {
+        Reply::Text(text) if body.contains(r#""stream":true"#) => {
+            let event = serde_json::json!({ "choices": [{ "delta": { "content": text } }] });
+            (200, "Content-Type: text/event-stream\r\n".to_string(), format!("data: {event}\n\ndata: [DONE]\n\n"))
+        }
+        Reply::Text(text) => {
+            let answer = serde_json::json!({ "choices": [{ "message": { "content": text } }], "usage": { "total_tokens": 1 } });
+            (200, "Content-Type: application/json\r\n".to_string(), answer.to_string())
+        }
+        Reply::Status(code) => (*code, "Content-Type: application/json\r\n".to_string(), r#"{"error":{"message":"test status"}}"#.to_string()),
+        Reply::Redirect(to) => (307, format!("Location: {to}\r\n"), String::new()),
+    };
+    let response = format!("HTTP/1.1 {status} Test\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+    let _ = reader.into_inner().write_all(response.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn records_large_bodies_and_replies_in_order() {
+        let target = TestServer::start(vec![Reply::Text("there")]);
+        let server = TestServer::start(vec![Reply::Status(400), Reply::Redirect(format!("{}/chat/completions", target.url)), Reply::Text("last")]);
+        let http = reqwest::Client::new();
+        let post = |body: String| http.post(format!("{}/chat/completions", server.url)).body(body).send();
+
+        let long = "x".repeat(300_000);
+        assert_eq!(post(long.clone()).await.unwrap().status(), 400);
+        assert_eq!(post("moved".into()).await.unwrap().text().await.unwrap().matches("there").count(), 1);
+        assert!(post("third".into()).await.unwrap().text().await.unwrap().contains("last"));
+        assert!(post(r#"{"stream":true}"#.into()).await.unwrap().text().await.unwrap().starts_with("data: "));
+
+        assert_eq!(server.requests(), vec![long, "moved".into(), "third".into(), r#"{"stream":true}"#.into()]);
+        assert_eq!(target.requests(), vec!["moved".to_string()]);
+    }
+}

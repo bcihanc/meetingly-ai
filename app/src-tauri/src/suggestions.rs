@@ -8,7 +8,7 @@
 use crate::chat::ChatService;
 use crate::events::Events;
 use crate::i18n::t;
-use crate::llm::{describe_relay_error, Chat, Message, Task};
+use crate::llm::{ai_ready, describe_relay_error, Chat, Message, Task};
 use crate::meetings::now_ms;
 use crate::settings::SettingsStore;
 use crate::shared::SHARED;
@@ -129,7 +129,8 @@ impl SuggestionService {
     }
 
     fn enabled(&self) -> bool {
-        self.settings.get().suggestions
+        let settings = self.settings.get();
+        settings.suggestions && ai_ready(&settings)
     }
 
     /// A finished utterance from either side.
