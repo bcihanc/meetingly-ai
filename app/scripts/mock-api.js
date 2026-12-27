@@ -31,13 +31,40 @@ const answers = {
   "session:transcript": "",
   "chat:history": [],
   "suggestions:state": { topic: "", items: [], updating: false },
-  "plan:state": { status: "own-key" },
-  "cloud:state": { status: "off" },
+  "ownkey:models": ["demo", "demo-mini"],
+  "ownkey:save": ({ baseUrl, key, model }) => {
+    const url = baseUrl.trim().replace(/\/+$/, "")
+    const hasKey = Boolean(key) || Boolean(settings.ownKey?.hasKey && settings.ownKey.baseUrl === url)
+    return answers["settings:update"]({ ownKey: { baseUrl: url, model, hasKey } })
+  },
+  "ownkey:clear": () => answers["settings:update"]({ ownKey: null }),
   "ownkey:pending": false,
   "audio:devices": [],
   "audio:start": { warnings: [] },
   "windows:fit": null,
-  "app:log": null
+  "app:log": null,
+  // Commands with no answer: listed so that only a channel nobody thought of is warned about.
+  "app:quit": null,
+  "audio:stop": null,
+  "chat:answer-last": null,
+  "chat:clear": null,
+  "chat:screenshot": null,
+  "chat:send": null,
+  "panel:set-tab": null,
+  "panel:show": null,
+  "panel:toggle": null,
+  "session:audio": null,
+  "session:cancel": null,
+  "session:finish": null,
+  "session:pause": null,
+  "session:resume": null,
+  "session:start": null,
+  "suggestions:refresh": null,
+  "suggestions:use": null,
+  "transcripts:reveal": null,
+  "windows:drag": null,
+  "windows:hide": null,
+  "windows:toggle-all": null
 }
 
 // The page then asks the "app" to capture audio, as in Tauri, and never opens the browser's microphone.
@@ -47,6 +74,7 @@ window.api = {
   platform: "darwin",
   invoke: async (channel, ...args) => {
     calls.push([channel, ...args])
+    if (!(channel in answers)) console.warn(`mock: unknown channel ${channel}`)
     const answer = answers[channel] ?? null
     return typeof answer === "function" ? answer(...args) : answer
   },
