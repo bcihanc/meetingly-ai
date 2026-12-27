@@ -100,20 +100,23 @@ fn suggestions_visible(settings: &Settings, status: &str) -> bool {
     settings.suggestions && status != "idle"
 }
 
-/// Chat and suggestions follow the recording session. A new one starts with an empty context. After a normal one its
-/// chat still goes along with new questions; after a private one nothing of it does.
+/// A new session has begun: nothing of the one before goes into its requests. Told by the session itself, because a
+/// finish and a start can follow each other so fast that no listener sees "idle" in between.
+pub fn session_started(chat: &ChatService, suggestions: &SuggestionService) {
+    chat.begin_session();
+    suggestions.reset();
+}
+
+/// Chat and suggestions follow the end of the recording session. After a normal one its chat still goes along with
+/// new questions; after a private one nothing of it does.
 pub fn session_changed(was: &str, now: &str, session: &RecordingSession, chat: &ChatService, suggestions: &SuggestionService) {
-    match (was == "idle", now == "idle") {
-        (true, false) => chat.begin_session(),
-        (false, true) => {
-            if session.is_private() {
-                chat.begin_session();
-            } else {
-                chat.reset_heard();
-            }
-            suggestions.reset();
+    if was != "idle" && now == "idle" {
+        if session.is_private() {
+            chat.begin_session();
+        } else {
+            chat.reset_heard();
         }
-        _ => {}
+        suggestions.reset();
     }
 }
 
@@ -428,6 +431,8 @@ impl App {
         self.session.events.on("utterance", |u| crate::info!("session", "utterance {} chars from {}", u["text"].as_str().map_or(0, |t| t.chars().count()), u["channel"]));
         self.chat.events.on("message", |m| crate::info!("chat", "{}/{} {} chars", m["role"].as_str().unwrap_or(""), m["kind"].as_str().unwrap_or(""), m["text"].as_str().map_or(0, |t| t.chars().count())));
         self.settings.on_change(|s, _| crate::info!("settings", "changed source={} autoAnswer={} answerLength={} audioLanguage={} outputLanguage={} stealth={}", s.audio_source, s.auto_answer, s.answer_length, s.audio_language, s.output_language, s.stealth));
+        let (chat, suggestions) = (self.chat.clone(), self.suggestions.clone());
+        self.session.events.on("started", move |_| session_started(&chat, &suggestions));
         let w = self.windows.clone();
         let me = Arc::downgrade(self);
         let last_status = Mutex::new("idle".to_string());

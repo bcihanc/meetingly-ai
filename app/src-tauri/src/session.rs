@@ -1,5 +1,6 @@
 //! The one recording session (port of electron/services/session.ts): owns the transcript, the transcription engine,
-//! reconnection and utterance detection. Events: "state", "transcript" (TranscriptEvent), "utterance" (Utterance).
+//! reconnection and utterance detection. Events: "started" (a new session, not a resume), "state", "transcript" (TranscriptEvent),
+//! "utterance" (Utterance).
 
 use crate::asr_model::{AsrModel, RefineModels};
 use crate::chat::{SessionView, Utterance};
@@ -244,6 +245,7 @@ impl RecordingSession {
         if let Some(f) = &self.deps.on_started {
             f();
         }
+        self.events.emit("started", &Value::Null);
         self.set_status("connecting", None);
         self.sync_privacy();
         match self.open_socket().await {
@@ -862,6 +864,8 @@ mod tests {
         chat: Arc<ChatService>,
         suggestions: Arc<SuggestionService>,
         server: TestServer,
+        /// While set, the state listener does not run: it is late and will read a newer status.
+        late: Arc<AtomicBool>,
     }
 
     /// The checks run on the test's own thread, unlike app::utterance_heard: one starts only when the test waits.
@@ -875,8 +879,12 @@ mod tests {
 
     /// Chat and suggestions connected to the session as in App::wire_events, with a real client and a local endpoint.
     fn wired_to(heard: impl Fn(&Value, &Arc<ChatService>, &Arc<SuggestionService>) + Send + Sync + 'static) -> Wired {
+        wired_replying(vec![Reply::Text("**Noted.**")], heard)
+    }
+
+    fn wired_replying(replies: Vec<Reply>, heard: impl Fn(&Value, &Arc<ChatService>, &Arc<SuggestionService>) + Send + Sync + 'static) -> Wired {
         let (session, socket, _m) = setup();
-        let server = TestServer::start(vec![Reply::Text("**Noted.**")]);
+        let server = TestServer::start(replies);
         let settings = session.deps.settings.clone();
         settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" }, "autoAnswer": "questions" }), Origin::Local);
         let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
@@ -890,15 +898,22 @@ mod tests {
         });
         let suggestions = SuggestionService::new(settings, llm, session.clone(), chat.clone());
         let (s, c, g, was) = (Arc::downgrade(&session), chat.clone(), suggestions.clone(), Mutex::new("idle".to_string()));
+        let late = Arc::new(AtomicBool::new(false));
+        let busy_elsewhere = late.clone();
         session.events.on("state", move |_| {
+            if busy_elsewhere.load(Ordering::SeqCst) {
+                return;
+            }
             let mut was = was.lock().unwrap();
             let now = s.upgrade().unwrap().status();
             crate::app::session_changed(&was, &now, &s.upgrade().unwrap(), &c, &g);
             *was = now;
         });
         let (c, g) = (chat.clone(), suggestions.clone());
+        session.events.on("started", move |_| crate::app::session_started(&c, &g));
+        let (c, g) = (chat.clone(), suggestions.clone());
         session.events.on("utterance", move |u| heard(u, &c, &g));
-        Wired { session, socket, chat, suggestions, server }
+        Wired { session, socket, chat, suggestions, server, late }
     }
 
     impl Wired {
@@ -1052,6 +1067,30 @@ mod tests {
         w.ask("Another secret").await;
         w.session.cancel();
         assert!(!w.ask("Write a letter").await.contains("Another secret"));
+    }
+
+    #[tokio::test]
+    async fn a_new_session_starts_clean_even_when_the_end_of_the_last_one_was_missed() {
+        let suggested = r#"{"topic":"Launch","context":"May launch","questions":["Who owns the launch?"]}"#;
+        let w = wired_replying(vec![Reply::Text("**Noted.**"), Reply::Text(suggested), Reply::Text("**Noted.**")], |_, _, _| {});
+        w.session.deps.settings.update(&json!({ "autoAnswer": "off", "suggestions": true }), Origin::Local);
+        w.session.start().await.unwrap();
+        w.hear("The launch is in May");
+        w.ask("When is it?").await;
+        let first = w.number();
+        w.suggestions.clone().refresh().await;
+        assert_eq!(w.suggestions.state()["topic"], "Launch");
+
+        // Finish and the next start follow so fast that the listener only ever sees a running session.
+        w.late.store(true, Ordering::SeqCst);
+        w.session.finish().await;
+        w.late.store(false, Ordering::SeqCst);
+        w.session.start().await.unwrap();
+
+        assert_eq!(w.suggestions.state(), json!({ "topic": "", "items": [], "updating": false }));
+        let sent = w.ask("And now?").await;
+        assert!(!sent.contains("The launch is in May") && !sent.contains("When is it?") && !sent.contains("Noted."), "{sent}");
+        assert_eq!(w.number(), first + 1, "one new session, counted once");
     }
 
     #[test]
