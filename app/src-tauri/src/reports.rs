@@ -626,10 +626,10 @@ mod tests {
     #[tokio::test]
     async fn the_reason_never_quotes_the_meeting() {
         let transcript = "Them: The offer is SECRET-42 and nobody else may know";
-        for status in [400, 401, 404, 413, 429, 500] {
-            let p = private("quoting", transcript, 4096, vec![Reply::Echo(status)]);
+        for (status, code) in [(400, "context_length_exceeded"), (400, ""), (401, "x"), (404, ""), (413, ""), (429, "x"), (500, "x")] {
+            let p = private("quoting", transcript, 4096, vec![Reply::Echo(status, code)]);
             // The same for a meeting that is not private, from the main endpoint.
-            let main = TestServer::start(vec![Reply::Echo(status)]);
+            let main = TestServer::start(vec![Reply::Echo(status, code)]);
             let (settings, meetings, reports) = services("quoting-main");
             save_endpoint(&settings, &main);
             meetings.update("m1", false, |m| m.full_transcript_text = transcript.into());

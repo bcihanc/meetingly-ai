@@ -74,7 +74,10 @@ async fn ipc_invoke(window: WebviewWindow, channel: String, args: Vec<Value>) ->
     let label = window.label().to_string();
     let result = app.invoke(&label, &channel, args).await;
     if let Err(e) = &result {
-        crate::error!("ipc", "{channel}: {e}");
+        // The user stopping a question is no failure.
+        if *e != meeting_questions::cancelled() {
+            crate::error!("ipc", "{channel}: {e}");
+        }
     }
     result
 }

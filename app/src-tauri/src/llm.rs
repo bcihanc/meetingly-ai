@@ -142,8 +142,8 @@ impl std::fmt::Display for LlmError {
     }
 }
 
-/// The relay's limit and sign-in errors in the interface language (its own English words otherwise).
-fn relay_message(e: &RelayError) -> String {
+/// The relay's limit and sign-in errors in the interface language; None for a code that this app does not know.
+fn relay_message(e: &RelayError) -> Option<String> {
     let upgrade = match e.plan.as_deref() {
         Some("free") => format!(" {}", t("Upgrade for more.")),
         Some("lite") => format!(" {}", t("Upgrade to Pro for more.")),
@@ -157,12 +157,12 @@ fn relay_message(e: &RelayError) -> String {
         Some(Value::String(h)) => h.clone(),
         _ => String::new(),
     };
-    match e.code.as_str() {
+    Some(match e.code.as_str() {
         "account_required" => t("Create a free Meetingly account to use AI answers: click Sign up free at the bottom of the panel."),
         "account_unavailable" => t("The account service is unavailable. Try again in a minute."),
         "answers_limit" => {
             if e.plan.as_deref() == Some("unlimited") {
-                return t("You've reached today's fair-use limit of answers. It resets at midnight UTC.");
+                return Some(t("You've reached today's fair-use limit of answers. It resets at midnight UTC."));
             }
             let base = if matches!(e.plan.as_deref(), Some("pro") | Some("lite")) {
                 tv("You've used today's {n} answers.", &[("n", n)])
@@ -181,8 +181,8 @@ fn relay_message(e: &RelayError) -> String {
         "busy" => t("Another request is still running. Try again in a moment."),
         "rate_limit" => t("Too many requests at once. Slow down a little."),
         "network_limit" => t("Too many free answers from this network today. It resets at midnight UTC."),
-        _ => e.message.clone(),
-    }
+        _ => return None,
+    })
 }
 
 /// Turns relay / network failures into something a person can act on.
@@ -192,7 +192,7 @@ pub fn describe_relay_error(err: &LlmError) -> String {
     }
     if let Some(r) = &err.relay {
         if !r.code.is_empty() && !r.message.is_empty() {
-            return relay_message(r);
+            return relay_message(r).unwrap_or_else(|| r.message.clone());
         }
     }
     match err.status {
@@ -218,8 +218,10 @@ pub fn describe_relay_error(err: &LlmError) -> String {
 /// request; the log has it.
 pub fn describe_without_quotes(err: &LlmError) -> String {
     let text = describe_relay_error(err);
+    // The app says a refusal it knows in its own words, also where the relay happens to use the same ones.
+    let own_words = err.relay.as_ref().is_some_and(|r| !r.message.is_empty() && relay_message(r).is_some());
     match err.status {
-        Some(status) if err.code().is_empty() && !err.server_text.is_empty() && text.contains(&err.server_text) => {
+        Some(status) if !own_words && !err.server_text.is_empty() && text.contains(&err.server_text) => {
             tv("The AI server answered with an error ({status}). The log file has the details.", &[("status", status.to_string())])
         }
         _ => text,
@@ -560,6 +562,36 @@ mod tests {
             assert_eq!(server.requests().len(), requests, "{status} {task:?}");
             assert_eq!(result.is_ok(), requests == 2, "{status} {task:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_stored_message_never_holds_the_server_s_words_whatever_the_route() {
+        let own = OwnKey { base_url: String::new(), model: "m".into(), key: String::new() };
+        let check = |own: Option<OwnKey>, status: u16, code: &'static str| async move {
+            let server = TestServer::start(vec![Reply::Echo(status, code)]);
+            let hosted = own.is_none();
+            let route = Route { url: format!("{}/chat/completions", server.url), key: "none".into(), model: "m".into(), headers: vec![], own };
+            let err = chat_over(&reqwest::Client::new(), &route, policy(Task::Report), vec![Message::new("user", "SECRET words")], None, None).await.unwrap_err();
+            assert_eq!(err.server_text, "SECRET words");
+            let text = describe_without_quotes(&err);
+            assert!(!text.contains("SECRET") && !text.is_empty(), "{status} {code}: {text}");
+            if hosted && code == "busy" {
+                assert_eq!(text, "Another request is still running. Try again in a moment.");
+            }
+        };
+        let mut checks = vec![];
+        for own in [None, Some(own)] {
+            for status in [400, 401, 402, 403, 404, 413, 422, 429, 500] {
+                for code in ["", "context_length_exceeded", "busy"] {
+                    checks.push(check(own.clone(), status, code));
+                }
+            }
+        }
+        futures_util::future::join_all(checks).await;
+        // The relay says it in the same words as the app: those are the app's own.
+        let same = "The account service is unavailable. Try again in a minute.";
+        let err = LlmError { status: Some(503), relay: Some(RelayError { code: "account_unavailable".into(), message: same.into(), ..Default::default() }), message: same.into(), server_text: same.into(), ..Default::default() };
+        assert_eq!(describe_without_quotes(&err), same);
     }
 
     #[tokio::test]

@@ -42,6 +42,10 @@ impl Size {
     fn tokens(self) -> usize {
         self.dense + self.other.div_ceil(CHARS_PER_TOKEN)
     }
+
+    fn chars(self) -> usize {
+        self.dense + self.other
+    }
 }
 
 /// How many tokens a text takes, estimated on the safe side for most languages.
@@ -116,16 +120,16 @@ pub fn split_to_fit(text: &str, max_tokens: usize) -> Vec<String> {
     parts
 }
 
-/// The longest start of the characters that takes at most `max_tokens`, in bytes, at the end of a word if there is
-/// one in its second half.
-fn reach(chars: impl Iterator<Item = char>, max_tokens: usize) -> usize {
+/// The longest start of the characters that measures at most `max`, in bytes, at the end of a word if there is one in
+/// its second half.
+fn reach(chars: impl Iterator<Item = char>, max: usize, measure: fn(Size) -> usize) -> usize {
     let (mut size, mut end, mut word_end, mut whole) = (Size::default(), 0, 0, true);
     for c in chars {
         size = size.with(c);
         if c.is_whitespace() {
             word_end = end;
         }
-        if size.tokens() > max_tokens {
+        if measure(size) > max {
             whole = false;
             break;
         }
@@ -134,15 +138,24 @@ fn reach(chars: impl Iterator<Item = char>, max_tokens: usize) -> usize {
     if !whole && word_end * 2 > end { word_end } else { end }
 }
 
-/// A text of at most `max_tokens`: one that is too long keeps its start and its end, with " … " for the gap.
-pub fn shorten_to_fit(text: &str, max_tokens: usize) -> String {
-    if estimate_tokens(text) <= max_tokens {
+fn shorten(text: &str, max: usize, measure: fn(Size) -> usize) -> String {
+    if measure(Size::of(text)) <= max {
         return text.to_string();
     }
-    let room = max_tokens.saturating_sub(estimate_tokens(GAP));
-    let start = reach(text.chars(), room.div_ceil(2));
-    let end = text.len() - reach(text.chars().rev(), room / 2);
+    let room = max.saturating_sub(measure(Size::of(GAP)));
+    let start = reach(text.chars(), room.div_ceil(2), measure);
+    let end = text.len() - reach(text.chars().rev(), room / 2, measure);
     format!("{}{GAP}{}", text[..start].trim_end(), text[end..].trim_start())
+}
+
+/// A text of at most `max_tokens`: one that is too long keeps its start and its end, with " … " for the gap.
+pub fn shorten_to_fit(text: &str, max_tokens: usize) -> String {
+    shorten(text, max_tokens, Size::tokens)
+}
+
+/// The same with a limit in characters, which is the same length in every script.
+pub fn shorten_to_chars(text: &str, max_chars: usize) -> String {
+    shorten(text, max_chars, Size::chars)
 }
 
 #[cfg(test)]
@@ -217,6 +230,13 @@ mod tests {
         let (start, end) = short.split_once(" … ").unwrap();
         assert!(text.starts_with(&format!("{start} ")) && text.ends_with(&format!(" {end}")), "whole words: {short}");
         assert!(start.len().abs_diff(end.len()) < 10);
+
+        for text in [text.as_str(), "会議の価格は".repeat(300).as_str(), "会議 and words ".repeat(200).trim()] {
+            let short = shorten_to_chars(text, 800);
+            assert!((760..=800).contains(&short.chars().count()) && short.contains(" … "), "{}", short.chars().count());
+            assert!(text.starts_with(short.split(" … ").next().unwrap()) && text.ends_with(short.split(" … ").last().unwrap()));
+        }
+        assert_eq!(shorten_to_chars("価格は80です", 8), "価格は80です");
 
         for max in 0..12 {
             for text in ["会議の価格はまだ決まっていません", "averyveryverylongwordwithoutanyspaces", "a b c d e f g h i j k l m n o p q r s t"] {
