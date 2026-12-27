@@ -21,6 +21,7 @@ const HISTORY_MS: usize = 40_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// The words so far. Empty when the model has taken them all back.
     Partial { channel: u8, text: String },
     Final { channel: u8, text: String, speech_final: bool, audio: Option<Vec<i16>> },
 }
@@ -107,7 +108,9 @@ impl<E: Engine> Segmenter<E> {
             }
             self.text = text;
             self.last_change_ms = self.audio_ms;
-            if !self.text.is_empty() && self.audio_ms - self.last_partial_ms >= PARTIAL_EVERY_MS {
+            if self.text.is_empty() {
+                out.push(Event::Partial { channel: self.channel, text: String::new() });
+            } else if self.audio_ms - self.last_partial_ms >= PARTIAL_EVERY_MS {
                 self.last_partial_ms = self.audio_ms;
                 out.push(Event::Partial { channel: self.channel, text: self.text.clone() });
             }
@@ -134,7 +137,7 @@ impl<E: Engine> Segmenter<E> {
         }
         let text = self.asr.finalize()?;
         self.asr.begin()?;
-        self.text.clear();
+        let had_words = !std::mem::take(&mut self.text).is_empty();
         self.utterance_start_ms = -1.0;
         let mut audio = None;
         if let Some(h) = &self.history {
@@ -148,6 +151,8 @@ impl<E: Engine> Segmenter<E> {
         if !text.is_empty() {
             self.stats.utterances += 1;
             out.push(Event::Final { channel: self.channel, text, speech_final, audio });
+        } else if had_words {
+            out.push(Event::Partial { channel: self.channel, text });
         }
         Ok(())
     }
@@ -220,6 +225,44 @@ mod tests {
         assert!(!out.iter().any(|e| matches!(e, Event::Final { .. })));
         s.push(&block(false), &mut out).unwrap(); // 1.6 s
         assert!(matches!(out.last(), Some(Event::Final { text, .. }) if text == "so how would"));
+    }
+
+    #[test]
+    fn words_that_the_model_takes_back_are_reported_as_gone() {
+        /// Hears "uh" in the first block and nothing in the ones after it.
+        struct Unsure(usize);
+        impl Engine for Unsure {
+            fn feed(&mut self, _pcm: &[f32]) -> Result<(), String> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn finalize(&mut self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn text(&mut self) -> Result<String, String> {
+                Ok(if self.0 == 1 { "uh".into() } else { String::new() })
+            }
+            fn begin(&mut self) -> Result<(), String> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        let partial = |text: &str| Event::Partial { channel: 1, text: text.into() };
+        let mut out = vec![];
+        let mut s = Segmenter::new(Unsure(0), 1);
+        for _ in 0..3 {
+            s.push(&block(true), &mut out).unwrap();
+        }
+        assert_eq!(out, [partial("uh"), partial("")], "told once");
+
+        // Or only when the sentence ends.
+        let mut out = vec![];
+        let mut s = Segmenter::new(Unsure(0), 1);
+        s.push(&block(true), &mut out).unwrap();
+        for _ in 0..12 {
+            s.push(&block(false), &mut out).unwrap();
+        }
+        assert_eq!(out, [partial("uh"), partial("")]);
     }
 
     #[test]

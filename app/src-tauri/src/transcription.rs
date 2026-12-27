@@ -35,5 +35,8 @@ pub trait TranscriptionSocket: Send + Sync {
     fn send_audio(&self, pcm16: &[u8]);
     /// Hands on at once anything finished but still being worked on (on-device: utterances in their second pass).
     fn flush(&self) {}
+    /// Hands on the words of each side's unfinished sentence as final text, and forgets them. Only right before `close`,
+    /// after `flush`: what the engine still says about these words is ignored.
+    fn hand_on_live(&self) {}
     fn close(&self);
 }

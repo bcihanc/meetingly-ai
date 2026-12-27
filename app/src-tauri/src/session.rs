@@ -405,6 +405,23 @@ impl RecordingSession {
         self.state.lock().unwrap().ending = true;
     }
 
+    /// Everything that the engine still has: the sentences in their second pass, and then the words that are still being
+    /// spoken. Only when the session ends now, because the engine gives nothing more after it.
+    fn take_last_words(&self) {
+        let socket = self.state.lock().unwrap().socket.clone();
+        if let Some(s) = socket {
+            s.flush();
+            s.hand_on_live();
+        }
+    }
+
+    /// The same for a practice whose last answer is over. Nothing when no practice is running.
+    pub fn take_last_words_of_practice(&self) {
+        if self.state.lock().unwrap().practising() {
+            self.take_last_words();
+        }
+    }
+
     /// Stop and save. None when nothing was transcribed, and for a practice, which only ends.
     pub async fn finish(&self) -> Option<Meeting> {
         if self.status() == "idle" {
@@ -415,10 +432,7 @@ impl RecordingSession {
             return None;
         }
         self.begin_ending();
-        let socket = self.state.lock().unwrap().socket.clone();
-        if let Some(s) = socket {
-            s.flush();
-        }
+        self.take_last_words();
         self.sync_privacy(); // the switch may have been turned on since
         let meeting = self.to_meeting(now_ms());
         self.teardown();
@@ -486,11 +500,7 @@ impl RecordingSession {
             return;
         }
         self.begin_ending();
-        // The last sentence may still wait for its second pass.
-        let socket = self.state.lock().unwrap().socket.clone();
-        if let Some(s) = socket {
-            s.flush();
-        }
+        self.take_last_words();
         self.teardown();
         self.set_status("idle", None);
     }
@@ -844,6 +854,8 @@ pub(crate) mod tests {
         pub(crate) audio: Mutex<Vec<u8>>,
         /// False: an engine that takes both sides mixed into one stream.
         stereo: AtomicBool,
+        /// The unfinished sentences as (side, words), in the order they began.
+        live: Mutex<Vec<(String, String)>>,
         /// Runs when the session asks for the last words, and when it closes the engine.
         pub(crate) at_the_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
         /// What `connect` waits for; without it the engine is ready at once.
@@ -863,7 +875,7 @@ pub(crate) mod tests {
 
     impl FakeSocket {
         fn new(sink: SocketSink) -> FakeSocket {
-            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), at_the_end: Mutex::new(None), start: Mutex::new(None) }
+            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), live: Mutex::default(), at_the_end: Mutex::new(None), start: Mutex::new(None) }
         }
 
         fn run_at_the_end(&self) {
@@ -895,6 +907,12 @@ pub(crate) mod tests {
         }
         fn flush(&self) {
             self.run_at_the_end();
+        }
+        fn hand_on_live(&self) {
+            let live = std::mem::take(&mut *self.live.lock().unwrap());
+            for (side, words) in live {
+                said(self, &words, &side, true);
+            }
         }
         fn close(&self) {
             self.open.store(false, Ordering::SeqCst);
@@ -992,7 +1010,9 @@ pub(crate) mod tests {
         (session, meetings)
     }
 
+    /// The engine has finished a sentence. Its live words are gone with it; those of another sentence are not.
     pub(crate) fn said(socket: &FakeSocket, text: &str, channel: &str, speech_final: bool) {
+        socket.live.lock().unwrap().retain(|(side, words)| side != channel || !text.starts_with(words.as_str()));
         (socket.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: true, speech_final, confidence: 1.0, speaker: None, channel: Some(channel.into()) }));
     }
 
@@ -1160,6 +1180,54 @@ pub(crate) mod tests {
         handing_on.join().unwrap();
     }
 
+    /// A meeting in which both sides are in the middle of a sentence. One of "them" waits for its second pass, too.
+    async fn interrupted(waiting: bool) -> (Arc<RecordingSession>, Arc<MeetingStore>) {
+        let (session, socket, meetings) = setup();
+        session.start().await.unwrap();
+        let current = socket.lock().unwrap().clone().unwrap();
+        said(&current, "The launch is in May.", "them", true);
+        said(&current, "We need a price.", "you", true);
+        live_from(&current, "And who", "them");
+        live_from(&current, "Can you send", "you");
+        live_from(&current, "And who owns", "them");
+        if waiting {
+            let (s, asked) = (Arc::downgrade(&current), AtomicBool::new(false));
+            *current.at_the_end.lock().unwrap() = Some(Arc::new(move || {
+                if !asked.swap(true, Ordering::SeqCst) {
+                    said(&s.upgrade().unwrap(), "It is forty.", "them", true);
+                }
+            }));
+        }
+        (session, meetings)
+    }
+
+    #[tokio::test]
+    async fn finish_keeps_the_sentences_that_both_sides_are_in_the_middle_of() {
+        for (waiting, end) in [(false, "Them: And who owns\nYou: Can you send"), (true, "Them: It is forty. And who owns\nYou: Can you send")] {
+            let (session, meetings) = interrupted(waiting).await;
+            let meeting = session.finish().await.unwrap();
+            assert_eq!(meeting.full_transcript_text, format!("Them: The launch is in May.\nYou: We need a price.\n{end}"));
+            assert_eq!(meetings.list()[0].transcript.len(), if waiting { 5 } else { 4 }, "each of them once");
+            assert!(crate::transcript_files::transcript_text(&meeting).contains("Them: And who owns") || waiting);
+        }
+
+        // They are all that was said.
+        let (session, socket, meetings) = setup();
+        session.start().await.unwrap();
+        live_from(&socket.lock().unwrap().clone().unwrap(), "Can you hear", "them");
+        // On a break the engine hears nothing more, so the sentence never ends by itself.
+        session.pause();
+        assert_eq!(session.finish().await.expect("a meeting").full_transcript_text, "Them: Can you hear");
+        assert_eq!(meetings.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_discarded_meeting_keeps_no_live_words_either() {
+        let (session, meetings) = interrupted(true).await;
+        session.cancel();
+        assert_eq!((session.segment_count(), session.transcript().as_str(), meetings.list().len()), (0, "", 0));
+    }
+
     struct Wired {
         session: Arc<RecordingSession>,
         socket: LastSocket,
@@ -1275,8 +1343,9 @@ pub(crate) mod tests {
                 let socket = w.socket.lock().unwrap().clone().unwrap();
                 let s = Arc::downgrade(&socket);
                 *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "What bonus did you promise?", "them", true)));
+                live_from(&socket, "And when do you pay it", "them");
                 let saved = w.session.finish().await.unwrap();
-                assert!(saved.full_transcript_text.ends_with("Them: What bonus did you promise?"), "the meeting keeps them");
+                assert!(saved.full_transcript_text.ends_with("Them: What bonus did you promise? And when do you pay it"), "the meeting keeps them");
                 meetings.push(w);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1984,8 +2053,22 @@ pub(crate) mod tests {
         (took, flushes)
     }
 
-    pub(crate) fn live(engine: &FakeSocket, text: &str) {
-        (engine.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: false, speech_final: false, confidence: 1.0, speaker: None, channel: Some("you".into()) }));
+    fn live(engine: &FakeSocket, text: &str) {
+        live_from(engine, text, "you");
+    }
+
+    /// The sentence that this side is in the middle of.
+    pub(crate) fn live_from(engine: &FakeSocket, text: &str, channel: &str) {
+        {
+            let mut live = engine.live.lock().unwrap();
+            match live.iter().position(|(side, _)| side == channel) {
+                Some(at) if text.is_empty() => drop(live.remove(at)),
+                Some(at) => live[at].1 = text.into(),
+                None if text.is_empty() => {}
+                None => live.push((channel.into(), text.into())),
+            }
+        }
+        (engine.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: false, speech_final: false, confidence: 1.0, speaker: None, channel: Some(channel.into()) }));
     }
 
     #[tokio::test]

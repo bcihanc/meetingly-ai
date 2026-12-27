@@ -12,7 +12,7 @@ use crate::practice::tests::{FakeVoice, QUICK};
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::private_model::PrivateModelService;
 use crate::reports::ReportGenerator;
-use crate::session::tests::{connect, fake_sockets, keep_local, said, until, LastSocket};
+use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, until, LastSocket};
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
@@ -120,7 +120,9 @@ impl World {
         self.hear("The offer is SECRET-42, and that stays between the two of us until the board has decided on it in May.");
         until("the auto-answer", || self.chat.history().len() == 2).await;
         self.ask(main, "What about parental leave?").await;
-        // The engine hands on its last words while the session ends.
+        // Both sides are in the middle of a sentence, and the engine hands on its last words while the session ends.
+        live_from(&self.socket.lock().unwrap().clone().unwrap(), "So SECRET-42 it is, and when", "them");
+        live_from(&self.socket.lock().unwrap().clone().unwrap(), "I thought SECRET-42 was", "you");
         let socket = self.socket.lock().unwrap().clone().unwrap();
         let s = Arc::downgrade(&socket);
         *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "One last thing about SECRET-42", "them", true)));
@@ -162,6 +164,10 @@ async fn after_a_private_meeting_only_the_private_model_gets_its_text() {
     assert_eq!((meeting.title.as_str(), meeting.status.as_str()), ("Codename Walrus", "completed"));
     assert_eq!(private.requests().len(), 1);
     assert!(private.requests()[0].contains("One last thing about SECRET-42"));
+    for words in ["So SECRET-42 it is, and when", "I thought SECRET-42 was"] {
+        assert_eq!(meeting.full_transcript_text.matches(words).count(), 1, "{}", meeting.full_transcript_text);
+        assert!(private.requests()[0].contains(words), "the report has them too");
+    }
 
     // A failed one, and a retry.
     assert_eq!(w.make_report().await.status, "failed");

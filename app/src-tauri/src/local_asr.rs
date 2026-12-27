@@ -9,13 +9,12 @@ use crate::refine_queue::{FinalText, RefineQueue};
 use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -98,7 +97,11 @@ pub struct LocalAsrSocket {
     refiner_ready: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     closed_by_us: Arc<AtomicBool>,
-    live: Mutex<HashMap<u8, String>>,
+    /// The words of each side's unfinished sentence, in the order the sentences began.
+    live: Mutex<Vec<(u8, String)>>,
+    /// Held while something that the live worker wrote is taken in, so that the end finds a sentence live, waiting or
+    /// handed on, and never in between. True once `hand_on_live` has given everything out.
+    given_out: Mutex<bool>,
     queue: OnceLock<Arc<RefineQueue>>,
     utterances: Mutex<(u64, u64, u64)>,
 }
@@ -119,7 +122,8 @@ impl LocalAsrSocket {
             refiner_ready: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(false)),
             closed_by_us: Arc::new(AtomicBool::new(false)),
-            live: Mutex::new(HashMap::new()),
+            live: Mutex::default(),
+            given_out: Mutex::new(false),
             queue: OnceLock::new(),
             utterances: Mutex::new((0, 0, 0)),
         });
@@ -136,6 +140,25 @@ impl LocalAsrSocket {
         self.queue.get().expect("queue")
     }
 
+    /// The lock guards no more than its flag, so a listener that panicked under it does no harm to the lines after.
+    fn turn(&self) -> MutexGuard<'_, bool> {
+        self.given_out.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn live_text(&self, channel: u8) -> String {
+        self.live.lock().unwrap().iter().find(|(side, _)| *side == channel).map(|(_, text)| text.clone()).unwrap_or_default()
+    }
+
+    /// Without words the side has no unfinished sentence.
+    fn set_live(&self, channel: u8, text: &str) {
+        let mut live = self.live.lock().unwrap();
+        match live.iter_mut().find(|(side, _)| *side == channel) {
+            Some((_, words)) => *words = text.into(),
+            None => live.push((channel, text.into())),
+        }
+        live.retain(|(_, words)| !words.is_empty());
+    }
+
     fn on_message(self: &Arc<Self>, msg: Value, ready_tx: &Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>) {
         match msg["type"].as_str().unwrap_or("") {
             "ready" => {
@@ -145,13 +168,21 @@ impl LocalAsrSocket {
                 }
             }
             "partial" => {
+                let given_out = self.turn();
+                if *given_out {
+                    return;
+                }
                 let channel = msg["channel"].as_u64().unwrap_or(1) as u8;
-                self.live.lock().unwrap().insert(channel, msg["text"].as_str().unwrap_or("").to_string());
+                self.set_live(channel, msg["text"].as_str().unwrap_or(""));
                 self.emit_partial(channel);
             }
             "final" => {
+                let given_out = self.turn();
+                if *given_out {
+                    return;
+                }
                 let channel = msg["channel"].as_u64().unwrap_or(1) as u8;
-                self.live.lock().unwrap().remove(&channel);
+                self.set_live(channel, "");
                 let audio: Option<Vec<i16>> = msg["audio"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).map(|bytes| bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect());
                 let f = FinalText { channel, text: msg["text"].as_str().unwrap_or("").to_string(), speech_final: msg["speechFinal"] == true };
                 self.on_final(f, audio);
@@ -238,20 +269,16 @@ impl LocalAsrSocket {
             (self.sink)(SocketEvent::Transcript(TranscriptEvent { text: f.text.clone(), is_final: true, speech_final: f.speech_final, confidence: 1.0, speaker: None, channel: Some(channel_name(f.channel)) }));
         }
         // The view clears a side's live words on a final: show what is still in progress there again.
-        let live = self.live.lock().unwrap().get(&f.channel).cloned().unwrap_or_default();
-        if !live.is_empty() || !self.queue().waiting_text(f.channel).is_empty() {
+        if !self.live_text(f.channel).is_empty() || !self.queue().waiting_text(f.channel).is_empty() {
             self.emit_partial(f.channel);
         }
     }
 
-    /// A channel's live words, after any of its finished text still being written again.
+    /// A channel's live words, after any of its finished text still being written again. Empty when the model has taken
+    /// them back.
     fn emit_partial(&self, channel: u8) {
         let waiting = self.queue().waiting_text(channel);
-        let live = self.live.lock().unwrap().get(&channel).cloned().unwrap_or_default();
-        let text = [waiting, live].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
-            return;
-        }
+        let text = [waiting, self.live_text(channel)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         (self.sink)(SocketEvent::Transcript(TranscriptEvent { text, is_final: false, speech_final: false, confidence: 1.0, speaker: None, channel: Some(channel_name(channel)) }));
     }
 }
@@ -332,6 +359,17 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         self.queue().flush();
     }
 
+    fn hand_on_live(&self) {
+        let mut given_out = self.turn();
+        *given_out = true;
+        // A sentence that has begun to wait since the flush comes before the words after it.
+        self.queue().flush();
+        let live = std::mem::take(&mut *self.live.lock().unwrap());
+        for (channel, text) in live {
+            self.emit_final(FinalText { channel, text, speech_final: true }, false);
+        }
+    }
+
     fn close(&self) {
         self.closed_by_us.store(true, Ordering::SeqCst);
         self.ready.store(false, Ordering::SeqCst);
@@ -345,5 +383,99 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         if let Some(c) = self.child.lock().unwrap().take() {
             c.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asr_model::ASR_MODEL;
+
+    /// An engine without its workers: the tests write what those would. Finished sentences land in the list.
+    fn engine(on_final: impl Fn(&str) + Send + Sync + 'static) -> (Arc<LocalAsrSocket>, Arc<Mutex<Vec<String>>>) {
+        let out = Arc::new(Mutex::new(vec![]));
+        let list = out.clone();
+        let sink: SocketSink = Arc::new(move |event| {
+            if let SocketEvent::Transcript(e) = event {
+                if e.is_final {
+                    on_final(&e.text);
+                    list.lock().unwrap().push(format!("{}: {}", e.channel.unwrap(), e.text));
+                }
+            }
+        });
+        (LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), None, sink), out)
+    }
+
+    impl LocalAsrSocket {
+        fn writes(self: &Arc<Self>, kind: &str, channel: u8, text: &str) {
+            self.on_message(json!({ "type": kind, "channel": channel, "text": text, "speechFinal": true }), &Mutex::new(None));
+        }
+
+        fn ends(self: &Arc<Self>) {
+            self.flush();
+            self.hand_on_live();
+        }
+    }
+
+    #[test]
+    fn at_the_end_the_live_words_go_on_once_in_the_order_they_began() {
+        let (asr, out) = engine(|_| {});
+        asr.writes("partial", 1, "And who");
+        asr.writes("partial", 0, "Can you");
+        asr.writes("partial", 1, "And who owns it");
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), ["them: And who owns it", "you: Can you"]);
+        // The worker finishes these sentences when it is told to stop. They are in the meeting already.
+        asr.writes("partial", 1, "And who owns it then");
+        asr.writes("final", 1, "And who owns it then?");
+        asr.ends();
+        assert_eq!(out.lock().unwrap().len(), 2, "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_sentence_in_its_second_pass_goes_before_the_live_words_after_it() {
+        let (asr, out) = engine(|_| {});
+        asr.writes("partial", 0, "Yes");
+        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true });
+        asr.writes("partial", 1, "And who");
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), ["them: It is forty.", "you: Yes", "them: And who"]);
+
+        // One that ends right after the flush.
+        let (asr, out) = engine(|_| {});
+        asr.flush();
+        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true });
+        asr.writes("partial", 1, "And who");
+        asr.hand_on_live();
+        assert_eq!(*out.lock().unwrap(), ["them: It is forty.", "them: And who"]);
+    }
+
+    #[test]
+    fn only_what_is_live_at_the_end_goes_on() {
+        let (asr, out) = engine(|_| {});
+        // Finished; and taken back by the model, which then has no words at all.
+        asr.writes("partial", 1, "We ship");
+        asr.writes("final", 1, "We ship in May.");
+        asr.writes("partial", 0, "Uh");
+        asr.writes("partial", 0, "");
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), ["them: We ship in May."]);
+    }
+
+    #[test]
+    fn the_end_waits_for_a_sentence_that_the_worker_is_just_finishing() {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let started = Mutex::new(started);
+        let (asr, out) = engine(move |_| {
+            let _ = started.lock().unwrap().send(());
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        asr.writes("partial", 1, "We ship in");
+        let worker = asr.clone();
+        let reader = std::thread::spawn(move || worker.writes("final", 1, "We ship in May."));
+        has_started.recv().unwrap();
+        asr.ends(); // Finish saves the meeting right after this
+        assert_eq!(*out.lock().unwrap(), ["them: We ship in May."]);
+        reader.join().unwrap();
     }
 }

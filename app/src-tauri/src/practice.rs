@@ -115,7 +115,7 @@ struct Facts {
     why: Option<String>,
     /// It was given up when the conversation was over already: it is stored all the same.
     keep: bool,
-    /// All that the session has heard, copied when it was ended from outside: it does not keep that for long.
+    /// All that the session has heard, copied when the practice was left: the session does not keep that for long.
     heard: Option<Vec<Segment>>,
 }
 
@@ -296,9 +296,23 @@ impl PracticeService {
 
     /// Ends the practice without saving it. Once its phase is "feedback" the conversation is over, and it is kept.
     pub fn cancel(&self) {
-        if let Some(run) = self.current_run() {
-            self.close(&run, View::default());
+        let (run, finished) = {
+            let st = self.state.lock().unwrap();
+            let Some(current) = &st.current else { return };
+            (current.run.clone(), st.view.phase == Phase::Feedback && current.stage == Stage::Recording)
+        };
+        if finished {
+            // Now, because the X may follow at once.
+            self.deps.session.take_last_words_of_practice();
+            self.keep_words(&run);
         }
+        self.close(&run, View::default());
+    }
+
+    /// Copies what the session has heard, before a new one clears it.
+    fn keep_words(&self, run: &Run) {
+        let heard = self.deps.session.segments_from(0);
+        run.facts().heard = Some(heard);
     }
 
     /// `cancel`, and waits until the voice is silent, the session has ended and a finished practice is stored.
@@ -393,7 +407,7 @@ impl PracticeService {
         };
         if gone {
             if practice {
-                run.facts().heard = Some(session.segments_from(0));
+                self.keep_words(&run);
             }
             self.close(&run, View::default());
         } else if live && status == "paused" {
@@ -484,6 +498,9 @@ impl PracticeService {
         let mut from = 0;
         for n in 1..=run.total {
             let question = self.question(run, n, &turns).await;
+            if question.is_none() {
+                self.deps.session.take_last_words_of_practice();
+            }
             if let Some(last) = turns.last_mut() {
                 // With what the engine handed on late. The microphone has been shut since Next.
                 last.answer = self.heard(run, from);
@@ -492,7 +509,12 @@ impl PracticeService {
             let asked_at = now_ms();
             let voice = self.speak(run, &question).await;
             from = self.deps.session.segment_count();
-            let answer = if self.listen(run, n, voice).await { self.heard(run, from) } else { vec![] };
+            let listened = self.listen(run, n, voice).await;
+            if n == run.total || run.end.is_cancelled() {
+                // No answer follows. The engine may still be in the middle of a sentence.
+                self.deps.session.take_last_words_of_practice();
+            }
+            let answer = if listened { self.heard(run, from) } else { vec![] };
             turns.push(Turn { question, asked_at, answer });
             if run.end.is_cancelled() {
                 break;
@@ -598,14 +620,7 @@ impl PracticeService {
             }
         });
         tokio::select! {
-            _ = run.over.cancelled() => {
-                // No time to wait, but the engine still hands on what it has. A session that was ended from outside has
-                // asked it already.
-                let ours = run.facts().heard.is_none();
-                if ours {
-                    self.deps.session.settle(Duration::ZERO, Duration::ZERO).await;
-                }
-            }
+            _ = run.over.cancelled() => {}
             _ = self.deps.session.settle(self.timing.quiet, self.timing.settle) => {}
         }
         true
@@ -766,7 +781,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::llm::Llm;
     use crate::meetings::PracticeAbout;
-    use crate::session::tests::{fake_sockets, keep_local, live, lose_for_good, said, until, FakeSocket, LastSocket};
+    use crate::session::tests::{fake_sockets, keep_local, live_from, lose_for_good, said, until, FakeSocket, LastSocket};
     use crate::session::{CreateSocket, SessionDeps};
     use crate::settings::{Meta, Origin};
     use crate::test_server::{Reply, TestServer};
@@ -1380,25 +1395,34 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two answered questions, and the conversation is over: the page says so, but the last words still settle.
-    async fn settling(ending: &str) -> Rehearsal {
+    /// The answers in `said`, and the conversation is over: the page says so, but the last words still settle. Of the
+    /// last answer one sentence is finished, one waits for its second pass, and one is still being spoken. Or it is
+    /// all still being spoken, when `live`.
+    async fn settling(ending: &str, questions: u8, live: bool) -> Rehearsal {
         let slow = Timing { settle: Duration::from_secs(60), ..QUICK };
-        let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], slow, None);
-        r.start(2).await.unwrap();
-        r.answer(1, "I like the product").await;
-        r.at("answering", 2).await;
-        r.say("It is time");
-        // The engine still works on a sentence, and hands it on when it is asked for what it has.
-        live(&r.engine(), "for us");
-        let engine = Arc::downgrade(&r.engine());
-        let asked = AtomicBool::new(false);
-        *r.engine().at_the_end.lock().unwrap() = Some(Arc::new(move || {
-            if !asked.swap(true, Ordering::SeqCst) {
-                said(&engine.upgrade().unwrap(), "for us too", "you", true);
-            }
-        }));
+        let mut replies = vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)];
+        let last = usize::from(questions);
+        let r = rehearsal_with(replies.split_off(2 - last), vec![Reply::Text("Unused?")], slow, None);
+        r.start(questions).await.unwrap();
+        if questions == 2 {
+            r.answer(1, "I like the product").await;
+        }
+        r.at("answering", last).await;
+        if live {
+            live_from(&r.engine(), "It is time for us too", "you");
+        } else {
+            r.say("It is time");
+            live_from(&r.engine(), "too", "you");
+            let engine = Arc::downgrade(&r.engine());
+            let asked = AtomicBool::new(false);
+            *r.engine().at_the_end.lock().unwrap() = Some(Arc::new(move || {
+                if !asked.swap(true, Ordering::SeqCst) {
+                    said(&engine.upgrade().unwrap(), "for us", "you", true);
+                }
+            }));
+        }
         if ending == "Next" { r.practice.next() } else { r.practice.finish() }
-        r.at("feedback", 2).await;
+        r.at("feedback", last).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(r.meetings.list().is_empty(), "it is not stored yet");
         r
@@ -1406,12 +1430,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_finished_practice_is_kept_whatever_comes_next() {
-        for ending in ["Next", "End now"] {
-            for way in ["cancel", "the X", "Finish", "quit"] {
-                let what = format!("{ending}, then {way}");
-                let r = settling(ending).await;
+        for (ending, way) in ["Next", "End now"].into_iter().flat_map(|ending| ["cancel", "the X", "Finish", "quit", "cancel and the X"].map(|way| (ending, way))) {
+            for (questions, live) in [(2, false), (2, true), (1, true)] {
+                let what = format!("{questions} questions, {ending}, then {way}, live: {live}");
+                let r = settling(ending, questions, live).await;
                 match way {
                     "cancel" => r.practice.cancel(),
+                    "cancel and the X" => {
+                        r.practice.cancel();
+                        r.session.cancel();
+                    }
                     "the X" => drop(r.session.cancel()),
                     "Finish" => assert!(r.session.finish().await.is_none()),
                     _ => {
@@ -1426,14 +1454,40 @@ pub(crate) mod tests {
                 // A meeting at once: its start clears what the session has heard.
                 r.session.start().await.unwrap();
                 until(&format!("the practice after {what}"), || !r.meetings.list().is_empty()).await;
-                assert_eq!(r.turns(), pairs(&[("Why us?", "I like the product"), ("Why now?", "It is time for us too")]), "{what}");
+                let answers = [("Why us?", "I like the product"), ("Why now?", "It is time for us too")];
+                assert_eq!(r.turns(), pairs(&answers[2 - usize::from(questions)..]), "{what}");
                 assert_eq!((r.stored().status.as_str(), r.stored().report_error, r.stored().is_practice()), ("failed", None, true), "{what}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(r.main.requests().len(), 2, "{what}: nobody waits for a feedback");
+                assert_eq!(r.main.requests().len(), usize::from(questions), "{what}: nobody waits for a feedback");
                 r.say("The launch is in May");
                 assert_eq!(r.session.finish().await.unwrap().full_transcript_text, "You: The launch is in May");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_last_sentence_that_never_ends_is_in_the_answer_too() {
+        // Nobody leaves: the wait for the engine is over, and it has not finished the sentence.
+        for ending in ["Next", "End now"] {
+            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)]);
+            r.start(1).await.unwrap();
+            r.at("answering", 1).await;
+            live_from(&r.engine(), "I like the product", "you");
+            if ending == "Next" { r.practice.next() } else { r.practice.finish() }
+            assert_eq!(r.ended().await["error"], Value::Null, "{ending}");
+            assert_eq!((r.turns(), r.stored().status.as_str()), (pairs(&[("Why us?", "I like the product")]), "completed"), "{ending}");
+        }
+
+        // The next question is already being written.
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Never, Reply::Text(FEEDBACK)]);
+        r.start(2).await.unwrap();
+        r.at("answering", 1).await;
+        live_from(&r.engine(), "I like the product", "you");
+        r.practice.next();
+        r.has_asked(2).await;
+        r.practice.finish();
+        r.ended().await;
+        assert_eq!(r.turns(), pairs(&[("Why us?", "I like the product")]));
     }
 
     #[tokio::test]
@@ -1460,7 +1514,7 @@ pub(crate) mod tests {
         assert!(r.meetings.list().is_empty());
 
         // A private one stays private, and nothing of it is sent.
-        let r = settling("Next").await;
+        let r = settling("Next", 2, true).await;
         r.set_private_model(&r.private, 4096);
         keep_local(&r.session, true);
         r.practice.stop().await;

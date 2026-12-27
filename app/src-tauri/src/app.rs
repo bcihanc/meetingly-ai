@@ -627,7 +627,7 @@ impl App {
     }
 
     /// Quitting mid-session saves it like Finish: the meeting and its .txt now, the report on the next start. A practice
-    /// ends unsaved, and its voice stops.
+    /// stops speaking; it is stored, without its feedback, only when the conversation was over already.
     pub fn quit(self: &Arc<Self>) {
         crate::info!("app", "quitting");
         self.windows.set_quitting();

@@ -262,7 +262,7 @@ pub fn clean_question(reply: &str) -> Option<String> {
 /// The lines of a list, without their bullets and without remarks in brackets.
 fn points(text: &str) -> Vec<String> {
     let remark = |line: &String| line.starts_with('(') && line.ends_with(')');
-    text.lines().map(|line| LEAD.replace(line, "").trim().to_string()).filter(|line| !line.is_empty() && !remark(line)).collect()
+    text.lines().map(|line| LEAD.replace(line, "").trim().trim_matches(['*', '_']).to_string()).filter(|line| !line.is_empty() && !remark(line)).collect()
 }
 
 /// The feedback in a model's reply: { worked, improve, answers: [{ question, said, better }] }. `said` is always the
@@ -284,8 +284,11 @@ pub fn parse_feedback(text: &str, turns: &[(String, String)]) -> Value {
             let part = |i: usize| header.get(i).map_or("", |found| found.as_str());
             let (name, number, rest) = (part(1), part(2).parse::<usize>().ok(), part(3));
             let (listed, answer) = (unlisted.len() < line.len(), name.eq_ignore_ascii_case("ANSWER"));
+            // "*Answer 1: clear and short*", unlike "*Answer 1:* I use it daily".
+            let italic = ['*', '_'].iter().any(|mark| unlisted.trim().starts_with(*mark) && rest.trim_end().ends_with(*mark) && unlisted.matches(*mark).count() == 2);
             // "- Answer 1: clear and short" is a point about that answer.
-            if answer == number.is_some() && (!listed || rest.trim().is_empty() || name.chars().all(char::is_uppercase)) {
+            let point = italic || (listed && !name.chars().all(char::is_uppercase));
+            if answer == number.is_some() && (!point || rest.trim().is_empty()) {
                 into = match number {
                     Some(n) => n.checked_sub(1).and_then(|i| better.get_mut(i)).unwrap_or(&mut nowhere),
                     None if name.eq_ignore_ascii_case("WORKED") => &mut worked,
@@ -460,6 +463,17 @@ mod tests {
             let feedback = parse_feedback(reply, &turns);
             assert_eq!((&feedback["worked"], &feedback["improve"]), (&json!(["Answer 1: clear"]), &json!(["Numbers"])), "{reply}");
             assert_eq!((feedback["answers"][0]["better"].as_str(), feedback["answers"][1]["better"].as_str()), (Some("First"), Some("Second")), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_point_in_italics_is_no_header() {
+        let turns = pairs(&[("Why us?", "I like it")]);
+        for point in ["*Answer 1: clear and short*", "_Answer 1: clear and short_", "- *Answer 1: clear and short*", "*ANSWER 1: clear and short*"] {
+            let feedback = parse_feedback(&format!("**WORKED:**\n{point}\n- Calm\n\n*IMPROVE*\n- Numbers\n\n*ANSWER 1:* First, *really* first"), &turns);
+            let first = feedback["worked"][0].as_str().unwrap().to_lowercase();
+            assert_eq!((first.as_str(), feedback["worked"][1].as_str()), ("answer 1: clear and short", Some("Calm")), "{point}");
+            assert_eq!((&feedback["improve"], feedback["answers"][0]["better"].as_str()), (&json!(["Numbers"]), Some("First, *really* first")), "{point}");
         }
     }
 
