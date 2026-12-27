@@ -1,3 +1,21 @@
+## This fork
+
+This fork of [Meetingly](https://meetinglyai.com) runs on your own API key or a local model only. There is no account and no plan: AI requests go straight from your computer to the endpoint you save at the bottom of the *Answers* tab.
+
+It adds:
+
+- **Conversation memory.** Answers look back 5 to 60 minutes, as you choose in *Settings*.
+- **A Meetings tab.** Past meetings with their reports and transcripts, a word search, and questions about them. An answer names the lines it comes from.
+- **A private model.** A second endpoint, such as Ollama on your computer. After a meeting that you keep on this computer, only this model gets its text, for the report and for your questions.
+- **Documents.** Your CV and notes as PDF, DOCX, TXT or MD files, as background for answers.
+- **Practice.** The app asks questions aloud, you answer aloud, and it writes feedback.
+
+There are no installers, so build it yourself: see [Development](#development). It does not update itself. The speech models (0.6 to 1.2 GB, by meeting language) come from Hugging Face, or from the original project's server when that fails.
+
+Everything below is the original project's text. Its downloads, free account, plans and prices, web dashboard, sync, cloud transcription, automatic updates and privacy policy do not apply to this fork. *Keep meetings on this computer* also differs: such a meeting can have a report, from the private model, and its text file goes to the app's own folder instead of *Documents*.
+
+---
+
 <p align="center"><b>Sponsored by <a href="https://aiprimetech.io">AI Prime Tech</a></b>: an AI API gateway with cheap Claude API and Codex API access. One key for Claude Code, Codex CLI and GPT models.</p>
 
 <div align="center">
