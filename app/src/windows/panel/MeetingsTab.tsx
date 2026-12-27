@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { Search } from "lucide-react"
 import type { MeetingHit, MeetingItem } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
@@ -8,12 +8,16 @@ import { groupByDay, markParts, meetingDuration, meetingStatus } from "@/lib/mee
 import { cn } from "@/lib/utils"
 import { MeetingView } from "./MeetingView"
 
-/** Stored meetings by day, with search; an opened meeting takes the tab's place until Back. */
-export function MeetingsTab() {
+/**
+ * Stored meetings by day, with search; an opened meeting takes the tab's place until Back. Memoized: the panel
+ * renders many times a second while recording, for the audio levels.
+ */
+export const MeetingsTab = memo(function MeetingsTab() {
   const [items, setItems] = useState<MeetingItem[] | null>(null)
   const [query, setQuery] = useState("")
   const [found, setFound] = useState<{ query: string; hits: MeetingHit[] } | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const [searchError, setSearchError] = useState<string | null>(null)
   // `times` remounts the view on every open, so the same search result scrolls to its line again.
   const [open, setOpen] = useState<{ id: string; line: number | null; times: number } | null>(null)
   const [changes, setChanges] = useState(0)
@@ -36,9 +40,9 @@ export function MeetingsTab() {
       (list) => {
         if (stale) return
         setItems(list)
-        setError(null)
+        setListError(null)
       },
-      (err: Error) => !stale && setError(err.message)
+      (err: Error) => !stale && setListError(err.message)
     )
     return () => {
       stale = true
@@ -47,6 +51,7 @@ export function MeetingsTab() {
   useEffect(() => {
     if (!query.trim()) {
       setFound(null)
+      setSearchError(null)
       return
     }
     let stale = false
@@ -55,9 +60,9 @@ export function MeetingsTab() {
         (hits) => {
           if (stale) return
           setFound({ query, hits })
-          setError(null)
+          setSearchError(null)
         },
-        (err: Error) => !stale && setError(err.message)
+        (err: Error) => !stale && setSearchError(err.message)
       )
     }, 200)
     return () => {
@@ -85,7 +90,7 @@ export function MeetingsTab() {
             className="h-7 w-full rounded-md border border-white/[0.12] bg-white/5 pl-7 pr-2 text-[13px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none"
           />
         </div>
-        {error && <p className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>}
+        {[listError, searchError].map((error, i) => error && <p key={i} className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>)}
         <div className="scroll min-h-0 flex-1 px-1 pb-1">
           {searching ? (
             found?.hits.length === 0 ? (
@@ -134,7 +139,7 @@ export function MeetingsTab() {
       </div>
     </>
   )
-}
+})
 
 const ROW = "w-full rounded-md px-1.5 py-1 text-left transition-colors hover:bg-white/[0.07]"
 

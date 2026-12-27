@@ -70,7 +70,8 @@ export function PanelWindow() {
   const handsFree = aiReady && settings?.autoAnswer !== "off"
   const rail = suggestionsVisible(settings, session.status)
   const dragToolbar = useDragToolbar()
-  const header = useCompactHeader()
+  // What changes the width of the header's content; the header's own width is watched inside.
+  const header = useCompactHeader([settings?.uiLocale, tab, session.status, handsFree])
 
   return (
     <div className="flex h-screen w-full flex-col p-1">
@@ -199,7 +200,7 @@ function useDragToolbar() {
  * Marks the header "compact" while its full labels don't fit, whatever the language and width: then the tabs
  * lose padding, the auto-answer button shows only its icon and the audio meters lose their bars.
  */
-function useCompactHeader() {
+function useCompactHeader(content: unknown[]) {
   const ref = useRef<HTMLElement>(null)
   const fit = () => {
     const el = ref.current
@@ -207,7 +208,7 @@ function useCompactHeader() {
     el.classList.remove("compact")
     el.classList.toggle("compact", el.scrollWidth > el.clientWidth)
   }
-  useLayoutEffect(fit)
+  useLayoutEffect(fit, content)
   useEffect(() => {
     const observer = new ResizeObserver(fit)
     observer.observe(ref.current!)
