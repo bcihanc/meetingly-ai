@@ -80,6 +80,9 @@ impl ChatSettings for Settings {
     fn answer_length(&self) -> String {
         "auto".into()
     }
+    fn memory_minutes(&self) -> u32 {
+        15
+    }
     fn active_prompt(&self) -> Prompt {
         self.0.clone()
     }
@@ -91,7 +94,7 @@ struct Session {
     last: Mutex<Option<Utterance>>,
 }
 impl SessionView for Session {
-    fn transcript_text(&self) -> String {
+    fn recent_transcript(&self, _minutes: u32, _min_chars: usize) -> String {
         let l = self.lines.lock().unwrap();
         if l.is_empty() {
             String::new()

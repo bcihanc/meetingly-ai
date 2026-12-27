@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_HISTORY: usize = 40;
 const HISTORY_IN_PROMPT: usize = 12;
-const TRANSCRIPT_IN_PROMPT: usize = 4000;
+/// Answers see at least this much of the transcript, however little was said in the minutes they look back.
+const TRANSCRIPT_FLOOR_CHARS: usize = 4000;
 /// Utterances shorter than this (letters and digits) are never sent: "ok", "да", "yeah".
 const AUTO_ANSWER_MIN_LETTERS: usize = 4;
 /// The same words heard again within this time of their answer are not answered a second time.
@@ -67,7 +68,8 @@ pub struct Capture {
 
 /// What chat reads from the recording session.
 pub trait SessionView: Send + Sync {
-    fn transcript_text(&self) -> String;
+    /// The transcript of the last `minutes`, or more until it holds `min_chars` characters.
+    fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String;
     fn last_utterance(&self) -> Option<Utterance>;
     /// No session is running, or the running one has begun to end.
     fn is_idle(&self) -> bool;
@@ -77,6 +79,7 @@ pub trait SessionView: Send + Sync {
 pub trait ChatSettings: Send + Sync {
     fn auto_answer(&self) -> String;
     fn answer_length(&self) -> String;
+    fn memory_minutes(&self) -> u32;
     fn active_prompt(&self) -> Prompt;
 }
 
@@ -86,6 +89,9 @@ impl ChatSettings for SettingsStore {
     }
     fn answer_length(&self) -> String {
         self.get().answer_length
+    }
+    fn memory_minutes(&self) -> u32 {
+        self.get().answer_memory_minutes
     }
     fn active_prompt(&self) -> Prompt {
         SettingsStore::active_prompt(self)
@@ -222,7 +228,7 @@ pub fn build_messages(system: &str, history: &[ChatMessage], transcript: &str) -
     if !transcript.is_empty() {
         messages.push(Message::new(
             "system",
-            format!("Live transcript of the meeting the user is in right now (most recent last). Use it as context when relevant:\n{}", tail_chars(transcript, TRANSCRIPT_IN_PROMPT)),
+            format!("Live transcript of the meeting the user is in right now (most recent last). Use it as context when relevant:\n{}", transcript),
         ));
     }
     let start = history.len().saturating_sub(HISTORY_IN_PROMPT);
@@ -286,6 +292,11 @@ impl ChatService {
 
     /// `prompt`, when given, is what the model gets while chat shows `text` (quick actions).
     pub async fn send(self: Arc<Self>, text: String, prompt: Option<String>) {
+        self.ask(text, prompt, None).await;
+    }
+
+    /// `send` with its own transcript window: `minutes`, or the setting when None.
+    pub async fn ask(self: Arc<Self>, text: String, prompt: Option<String>, minutes: Option<u32>) {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() || self.is_busy() {
             return;
@@ -293,7 +304,7 @@ impl ChatService {
         self.supersede_probe();
         let shown = self.push(None, None, "user", "text", trimmed.clone());
         let content = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).unwrap_or(trimmed);
-        self.clone().reply(content, "text", shown.session, Some(&shown.id), None, false).await;
+        self.clone().reply(content, "text", shown.session, Some(&shown.id), None, false, minutes).await;
         self.drain_soon();
     }
 
@@ -471,7 +482,7 @@ impl ChatService {
             format!("Heard in the meeting: \"{text}\"\n\nThe user wants an answer to this: {answer}.")
         };
         self.state.lock().unwrap().checking_unfinished = may_decline && !unfinished.is_empty();
-        let message = self.clone().reply(ask, "auto", session, None, Some(text.clone()), may_decline).await;
+        let message = self.clone().reply(ask, "auto", session, None, Some(text.clone()), may_decline, None).await;
         let mut st = self.state.lock().unwrap();
         st.checking_unfinished = false;
         // What the next session hears is neither the rest of these words nor a repeat of them.
@@ -513,7 +524,9 @@ impl ChatService {
     /// One LLM turn, stored under `session`, the one its text belongs to. `shown`: the id of the user's message when
     /// send() has already shown it. For an auto-answer, `heard` is shown only once the reply commits to answering;
     /// with `gate`, the start of the stream is held back until it is clear whether the model answered or skipped.
-    async fn reply(self: Arc<Self>, user_content: String, kind: &str, session: u64, shown: Option<&str>, heard: Option<String>, gate: bool) -> Option<ChatMessage> {
+    /// `minutes`: how far back in the transcript to look; the setting when None.
+    async fn reply(self: Arc<Self>, user_content: String, kind: &str, session: u64, shown: Option<&str>, heard: Option<String>, gate: bool, minutes: Option<u32>) -> Option<ChatMessage> {
+        let minutes = minutes.unwrap_or_else(|| self.deps.settings.memory_minutes());
         let (messages, probe) = {
             let mut st = self.state.lock().unwrap();
             // Words of a session that is over are no longer sent.
@@ -521,7 +534,7 @@ impl ChatService {
                 return None;
             }
             let history = Self::session_history_locked(&st, shown);
-            let mut messages = build_messages(&self.system_prompt(), &history, &self.deps.session.transcript_text());
+            let mut messages = build_messages(&self.system_prompt(), &history, &self.deps.session.recent_transcript(minutes, TRANSCRIPT_FLOOR_CHARS));
             messages.push(Message::new("user", user_content));
             st.model_skipped = false;
             let probe = gate.then(|| Arc::new(Probe { superseded: AtomicBool::new(false), cancel: CancellationToken::new() }));

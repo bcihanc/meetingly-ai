@@ -212,6 +212,14 @@
       "instruction": "Usually stop after the catch points; add code or a few steps after them only when the question needs it."
     }
   },
+  "answerMemoryMinutes": [
+    5,
+    10,
+    15,
+    30,
+    45,
+    60
+  ],
   "defaultShortcuts": {
     "showToolbar": "CommandOrControl+Space",
     "toggleAll": "CommandOrControl+B",
@@ -261,6 +269,7 @@
     "audioDeviceId": "",
     "autoAnswer": "off",
     "answerLength": "auto",
+    "answerMemoryMinutes": 15,
     "suggestions": false,
     "keepMeetingsLocal": false,
     "stealth": true,

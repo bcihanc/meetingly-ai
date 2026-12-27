@@ -110,6 +110,20 @@ pub fn format_transcript(segments: &[Segment]) -> String {
     lines.join("\n")
 }
 
+/// The segments of the last `minutes`, counted back from the newest one, and further back until they hold
+/// `min_chars` characters. Segments stay whole.
+pub fn recent_segments(segments: &[Segment], minutes: u32, min_chars: usize) -> &[Segment] {
+    let Some(last) = segments.last() else { return segments };
+    let from = last.timestamp - f64::from(minutes) * 60_000.0;
+    let mut start = segments.partition_point(|s| s.timestamp < from);
+    let mut chars: usize = segments[start..].iter().map(|s| s.text.chars().count()).sum();
+    while start > 0 && chars < min_chars {
+        start -= 1;
+        chars += segments[start].text.chars().count();
+    }
+    &segments[start..]
+}
+
 /// Stereo PCM16 (interleaved) to mono by averaging, for engines that take one stream (Deepgram).
 pub fn downmix(stereo: &[u8]) -> Vec<u8> {
     stereo
@@ -172,6 +186,12 @@ impl RecordingSession {
     fn transcript_for_requests(&self) -> String {
         let st = self.state.lock().unwrap();
         if st.over_and_private() { String::new() } else { format_transcript(&st.segments) }
+    }
+
+    /// The same, only the last `minutes` of it (see recent_segments).
+    fn recent_for_requests(&self, minutes: u32, min_chars: usize) -> String {
+        let st = self.state.lock().unwrap();
+        if st.over_and_private() { String::new() } else { format_transcript(recent_segments(&st.segments, minutes, min_chars)) }
     }
 
     /// What the Answer button answers: the last thing the other side said, or the user's own last words when the
@@ -598,8 +618,8 @@ impl RecordingSession {
 }
 
 impl SessionView for RecordingSession {
-    fn transcript_text(&self) -> String {
-        self.transcript_for_requests()
+    fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String {
+        self.recent_for_requests(minutes, min_chars)
     }
     fn last_utterance(&self) -> Option<Utterance> {
         self.last_to_answer()
@@ -612,6 +632,9 @@ impl SessionView for RecordingSession {
 impl TranscriptSource for RecordingSession {
     fn transcript_text(&self) -> String {
         self.transcript_for_requests()
+    }
+    fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String {
+        self.recent_for_requests(minutes, min_chars)
     }
 }
 
@@ -813,21 +836,21 @@ mod tests {
     async fn a_finished_private_meeting_is_not_attached_to_new_questions() {
         for private in [true, false] {
             let (session, socket, _m) = setup();
-            let texts = |s: &RecordingSession| (SessionView::transcript_text(s), TranscriptSource::transcript_text(s));
+            let texts = |s: &RecordingSession| (SessionView::recent_transcript(s, 15, 4000), TranscriptSource::transcript_text(s), TranscriptSource::recent_transcript(s, 15, 3000));
             keep_local(&session, private);
             session.start().await.unwrap();
             said(&socket.lock().unwrap().clone().unwrap(), "The salary is confidential", "them", true);
             let live = "Them: The salary is confidential".to_string();
-            assert_eq!(texts(&session), (live.clone(), live.clone()), "live answers use the transcript either way");
+            assert_eq!(texts(&session), (live.clone(), live.clone(), live.clone()), "live answers use the transcript either way");
             assert!(session.last_to_answer().is_some());
 
             session.finish().await;
             assert_eq!(session.transcript(), live, "the app's own window still shows it");
             if private {
-                assert_eq!(texts(&session), (String::new(), String::new()));
+                assert_eq!(texts(&session), (String::new(), String::new(), String::new()));
                 assert_eq!(session.last_to_answer(), None);
             } else {
-                assert_eq!(texts(&session), (live.clone(), live));
+                assert_eq!(texts(&session), (live.clone(), live.clone(), live));
                 assert!(session.last_to_answer().is_some());
             }
         }
@@ -952,7 +975,10 @@ mod tests {
             *current.at_the_end.lock().unwrap() = Some(Arc::new(move || {
                 let s = s.upgrade().unwrap();
                 said(&c.upgrade().unwrap(), "One last thing", "them", true);
-                let nothing = SessionView::transcript_text(&*s).is_empty() && TranscriptSource::transcript_text(&*s).is_empty() && s.last_to_answer().is_none();
+                let nothing = SessionView::recent_transcript(&*s, 15, 4000).is_empty()
+                    && TranscriptSource::transcript_text(&*s).is_empty()
+                    && TranscriptSource::recent_transcript(&*s, 15, 3000).is_empty()
+                    && s.last_to_answer().is_none();
                 log.lock().unwrap().push((SessionView::is_idle(&*s), nothing));
             }));
             if discard {
@@ -968,7 +994,7 @@ mod tests {
             session.start().await.unwrap();
             assert!(!SessionView::is_idle(&*session), "the next session listens again");
             said(&socket.lock().unwrap().clone().unwrap(), "Nothing secret", "them", true);
-            assert_eq!(SessionView::transcript_text(&*session), "Them: Nothing secret");
+            assert_eq!(SessionView::recent_transcript(&*session, 15, 4000), "Them: Nothing secret");
         }
     }
 
@@ -1026,6 +1052,29 @@ mod tests {
         w.ask("Another secret").await;
         w.session.cancel();
         assert!(!w.ask("Write a letter").await.contains("Another secret"));
+    }
+
+    #[test]
+    fn the_window_counts_back_from_the_last_words() {
+        let said = |minute: usize, chars: usize| {
+            let text = format!("{:.<chars$}", format!("minute {minute} "));
+            Segment { text, timestamp: minute as f64 * 60_000.0, confidence: 1.0, speaker: None, channel: None }
+        };
+        let hour: Vec<Segment> = (0..=60).map(|i| said(i, 900)).collect();
+        // The timestamps are from 1970: the window is measured from the newest segment, not from the clock.
+        assert!(!format_transcript(recent_segments(&hour, 5, 4000)).contains("minute 20 "));
+        assert!(format_transcript(recent_segments(&hour, 60, 4000)).contains("minute 20 "));
+        assert_eq!(recent_segments(&hour, 5, 4000).len(), 6, "minutes 55 to 60, both ends included");
+        // Little was said in that time: further back, in whole segments, until there is enough.
+        assert_eq!(recent_segments(&hour, 5, 7000).len(), 8);
+
+        let short: Vec<Segment> = (0..10).map(|i| said(i * 5, 100)).collect();
+        assert_eq!(recent_segments(&short, 5, 4000).len(), 10);
+
+        // Characters are counted, not bytes.
+        let turkish: Vec<Segment> = (0..10).map(|i| Segment { text: "ş".repeat(100), ..said(i * 10, 100) }).collect();
+        assert_eq!(recent_segments(&turkish, 5, 300).len(), 3);
+        assert!(recent_segments(&[], 5, 4000).is_empty());
     }
 
     #[tokio::test]

@@ -85,6 +85,9 @@ export const AUTO_ANSWER_LABELS: Record<AutoAnswerMode, string> = {
 
 export type AnswerLength = "short" | "medium" | "auto"
 
+/** How far back answers and suggestions look in the live transcript. */
+export const ANSWER_MEMORY_MINUTES = [5, 10, 15, 30, 45, 60] as const
+
 /** How every answer is laid out, whatever the prompt: readable at a glance while speaking. */
 export const ANSWER_FORMAT =
   "Lay out every answer to be read at a glance while speaking: first the answer itself as one bold sentence, then 2 to 4 catch points as bullets the user can expand on out loud, each a fragment of 3 to 8 words, not a sentence. No headings."
@@ -187,6 +190,8 @@ export interface Settings {
   audioDeviceId: string
   autoAnswer: AutoAnswerMode
   answerLength: AnswerLength
+  /** One of ANSWER_MEMORY_MINUTES. */
+  answerMemoryMinutes: number
   /** Show suggested questions on the left of the panel while listening. */
   suggestions: boolean
   /**
@@ -305,6 +310,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // Off until the user turns it on; it needs Pro or Unlimited, or the user's own key (autoAnswerAllowed).
   autoAnswer: "off",
   answerLength: "auto",
+  answerMemoryMinutes: 15,
   // Off until turned on (the button left of the panel's close button), so a session can be a plain transcript.
   suggestions: false,
   keepMeetingsLocal: false,

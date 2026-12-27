@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from "react"
 import { Camera, Check, CircleHelp, Copy, Eraser, FolderOpen, ListChecks, MessageSquareQuote, MessageSquareReply, Mic, PanelLeft, RefreshCw, SendHorizontal, Volume2, X } from "lucide-react"
 import {
   ANSWER_LENGTHS,
+  ANSWER_MEMORY_MINUTES,
   AUDIO_SOURCE_LABELS,
   AUTO_ANSWER_LABELS,
   LANGUAGES,
@@ -568,6 +569,11 @@ function SettingsTab({ settings, update }: {
         <SettingRow label={t("Answer length")}>
           <Select value={settings.answerLength} onChange={(e) => void update({ answerLength: e.target.value as AnswerLength })} className={PICK} aria-label={t("Answer length")}>
             {(Object.keys(ANSWER_LENGTHS) as AnswerLength[]).map((l) => <option key={l} value={l}>{t(ANSWER_LENGTHS[l].label)}</option>)}
+          </Select>
+        </SettingRow>
+        <SettingRow label={t("Conversation memory")} hint={t("How far back answers look. Longer memory sends more text with every request. A local model also needs a larger context size.")}>
+          <Select value={settings.answerMemoryMinutes} onChange={(e) => void update({ answerMemoryMinutes: Number(e.target.value) })} className={PICK} aria-label={t("Conversation memory")}>
+            {ANSWER_MEMORY_MINUTES.map((minutes) => <option key={minutes} value={minutes}>{t("{minutes} min", { minutes })}</option>)}
           </Select>
         </SettingRow>
         <SettingRow label={t("Suggested questions")} hint={t("Off: just the transcript, nothing is sent to the AI for them.")}>

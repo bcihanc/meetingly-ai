@@ -11,6 +11,7 @@ const out = {
   languages: types.LANGUAGES,
   answerFormat: types.ANSWER_FORMAT,
   answerLengths: types.ANSWER_LENGTHS,
+  answerMemoryMinutes: types.ANSWER_MEMORY_MINUTES,
   defaultShortcuts: types.DEFAULT_SHORTCUTS,
   legacyDefaultShortcuts: types.LEGACY_DEFAULT_SHORTCUTS,
   retiredDefaultShortcuts: types.RETIRED_DEFAULT_SHORTCUTS,

@@ -34,6 +34,7 @@ pub struct Shared {
     pub languages: Vec<Language>,
     pub answer_format: String,
     pub answer_lengths: BTreeMap<String, AnswerLength>,
+    pub answer_memory_minutes: Vec<u32>,
     pub default_shortcuts: BTreeMap<String, String>,
     pub legacy_default_shortcuts: BTreeMap<String, String>,
     pub retired_default_shortcuts: BTreeMap<String, String>,

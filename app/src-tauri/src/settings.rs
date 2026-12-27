@@ -57,6 +57,7 @@ pub struct Settings {
     pub audio_device_id: String,
     pub auto_answer: String,
     pub answer_length: String,
+    pub answer_memory_minutes: u32,
     pub suggestions: bool,
     pub keep_meetings_local: bool,
     pub stealth: bool,
@@ -165,6 +166,7 @@ pub fn normalize(s: &Value) -> Settings {
 
     let known = [
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
+        "answerMemoryMinutes",
         "suggestions", "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "__v",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
@@ -178,6 +180,12 @@ pub fn normalize(s: &Value) -> Settings {
         audio_device_id: string_or(s, "audioDeviceId", ""),
         auto_answer: string_or(s, "autoAnswer", "off"),
         answer_length: string_or(s, "answerLength", "auto"),
+        answer_memory_minutes: s
+            .get("answerMemoryMinutes")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| SHARED.answer_memory_minutes.contains(n))
+            .unwrap_or_else(|| defaults["answerMemoryMinutes"].as_u64().unwrap_or(15) as u32),
         suggestions: !matches!(s.get("suggestions"), Some(Value::Bool(false))),
         keep_meetings_local: matches!(s.get("keepMeetingsLocal"), Some(Value::Bool(true))),
         stealth: !matches!(s.get("stealth"), Some(Value::Bool(false))),
@@ -456,6 +464,20 @@ mod tests {
         s.on_change(move |st, origin| sink.lock().unwrap().push((st.answer_length.clone(), origin)));
         s.update(&json!({ "answerLength": "medium" }), Origin::Cloud);
         assert_eq!(*seen.lock().unwrap(), vec![("medium".to_string(), Origin::Cloud)]);
+    }
+
+    #[test]
+    fn conversation_memory_is_one_of_the_offered_lengths() {
+        let memory = |v: Value| normalize(&json!({ "answerMemoryMinutes": v })).answer_memory_minutes;
+        assert_eq!(memory(json!(7)), 15);
+        assert_eq!(memory(json!(60)), 60);
+        assert_eq!(memory(json!(5)), 5);
+        assert_eq!(memory(json!("30")), 15);
+        assert_eq!(memory(json!(-5)), 15);
+        assert_eq!(memory(json!(4_294_967_301u64)), 15);
+        assert_eq!(normalize(&json!({})).answer_memory_minutes, 15);
+        let saved = serde_json::to_value(normalize(&json!({ "answerMemoryMinutes": 45 }))).unwrap();
+        assert_eq!(saved["answerMemoryMinutes"], 45);
     }
 
     #[test]

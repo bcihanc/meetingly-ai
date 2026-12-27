@@ -43,6 +43,7 @@ impl Chat for Fake {
 struct FakeSettings {
     mode: Mutex<String>,
     length: String,
+    memory: u32,
     prompt: Prompt,
 }
 
@@ -53,6 +54,9 @@ impl ChatSettings for FakeSettings {
     fn answer_length(&self) -> String {
         self.length.clone()
     }
+    fn memory_minutes(&self) -> u32 {
+        self.memory
+    }
     fn active_prompt(&self) -> Prompt {
         self.prompt.clone()
     }
@@ -62,10 +66,13 @@ impl ChatSettings for FakeSettings {
 struct FakeSession {
     last: Mutex<Option<Utterance>>,
     idle: AtomicBool,
+    /// The (minutes, floor) of every transcript read.
+    asked: Mutex<Vec<(u32, usize)>>,
 }
 
 impl SessionView for FakeSession {
-    fn transcript_text(&self) -> String {
+    fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String {
+        self.asked.lock().unwrap().push((minutes, min_chars));
         String::new()
     }
     fn last_utterance(&self) -> Option<Utterance> {
@@ -94,7 +101,7 @@ fn setup(mode: &str) -> H {
     let allowed = Arc::new(AtomicBool::new(true));
     let a = allowed.clone();
     let chat = ChatService::new(ChatDeps {
-        settings: Arc::new(FakeSettings { mode: Mutex::new(mode.into()), length: "auto".into(), prompt: default_prompt() }),
+        settings: Arc::new(FakeSettings { mode: Mutex::new(mode.into()), length: "auto".into(), memory: 30, prompt: default_prompt() }),
         llm: llm.clone(),
         session: session.clone(),
         capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: "x".into(), width: 10, height: 10 }) })),
@@ -191,6 +198,35 @@ fn down() -> LlmError {
 
 fn aborted() -> LlmError {
     LlmError { aborted: true, message: "Request was aborted.".into(), ..Default::default() }
+}
+
+#[tokio::test]
+async fn every_kind_of_answer_looks_as_far_back_as_the_setting_says() {
+    for mode in ["questions", "always"] {
+        let h = setup(mode);
+        let asked = || std::mem::take(&mut *h.session.asked.lock().unwrap());
+        h.send("What was said?");
+        tick().await;
+        h.finish_last("**This.**");
+        tick().await;
+        assert_eq!(asked(), [(30, 4000)], "typed, {mode}");
+        h.hear("What is your price?");
+        tick().await;
+        h.finish_last("**Ten.**");
+        tick().await;
+        assert_eq!(asked(), [(30, 4000)], "auto-answer, {mode}");
+        let pressed = h.answer_last();
+        tick().await;
+        h.finish_last("**Ten.**");
+        pressed.await.unwrap();
+        assert_eq!(asked(), [(30, 4000)], "Answer button, {mode}");
+
+        let recap = tokio::spawn(h.chat.clone().ask("Recap".into(), Some("Recap the conversation.".into()), Some(60)));
+        tick().await;
+        h.finish_last("**Recap.**");
+        recap.await.unwrap();
+        assert_eq!(asked(), [(60, 4000)], "its own window, {mode}");
+    }
 }
 
 #[tokio::test]
@@ -799,7 +835,7 @@ fn build_messages_orders_system_transcript_history_and_labels_turns() {
     let out = build_messages("S", &history, &"x".repeat(10_000));
     assert_eq!(out.iter().filter(|m| m.role != "system").count(), 12);
     assert_eq!(out.last().unwrap().content, "m29");
-    assert!(out[1].content.len() < 4200);
+    assert!(out[1].content.ends_with(&"x".repeat(10_000)), "the session already cut it to the window");
 }
 
 #[test]

@@ -20,7 +20,8 @@ use std::time::Duration;
 
 const MAX_ITEMS: usize = 4;
 const MAX_CHARS: usize = 140;
-const TRANSCRIPT_IN_PROMPT: usize = 3000;
+/// The request holds at least this much of the transcript (see SessionView::recent_transcript).
+const TRANSCRIPT_FLOOR_CHARS: usize = 3000;
 const MAX_CONTEXT_CHARS: usize = 500;
 const RECENT_CHARS: usize = 600;
 const DEBOUNCE_MS: u64 = 2000;
@@ -56,7 +57,10 @@ struct State {
 }
 
 pub trait TranscriptSource: Send + Sync {
+    /// The whole transcript: its growth decides when to ask again.
     fn transcript_text(&self) -> String;
+    /// What goes into the request (see SessionView::recent_transcript).
+    fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String;
 }
 
 pub struct SuggestionService {
@@ -177,7 +181,9 @@ impl SuggestionService {
             return false;
         }
         if let Some(action) = SHARED.quick_actions.iter().find(|a| a.id == id) {
-            tauri::async_runtime::spawn(self.chat.clone().send(t(&action.label), Some(action.prompt.clone())));
+            // A recap is of the whole meeting, as far as the longest memory goes.
+            let minutes = (action.id == "recap").then_some(60);
+            tauri::async_runtime::spawn(self.chat.clone().ask(t(&action.label), Some(action.prompt.clone()), minutes));
             return true;
         }
         let item = {
@@ -215,6 +221,7 @@ impl SuggestionService {
             // Read before the transcript: a session that ends from here on stops the run.
             let generation = self.state.lock().unwrap().generation;
             let transcript = self.session.transcript_text();
+            let recent = self.session.recent_transcript(self.settings.get().answer_memory_minutes, TRANSCRIPT_FLOOR_CHARS);
             let since = {
                 let mut s = self.state.lock().unwrap();
                 if s.generation != generation {
@@ -251,7 +258,9 @@ impl SuggestionService {
                 since
             };
             self.emit_state();
-            let messages = self.messages(&transcript, since);
+            // What was added since the last run. The window ends like the transcript does.
+            let new_chars = transcript.get(since..).map_or(0, |new| new.chars().count());
+            let messages = self.messages(&recent, new_chars);
             if self.state.lock().unwrap().generation != generation {
                 return;
             }
@@ -299,8 +308,8 @@ impl SuggestionService {
         })
     }
 
-    /// `since`: transcript length at the previous run; what follows it is marked as new.
-    fn messages(&self, transcript: &str, since: usize) -> Vec<Message> {
+    /// The last `new_chars` characters of `recent` are marked as new.
+    fn messages(&self, recent: &str, new_chars: usize) -> Vec<Message> {
         let notes = self.settings.active_prompt().notes.unwrap_or_default();
         let mut system = vec![SUGGEST_PROMPT.trim_end().to_string()];
         if !notes.trim().is_empty() {
@@ -308,16 +317,12 @@ impl SuggestionService {
         }
         system.push(format!("Write the topic, the context and the questions in the language this names: {}", self.llm.language_instruction(None)));
 
-        // Character windows over the transcript (the TypeScript code counted UTF-16 units; close enough here).
-        let chars: Vec<char> = transcript.chars().collect();
-        let total = chars.len();
-        let since_chars = transcript.get(..since.min(transcript.len())).map(|p| p.chars().count()).unwrap_or(total);
-        let window_start = total.saturating_sub(TRANSCRIPT_IN_PROMPT);
-        let start = if since_chars < total { since_chars } else { total.saturating_sub(RECENT_CHARS) };
-        let split = start.saturating_sub(window_start).min(total - window_start);
-        let window: String = chars[window_start..].iter().collect();
-        let earlier: String = window.chars().take(split).collect::<String>().trim().to_string();
-        let new_text: String = window.chars().skip(split).collect::<String>().trim().to_string();
+        let chars: Vec<char> = recent.chars().collect();
+        // Nothing new (a refresh): the end of it counts as new.
+        let marked = if new_chars == 0 { RECENT_CHARS } else { new_chars };
+        let split = chars.len().saturating_sub(marked);
+        let earlier: String = chars[..split].iter().collect::<String>().trim().to_string();
+        let new_text: String = chars[split..].iter().collect::<String>().trim().to_string();
         let answered: Vec<String> = {
             let history = self.chat.session_history();
             let users: Vec<_> = history.into_iter().filter(|m| m.role == "user").collect();
@@ -373,6 +378,10 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         sent: Mutex<Vec<String>>,
+        /// The whole transcript and the window of it, when a test says; otherwise one short line for both.
+        said: Mutex<Option<(String, String)>>,
+        /// The (minutes, floor) of every window read.
+        asked: Mutex<Vec<(u32, usize)>>,
         on_read: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
@@ -395,12 +404,17 @@ mod tests {
             if let Some(f) = self.on_read.lock().unwrap().as_ref() {
                 f();
             }
-            "Them: The salary is confidential".into()
+            self.said.lock().unwrap().as_ref().map_or_else(|| "Them: The salary is confidential".into(), |s| s.0.clone())
+        }
+        fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String {
+            self.asked.lock().unwrap().push((minutes, min_chars));
+            self.said.lock().unwrap().as_ref().map_or_else(|| "Them: The salary is confidential".into(), |s| s.1.clone())
         }
     }
 
     impl SessionView for Fake {
-        fn transcript_text(&self) -> String {
+        fn recent_transcript(&self, minutes: u32, min_chars: usize) -> String {
+            self.asked.lock().unwrap().push((minutes, min_chars));
             String::new()
         }
         fn last_utterance(&self) -> Option<Utterance> {
@@ -459,6 +473,48 @@ mod tests {
         suggestions.clone().refresh().await;
         assert_eq!(fake.sent.lock().unwrap().len(), 0);
         assert_eq!(suggestions.state()["updating"], false);
+    }
+
+    #[tokio::test]
+    async fn the_request_holds_the_window_and_marks_what_was_added_to_the_transcript() {
+        let (suggestions, _chat, fake) = setup();
+        suggestions.settings.update(&json!({ "answerMemoryMinutes": 45 }), Origin::Local);
+        let say = |full: &str, recent: &str| *fake.said.lock().unwrap() = Some((full.into(), recent.into()));
+        let last = || fake.sent.lock().unwrap().last().unwrap().clone();
+        // The window is much shorter than the transcript, and the letters take two bytes each.
+        let full = format!("Them: {}", "ğüşiöç ".repeat(200));
+        say(&full, "Them: ilk çeyrek görüşüldü");
+        suggestions.clone().refresh().await;
+        assert_eq!(*fake.asked.lock().unwrap(), [(45, 3000)]);
+        assert!(last().ends_with("NEW since your last suggestions:\nThem: ilk çeyrek görüşüldü"), "{}", last());
+
+        let grown = format!("{full}şimdi bütçe çıktı");
+        say(&grown, "Them: ilk çeyrek görüşüldü şimdi bütçe çıktı");
+        suggestions.clone().refresh().await;
+        assert!(last().contains("Transcript, earlier part:\nThem: ilk çeyrek görüşüldü\n"), "{}", last());
+        assert!(last().ends_with("NEW since your last suggestions:\nşimdi bütçe çıktı"), "{}", last());
+
+        // Nothing added: the end of the window counts as new.
+        let long = format!("Them: {}{}", "a".repeat(100), "ö".repeat(600));
+        say(&grown, &long);
+        suggestions.clone().refresh().await;
+        assert!(last().ends_with(&format!("NEW since your last suggestions:\n{}", "ö".repeat(600))), "{}", last());
+    }
+
+    #[tokio::test]
+    async fn the_recap_looks_back_an_hour_and_the_other_quick_actions_use_the_setting() {
+        let (suggestions, chat, fake) = setup();
+        suggestions.settings.update(&json!({ "answerMemoryMinutes": 10 }), Origin::Local);
+        for (action, minutes) in [("say", 10), ("ask", 10), ("recap", 60)] {
+            assert!(suggestions.use_item(action));
+            for _ in 0..500 {
+                if !fake.asked.lock().unwrap().is_empty() && !chat.is_busy() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(std::mem::take(&mut *fake.asked.lock().unwrap()), [(minutes, 4000)], "{action}");
+        }
     }
 
     #[test]

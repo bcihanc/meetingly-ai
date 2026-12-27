@@ -70,8 +70,9 @@ pub fn user_data_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Meetingly")
 }
 
-const EDITABLE: [&str; 14] = [
-    "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "suggestions",
+const EDITABLE: [&str; 15] = [
+    "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "answerMemoryMinutes",
+    "suggestions",
     "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
 ];
 
