@@ -73,7 +73,7 @@ CI runs the typecheck, vitest and relay tests on pull requests. The Rust tests r
 - The relay, account sync and the plan are off unless `IGPT_RELAY_URL` is set; `IGPT_CLOUD_URL` then names another account service. Without it, AI requests go to the profile's `ownKey` endpoint, or are refused in the app when there is none. `IGPT_SMOKE=1` sends one such request.
 - The app updates itself only from the feed in `MEETINGLY_UPDATE_URL`.
 - `ok: true` in `SMOKE_REPORT` only means both windows showed and the chat holds a message, even an error. Transcription runs only with `IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav>`; read `utterances`, `listenError` and `chat.kind`. The run discards the meeting.
-- `IGPT_SMOKE_FINISH=1` with a WAV finishes the session at the file's last sample instead and reports the stored `meeting`, with its report when the profile has a model for it. Use a profile with `"keepMeetingsLocal": true`, or the .txt goes to the real `Documents/Meetingly`.
+- `IGPT_SMOKE_FINISH=1` with a WAV finishes the session at the file's last sample instead and reports the stored `meeting`, with its report when the profile has a model for it and that answers within 30 seconds. Use a profile with `"keepMeetingsLocal": true`, or the .txt goes to the real `Documents/Meetingly`.
 - `MEETINGLY_MODEL_DIR` points a throwaway profile at speech models that are already downloaded (over 1 GB). Without models the app downloads them at start (with `IGPT_SMOKE`, when it listens), from Hugging Face first and from the original project's server when that fails.
 - `app/scripts/publish-release.sh`, `app/scripts/publish-rust.sh` and `relay/deploy.sh` write to the live server over ssh.
 
@@ -88,7 +88,7 @@ CI runs the typecheck, vitest and relay tests on pull requests. The Rust tests r
 
 `rust-builds.yml` fails when `src-tauri/generated` is out of date, but it does not run on pull requests or for changes only under `app/electron/`, such as `SUGGEST_PROMPT`.
 
-Turkish (`locales/tr.json`) is translated by hand: add new strings there in the same change. For the other languages `scripts/i18n_translate.py` needs the AI gateway key, as does `readme_i18n.py translate`; until it runs, new strings show in English.
+Turkish (`locales/tr.json`) is translated by hand: add new strings there in the same change, with the terms and the apostrophe (’) that the file uses. For the other languages `scripts/i18n_translate.py` needs the AI gateway key, as does `readme_i18n.py translate`; until it runs, new strings show in English.
 
 ## Architecture
 
@@ -119,7 +119,7 @@ A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it 
 1. `audio_capture.rs` produces 16 kHz stereo PCM: left is the microphone ("you"), right is system audio ("them"). On Linux, call audio comes from a "Monitor of …" device chosen as the microphone. The panel starts capture with `audio:start` when the session records.
 2. `session.rs` owns the one recording session and picks the engine. `local_asr.rs` is the default. `deepgram.rs` (through the relay) runs only when the user selected cloud transcription, on the Unlimited plan, without an own key, so never without `IGPT_RELAY_URL`.
 3. `local_asr.rs` runs the model in a child process, the same executable started with `--asr-worker`. For most languages (`refine_model_for` in `asr_model.rs`) a second worker rewrites each finished utterance more accurately; `refine_queue.rs` keeps the order within each side and falls back to the live text.
-4. Each `utterance` event goes to `chat.rs` (auto-answer) and `suggestions.rs`. Auto-answer skips the "you" side, which exists only with on-device transcription: Deepgram gets both sides mixed into one channel. Requests carry the transcript of the last `answerMemoryMinutes`, counted back from the last thing heard (`recent_segments` in `session.rs`), and only the chat messages of the current session.
+4. Each `utterance` event goes to `chat.rs` (auto-answer) and `suggestions.rs`. Auto-answer skips the "you" side, which exists only with on-device transcription: Deepgram gets both sides mixed into one channel. Requests carry the transcript of the last `answerMemoryMinutes`, counted back from the last thing heard, or of a longer time when that holds less than 4000 characters (3000 for suggestions; `recent_segments` in `session.rs`), and only the chat messages of the current session.
 5. When a session finishes, the words still being spoken are taken over first. Then `meetings.rs` stores the meeting, `transcript_files.rs` writes the final .txt (also saved every minute while listening), and `reports.rs` writes the summary in the background. With `IGPT_RELAY_URL` and a linked account `cloud.rs` uploads the meeting, usually first as "processing" and again with the report.
 
 Speech events arrive on a plain thread, where `tokio::spawn` panics. Work started from an event listener uses `tauri::async_runtime::spawn`.
@@ -142,7 +142,7 @@ The interface is in `src/windows/panel/`, its helpers without React in `src/lib/
 
 ### AI requests
 
-`llm.rs` sends the AI requests to the user's own endpoint (`ownKey`); without one it refuses them, or uses the relay when `IGPT_RELAY_URL` is set. Two kinds go another way: the checks when an endpoint is saved, and everything about a finished private meeting or a practice with the privacy switch on, which `private_model.rs` sends with a client of its own. A request may take 90 seconds and is repeated once after a connection or server error; a report may take 10 minutes and is not repeated after a timeout (`policy`).
+`llm.rs` sends the AI requests to the user's own endpoint (`ownKey`); without one it refuses them, or uses the relay when `IGPT_RELAY_URL` is set. Two kinds go another way: the checks when an endpoint is saved, and everything about a finished private meeting or a practice with the privacy switch on, which `private_model.rs` sends with a client of its own. A request may take 90 seconds and is repeated once after a connection or server error; a report may take 10 minutes and is not repeated after a timeout (`policy`). Every request to the private model has the report's limits.
 
 The rest of this section is about the relay. The app never picks a hosted model: it sends `X-Meetingly-Task` and the relay chooses (`relay/models.mjs`).
 
