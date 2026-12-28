@@ -12,7 +12,8 @@ The clips of a call are of three kinds:
   them   only the other side speaks. Every word that is written is one too many
   you    only the user speaks
   both   the user speaks, and the other side at least a fifth of the time
-In the first two the few sounds of the silent side are taken out of the recording. The conditions:
+In the first two the few sounds of the silent side are taken out of the recording. A clip of which something is taken
+out that way is not used. The conditions:
   apart       the user as recorded: no echo and no remover, the best that can be reached
   headphones  no echo, but the remover works
   loud        the echo as loud as the user, before and after the remover (loud-raw, loud-clean)
@@ -91,34 +92,40 @@ def make(root: str, app: str) -> None:
         n = min(map(len, sound))
         sound = [s[:n].copy() for s in sound]
         active = [activity(s) for s in sound]
+        taken_out = [np.zeros(len(a), bool) for a in active]
+        of_call = []  # the kind, whose microphone it is, who is written, from, to, what was said
         for me, side in enumerate(sides):
             for text, a, b in cut_times(sound[me], [r for r in transcript if r["speaker"] == side[-3:]]):
                 if b > n:
                     continue
                 if active[1 - me][a // FRAME : b // FRAME].mean() >= 0.2:
-                    found["both"].append((call, me, a, b, text))
+                    of_call.append(("both", me, me, a, b, text))
                 else:
                     sound[1 - me][a:b] = 0
-                    found["you"].append((call, me, a, b, text))
-                    found["them"].append((call, 1 - me, a, b, text))
+                    taken_out[1 - me][a // FRAME : b // FRAME + 1] = True
+                    of_call += [("you", me, me, a, b, text), ("them", 1 - me, me, a, b, text)]
+        for kind, me, speaker, a, b, text in of_call:
+            whole = not (active[speaker] & taken_out[speaker])[a // FRAME : b // FRAME].any()
+            found[kind].append((whole, call, me, a, b, text))
         calls[call] = sound
 
     clips: dict[tuple[str, int], list] = {}
     lists: dict[str, list] = {}
     for kind, all_of_it in found.items():
         order.shuffle(all_of_it)
-        for k, (call, me, a, b, text) in enumerate(all_of_it[: max(CONDITIONS[kind].values())]):
-            clips.setdefault((call, me), []).append((kind, k, a, b))
+        chosen = [(f"{kind}{k:03d}", *clip) for k, (whole, *clip) in enumerate(all_of_it) if whole]
+        for k, (name, call, me, a, b, text) in enumerate(chosen[: max(CONDITIONS[kind].values())]):
+            clips.setdefault((call, me), []).append((kind, k, name, a, b))
             for condition, number in CONDITIONS[kind].items():
                 if k < number:
-                    lists.setdefault(f"{kind}-{condition}", []).append(f"{root}/echo/{condition}/{kind}{k:03d}.wav\t{text}\n")
-        print(f"{kind}: {len(all_of_it)} clips to choose from")
+                    lists.setdefault(f"{kind}-{condition}", []).append(f"{root}/echo/{condition}/{name}.wav\t{text}\n")
+        print(f"{kind}: {len(chosen)} clips to choose from, {len(all_of_it) - len(chosen)} left out")
 
     def cut(condition: str, microphone: np.ndarray, of: list) -> None:
-        for kind, k, a, b in of:
+        for kind, k, name, a, b in of:
             if k < CONDITIONS[kind].get(condition, 0):
                 # What the other side said last arrives after the clip's end.
-                save(f"{root}/echo/{condition}/{kind}{k:03d}.wav", microphone[a : b + (RATE * 3 // 10 if kind == "them" else 0)])
+                save(f"{root}/echo/{condition}/{name}.wav", microphone[a : b + (RATE * 3 // 10 if kind == "them" else 0)])
 
     def cleaned(microphone: np.ndarray, other: np.ndarray) -> np.ndarray:
         both, out = f"{root}/echo/both.wav", f"{root}/echo/out.wav"
@@ -147,7 +154,7 @@ def make(root: str, app: str) -> None:
             clean = cleaned(microphone, them)
             cut(f"{level}-raw", microphone, of)
             cut(f"{level}-clean", clean, of)
-            alone = [np.concatenate([s[a:b] for kind, _, a, b in of if kind == "them"] or [np.ones(1)]) for s in (microphone, clean)]
+            alone = [np.concatenate([s[a:b] for kind, _, _, a, b in of if kind == "them"] or [np.ones(1)]) for s in (microphone, clean)]
             line += f"  {level} {20 * np.log10(np.sqrt((alone[1] ** 2).mean() / (alone[0] ** 2).mean())):.1f} dB"
         print(line)
     os.makedirs(f"{root}/lists", exist_ok=True)
