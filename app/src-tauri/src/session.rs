@@ -1,6 +1,6 @@
 //! The one recording session (port of electron/services/session.ts): owns the transcript, the transcription engine,
 //! reconnection and utterance detection. A practice conversation is the same session, but never becomes a meeting.
-//! Events: "started" (a new session, not a resume), "state", "transcript" (TranscriptEvent),
+//! Events: "started" (a new session, not a resume), "stored" (the archive has the finished meeting), "state", "transcript" (TranscriptEvent),
 //! "utterance" (Utterance).
 
 use crate::asr_model::{AsrModel, RefineModels};
@@ -94,6 +94,8 @@ struct State {
     opening: bool,
     /// The sound that came while there was no engine to hear it, in the pieces in which it came.
     early: VecDeque<Vec<u8>>,
+    /// Some of it is on its way into the engine right now.
+    handing_over: bool,
 }
 
 impl State {
@@ -464,6 +466,7 @@ impl RecordingSession {
         loop {
             let early = {
                 let mut st = self.state.lock().unwrap();
+                st.handing_over = false;
                 if !st.runs(session) || !st.socket.as_ref().is_some_and(|s| Arc::ptr_eq(s, socket)) {
                     return;
                 }
@@ -471,6 +474,7 @@ impl RecordingSession {
                     st.opening = false;
                     return;
                 }
+                st.handing_over = true;
                 std::mem::take(&mut st.early)
             };
             early.iter().for_each(|pcm16| hear(&**socket, pcm16));
@@ -583,6 +587,7 @@ impl RecordingSession {
         }
         self.deps.meetings.save(saved.clone(), false);
         self.state.lock().unwrap().storing = None;
+        self.events.emit("stored", &Value::Null);
         if let Some(f) = &self.deps.on_finished {
             f(&saved);
         }
@@ -595,7 +600,7 @@ impl RecordingSession {
 
     fn waits_for_engine(&self, session: u64) -> bool {
         let st = self.state.lock().unwrap();
-        st.runs(session) && st.opening && !st.early.is_empty()
+        st.runs(session) && st.opening && (st.handing_over || !st.early.is_empty())
     }
 
     /// The session that runs, or the last one: its number, and whether it is a practice.
@@ -1271,6 +1276,10 @@ pub(crate) mod tests {
                 look();
             }
         });
+        let s = Arc::downgrade(&session);
+        let gone = Arc::new(AtomicBool::new(false));
+        let told = gone.clone();
+        session.events.on("stored", move |_| told.store(s.upgrade().unwrap().draft().is_none(), Ordering::SeqCst));
         session.start().await.unwrap();
         assert!(session.draft().is_none(), "nothing was said");
         said(&socket.lock().unwrap().clone().unwrap(), "The launch is in May", "them", true);
@@ -1279,7 +1288,7 @@ pub(crate) mod tests {
         assert_eq!((saved.id.as_str(), saved.start_time), (draft.id.as_str(), draft.start_time));
         let there = Some((saved.id.clone(), saved.full_transcript_text.clone()));
         assert_eq!(*ids.lock().unwrap(), [there.clone(), there], "when the session is over, and when the archive has it");
-        assert!(session.draft().is_none());
+        assert!(gone.load(Ordering::SeqCst), "and then somebody is told that the copy can go");
 
         // The next meeting is another one. Discarded, nothing of it is left at once.
         session.start().await.unwrap();
@@ -2493,6 +2502,28 @@ pub(crate) mod tests {
             assert_eq!(engines.get(1).finished.lock().unwrap().len(), 1, "and it finishes the sentence");
             assert!(began.elapsed() < FINISH_LIMIT, "{:?}", began.elapsed());
         }
+    }
+
+    #[tokio::test]
+    async fn finish_does_not_overtake_the_sound_on_its_way_into_the_engine() {
+        let (session, engines, _m) = SlowEngines::setup();
+        engines.recording(&session).await;
+        said(&engines.get(0), "The price is forty.", "them", true);
+        engines.lose();
+        until("the next engine", || engines.count() == 2).await;
+        session.send_audio(&[7; 4]);
+        // The engine is ready, and takes its time to take the sound in.
+        let engine = engines.get(1);
+        let slow = engine.audio.lock().unwrap();
+        engines.0.lock().unwrap()[1].1.take().unwrap().send(Ok(())).unwrap();
+        until("the sound to be on its way", || session.state.lock().unwrap().handing_over).await;
+        let s = session.clone();
+        let finish = tokio::spawn(async move { s.finish().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(engine.finished.lock().unwrap().is_empty(), "told that no more comes, it would not take this in");
+        drop(slow);
+        finish.await.unwrap().unwrap();
+        assert_eq!((engine.audio.lock().unwrap().len(), engine.finished.lock().unwrap().len()), (4, 1));
     }
 
     #[tokio::test]

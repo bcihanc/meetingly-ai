@@ -66,9 +66,13 @@ fn write_new(file: &Path, content: &[u8], access: Access) -> std::io::Result<()>
     sync(&out)
 }
 
-/// Waits until the file is on the disk. Some network drives cannot tell, and that is no error.
+/// Waits until the file is on the disk. Some network drives cannot tell, and that is no error. The tests do not wait: a
+/// Mac empties the disk's whole cache for it, and many test runs at once then stand in line for seconds.
 fn sync(file: &File) -> std::io::Result<()> {
     const ENOTTY: i32 = 25;
+    if cfg!(test) {
+        return Ok(());
+    }
     match file.sync_all() {
         Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) || e.raw_os_error() == Some(ENOTTY) => Ok(()),
         result => result,

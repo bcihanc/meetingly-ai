@@ -1764,6 +1764,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn quitting_in_the_middle_stores_the_answers_so_far() {
+        let patient = Timing { stop: Duration::from_secs(20), ..QUICK };
         // In the order of a practice: the moment, what the last answer is then, and what is stored.
         let first = ("Why us?", "I like the product");
         for (at, stored) in [
@@ -1780,7 +1781,7 @@ pub(crate) mod tests {
                 "error" => Reply::Status(401),
                 _ => Reply::Text("Why now?"),
             };
-            let r = rehearsal(vec![Reply::Text("Why us?"), second, Reply::Never]);
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), second, Reply::Never], vec![Reply::Text("Unused?")], patient, None);
             r.start(3).await.unwrap();
             r.at("answering", 1).await;
             assert_eq!(r.practice.draft(), None, "nobody has answered yet");
@@ -1821,6 +1822,41 @@ pub(crate) mod tests {
             assert_eq!(turns_of(&draft), pairs(if at == "a word" { &stored[..1] } else { &stored }), "{at}");
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(r.main.requests().len(), requests, "{at}: no feedback");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_copy_for_the_next_start_goes_with_every_normal_end() {
+        let patient = Timing { stop: Duration::from_secs(20), ..QUICK };
+        for end in ["Finish", "the X", "quit in a practice", "the X in a practice", "a practice to its end"] {
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], patient, None);
+            keep_local(&r.session, end == "Finish"); // no report follows, which would change the archive again
+            let file = std::env::temp_dir().join(format!("meetingly-unfinished-end-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())).join("unfinished.json");
+            let (session, practice) = (Arc::downgrade(&r.session), Arc::downgrade(&r.practice));
+            let draft = move || session.upgrade().and_then(|s| s.draft()).or_else(|| practice.upgrade().and_then(|p| p.draft()));
+            let unfinished = crate::unfinished::Unfinished::new(file.clone(), Arc::new(draft));
+            unfinished.follow(&r.session, &r.practice, &r.meetings);
+            if end.contains("practice") {
+                r.start(1).await.unwrap();
+                r.at("answering", 1).await;
+            } else {
+                r.session.start().await.unwrap();
+            }
+            r.say("I like the product");
+            unfinished.save().unwrap(); // the minute
+            assert!(file.exists(), "{end}");
+            match end {
+                "Finish" => drop(r.session.finish().await.unwrap()),
+                "the X" | "the X in a practice" => drop(r.session.cancel()),
+                "quit in a practice" => r.practice.stop().await,
+                _ => {
+                    r.practice.next();
+                    r.ended().await;
+                }
+            }
+            until(end, || !file.exists()).await;
+            assert_eq!(r.meetings.list().len(), usize::from(!end.contains("the X")), "{end}");
+            let _ = std::fs::remove_dir_all(file.parent().unwrap());
         }
     }
 

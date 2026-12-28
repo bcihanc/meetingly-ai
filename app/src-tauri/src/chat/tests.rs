@@ -956,19 +956,28 @@ async fn a_check_counts_indirect_requests_and_questions_without_a_mark() {
 #[tokio::test]
 async fn a_question_typed_while_an_answer_begins_is_refused_and_not_swallowed() {
     let h = setup("always");
+    // The typed question runs on another thread, as in the app.
+    let until = async |done: &dyn Fn() -> bool| {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tick().await;
+        }
+        panic!("it did not happen: {:?}", h.shown.lock().unwrap());
+    };
     h.hear("What is your price?");
-    tick().await;
-    assert_eq!(h.calls(), 1);
+    until(&|| h.calls() == 1).await;
     assert!(!h.chat.send_typed("And in dollars?"), "the page keeps it");
     assert!(!h.chat.send_typed("  "));
     h.finish_last("Ten.");
-    tick().await;
+    until(&|| !h.chat.is_busy()).await;
     assert!(h.chat.send_typed("And in dollars?"));
-    tick().await;
-    assert_eq!((h.calls(), h.last_heard().as_str()), (2, "And in dollars?"));
+    until(&|| h.calls() == 2).await;
+    assert_eq!(h.last_heard(), "And in dollars?");
     assert!(!h.chat.send_typed("Hello?"), "one answer at a time");
     h.finish_last("Eleven.");
-    tick().await;
+    until(&|| !h.chat.is_busy()).await;
     assert_eq!(h.shown.lock().unwrap().iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["What is your price?", "Ten.", "And in dollars?", "Eleven."]);
 }
 

@@ -311,7 +311,7 @@ impl App {
         });
         let unfinished = {
             let (session, practice) = (session.clone(), practice.clone());
-            Arc::new(Unfinished::new(user_data.join("unfinished.json"), Arc::new(move || session.draft().or_else(|| practice.draft()))))
+            Unfinished::new(user_data.join("unfinished.json"), Arc::new(move || session.draft().or_else(|| practice.draft())))
         };
         // Before the reports that the last run left are looked for: this meeting can be one of them.
         unfinished.recover(&meetings, settings.get().keep_meetings_local);
@@ -691,34 +691,19 @@ impl App {
         self.meetings.on_changed(move |_| {
             let _ = handle.emit("meetings:changed", Value::Null);
         });
-        // The copy for the next start goes when the archive has the meeting, or it was discarded.
-        let tidy = {
-            let (unfinished, meetings) = (self.unfinished.clone(), Arc::downgrade(&self.meetings));
-            move || {
-                if let Some(meetings) = meetings.upgrade() {
-                    unfinished.tidy(&meetings);
-                }
-            }
-        };
-        let after = tidy.clone();
+        self.unfinished.follow(&self.session, &self.practice, &self.meetings);
         let me = Arc::downgrade(self);
         self.meetings.on_changed(move |_| {
-            after();
             if let Some(a) = me.upgrade() {
                 a.check_storage();
             }
         });
-        let after = tidy.clone();
-        self.practice.events.on("settled", move |_| after());
         let me = Arc::downgrade(self);
         self.session.events.on("state", move |state| {
-            if state["status"] == "idle" {
-                tidy();
-                if let Some(a) = me.upgrade() {
-                    // From here on the archive says whether the meeting is on the disk.
-                    *a.unfinished_failed.lock().unwrap() = None;
-                    a.check_storage();
-                }
+            if let Some(a) = me.upgrade().filter(|_| state["status"] == "idle") {
+                // From here on the archive says whether the meeting is on the disk.
+                *a.unfinished_failed.lock().unwrap() = None;
+                a.check_storage();
             }
         });
         let w8 = w.clone();

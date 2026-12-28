@@ -4,6 +4,8 @@
 
 use crate::disk::{self, Access};
 use crate::meetings::{Meeting, MeetingStore};
+use crate::practice::PracticeService;
+use crate::session::RecordingSession;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -20,8 +22,29 @@ pub struct Unfinished {
 }
 
 impl Unfinished {
-    pub fn new(file: PathBuf, draft: Draft) -> Unfinished {
-        Unfinished { file, draft, on_disk: Mutex::default() }
+    pub fn new(file: PathBuf, draft: Draft) -> Arc<Unfinished> {
+        Arc::new(Unfinished { file, draft, on_disk: Mutex::default() })
+    }
+
+    /// The file goes with every normal end: when the archive has the meeting or the practice, and when it is discarded.
+    pub fn follow(self: &Arc<Self>, session: &RecordingSession, practice: &PracticeService, meetings: &Arc<MeetingStore>) {
+        let (me, meetings_now) = (self.clone(), Arc::downgrade(meetings));
+        let tidy = move || {
+            if let Some(meetings) = meetings_now.upgrade() {
+                me.tidy(&meetings);
+            }
+        };
+        let after = tidy.clone();
+        meetings.on_changed(move |_| after()); // also when a later try has brought it to the disk
+        let after = tidy.clone();
+        practice.events.on("settled", move |_| after());
+        let after = tidy.clone();
+        session.events.on("stored", move |_| after());
+        session.events.on("state", move |state| {
+            if state["status"] == "idle" {
+                tidy();
+            }
+        });
     }
 
     /// Writes what is going on, when that is more than the disk has.
@@ -100,7 +123,7 @@ mod tests {
         /// What is going on.
         now: Arc<Mutex<Option<Meeting>>>,
         meetings: MeetingStore,
-        unfinished: Unfinished,
+        unfinished: Arc<Unfinished>,
     }
 
     /// One run of the app in this folder.

@@ -91,7 +91,9 @@ pub fn now_ms() -> f64 {
 }
 
 pub fn new_meeting_id(start: f64) -> String {
-    format!("meeting_{}_{}", start as u64, &crate::chat::new_id()[..6].to_lowercase())
+    // Its end is random. Its beginning is the time, which two of them can share.
+    let id = crate::chat::new_id();
+    format!("meeting_{}_{}", start as u64, &id[id.len() - 5..])
 }
 
 type Listener = Arc<dyn Fn(bool) + Send + Sync>;
