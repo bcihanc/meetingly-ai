@@ -3,7 +3,7 @@
 //! server-sent events.
 
 use crate::i18n::{t, tv};
-use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, no_answer, reasoning_for};
+use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for};
 use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
 use futures_util::StreamExt;
@@ -136,6 +136,14 @@ impl LlmError {
     pub fn message(msg: impl Into<String>) -> LlmError {
         LlmError { message: msg.into(), ..Default::default() }
     }
+    /// What a log line may say about it. The server's words are left out: `send` has logged them where they repeat
+    /// nothing of the request.
+    pub fn for_log(&self) -> String {
+        match self.status {
+            Some(status) => format!("HTTP {status}"),
+            None => self.message.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for LlmError {
@@ -256,6 +264,7 @@ pub(crate) struct Route {
 impl Route {
     /// The user's own endpoint. `key` is the opened one; a local server without keys still wants a header.
     pub(crate) fn own(endpoint: OwnKey, key: String) -> Route {
+        crate::logger::hide(&key);
         Route {
             url: format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/')),
             key: if key.is_empty() { "none".into() } else { key },
@@ -341,6 +350,7 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
                 let parsed: Option<Value> = serde_json::from_str(&text).ok();
                 let relay = parsed.as_ref().and_then(|v| v.get("error")).and_then(|e| serde_json::from_value::<RelayError>(e.clone()).ok());
                 let message = relay.as_ref().map(|r| r.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{status} {}", text.chars().take(200).collect::<String>()));
+                log_refusal(&route.url, status, relay.as_ref().map_or("", |r| &r.code), &message, body);
                 return Err(LlmError { status: Some(status), relay, server_text: message.clone(), message, ..Default::default() });
             }
             Err(e) => {

@@ -287,14 +287,14 @@ impl ReportGenerator {
             }
             Err(err) if REPORT_LIMIT_CODES.contains(&err.code()) => {
                 // The plan's reports for today are used up: the meeting and transcript are saved without a report.
-                crate::info!("reports", "no report: {}", err.code());
+                crate::info!("reports", "no report: {}", err.for_log());
                 self.meetings.update(id, false, |m| {
                     m.status = "completed".into();
                     m.summary = None;
                 });
             }
             Err(err) => {
-                crate::error!("reports", "generation failed: {}", err.message);
+                crate::error!("reports", "generation failed: {}", err.for_log());
                 self.failed(id, describe_without_quotes(&err));
             }
         }

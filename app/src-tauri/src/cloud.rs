@@ -67,6 +67,13 @@ struct CloudError {
     message: String,
 }
 
+impl CloudError {
+    /// Without the server's words, which can repeat a meeting that was sent.
+    fn for_log(&self) -> String {
+        if self.status == 0 { self.message.clone() } else { format!("HTTP {}", self.status) }
+    }
+}
+
 fn cloud_url(base: Option<&str>) -> String {
     base.filter(|b| !b.is_empty()).unwrap_or(&SHARED.cloud_url).trim_end_matches('/').to_string()
 }
@@ -688,7 +695,7 @@ impl CloudSync {
                 let saved = match self.api("PUT", &format!("/api/app/meetings/{}", urlencode(&m.id)), Some(body)).await {
                     Ok(s) => s,
                     Err(e) => {
-                        crate::warn!("cloud", "meeting push failed: {} {}", m.id, e.message);
+                        crate::warn!("cloud", "meeting push failed: {} {}", m.id, e.for_log());
                         break;
                     }
                 };
@@ -761,7 +768,7 @@ impl CloudSync {
 
     /// Offline: say so and try again later, with growing pauses.
     fn fail(self: &Arc<Self>, err: CloudError) {
-        crate::warn!("cloud", "{}", err.message);
+        crate::warn!("cloud", "{}", err.for_log());
         self.disconnect();
         let (delay, connection) = {
             let mut s = self.state.lock().unwrap();

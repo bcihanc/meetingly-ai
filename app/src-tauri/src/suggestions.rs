@@ -8,7 +8,7 @@
 use crate::chat::ChatService;
 use crate::events::Events;
 use crate::i18n::{lower, t};
-use crate::llm::{ai_ready, describe_relay_error, Chat, Message, Task};
+use crate::llm::{ai_ready, Chat, Message, Task};
 use crate::meetings::now_ms;
 use crate::settings::SettingsStore;
 use crate::shared::SHARED;
@@ -283,7 +283,7 @@ impl SuggestionService {
                                 let fresh: Vec<String> = questions.into_iter().filter(|q| !s.used.contains(&key(q))).collect();
                                 s.items = merge_suggestions(&s.items, fresh);
                             }
-                            None => crate::warn!("suggestions", "unreadable reply: {}", take_chars(&res.text, 160)),
+                            None => crate::warn!("suggestions", "unreadable reply of {} characters", res.text.chars().count()),
                         }
                         s.failed_at = 0.0;
                     }
@@ -292,7 +292,7 @@ impl SuggestionService {
                         if STOP_CODES.contains(&err.code()) {
                             s.stopped = true;
                         }
-                        crate::warn!("suggestions", "failed: {}", describe_relay_error(&err));
+                        crate::warn!("suggestions", "failed: {}", err.for_log());
                     }
                 }
                 s.updating = false;

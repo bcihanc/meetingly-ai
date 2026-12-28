@@ -80,12 +80,20 @@ async fn ipc_invoke(window: WebviewWindow, channel: String, args: Vec<Value>) ->
     let label = window.label().to_string();
     let result = app.invoke(&label, &channel, args).await;
     if let Err(e) = &result {
-        // The user stopping a question is no failure.
-        if *e != meeting_questions::cancelled() {
-            crate::error!("ipc", "{channel}: {e}");
-        }
+        log_failure(&channel, e);
     }
     result
+}
+
+/// The page shows the error. Its words are logged only when they are about the computer's sound: any other can repeat
+/// what was asked, and what failed has written its own line.
+fn log_failure(channel: &str, error: &str) {
+    if ["session:start", "audio:start"].contains(&channel) {
+        crate::error!("ipc", "{channel}: {error}");
+    } else if error != meeting_questions::cancelled() {
+        // The user stopping a question is no failure.
+        crate::error!("ipc", "{channel} failed, with a message of {} characters", error.chars().count());
+    }
 }
 
 fn dev_tool(args: &[String]) -> bool {

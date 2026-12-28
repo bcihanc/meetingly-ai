@@ -553,11 +553,16 @@ impl PracticeService {
             let why = match self.request_question(run, n, &turns).await? {
                 Ok(reply) => match clean_question(&reply) {
                     Some(question) => return Some(question),
-                    None => t("The model gave no question. Try again, or use another model."),
+                    None => {
+                        crate::warn!("practice", "question {n} failed: there is none in the {} characters of the reply", reply.chars().count());
+                        t("The model gave no question. Try again, or use another model.")
+                    }
                 },
-                Err(why) => why,
+                Err(e) => {
+                    crate::warn!("practice", "question {n} failed: {}", e.for_log());
+                    describe_relay_error(&e)
+                }
             };
-            crate::warn!("practice", "question {n} failed: {why}");
             let again = self.enter(run, |view| {
                 view.phase = Phase::Error;
                 view.error = Some(why);
@@ -566,7 +571,7 @@ impl PracticeService {
         }
     }
 
-    async fn request_question(&self, run: &Run, n: usize, turns: &[(String, String)]) -> Option<Result<String, String>> {
+    async fn request_question(&self, run: &Run, n: usize, turns: &[(String, String)]) -> Option<Result<String, LlmError>> {
         loop {
             // Made before the look at the switch: when the switch is turned on after that look, this is cancelled.
             let turned_private = CancellationToken::new();
@@ -584,7 +589,7 @@ impl PracticeService {
                 biased;
                 _ = run.end.cancelled() => return None,
                 _ = turned_private.cancelled() => continue,
-                reply = model.ask(request, Task::Answer) => return Some(reply.map_err(|e| describe_relay_error(&e))),
+                reply = model.ask(request, Task::Answer) => return Some(reply),
             }
         }
     }
@@ -785,7 +790,7 @@ impl PracticeService {
         let spoken = if is_language(&meeting.language) { &meeting.language } else { &code };
         let (request, shortened) = feedback_request(&material, language(&code), language(spoken), model.budget);
         let reply = model.ask(request, Task::Report).await.map_err(|e| {
-            crate::error!("practice", "the feedback failed: {}", e.message);
+            crate::error!("practice", "the feedback failed: {}", e.for_log());
             describe_without_quotes(&e)
         })?;
         summary_of(parse_feedback(&reply, &turns), shortened, &code)

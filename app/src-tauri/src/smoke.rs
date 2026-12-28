@@ -149,7 +149,7 @@ pub fn start(app: Arc<App>) {
         let ok = report["windows"]["main"] == true && report["windows"]["chat"] == true && report["chat"]["kind"].is_string();
         report["ok"] = Value::Bool(ok);
         println!("SMOKE_REPORT {report}");
-        crate::info!("smoke", "{report}");
+        crate::info!("smoke", "ok={ok}");
         app.quit();
     });
 }

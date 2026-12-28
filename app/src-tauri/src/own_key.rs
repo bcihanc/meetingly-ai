@@ -53,6 +53,40 @@ pub(crate) fn describe_connection_error(detail: &str, no_answer: bool, base_url:
     LlmError { message, own_key: true, network: true, no_answer, ..Default::default() }
 }
 
+/// Writes a server's refusal to the log. Its own words go along only when they repeat nothing of `request`, because some
+/// servers quote what they were sent.
+pub(crate) fn log_refusal(url: &str, status: u16, code: &str, words: &str, request: &Value) {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,60}$").unwrap());
+    let code = if CODE.is_match(code) && !repeats(code, request) { format!(" ({code})") } else { String::new() };
+    // Without keys before it is cut: half a key would not be found again.
+    let words = crate::logger::redact(&words.split_whitespace().collect::<Vec<_>>().join(" "));
+    let said = match words.chars().count() {
+        0 => "nothing said".into(),
+        n if repeats(&words, request) => format!("{n} characters that repeat the request"),
+        _ => words.chars().take(200).collect::<String>(),
+    };
+    crate::warn!("ai", "{} answered {status}{code}: {said}", host_of(url));
+}
+
+/// Whether `words` hold a piece of the request's messages: 16 letters and digits in a row, which is about 20 characters
+/// of text, or a whole message that is shorter. Spaces, marks and capitals do not count, and an escaped letter
+/// ("\u015f") is the letter.
+fn repeats(words: &str, request: &Value) -> bool {
+    const RUN: usize = 16;
+    static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+u([0-9a-fA-F]{4})|\\+[nrt]").unwrap());
+    let plain = |text: &str| -> String {
+        let letter = |c: &regex::Captures| c.get(1).and_then(|hex| u32::from_str_radix(hex.as_str(), 16).ok()).and_then(char::from_u32).unwrap_or(' ').to_string();
+        crate::i18n::lower(&ESCAPED.replace_all(text, letter)).chars().filter(|c| c.is_alphanumeric()).collect()
+    };
+    // The content is a text, or a list of a text and a picture.
+    let text_of = |m: &Value| m["content"].as_str().or(m["content"][0]["text"].as_str()).map(plain);
+    let asked: Vec<String> = request["messages"].as_array().into_iter().flatten().filter_map(text_of).collect();
+    let words = plain(words);
+    let letters: Vec<char> = words.chars().collect();
+    let pieces: Vec<String> = letters.windows(RUN.min(letters.len()).max(1)).map(|piece| piece.iter().collect()).collect();
+    asked.iter().any(|text| pieces.iter().any(|piece| text.contains(piece)) || (text.chars().count() > 3 && words.contains(text)))
+}
+
 /// A provider error in words a person can act on; marked so the relay's wording is never applied to it.
 pub fn describe_own_key_error(status: u16, raw: &str, base_url: &str, model: &str) -> LlmError {
     let host = host_of(base_url);
@@ -92,12 +126,14 @@ pub(crate) fn key_for(typed: &str, url: &str, slot: Slot, saved: Option<(&str, &
 pub(crate) async fn list_models(http: &reqwest::Client, base: &str, key: &str) -> Result<Vec<String>, String> {
     let mut req = http.get(format!("{base}/models")).timeout(Duration::from_secs(15));
     if !key.is_empty() {
+        crate::logger::hide(key);
         req = req.bearer_auth(key);
     }
     let res = req.send().await.map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base).message)?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
+        log_refusal(base, status, "", &text, &Value::Null);
         return Err(describe_own_key_error(status, &text, base, "").message);
     }
     let body: Value = res.json().await.map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base).message)?;
@@ -122,6 +158,7 @@ pub(crate) fn address_and_model(base_url: &str, model: Option<&str>) -> Result<(
 
 /// Checks the address, key and model with a one-word request. Returns the key as it may be stored: sealed.
 pub(crate) async fn check(http: &reqwest::Client, base_url: &str, model: &str, key: &str, timeout: Duration) -> Result<String, String> {
+    crate::logger::hide(key);
     // Seal before the billable check: an unavailable keychain must not leave the secret in plain text.
     let stored = if key.is_empty() { String::new() } else { crate::secret_box::seal(key)? };
     let mut body = json!({ "model": model, "messages": [{ "role": "user", "content": "Reply with the word OK." }] });
@@ -140,6 +177,7 @@ pub(crate) async fn check(http: &reqwest::Client, base_url: &str, model: &str, k
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
         let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
+        log_refusal(base_url, status, "", &detail, &body);
         return Err(describe_own_key_error(status, &detail, base_url, model).message);
     }
     Ok(stored)
@@ -249,6 +287,47 @@ mod tests {
         });
         let e = describe_connection_error("dns error", true, far);
         assert!(e.own_key && e.network && e.server_text.is_empty());
+    }
+
+    #[test]
+    fn a_server_that_quotes_the_request_is_not_quoted_in_the_log() {
+        let request = json!({ "messages": [
+            { "role": "system", "content": "Notes about the user:\nAyşe leads the İzmir office." },
+            { "role": "user", "content": [{ "type": "text", "text": "Is Mr. Brown leaving in March?" }, { "type": "image_url" }] },
+            { "role": "user", "content": "Kod 4711" },
+        ] });
+        for words in [
+            "Is Mr. Brown leaving in March?",
+            "cannot parse 'is mr brown, leaving in'",
+            r#"bad input: {"content":"Ay\u015fe leads the \u0130zmir office."}"#,
+            r"you said ay\\u015fe leads the izmir",
+            "no answer to: kod 4711",
+        ] {
+            assert!(repeats(words, &request), "{words}");
+        }
+        for words in ["", "This model's maximum context length is 4096 tokens.", "model not found", "Mr. Green is leaving"] {
+            assert!(!repeats(words, &request), "{words}");
+        }
+        let logged = |port: u16, code: &str, words: &str| {
+            log_refusal(&format!("http://localhost:{port}/v1"), 400, code, words, &request);
+            let line = crate::logger::lines().into_iter().find(|l| l.contains(&format!("localhost:{port} answered"))).unwrap();
+            line.split_once("answered ").unwrap().1.trim_end().to_string()
+        };
+        assert_eq!(logged(64001, "too_long", "This model's maximum\n context length is 4096 tokens."), "400 (too_long): This model's maximum context length is 4096 tokens.");
+        assert_eq!(logged(64002, "Is_Mr_Brown_leaving_in", "You asked: Is Mr. Brown leaving in March?"), "400: 41 characters that repeat the request");
+        assert_eq!(logged(64003, "", ""), "400: nothing said");
+        let long = format!("{} key: abcdefghijklmnop", "x".repeat(190));
+        assert!(!logged(64004, "", &long).contains("abc"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_logged_with_the_server_s_words_and_the_key_is_hidden() {
+        let server = crate::test_server::TestServer::start(vec![crate::test_server::Reply::Status(400)]);
+        let key = "a-key-of-no-known-form-4711";
+        assert!(list_models(&reqwest::Client::new(), &server.url, key).await.is_err());
+        let line = crate::logger::lines().into_iter().find(|l| l.contains(&format!("{} answered 400", host_of(&server.url)))).unwrap();
+        assert!(line.contains("test status"), "{line}");
+        assert_eq!(crate::logger::redact(&format!("{key} is unknown")), "… is unknown");
     }
 
     #[test]

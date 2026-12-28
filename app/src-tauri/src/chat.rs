@@ -617,7 +617,7 @@ impl ChatService {
                 if !shown {
                     let mut st = self.state.lock().unwrap();
                     if !superseded {
-                        crate::info!("auto-answer", "no answer needed: {}", heard.as_deref().unwrap_or("").chars().take(120).collect::<String>());
+                        crate::info!("auto-answer", "no answer needed for {} characters", heard.as_deref().unwrap_or("").chars().count());
                         st.model_skipped = true;
                     }
                     st.probe_failures = 0;
@@ -634,7 +634,7 @@ impl ChatService {
                 if local.lock().unwrap().1 {
                     self.push(Some(session), Some(id.clone()), "assistant", "error", error_text(&err));
                 } else {
-                    crate::warn!("auto-answer", "failed: {}", error_text(&err));
+                    crate::warn!("auto-answer", "failed: {}", err.for_log());
                     if !superseded {
                         self.note_probe_failure(session, &err);
                     }

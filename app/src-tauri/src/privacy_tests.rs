@@ -2,9 +2,9 @@
 //! reports, questions about the meetings and practice, wired as in App, with one test server as the main endpoint and
 //! one as the private model.
 
-use crate::app::utterance_heard;
+use crate::app::{log_lifecycle, utterance_heard, write_transcript};
 use crate::chat::{Capture, ChatDeps, ChatService};
-use crate::documents::DocumentStore;
+use crate::documents::{self, DocumentStore};
 use crate::llm::{Chat, Llm};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
@@ -17,6 +17,7 @@ use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
 use crate::test_server::{Reply, TestServer};
+use crate::transcript_files::TranscriptAutosave;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ struct World {
     reports: Arc<ReportGenerator>,
     questions: Arc<MeetingQuestions>,
     practice: Arc<PracticeService>,
+    documents: Arc<DocumentStore>,
 }
 
 fn world() -> World {
@@ -46,6 +48,7 @@ fn world() -> World {
     let reports = ReportGenerator::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
     let questions = MeetingQuestions::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
     let socket = LastSocket::default();
+    let autosave = TranscriptAutosave::new(dir.join("Documents"), dir.join("transcripts"));
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
         meetings: meetings.clone(),
@@ -53,11 +56,15 @@ fn world() -> World {
         asr_model: None,
         refine: None,
         cloud_transcription: Arc::new(|| false),
-        on_finished: None,
+        on_finished: Some(Arc::new(move |m| {
+            write_transcript(&autosave, m).expect("the text file");
+        })),
         on_discarded: None,
         on_started: None,
         create_socket: Some(fake_sockets(socket.clone())),
     });
+    let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
+    let background = documents.clone();
     let chat = ChatService::new(ChatDeps {
         settings: settings.clone(),
         llm: llm.clone(),
@@ -65,13 +72,13 @@ fn world() -> World {
         capture: Arc::new(|| Box::pin(async { Ok(Capture { base64: String::new(), width: 0, height: 0 }) })),
         hide_for_capture: None,
         can_auto_answer: None,
-        documents: None,
+        documents: Some(Arc::new(move |question| background.for_question(question, documents::ANSWER_CHARS, "en"))),
     });
+    log_lifecycle(&session, &chat, &settings);
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
-    let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
-    let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents, voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
-    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice }
+    let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents: documents.clone(), voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
+    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents }
 }
 
 impl World {
@@ -440,4 +447,72 @@ async fn a_running_report_keeps_the_private_model_it_began_with() {
     w.settings.update(&json!({ "privateModel": Value::Null }), Origin::Local);
     assert!(w.reports.make("p").is_err());
     assert!(main.requests().is_empty());
+}
+
+/// Everything that is said, asked, answered or read in it has the word WALNUT, and the log then has it nowhere.
+#[tokio::test]
+async fn the_log_holds_no_words_of_a_meeting_a_question_a_document_or_a_practice() {
+    let quiet = TestServer::start(vec![Reply::Text("[no-answer]")]);
+    let answers = TestServer::start(vec![Reply::Text("WALNUT is no JSON, no report and no feedback. What is WALNUT?")]);
+    // Servers that write what they were sent into their errors: the last message, and all of it.
+    let (echo, echo_all) = (TestServer::start(vec![Reply::Echo(400, "bad_request")]), TestServer::start(vec![Reply::EchoAll(400)]));
+    let failed = |channel: &str, result: Result<Value, String>| crate::log_failure(channel, &result.expect_err(channel));
+    let w = world();
+    w.documents.add("WALNUT cv.pdf", "WALNUT is where I worked for five years.").unwrap();
+    failed("documents:extract", documents::extract_apart("WALNUT.pdf".into(), b"WALNUT".to_vec()).await.map(Value::from));
+
+    // A meeting: checks that need no answer, checks that fail, suggestions, a typed question and the screen.
+    w.set("ownKey", &quiet);
+    w.settings.update(&json!({ "autoAnswer": "questions", "suggestions": true }), Origin::Local);
+    w.session.start().await.unwrap();
+    w.hear("We let WALNUT go in March, and please keep that between the two of us for now.");
+    until("the check", || quiet.requests().iter().any(|r| r.contains("Decide whether"))).await;
+    w.set("ownKey", &answers);
+    w.suggestions.clone().refresh().await;
+    for server in [&echo, &echo_all] {
+        w.set("ownKey", server);
+        w.hear("Is WALNUT what we call it from the first of April on, or is that later in the year?");
+        until("the failed check", || server.requests().iter().any(|r| r.contains("Decide whether"))).await;
+        w.suggestions.clone().refresh().await;
+        w.chat.clone().send("What does WALNUT mean for the people who have to work with it?".into(), None).await;
+        assert_eq!(w.chat.history().last().unwrap().kind, "error");
+        failed("chat:screenshot", w.chat.clone().screenshot(Some("What does the screen say about WALNUT, and is it right?".into())).await);
+    }
+
+    // Its report and its text file, whose name has its first words, and questions about it.
+    let id = w.session.finish().await.unwrap().id;
+    for server in [&echo, &echo_all, &answers] {
+        w.set("ownKey", server);
+        until("the report before", || !w.reports.is_running(&id)).await;
+        w.reports.make(&id).unwrap();
+        until("the report", || !w.reports.is_running(&id)).await;
+        assert_eq!(w.meetings.get(&id).unwrap().status, "failed");
+        let asked = w.ask_meetings("Who decided to let WALNUT go, and when was that exactly?", None, false).await;
+        if let Err(e) = asked {
+            crate::log_failure("meetings:ask", &e);
+        }
+    }
+
+    // A practice whose first question fails, and whose feedback fails.
+    w.set("ownKey", &echo_all);
+    w.practice.start(PracticeInput { who: "The head of WALNUT".into(), topic: "Why I want to leave WALNUT this year".into(), questions: 1, use_documents: true }).await.unwrap();
+    until("the failed question", || w.practice.state()["phase"] == "error").await;
+    w.set("ownKey", &answers);
+    w.practice.next();
+    until("the question", || w.practice.state()["phase"] == "answering").await;
+    said(&w.socket.lock().unwrap().clone().unwrap(), "I want to leave WALNUT because I have learned what I can there.", "you", true);
+    w.set("ownKey", &echo);
+    w.practice.next();
+    until("the failed feedback", || w.practice.state()["phase"] == "error").await;
+    w.practice.stop().await;
+
+    let lines = crate::logger::lines();
+    for (scope, about) in [
+        ("[session]", "transcript saved"), ("[auto-answer]", "no answer needed"), ("[auto-answer]", "failed"), ("[suggestions]", "unreadable"), ("[suggestions]", "failed"),
+        ("[reports]", "failed"), ("[practice]", "question 1 failed"), ("[practice]", "feedback failed"), ("[ipc]", "chat:screenshot"), ("[ipc]", "meetings:ask"), ("[ipc]", "documents:extract"),
+    ] {
+        assert!(lines.iter().any(|l| l.contains(scope) && l.contains(about)), "nothing was logged about {scope} {about}");
+    }
+    let told: Vec<_> = lines.iter().filter(|l| l.to_lowercase().contains("walnut")).collect();
+    assert!(told.is_empty(), "{told:#?}");
 }

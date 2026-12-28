@@ -94,7 +94,7 @@ pub fn write_transcript_file(dir: &Path, m: &Meeting, previous: Option<&Path>) -
     if let Some(p) = previous {
         if p != file {
             if let Err(e) = std::fs::remove_file(p) {
-                crate::warn!("session", "could not remove the earlier transcript file {}: {e}", p.display());
+                crate::warn!("session", "could not remove the earlier transcript file in {}: {e}", dir.display());
             }
         }
     }

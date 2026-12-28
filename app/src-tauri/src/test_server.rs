@@ -10,6 +10,8 @@ pub enum Reply {
     Status(u16),
     /// An error with this code whose message repeats the request, as some servers write them.
     Echo(u16, &'static str),
+    /// The same with the whole request in the message.
+    EchoAll(u16),
     Redirect(String),
     /// Takes the request and says nothing until the client gives up.
     Never,
@@ -97,6 +99,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, keys: &Mutex<Vec<String>>
         }
         Reply::Status(code) => (*code, "Content-Type: application/json\r\n".to_string(), r#"{"error":{"message":"test status"}}"#.to_string()),
         Reply::Echo(status, code) => (*status, "Content-Type: application/json\r\n".to_string(), serde_json::json!({ "error": { "code": code, "message": asked(&body) } }).to_string()),
+        Reply::EchoAll(status) => (*status, "Content-Type: application/json\r\n".to_string(), serde_json::json!({ "error": { "message": format!("cannot read {body}") } }).to_string()),
         Reply::Redirect(to) => (307, format!("Location: {to}\r\n"), String::new()),
         Reply::Never => {
             let _ = reader.read(&mut [0]);
@@ -107,10 +110,11 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, keys: &Mutex<Vec<String>>
     let _ = reader.into_inner().write_all(response.as_bytes());
 }
 
-/// The last message of a request.
+/// The last message of a request; of one with a picture its text.
 fn asked(body: &str) -> String {
     let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    body["messages"].as_array().and_then(|m| m.last()?["content"].as_str()).unwrap_or("").to_string()
+    let Some(last) = body["messages"].as_array().and_then(|m| m.last()) else { return String::new() };
+    last["content"].as_str().or(last["content"][0]["text"].as_str()).unwrap_or("").to_string()
 }
 
 #[cfg(test)]

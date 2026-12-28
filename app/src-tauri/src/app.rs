@@ -9,9 +9,9 @@ use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
 use crate::llm::{ai_ready, hosted_enabled, Llm};
-use crate::logger::{Level, Logger};
+use crate::logger::{self, Level, Logger};
 use crate::meeting_questions::{Ask, MeetingQuestions};
-use crate::meetings::MeetingStore;
+use crate::meetings::{Meeting, MeetingStore};
 use crate::own_key::{OwnKeyInput, OwnKeyService};
 use crate::private_model::{PrivateModelInput, PrivateModelService, Saved};
 use crate::plan::PlanService;
@@ -150,11 +150,45 @@ pub fn utterance_heard(utterance: &Value, session: &RecordingSession, chat: &Arc
     }
 }
 
+/// The lifecycle events that matter when diagnosing a session afterwards (main.ts instrument()).
+pub fn log_lifecycle(session: &RecordingSession, chat: &ChatService, settings: &SettingsStore) {
+    let last_status = Mutex::new(String::new());
+    session.events.on("state", move |s| {
+        let status = s["status"].as_str().unwrap_or("").to_string();
+        let mut last = last_status.lock().unwrap();
+        if *last != status {
+            crate::info!("session", "status {status} connected={} source={} notice={}", s["connected"], s["audioSource"], s["notice"]);
+            *last = status;
+        }
+    });
+    session.events.on("utterance", |u| crate::info!("session", "utterance {} chars from {}", u["text"].as_str().map_or(0, |t| t.chars().count()), u["channel"]));
+    chat.events.on("message", |m| crate::info!("chat", "{}/{} {} chars", m["role"].as_str().unwrap_or(""), m["kind"].as_str().unwrap_or(""), m["text"].as_str().map_or(0, |t| t.chars().count())));
+    settings.on_change(|s, _| crate::info!("settings", "changed source={} autoAnswer={} answerLength={} audioLanguage={} outputLanguage={} stealth={}", s.audio_source, s.auto_answer, s.answer_length, s.audio_language, s.output_language, s.stealth));
+}
+
+/// Writes the text file of a finished meeting. Returns where it is.
+pub fn write_transcript(autosave: &TranscriptAutosave, meeting: &Meeting) -> Option<PathBuf> {
+    match autosave.finish(meeting) {
+        Ok(path) => {
+            // Not the file's name: it is made from what was said.
+            crate::info!("session", "transcript saved in {}", path.parent().unwrap_or(&path).display());
+            Some(path)
+        }
+        Err(e) => {
+            crate::warn!("session", "could not save the transcript file: {e}");
+            None
+        }
+    }
+}
+
 impl App {
     /// Builds every service and wires them together. Runs inside Tauri's setup.
     pub fn start(handle: &AppHandle, bridge: String) -> Result<Arc<App>, String> {
         let user_data = user_data_dir();
-        Logger::new(user_data.join("logs").join("meetingly.log"), Level::parse(&std::env::var("IGPT_LOG_LEVEL").unwrap_or_default())).install();
+        let log_file = user_data.join("logs").join("meetingly.log");
+        logger::delete_old_files(&log_file);
+        Logger::new(log_file, Level::parse(&std::env::var("IGPT_LOG_LEVEL").unwrap_or_default())).install();
+        logger::log_panics();
         let version = handle.package_info().version.to_string();
         crate::info!("app", "starting {version} {} (Rust)", platform());
         let locale = std::env::var("IGPT_SMOKE_LOCALE").ok().or_else(sys_locale::get_locale).unwrap_or_else(|| "en".into());
@@ -196,12 +230,10 @@ impl App {
                 asr_model: Some(asr_model.clone()),
                 refine: Some(refine.clone()),
                 cloud_transcription: Arc::new(move || plan.plan_name().as_deref() == Some("unlimited")),
-                on_finished: Some(Arc::new(move |m| match autosave_f.finish(m) {
-                    Ok(path) => {
-                        crate::info!("session", "transcript saved to {}", path.display());
+                on_finished: Some(Arc::new(move |m| {
+                    if let Some(path) = write_transcript(&autosave_f, m) {
                         *last.lock().unwrap() = Some(path);
                     }
-                    Err(e) => crate::warn!("session", "could not save the transcript file: {e}"),
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
                 on_started: Some(Arc::new(move || autosave_s.forget())),
@@ -466,21 +498,9 @@ impl App {
         self.windows.set_panel_extra(extra);
     }
 
-    /// Pushes events from the services to the windows (registerIpc's second half), and logs the lifecycle events that
-    /// matter when diagnosing a session afterwards (main.ts instrument()).
+    /// Pushes events from the services to the windows (registerIpc's second half).
     fn wire_events(self: &Arc<Self>) {
-        let last_status = Mutex::new(String::new());
-        self.session.events.on("state", move |s| {
-            let status = s["status"].as_str().unwrap_or("").to_string();
-            let mut last = last_status.lock().unwrap();
-            if *last != status {
-                crate::info!("session", "status {status} connected={} source={} notice={}", s["connected"], s["audioSource"], s["notice"]);
-                *last = status;
-            }
-        });
-        self.session.events.on("utterance", |u| crate::info!("session", "utterance {} chars from {}", u["text"].as_str().map_or(0, |t| t.chars().count()), u["channel"]));
-        self.chat.events.on("message", |m| crate::info!("chat", "{}/{} {} chars", m["role"].as_str().unwrap_or(""), m["kind"].as_str().unwrap_or(""), m["text"].as_str().map_or(0, |t| t.chars().count())));
-        self.settings.on_change(|s, _| crate::info!("settings", "changed source={} autoAnswer={} answerLength={} audioLanguage={} outputLanguage={} stealth={}", s.audio_source, s.auto_answer, s.answer_length, s.audio_language, s.output_language, s.stealth));
+        log_lifecycle(&self.session, &self.chat, &self.settings);
         let (chat, suggestions) = (self.chat.clone(), self.suggestions.clone());
         self.session.events.on("started", move |_| session_started(&chat, &suggestions));
         let w = self.windows.clone();
@@ -764,7 +784,8 @@ impl App {
             "app:log" => {
                 let e = arg(0);
                 let level = Level::parse(e["level"].as_str().unwrap_or("info"));
-                crate::logger::log(level, &format!("ui:{}", e["scope"].as_str().unwrap_or("")), e["message"].as_str().unwrap_or(""), e.get("data"));
+                let data = e["data"].as_str().map(String::from).or(e.get("data").filter(|d| !d.is_null()).map(Value::to_string)).map(|d| json!(logger::without_quotes(&d)));
+                logger::log(level, &format!("ui:{}", e["scope"].as_str().unwrap_or("")), &logger::without_quotes(e["message"].as_str().unwrap_or("")), data.as_ref());
                 ok
             }
             "session:state" => Ok(self.session.state()),
