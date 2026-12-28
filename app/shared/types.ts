@@ -393,6 +393,8 @@ export interface Notices {
   damaged?: string
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. */
   sound?: string
+  /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
+  model?: string
 }
 
 /**

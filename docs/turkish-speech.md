@@ -272,6 +272,7 @@ The 858 clips and 80 made ones. In those a person speaks, a murmur goes on 15 dB
 - Voices that are at most 10 dB softer than the speaker can still delay the end by seconds. The longest delay here was 11 s. If they are louder still, only the limit of 28 s ends the sentence, and auto-answer waits for a later one.
 - The better text suffers, too. In rec05 with the six voices Whisper was guessing in one sentence of 20 s, so its text was refused and the poor live text stayed. A question in it was lost.
 - A knock or a cough that is 12 dB louder than the voice ends the sentence 2 s later, although the speaker goes on.
+- Before the second model is downloaded (620 MB, once) a meeting has the live text only, which gets 68 instead of 20 words in 100 wrong in conversation. The Transcript tab shows the progress, or why it failed. When the model arrives during a meeting, it joins at the end of a sentence. What the live model did not hear until then stays lost.
 
 ### A starting prompt with English work words
 

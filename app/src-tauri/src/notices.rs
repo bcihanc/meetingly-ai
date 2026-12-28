@@ -14,6 +14,8 @@ pub enum Cause {
     Damaged,
     /// A side of the conversation is not heard.
     Sound,
+    /// A speech model is being downloaded, or could not be.
+    Model,
 }
 
 impl Cause {
@@ -22,6 +24,7 @@ impl Cause {
             Cause::Storage => "storage",
             Cause::Damaged => "damaged",
             Cause::Sound => "sound",
+            Cause::Model => "model",
         }
     }
 }

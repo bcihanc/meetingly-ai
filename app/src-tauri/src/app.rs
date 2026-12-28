@@ -2,7 +2,7 @@
 //! renderer's invoke channels (shared/ipc.ts, unchanged), and the events pushed to the windows.
 
 use crate::archive;
-use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
+use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, ASR_MODEL};
 use crate::audio_capture::{self, CurrentCapture, Listeners};
 use crate::chat::{ChatDeps, ChatService};
 use crate::disk;
@@ -372,6 +372,7 @@ impl App {
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();
+                    a.forget_old_model();
                     a.prefetch_refine();
                 }
             });
@@ -402,30 +403,60 @@ impl App {
                 me.save_all();
             }
         });
+        let me = Arc::downgrade(self);
+        self.refine.on_download(Arc::new(move |file, download| {
+            if let Some(a) = me.upgrade() {
+                a.second_model(file, download);
+            }
+        }));
         // Fetch the on-device speech model in the background so the first Listen does not wait for it.
-        if self.settings.get().transcription_engine == "local" && !self.asr_model.is_ready() && !smoke {
+        let settings = self.settings.get();
+        let on_device = settings.transcription_engine == "local" || settings.keep_meetings_local || !hosted_enabled();
+        if on_device && !self.asr_model.is_ready() && !smoke {
             let me = self.clone();
             tauri::async_runtime::spawn(async move {
                 let logged = Arc::new(Mutex::new(-10i32));
                 let l = logged.clone();
+                let notices = me.notices.clone();
                 let id = me.asr_model.on_progress(move |p| {
+                    notices.set(Cause::Model, Some(tv("Downloading the speech model, {percent}%. This happens once.", &[("percent", p.to_string())])));
                     let mut last = l.lock().unwrap();
                     if p as i32 >= *last + 10 {
                         *last = p as i32;
                         crate::info!("asr", "model download {p}%");
                     }
                 });
-                match me.asr_model.ensure().await {
+                let result = me.asr_model.ensure().await;
+                me.asr_model.off_progress(id);
+                me.notices.set(Cause::Model, result.as_ref().err().cloned());
+                match result {
                     Ok(_) => {
                         crate::info!("asr", "model ready");
                         me.prefetch_refine();
                     }
-                    Err(e) => crate::warn!("asr", "model download failed: {e}"),
+                    Err(e) => crate::warn!("asr", "the model is not here: {e}"),
                 }
-                me.asr_model.off_progress(id);
             });
         } else {
             self.prefetch_refine();
+        }
+    }
+
+    /// The second model of a meeting language is on its way. Until it is there the transcript is the live model's, which
+    /// makes far more mistakes in some languages, so the Transcript tab says so.
+    fn second_model(self: &Arc<Self>, file: &str, download: Download) {
+        if refine_model_for(&self.settings.get().audio_language).is_none_or(|refine| refine.model.file != file) {
+            return; // for a language that is not spoken any more
+        }
+        let line = match &download {
+            Download::Percent(p) => Some(tv("Downloading the second speech model, {percent}%. Until it is here, the transcript has more mistakes.", &[("percent", p.to_string())])),
+            Download::Ready => None,
+            Download::Failed(why) => Some(format!("{why} {}", t("Without the second model the transcript has more mistakes."))),
+        };
+        self.notices.set(Cause::Model, line);
+        if download == Download::Ready {
+            let session = self.session.clone();
+            tauri::async_runtime::spawn(async move { session.second_model_arrived().await });
         }
     }
 
@@ -470,6 +501,14 @@ impl App {
         ];
         let lines: Vec<String> = lines.into_iter().flatten().collect();
         self.notices.set(Cause::Damaged, (!lines.is_empty()).then(|| lines.join(" ")));
+    }
+
+    /// The line about a model goes when everything is here that the meeting language needs.
+    fn forget_old_model(&self) {
+        let code = self.settings.get().audio_language;
+        if self.asr_model.is_ready() && (refine_model_for(&code).is_none() || self.refine.is_ready(&code)) {
+            self.notices.set(Cause::Model, None);
+        }
     }
 
     /// The meeting language's second-pass model comes after the live one, and again when the language changes.
@@ -604,6 +643,7 @@ impl App {
                     a.windows.ensure("chat");
                 }
             }
+            a.forget_old_model();
             a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
         });
         let w1 = w.clone();
