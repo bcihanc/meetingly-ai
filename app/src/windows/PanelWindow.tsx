@@ -262,6 +262,7 @@ function Suggestions({ state, aiReady, onOff }: { state: SuggestionsState; aiRea
   const [busy, setBusy] = useState(false)
   useEvent("chat:busy", setBusy)
   const use = (id: string) => void api.invoke("suggestions:use", id).catch(() => {})
+  const failed = Boolean(state.error) && !state.updating
 
   return (
     <aside className="flex w-[200px] shrink-0 flex-col border-r border-white/10 bg-white/[0.02]">
@@ -286,7 +287,8 @@ function Suggestions({ state, aiReady, onOff }: { state: SuggestionsState; aiRea
         </p>
       )}
       <div className="scroll min-h-0 flex-1 space-y-0.5 px-1 pb-1">
-        {state.items.length === 0 ? (
+        {failed && <p role="alert" className="break-words px-1.5 py-1 text-[11px] leading-snug text-rose-300">{state.error}</p>}
+        {state.items.length === 0 && !failed && (
           <p className="px-1.5 py-1 text-[11px] leading-snug text-white/35">
             {!aiReady
               ? t("Suggested questions need an API key or a local model.")
@@ -294,20 +296,19 @@ function Suggestions({ state, aiReady, onOff }: { state: SuggestionsState; aiRea
                 ? t("Reading the conversation…")
                 : t("Questions show up here as the conversation goes.")}
           </p>
-        ) : (
-          state.items.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              disabled={busy}
-              onClick={() => use(s.id)}
-              title={s.text}
-              className="line-clamp-3 w-full animate-fade-in rounded-md px-1.5 py-1 text-left text-[12px] leading-snug text-white/85 transition-colors hover:bg-white/[0.07] hover:text-white disabled:opacity-45"
-            >
-              {s.text}
-            </button>
-          ))
         )}
+        {state.items.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            disabled={busy}
+            onClick={() => use(s.id)}
+            title={s.text}
+            className="line-clamp-3 w-full animate-fade-in rounded-md px-1.5 py-1 text-left text-[12px] leading-snug text-white/85 transition-colors hover:bg-white/[0.07] hover:text-white disabled:opacity-45"
+          >
+            {s.text}
+          </button>
+        ))}
       </div>
       <div className="space-y-px border-t border-white/10 p-1">
         {QUICK_ACTIONS.map((a) => (

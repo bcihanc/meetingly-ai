@@ -678,7 +678,7 @@ impl ChatService {
             st.probe_failure = Some((reason.clone(), now_ms()));
         }
         // The listening limit's own message already says auto-answer is paused.
-        let text = if code == "listening_limit" { reason } else { format!("{} {reason}", t("Auto-answer is paused.")) };
+        let text = if code == "listening_limit" { reason } else { format!("{} {reason}", t("Auto-answer is not working right now.")) };
         self.push(Some(session), None, "assistant", "error", text);
     }
 

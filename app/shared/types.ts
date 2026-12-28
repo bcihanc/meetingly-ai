@@ -458,6 +458,8 @@ export interface SuggestionsState {
   items: Suggestion[]
   /** A refresh is in flight. */
   updating: boolean
+  /** Why the last refresh failed. Rust app only. */
+  error?: string
 }
 
 export type QuickActionId = "say" | "ask" | "recap"

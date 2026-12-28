@@ -8,7 +8,7 @@
 use crate::chat::ChatService;
 use crate::events::Events;
 use crate::i18n::{lower, t};
-use crate::llm::{ai_ready, Chat, Message, Task};
+use crate::llm::{ai_ready, describe_relay_error, Chat, Message, Task};
 use crate::meetings::now_ms;
 use crate::settings::SettingsStore;
 use crate::shared::SHARED;
@@ -52,6 +52,8 @@ struct State {
     last_run_at: f64,
     seen_chars: usize,
     failed_at: f64,
+    /// Why the last run failed, for the rail. Only the page gets it, because it can hold the server's words.
+    error: Option<String>,
     stopped: bool,
     generation: u64,
 }
@@ -129,7 +131,11 @@ impl SuggestionService {
 
     pub fn state(&self) -> Value {
         let s = self.state.lock().unwrap();
-        json!({ "topic": s.topic, "items": s.items, "updating": s.updating })
+        let mut state = json!({ "topic": s.topic, "items": s.items, "updating": s.updating });
+        if let Some(error) = &s.error {
+            state["error"] = json!(error);
+        }
+        state
     }
 
     fn enabled(&self) -> bool {
@@ -167,7 +173,7 @@ impl SuggestionService {
             s.timer += 1;
             // Also when there is nothing to forget: a run may have read the transcript and not said so yet.
             s.generation += 1;
-            if s.topic.is_empty() && s.items.is_empty() && !s.updating && s.seen_chars == 0 && !s.stopped {
+            if s.topic.is_empty() && s.items.is_empty() && !s.updating && s.seen_chars == 0 && !s.stopped && s.error.is_none() {
                 return;
             }
             *s = State { generation: s.generation, timer: s.timer, ..Default::default() };
@@ -270,6 +276,7 @@ impl SuggestionService {
                 if s.generation != generation {
                     return;
                 }
+                s.error = None;
                 match result {
                     Ok(res) => {
                         match parse_suggestions(&res.text) {
@@ -283,7 +290,10 @@ impl SuggestionService {
                                 let fresh: Vec<String> = questions.into_iter().filter(|q| !s.used.contains(&key(q))).collect();
                                 s.items = merge_suggestions(&s.items, fresh);
                             }
-                            None => crate::warn!("suggestions", "unreadable reply of {} characters", res.text.chars().count()),
+                            None => {
+                                crate::warn!("suggestions", "unreadable reply of {} characters", res.text.chars().count());
+                                s.error = Some(t("The model wrote no usable questions. Try again, or use another model."));
+                            }
                         }
                         s.failed_at = 0.0;
                     }
@@ -293,6 +303,7 @@ impl SuggestionService {
                             s.stopped = true;
                         }
                         crate::warn!("suggestions", "failed: {}", err.for_log());
+                        s.error = Some(describe_relay_error(&err));
                     }
                 }
                 s.updating = false;
@@ -394,13 +405,15 @@ mod tests {
         on_read: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
         /// The sentence that names the answer language.
         language: Mutex<String>,
+        /// What the next request gets, when a test says.
+        next: Mutex<Option<Result<LlmResult, LlmError>>>,
     }
 
     #[async_trait::async_trait]
     impl Chat for Fake {
         async fn chat(&self, messages: Vec<Message>, _c: Option<OnChunk>, _t: Task, _x: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
             self.sent.lock().unwrap().push(messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n"));
-            Ok(LlmResult { text: "{\"questions\":[]}".into(), tokens: 1 })
+            self.next.lock().unwrap().take().unwrap_or_else(|| Ok(LlmResult { text: "{\"questions\":[]}".into(), tokens: 1 }))
         }
         async fn vision(&self, _b: &str, _p: &str, _s: Option<&str>) -> Result<LlmResult, LlmError> {
             Ok(LlmResult::default())
@@ -451,6 +464,25 @@ mod tests {
             documents: None,
         });
         (SuggestionService::new(settings, fake.clone(), fake.clone(), chat.clone()), chat, fake)
+    }
+
+    #[tokio::test]
+    async fn a_run_that_fails_says_why_until_the_next_one_or_the_end() {
+        let (suggestions, _chat, fake) = setup();
+        let run = |next: Result<LlmResult, LlmError>| {
+            *fake.next.lock().unwrap() = Some(next);
+            suggestions.clone().refresh()
+        };
+        let good = || Ok(LlmResult { text: "{\"questions\":[\"Why?\"]}".into(), tokens: 1 });
+        run(Err(LlmError { own_key: true, ..LlmError::message("localhost:11434 is not answering. Is the server running?") })).await;
+        assert_eq!(suggestions.state(), json!({ "topic": "", "items": [], "updating": false, "error": "localhost:11434 is not answering. Is the server running?" }));
+        run(good()).await;
+        assert_eq!((suggestions.state().get("error"), suggestions.state()["items"].as_array().unwrap().len()), (None, 1));
+        run(Ok(LlmResult { text: "I would ask about the price.".into(), tokens: 1 })).await;
+        assert_eq!(suggestions.state()["error"], "The model wrote no usable questions. Try again, or use another model.");
+        assert_eq!(suggestions.state()["items"].as_array().unwrap().len(), 1, "the ones from before stay");
+        suggestions.reset();
+        assert_eq!(suggestions.state(), json!({ "topic": "", "items": [], "updating": false }));
     }
 
     #[tokio::test]

@@ -460,7 +460,7 @@ async fn a_failing_check_tells_the_user_once_why_hands_free_answers_stopped() {
     }
     let errors = h.errors();
     assert_eq!(errors.len(), 1);
-    assert!(errors[0].text.contains("Auto-answer is paused."));
+    assert!(errors[0].text.contains("Auto-answer is not working right now."));
     assert!(errors[0].text.contains("usage limit"));
 }
 
@@ -484,7 +484,7 @@ async fn server_trouble_is_said_after_three_failures_in_a_row_and_a_working_chec
     h.fail_last(down());
     tick().await;
     assert_eq!(h.errors().len(), 1);
-    assert!(h.errors()[0].text.contains("Auto-answer is paused."));
+    assert!(h.errors()[0].text.contains("Auto-answer is not working right now."));
 }
 
 #[tokio::test]
