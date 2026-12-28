@@ -159,9 +159,12 @@ export interface InvokeMap {
   "documents:toggle": (id: string, enabled: boolean) => DocumentInfo[]
   "documents:remove": (id: string) => DocumentInfo[]
 
-  /** Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). */
-  "audio:start": (opts: { source: string; deviceId: string }) => { warnings: string[] }
-  "audio:stop": () => void
+  /**
+   * Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). `number`
+   * grows with every start, so that a late start or stop does nothing to a newer capture.
+   */
+  "audio:start": (opts: { source: string; deviceId: string; number: number }) => { warnings: string[] }
+  "audio:stop": (number: number) => void
   "audio:devices": () => { id: string; label: string; isMonitor: boolean }[]
 
 }

@@ -570,6 +570,63 @@ impl Drop for AudioCapture {
     }
 }
 
+/// The capture that runs. The page starts one for each session and for each change of the source, and numbers them, so
+/// that a late start or stop does nothing to a newer one. What ends a session stops only the sound of that session.
+#[derive(Default)]
+pub struct CurrentCapture(Mutex<Running>);
+
+#[derive(Default)]
+struct Running {
+    newest: f64,
+    /// With the number of its session.
+    capture: Option<(u64, AudioCapture)>,
+}
+
+impl CurrentCapture {
+    /// Makes room for this one. False when a newer one has begun.
+    pub fn begin(&self, number: f64) -> bool {
+        let mut running = self.0.lock().unwrap();
+        let newer = number > running.newest;
+        if newer {
+            running.newest = number;
+            running.capture = None;
+        }
+        newer
+    }
+
+    /// The devices of this one are open now.
+    pub fn set(&self, number: f64, session: u64, capture: AudioCapture) {
+        let mut running = self.0.lock().unwrap();
+        if number == running.newest {
+            running.capture = Some((session, capture));
+        }
+    }
+
+    pub fn stop(&self, number: f64) {
+        let mut running = self.0.lock().unwrap();
+        if number == running.newest {
+            running.capture = None;
+        }
+    }
+
+    /// This session is over.
+    pub fn session_over(&self, session: u64) {
+        let mut running = self.0.lock().unwrap();
+        if running.capture.as_ref().is_some_and(|(of, _)| *of <= session) {
+            running.capture = None;
+        }
+    }
+
+    pub fn take(&self) -> Option<AudioCapture> {
+        self.0.lock().unwrap().capture.take().map(|(_, capture)| capture)
+    }
+
+    /// See `AudioCapture::hand_on`.
+    pub fn hand_on(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        self.0.lock().unwrap().capture.as_ref().map(|(_, capture)| capture.hand_on())
+    }
+}
+
 /// Mixes the sides until it is told to stop: resampled into their queues, and from there out in chunks. When somebody
 /// asks for it, what does not fill a chunk goes out too.
 fn mix(mut mixer: Mixer, stop: &AtomicBool, hand_on: &mpsc::Receiver<oneshot::Sender<()>>, changes: &mpsc::Receiver<Change>, to: &Listeners) {
@@ -700,7 +757,7 @@ fn start_on<D: Devices>(source: &str, listeners: Listeners, pace: Pace, devices:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::session::tests::until;
     use std::collections::HashMap;
@@ -1049,6 +1106,38 @@ mod tests {
         let (_, changes) = mpsc::channel();
         std::thread::spawn(move || mix(Mixer::new([Some(mic), Some(sys)]), &stops, &asked, &changes, &to));
         (AudioCapture { stop, hand_on, reports: Arc::new(Reports(Mutex::new(None))), goes_on: Mutex::new(None) }, inbox)
+    }
+
+    /// A capture without devices, and whether it still runs.
+    pub(crate) fn idle_capture() -> (AudioCapture, impl Fn() -> bool) {
+        let (capture, _) = capture(Arc::new(|_| {}));
+        let stop = capture.stop.clone();
+        (capture, move || !stop.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_capture_counts_and_a_session_ends_only_its_own() {
+        let current = CurrentCapture::default();
+        let open = |number: f64, session: u64| {
+            let (capture, runs) = idle_capture();
+            current.set(number, session, capture);
+            runs
+        };
+        assert!(current.begin(1.0));
+        let first = open(1.0, 1);
+        current.session_over(0);
+        assert!(first(), "that session was over before this one began");
+
+        // The next session has its own. Everything about the first comes late now.
+        assert!(current.begin(2.0) && !first());
+        let second = open(2.0, 2);
+        assert!(!current.begin(1.0), "a start that was overtaken");
+        assert!(!open(1.0, 1)(), "devices that opened too late are closed again");
+        current.stop(1.0);
+        current.session_over(1);
+        assert!(second() && current.hand_on().is_some());
+        current.session_over(2);
+        assert!(!second() && current.take().is_none());
     }
 
     #[tokio::test]

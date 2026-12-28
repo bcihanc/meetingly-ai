@@ -3,7 +3,7 @@
 
 use crate::archive;
 use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
-use crate::audio_capture::{self, AudioCapture, Listeners};
+use crate::audio_capture::{self, CurrentCapture, Listeners};
 use crate::chat::{ChatDeps, ChatService};
 use crate::disk;
 use crate::documents::{self, DocumentStore};
@@ -64,7 +64,8 @@ pub struct App {
     /// Quit has said that a meeting is not on the disk. The next one goes through.
     asked_to_quit: AtomicBool,
     notices: Arc<Notices>,
-    audio: Arc<Mutex<Option<AudioCapture>>>,
+    audio: Arc<CurrentCapture>,
+    follower: SessionFollower,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
     own_key_pending: AtomicBool,
     /// The meeting `meetings:show` asked for, until the panel takes it.
@@ -145,6 +146,41 @@ pub fn session_changed(was: Option<bool>, now: Option<bool>, chat: &ChatService,
         chat.reset_heard();
     }
     suggestions.reset();
+}
+
+/// What follows from a change of the session. An event can arrive late, when the next session has begun already, and
+/// two can overtake each other. So this goes by the session as it is now, and never by the event.
+pub struct SessionFollower {
+    /// What `RecordingSession::ended` was at the last look.
+    ended: Mutex<Option<bool>>,
+    /// Held from the look at the session until the page has it, so that the page gets the newest state last.
+    telling: Mutex<()>,
+}
+
+impl Default for SessionFollower {
+    fn default() -> SessionFollower {
+        SessionFollower { ended: Mutex::new(Some(false)), telling: Mutex::default() }
+    }
+}
+
+impl SessionFollower {
+    pub fn changed(&self, session: &RecordingSession, chat: &ChatService, suggestions: &SuggestionService, sound: &CurrentCapture) {
+        {
+            let mut was = self.ended.lock().unwrap();
+            let now = session.ended();
+            session_changed(*was, now, chat, suggestions);
+            *was = now;
+        }
+        // The microphone is free as soon as Finish is pressed.
+        if let (newest, true) = session.newest_is_over() {
+            sound.session_over(newest);
+        }
+    }
+
+    pub fn tell(&self, session: &RecordingSession, page: impl FnOnce(Value)) {
+        let _in_order = self.telling.lock().unwrap();
+        page(session.state());
+    }
 }
 
 /// A finished utterance, on whichever thread the speech engine handed it on: the on-device one reads its worker on a
@@ -254,7 +290,7 @@ impl App {
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
-        let audio: Arc<Mutex<Option<AudioCapture>>> = Default::default();
+        let audio: Arc<CurrentCapture> = Default::default();
         let captured = audio.clone();
         let practice = PracticeService::new(PracticeDeps {
             session: session.clone(),
@@ -265,7 +301,7 @@ impl App {
             documents: documents.clone(),
             voice: Arc::new(SystemVoice::default()),
             hand_on_sound: Arc::new(move || {
-                let out = captured.lock().unwrap().as_ref().map(AudioCapture::hand_on);
+                let out = captured.hand_on();
                 Box::pin(async move {
                     if let Some(out) = out {
                         out.await;
@@ -317,6 +353,7 @@ impl App {
             asked_to_quit: AtomicBool::new(false),
             notices: Default::default(),
             audio,
+            follower: Default::default(),
             last_transcript: last_transcript.clone(),
             own_key_pending: AtomicBool::new(false),
             meeting_pending: Mutex::new(None),
@@ -558,28 +595,16 @@ impl App {
         self.session.events.on("started", move |_| session_started(&chat, &suggestions));
         let w = self.windows.clone();
         let me = Arc::downgrade(self);
-        let ended = Mutex::new(Some(false));
-        self.session.events.on("state", move |state| {
+        self.session.events.on("state", move |_| {
             let Some(a) = me.upgrade() else { return };
-            {
-                // As it is now: events from two threads can arrive in the wrong order.
-                let mut was = ended.lock().unwrap();
-                let now = a.session.ended();
-                session_changed(*was, now, &a.chat, &a.suggestions);
-                *was = now;
-            }
-            // The microphone is free as soon as Finish is pressed.
-            let over = state["status"] == "idle" || state["finishing"] == true;
-            if over {
-                a.stop_audio();
-            }
+            a.follower.changed(&a.session, &a.chat, &a.suggestions, &a.audio);
             if !a.windows.is_quitting() {
                 a.fit_panel();
-                if !over {
+                if a.session.ended().is_none() {
                     a.windows.ensure("chat");
                 }
             }
-            a.windows.broadcast("session:state", state.clone());
+            a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
         });
         let w1 = w.clone();
         self.session.events.on("transcript", move |e| w1.broadcast("session:transcript", e.clone()));
@@ -675,7 +700,7 @@ impl App {
             }
             a.windows.broadcast("settings:changed", a.settings.view());
             // Session state carries the audio source, so the capture restarts when it changes mid-session.
-            a.windows.broadcast("session:state", a.session.state());
+            a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
         });
     }
 
@@ -823,15 +848,8 @@ impl App {
 
     /// Before Finish: what was said up to the press is still on its way through the mixer, and belongs to the session.
     async fn finish_audio(&self) {
-        let capture = self.audio.lock().unwrap().take();
-        if let Some(c) = capture {
+        if let Some(c) = self.audio.take() {
             c.finish().await;
-        }
-    }
-
-    fn stop_audio(&self) {
-        if let Some(c) = self.audio.lock().unwrap().take() {
-            c.stop();
         }
     }
 
@@ -948,11 +966,14 @@ impl App {
             "session:last-utterance" => Ok(serde_json::to_value(self.session.last_to_answer()).unwrap_or(Value::Null)),
             "audio:start" => {
                 let v = arg(0);
-                self.stop_audio();
+                // What is wrong with the sound can change at any time, so it comes as a notice and not as a warning.
+                let started = Ok(json!({ "warnings": [] }));
+                let number = v["number"].as_f64().unwrap_or(0.0);
                 // Smoke runs feed a speech file instead: never the real microphone or system sound.
-                if std::env::var("IGPT_SMOKE").is_ok() {
-                    return Ok(json!({ "warnings": [] }));
+                if !self.audio.begin(number) || std::env::var("IGPT_SMOKE").is_ok() {
+                    return started;
                 }
+                let (of, _) = self.session.newest_is_over();
                 let session = self.session.clone();
                 let handle = self.handle.clone();
                 let target = label.to_string();
@@ -967,12 +988,15 @@ impl App {
                 };
                 let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), listeners)
                     .inspect_err(|why| self.practice.microphone_failed(why))?;
-                *self.audio.lock().unwrap() = Some(capture);
-                // What is wrong with the sound can change at any time, so it comes as a notice.
-                Ok(json!({ "warnings": [] }))
+                self.audio.set(number, of, capture);
+                // It may have ended while the devices opened.
+                if let (newest, true) = self.session.newest_is_over() {
+                    self.audio.session_over(newest);
+                }
+                started
             }
             "audio:stop" => {
-                self.stop_audio();
+                self.audio.stop(arg(0).as_f64().unwrap_or(0.0));
                 ok
             }
             "audio:devices" => Ok(serde_json::to_value(audio_capture::list_inputs()).unwrap_or(json!([]))),

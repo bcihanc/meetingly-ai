@@ -316,6 +316,12 @@ impl RecordingSession {
         st.over().then_some(st.private)
     }
 
+    /// The number of the newest session, and whether it is over, read at once.
+    pub fn newest_is_over(&self) -> (u64, bool) {
+        let st = self.state.lock().unwrap();
+        (st.session, st.over())
+    }
+
     /// Whether the current session, or the last one until the next start, is a practice.
     pub fn is_practice(&self) -> bool {
         self.state.lock().unwrap().practice
@@ -2209,6 +2215,58 @@ pub(crate) mod tests {
         until("the new engine", || session.state()["notice"].is_null()).await;
         let second = socket.lock().unwrap().clone().unwrap();
         assert!(!Arc::ptr_eq(&first, &second) && second.is_open());
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_comes_late_leaves_the_next_meeting_its_sound() {
+        // As in App::wire_events and "audio:start". The page opens the microphone of each session.
+        let (session, _, _m) = setup();
+        let deps = ChatDeps {
+            settings: session.deps.settings.clone(),
+            llm: Arc::new(Llm::new(session.deps.settings.clone())),
+            session: session.clone(),
+            capture: Arc::new(|| Box::pin(async { Err::<Capture, _>("no screen".to_string()) })),
+            hide_for_capture: None,
+            can_auto_answer: None,
+            documents: None,
+        };
+        let chat = ChatService::new(deps);
+        let suggestions = SuggestionService::new(session.deps.settings.clone(), Arc::new(Llm::new(session.deps.settings.clone())), session.clone(), chat.clone());
+        let (follower, sound) = (Arc::new(crate::app::SessionFollower::default()), Arc::new(crate::audio_capture::CurrentCapture::default()));
+        let told = Arc::new(Mutex::new(vec![]));
+        let (late, go_on) = std::sync::mpsc::channel::<()>();
+        let (late, stood_still) = (Mutex::new(Some(late)), Arc::new(AtomicBool::new(false)));
+        let (s, f, audio, log, still) = (Arc::downgrade(&session), follower.clone(), sound.clone(), told.clone(), stood_still.clone());
+        let go_on = Mutex::new(go_on);
+        session.events.on("state", move |state| {
+            // The first listener that hears of the end stands still until the next meeting records.
+            if state["status"] == "idle" && !still.swap(true, Ordering::SeqCst) {
+                let _ = go_on.lock().unwrap().recv();
+            }
+            let session = s.upgrade().unwrap();
+            f.changed(&session, &chat, &suggestions, &audio);
+            f.tell(&session, |state| log.lock().unwrap().push(state["status"].as_str().unwrap().to_string()));
+        });
+        let listen = |number: f64| {
+            let (capture, runs) = crate::audio_capture::tests::idle_capture();
+            assert!(sound.begin(number));
+            sound.set(number, session.newest_is_over().0, capture);
+            runs
+        };
+        session.start().await.unwrap();
+        let first = listen(1.0);
+        let s = session.clone();
+        let ending = std::thread::spawn(move || drop(s.cancel()));
+        until("the end", || stood_still.load(Ordering::SeqCst)).await;
+        session.start().await.unwrap();
+        let second = listen(2.0);
+        drop(late.lock().unwrap().take());
+        ending.join().unwrap();
+        assert!(!first() && second(), "the new meeting is heard");
+        assert_eq!(told.lock().unwrap().last().map(String::as_str), Some("recording"), "and the page knows that it runs");
+        session.cancel();
+        assert!(!second());
+        assert_eq!(told.lock().unwrap().last().map(String::as_str), Some("idle"));
     }
 
     #[tokio::test]
