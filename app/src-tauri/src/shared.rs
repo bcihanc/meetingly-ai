@@ -44,10 +44,8 @@ pub struct Shared {
     pub answer_format: String,
     pub answer_lengths: BTreeMap<String, AnswerLength>,
     pub answer_memory_minutes: Vec<u32>,
-    pub default_shortcuts: BTreeMap<String, String>,
-    pub legacy_default_shortcuts: BTreeMap<String, String>,
-    pub retired_default_shortcuts: BTreeMap<String, String>,
-    pub saved_default_shortcuts: BTreeMap<String, String>,
+    default_shortcuts: DefaultShortcuts,
+    pub retired_default_shortcuts: BTreeMap<String, Vec<String>>,
     pub default_system_prompt: String,
     pub legacy_default_system_prompts: Vec<String>,
     pub default_prompt: Value,
@@ -57,6 +55,23 @@ pub struct Shared {
     pub cloud_setting_keys: Vec<String>,
     pub invoke_channels: Vec<String>,
     pub event_channels: Vec<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct DefaultShortcuts {
+    mac: BTreeMap<String, String>,
+    other: BTreeMap<String, String>,
+}
+
+impl Shared {
+    /// The keys of every action on this system, until the user changes them.
+    pub fn default_shortcuts(&self) -> &BTreeMap<String, String> {
+        self.default_shortcuts_on(cfg!(target_os = "macos"))
+    }
+
+    pub fn default_shortcuts_on(&self, mac: bool) -> &BTreeMap<String, String> {
+        if mac { &self.default_shortcuts.mac } else { &self.default_shortcuts.other }
+    }
 }
 
 pub static SHARED: LazyLock<Shared> =
@@ -83,7 +98,7 @@ mod tests {
         let turkish = language("tr");
         assert!(turkish.said_aloud().starts_with(&turkish.instruction) && turkish.said_aloud().contains("yapıyoruz") && !turkish.instruction.contains("yapıyoruz"));
         assert_eq!(language("de").said_aloud(), language("de").instruction);
-        assert_eq!(SHARED.default_shortcuts.len(), 10);
+        assert_eq!(SHARED.default_shortcuts().len(), 10);
         assert!(SHARED.legacy_default_system_prompts.len() >= 4);
         assert!(SHARED.invoke_channels.iter().any(|c| c == "settings:get"));
     }

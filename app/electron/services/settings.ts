@@ -7,7 +7,6 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_SHORTCUTS,
   LANGUAGES,
-  LEGACY_DEFAULT_SHORTCUTS,
   RETIRED_DEFAULT_SHORTCUTS,
   LEGACY_DEFAULT_SYSTEM_PROMPTS,
   type Prompt,
@@ -144,12 +143,11 @@ export function normalize(s: Settings): Settings {
   )
   if (prompts.length === 0) prompts.push({ ...DEFAULT_PROMPT })
   const activePromptId = prompts.some((p) => p.id === s.activePromptId) ? s.activePromptId : prompts[0].id
-  const shortcuts = { ...DEFAULT_SHORTCUTS }
-  for (const key of Object.keys(DEFAULT_SHORTCUTS) as ShortcutAction[]) {
+  const shortcuts = { ...DEFAULT_SHORTCUTS.other }
+  for (const key of Object.keys(shortcuts) as ShortcutAction[]) {
     const v = s.shortcuts?.[key]
-    // A shortcut still on an earlier default (Ctrl+Alt chords, Ctrl+C for chat) follows the current one;
-    // custom ones stay.
-    if (typeof v === "string" && v.trim() !== LEGACY_DEFAULT_SHORTCUTS[key] && v.trim() !== RETIRED_DEFAULT_SHORTCUTS[key]) shortcuts[key] = v.trim()
+    // A shortcut still on an earlier default follows the current one; custom ones stay.
+    if (typeof v === "string" && !RETIRED_DEFAULT_SHORTCUTS[key].includes(v.trim())) shortcuts[key] = v.trim()
   }
   return {
     ...s,

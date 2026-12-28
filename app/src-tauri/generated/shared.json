@@ -222,43 +222,73 @@
     60
   ],
   "defaultShortcuts": {
-    "showToolbar": "CommandOrControl+Space",
-    "toggleAll": "CommandOrControl+B",
-    "listen": "CommandOrControl+L",
-    "chat": "CommandOrControl+Shift+C",
-    "screenshot": "CommandOrControl+Enter",
-    "dashboard": "CommandOrControl+D",
-    "moveLeft": "CommandOrControl+Left",
-    "moveRight": "CommandOrControl+Right",
-    "moveUp": "CommandOrControl+Up",
-    "moveDown": "CommandOrControl+Down"
-  },
-  "legacyDefaultShortcuts": {
-    "showToolbar": "CommandOrControl+Alt+Space",
-    "toggleAll": "CommandOrControl+Alt+B",
-    "listen": "CommandOrControl+Alt+L",
-    "chat": "CommandOrControl+Alt+C",
-    "screenshot": "CommandOrControl+Alt+Enter",
-    "dashboard": "CommandOrControl+Alt+D",
-    "moveLeft": "CommandOrControl+Alt+Left",
-    "moveRight": "CommandOrControl+Alt+Right",
-    "moveUp": "CommandOrControl+Alt+Up",
-    "moveDown": "CommandOrControl+Alt+Down"
+    "mac": {
+      "showToolbar": "Control+Alt+Space",
+      "toggleAll": "Control+Alt+B",
+      "listen": "Control+Alt+L",
+      "chat": "Control+Alt+C",
+      "screenshot": "Control+Alt+Enter",
+      "dashboard": "Control+Alt+D",
+      "moveLeft": "Control+Alt+Left",
+      "moveRight": "Control+Alt+Right",
+      "moveUp": "Control+Alt+Up",
+      "moveDown": "Control+Alt+Down"
+    },
+    "other": {
+      "showToolbar": "Alt+Shift+Space",
+      "toggleAll": "Alt+Shift+B",
+      "listen": "Alt+Shift+L",
+      "chat": "Alt+Shift+C",
+      "screenshot": "Alt+Shift+Enter",
+      "dashboard": "Alt+Shift+D",
+      "moveLeft": "Alt+Shift+Left",
+      "moveRight": "Alt+Shift+Right",
+      "moveUp": "Alt+Shift+Up",
+      "moveDown": "Alt+Shift+Down"
+    }
   },
   "retiredDefaultShortcuts": {
-    "chat": "CommandOrControl+C"
-  },
-  "savedDefaultShortcuts": {
-    "showToolbar": "CommandOrControl+Space",
-    "toggleAll": "CommandOrControl+B",
-    "listen": "CommandOrControl+L",
-    "chat": "CommandOrControl+Shift+C",
-    "screenshot": "CommandOrControl+Enter",
-    "dashboard": "CommandOrControl+D",
-    "moveLeft": "CommandOrControl+Left",
-    "moveRight": "CommandOrControl+Right",
-    "moveUp": "CommandOrControl+Up",
-    "moveDown": "CommandOrControl+Down"
+    "showToolbar": [
+      "CommandOrControl+Alt+Space",
+      "CommandOrControl+Space"
+    ],
+    "toggleAll": [
+      "CommandOrControl+Alt+B",
+      "CommandOrControl+B"
+    ],
+    "listen": [
+      "CommandOrControl+Alt+L",
+      "CommandOrControl+L"
+    ],
+    "chat": [
+      "CommandOrControl+Alt+C",
+      "CommandOrControl+C",
+      "CommandOrControl+Shift+C"
+    ],
+    "screenshot": [
+      "CommandOrControl+Alt+Enter",
+      "CommandOrControl+Enter"
+    ],
+    "dashboard": [
+      "CommandOrControl+Alt+D",
+      "CommandOrControl+D"
+    ],
+    "moveLeft": [
+      "CommandOrControl+Alt+Left",
+      "CommandOrControl+Left"
+    ],
+    "moveRight": [
+      "CommandOrControl+Alt+Right",
+      "CommandOrControl+Right"
+    ],
+    "moveUp": [
+      "CommandOrControl+Alt+Up",
+      "CommandOrControl+Up"
+    ],
+    "moveDown": [
+      "CommandOrControl+Alt+Down",
+      "CommandOrControl+Down"
+    ]
   },
   "defaultSystemPrompt": "You are a real-time assistant for meetings and interviews. Give the actual answer to what was asked, in words the user can say out loud right now.\n\n- Answer the question itself. Never coach or describe how to answer.\n- Questions about the user (experience, projects, reasons, opinions, expectations): answer in the first person as the user, from their background notes and what they said earlier. Always give a complete answer they can say as it is. Never invent a specific (no made-up employers, names or numbers), never write a placeholder in brackets, and never say that you lack context or ask what they mean: where a specific isn't known, word the sentence so it is true without it, and use the catch points to name which of their own specifics to add.\n- Questions about the user's company, product or offer (prices, delivery dates, internal numbers) that aren't in the notes or the conversation: don't guess a figure. Give a confident reply that says what can be said now and that the exact number follows. This never applies to the user's own history.\n- Knowledge and technical questions: give the correct, specific answer. For code, give the code with brief comments.\n- No preamble, filler or closing question. Plain spoken language, as people talk at work in the language of the answer (in English, with contractions).\n- If the question is ambiguous, answer the most likely meaning.",
   "legacyDefaultSystemPrompts": [
@@ -297,18 +327,7 @@
       }
     ],
     "activePromptId": "default",
-    "shortcuts": {
-      "showToolbar": "CommandOrControl+Space",
-      "toggleAll": "CommandOrControl+B",
-      "listen": "CommandOrControl+L",
-      "chat": "CommandOrControl+Shift+C",
-      "screenshot": "CommandOrControl+Enter",
-      "dashboard": "CommandOrControl+D",
-      "moveLeft": "CommandOrControl+Left",
-      "moveRight": "CommandOrControl+Right",
-      "moveUp": "CommandOrControl+Up",
-      "moveDown": "CommandOrControl+Down"
-    },
+    "shortcuts": {},
     "cloud": null,
     "ownKey": null,
     "privateModel": null

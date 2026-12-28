@@ -9,7 +9,7 @@ It adds:
 - **A private model.** A second endpoint, such as Ollama on your computer. After a meeting that you keep on this computer, only this model gets its text, for the report and for your questions.
 - **Documents.** Your CV and notes as PDF, DOCX, TXT or MD files, as background for answers.
 - **Practice.** The app asks questions aloud, you answer aloud, and it writes feedback.
-- **Your own shortcuts.** *Settings*, at the end, lists the keys that work in every app. Change them there, or turn them off.
+- **Your own shortcuts.** They work in every app: Ctrl+Option on a Mac, Alt+Shift on Windows and Linux, together with L (listen), C (answers), Enter (analyze the screen), B (hide or show the windows), Space (toolbar) or an arrow (move the toolbar). Change them or turn them off at the end of *Settings*, for example when a window manager uses the same keys.
 
 There are no installers. After the steps in [Development](#development), build the app in `app/` (macOS):
 

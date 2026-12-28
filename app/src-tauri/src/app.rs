@@ -127,9 +127,25 @@ fn active_shortcuts(saved: &BTreeMap<String, String>, hosted: bool) -> Vec<(Stri
         .collect()
 }
 
-fn tray_tooltip(shortcuts: &BTreeMap<String, String>) -> String {
-    let key = shortcuts.get("showToolbar").map_or("", |keys| keys.trim()).replace("CommandOrControl", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
-    if key.is_empty() { "Meetingly".into() } else { tv("Meetingly ({key} shows the toolbar)", &[("key", key)]) }
+/// The keys as people know them (keysLabel in src/lib/shortcuts.ts): "⌃⌥Space" on a Mac, "Alt+Shift+Space" elsewhere.
+fn keys_label(keys: &str, mac: bool) -> String {
+    let name = |key: &str| match key {
+        "CommandOrControl" => if mac { "⌘" } else { "Ctrl" }.into(),
+        "Control" => if mac { "⌃" } else { "Ctrl" }.into(),
+        "Alt" if mac => "⌥".into(),
+        "Shift" if mac => "⇧".into(),
+        "Super" => "Win".into(),
+        "Space" => t("Space"),
+        key => key.to_string(),
+    };
+    keys.split('+').map(name).collect::<Vec<_>>().join(if mac { "" } else { "+" })
+}
+
+fn tray_tooltip(shortcuts: &BTreeMap<String, String>, mac: bool) -> String {
+    match shortcuts.get("showToolbar").map(|keys| keys.trim()).filter(|keys| !keys.is_empty()) {
+        Some(keys) => tv("Meetingly ({key} shows the toolbar)", &[("key", keys_label(keys, mac))]),
+        None => "Meetingly".into(),
+    }
 }
 
 /// SavedEndpoint in shared/types.ts.
@@ -463,7 +479,7 @@ impl App {
         let mut failed = vec![];
         let shortcuts = self.settings.get().shortcuts;
         if let Some(tray) = self.handle.tray_by_id("main") {
-            let _ = tray.set_tooltip(Some(tray_tooltip(&shortcuts)));
+            let _ = tray.set_tooltip(Some(tray_tooltip(&shortcuts, cfg!(target_os = "macos"))));
         }
         for (action, accelerator) in active_shortcuts(&shortcuts, hosted_enabled()) {
             let me = Arc::downgrade(self);
@@ -648,7 +664,7 @@ impl App {
         }
         let me = Arc::downgrade(self);
         let icon = h.default_window_icon().cloned();
-        let mut builder = TrayIconBuilder::with_id("main").menu(&menu).tooltip(tray_tooltip(&self.settings.get().shortcuts)).on_menu_event(move |app, event| {
+        let mut builder = TrayIconBuilder::with_id("main").menu(&menu).tooltip(tray_tooltip(&self.settings.get().shortcuts, cfg!(target_os = "macos"))).on_menu_event(move |app, event| {
             let Some(a) = me.upgrade() else { return };
             match event.id().as_ref() {
                 "show" => a.windows.center_main(),
@@ -1012,6 +1028,7 @@ pub(crate) fn dev_platform_dir() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tauri_plugin_global_shortcut::Modifiers;
 
     #[test]
     fn the_renderer_cannot_change_identity_or_credentials() {
@@ -1041,20 +1058,30 @@ mod tests {
         // Keys that cannot be read are tried, so that the settings hear of them.
         assert_eq!(names(false), ["chat", "showToolbar", "toggleAll"]);
         assert_eq!(names(true), ["chat", "dashboard", "showToolbar", "toggleAll"]);
-        let defaults = &crate::shared::SHARED.default_shortcuts;
-        let on = |hosted| defaults.iter().filter(|(action, keys)| !keys.is_empty() && (*action != "dashboard" || hosted)).count();
-        for hosted in [false, true] {
-            let active = active_shortcuts(defaults, hosted);
-            assert_eq!(active.len(), on(hosted), "no two defaults have the same keys");
-            assert!(active.iter().all(|(_, keys)| keys.parse::<Shortcut>().is_ok()));
+    }
+
+    #[test]
+    fn the_defaults_leave_the_keys_of_other_apps_and_of_the_keyboard_alone() {
+        for mac in [true, false] {
+            let defaults = crate::shared::SHARED.default_shortcuts_on(mac);
+            let active = active_shortcuts(defaults, true);
+            assert_eq!(active.len(), 10, "all are on, and no two have the same keys");
+            for (action, keys) in active {
+                let held = keys.parse::<Shortcut>().unwrap().mods;
+                // Ctrl and Option on a Mac, and never ⌘. Elsewhere never Ctrl with Alt, which is AltGr on Windows.
+                assert_eq!(held, if mac { Modifiers::CONTROL | Modifiers::ALT } else { Modifiers::ALT | Modifiers::SHIFT }, "{action}: {keys}");
+            }
         }
     }
 
     #[test]
     fn the_tray_names_the_toolbar_s_keys_when_it_has_some() {
-        let tooltip = |keys: &str| tray_tooltip(&BTreeMap::from([("showToolbar".to_string(), keys.to_string())]));
-        assert!(tooltip("CommandOrControl+Space").contains("+Space shows the toolbar"));
-        assert_eq!((tooltip(""), tray_tooltip(&BTreeMap::new())), ("Meetingly".into(), "Meetingly".into()));
+        let tooltip = |keys: &str, mac| tray_tooltip(&BTreeMap::from([("showToolbar".to_string(), keys.to_string())]), mac);
+        assert_eq!(tooltip("Control+Alt+Space", true), "Meetingly (⌃⌥Space shows the toolbar)");
+        assert_eq!(tooltip("Alt+Shift+Space", false), "Meetingly (Alt+Shift+Space shows the toolbar)");
+        assert_eq!(tooltip("CommandOrControl+Shift+K", true), "Meetingly (⌘⇧K shows the toolbar)");
+        i18n::in_language("tr", || assert_eq!(tooltip("Control+Alt+Space", true), "Meetingly (⌃⌥Boşluk araç çubuğunu gösterir)"));
+        assert_eq!((tooltip("", true), tray_tooltip(&BTreeMap::new(), true)), ("Meetingly".into(), "Meetingly".into()));
     }
 
     #[test]

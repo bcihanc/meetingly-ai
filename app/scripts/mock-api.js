@@ -2,7 +2,7 @@
 //   window.mock.set("chat:history", [...])   what a channel answers: a value, or a function of the arguments
 //   window.mock.emit("session:state", {...}) call the listeners the interface registered
 //   window.mock.calls                        every invoke so far, as [channel, ...args]
-import { DEFAULT_SETTINGS } from "../shared/types"
+import { DEFAULT_SETTINGS, DEFAULT_SHORTCUTS } from "../shared/types"
 import { version } from "../package.json"
 
 const listeners = {}
@@ -14,6 +14,7 @@ const emit = (channel, payload) => {
 
 let settings = {
   ...DEFAULT_SETTINGS,
+  shortcuts: DEFAULT_SHORTCUTS.mac,
   ownKey: { baseUrl: "http://localhost:11434/v1", model: "demo", hasKey: false },
   version,
   platform: "darwin",

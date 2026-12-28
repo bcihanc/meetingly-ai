@@ -141,7 +141,7 @@ pub fn normalize(s: &Value) -> Settings {
         _ => prompts[0].id.clone(),
     };
 
-    let mut shortcuts = SHARED.default_shortcuts.clone();
+    let mut shortcuts = SHARED.default_shortcuts().clone();
     for (action, keys) in shortcuts.iter_mut() {
         if let Some(chosen) = s.get("shortcuts").and_then(|x| x.get(action)).and_then(Value::as_str) {
             *keys = chosen.trim().to_string();
@@ -363,8 +363,7 @@ impl SettingsStore {
                     }
                     // v4: until then every shortcut was saved, also those that nobody had changed.
                     if v < 4 {
-                        let earlier = [&SHARED.legacy_default_shortcuts, &SHARED.retired_default_shortcuts, &SHARED.saved_default_shortcuts];
-                        keep_chosen_shortcuts(&mut raw, |action, keys| earlier.iter().any(|defaults| defaults.get(action).is_some_and(|d| d == keys)));
+                        keep_chosen_shortcuts(&mut raw, |action, keys| SHARED.retired_default_shortcuts.get(action).is_some_and(|old| old.iter().any(|d| d == keys)));
                     }
                     return normalize(&merge(&SHARED.default_settings, &raw));
                 }
@@ -379,7 +378,7 @@ impl SettingsStore {
     fn persist(&self) {
         let mut v = serde_json::to_value(&*self.data.lock().unwrap()).unwrap_or_default();
         v["__v"] = json!(SETTINGS_VERSION);
-        keep_chosen_shortcuts(&mut v, |action, keys| SHARED.default_shortcuts.get(action).is_some_and(|d| d == keys));
+        keep_chosen_shortcuts(&mut v, |action, keys| SHARED.default_shortcuts().get(action).is_some_and(|d| d == keys));
         let result = (|| -> std::io::Result<()> {
             if let Some(dir) = self.file.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -480,7 +479,7 @@ mod tests {
 
     #[test]
     fn a_shortcut_of_an_older_profile_follows_the_defaults_unless_somebody_has_chosen_it() {
-        let now = &SHARED.default_shortcuts;
+        let now = SHARED.default_shortcuts();
         let file = tmp("shortcuts");
         // The defaults of three earlier versions, a choice, and one that is off.
         let saved = json!({ "__v": 3, "shortcuts": { "listen": "CommandOrControl+Alt+L", "chat": "CommandOrControl+C", "screenshot": "CommandOrControl+Enter", "toggleAll": " F9 ", "moveUp": "" } });
@@ -490,6 +489,14 @@ mod tests {
             assert_eq!(s[action], now[action], "{action}");
         }
         assert_eq!((s["toggleAll"].as_str(), s["moveUp"].as_str()), ("F9", ""));
+        // Every default that there ever was, one after the other.
+        let most = SHARED.retired_default_shortcuts.values().map(Vec::len).max().unwrap();
+        for i in 0..most {
+            let saved: std::collections::BTreeMap<_, _> = SHARED.retired_default_shortcuts.iter().map(|(action, old)| (action, &old[i.min(old.len() - 1)])).collect();
+            let file = tmp("every-default");
+            std::fs::write(&file, json!({ "__v": 3, "shortcuts": saved }).to_string()).unwrap();
+            assert_eq!(&SettingsStore::new(file, meta()).get().shortcuts, now);
+        }
     }
 
     #[test]
@@ -503,7 +510,7 @@ mod tests {
         // The others are not in the file, so that they follow DEFAULT_SHORTCUTS when that changes.
         let raw = || serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(raw()["shortcuts"], json!({ "listen": "" }));
-        store.update(&json!({ "shortcuts": SHARED.default_shortcuts }), Origin::Local);
+        store.update(&json!({ "shortcuts": SHARED.default_shortcuts() }), Origin::Local);
         assert_eq!(raw()["shortcuts"], json!({}));
     }
 

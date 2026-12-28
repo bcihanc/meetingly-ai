@@ -17,10 +17,13 @@ describe("readKeys", () => {
     expect(readKeys(press("ArrowLeft", "⌃⌥"), true)).toEqual({ keys: "Control+Alt+Left" })
     expect(readKeys(press("Digit4", "⌘"), false)).toEqual({ keys: "Super+4" })
     expect(readKeys(press("Space", "⌥"), true)).toEqual({ keys: "Alt+Space" })
-    // What every default is made of can be recorded too.
-    const keys = (code: string, held: string) => (readKeys(press(code, held), true) as { keys: string }).keys
-    const all = [keys("Space", "⌘"), keys("KeyB", "⌘"), keys("KeyL", "⌘"), keys("KeyC", "⌘⇧"), keys("Enter", "⌘"), keys("ArrowLeft", "⌘"), keys("ArrowRight", "⌘"), keys("ArrowUp", "⌘"), keys("ArrowDown", "⌘")]
-    expect(SHORTCUT_ACTIONS.map((action) => DEFAULT_SHORTCUTS[action]).filter((k) => k && !/Alt|Shift|Control\+/.test(k) && !all.includes(k))).toEqual([])
+  })
+
+  it("records every default as it is written, so that one set by hand counts as unchanged", () => {
+    const code = (key: string) => (/^[A-Z]$/.test(key) ? `Key${key}` : /^(Left|Right|Up|Down)$/.test(key) ? `Arrow${key}` : key)
+    for (const [mac, defaults, held] of [[true, DEFAULT_SHORTCUTS.mac, "⌃⌥"], [false, DEFAULT_SHORTCUTS.other, "⌥⇧"]] as const) {
+      for (const keys of Object.values(defaults)) expect(readKeys(press(code(keys.split("+").at(-1)!), held), mac)).toEqual({ keys })
+    }
   })
 
   it("waits while only ⌘, ⌃, ⌥ or ⇧ is held", () => {
@@ -41,18 +44,19 @@ describe("readKeys", () => {
 describe("keysLabel", () => {
   it("shows the keys as they are printed, and says when there are none", () => {
     expect(["CommandOrControl+Shift+C", "Control+Alt+Left", "CommandOrControl+Space", "CommandOrControl+Enter", "Alt+PageUp"].map((k) => keysLabel(k, true))).toEqual(["⌘⇧C", "⌃⌥←", "⌘Space", "⌘↵", "⌥PageUp"])
+    expect([keysLabel(DEFAULT_SHORTCUTS.mac.listen, true), keysLabel(DEFAULT_SHORTCUTS.other.listen, false)]).toEqual(["⌃⌥L", "Alt+Shift+L"])
     expect(["CommandOrControl+Shift+C", "Super+Down", ""].map((k) => keysLabel(k, false))).toEqual(["Ctrl+Shift+C", "Win+↓", "no shortcut"])
   })
 })
 
 describe("sameKeysAs", () => {
-  const given = (changes: Partial<Shortcuts>): Shortcuts => ({ ...DEFAULT_SHORTCUTS, ...changes })
+  const given = (changes: Partial<Shortcuts>): Shortcuts => ({ ...DEFAULT_SHORTCUTS.mac, ...changes })
   it("finds the other action whatever the order of the keys, and never two that are off", () => {
     const shortcuts = given({ listen: "CommandOrControl+Alt+J", chat: "Alt+CommandOrControl+J", moveUp: "", moveDown: "" })
     expect([sameKeysAs("listen", shortcuts), sameKeysAs("chat", shortcuts), sameKeysAs("moveUp", shortcuts), sameKeysAs("screenshot", shortcuts)]).toEqual(["chat", "listen", undefined, undefined])
   })
   it("the web dashboard is no action here, so its keys are free", () => {
     expect(SHORTCUT_ACTIONS).not.toContain("dashboard")
-    expect(sameKeysAs("listen", given({ listen: DEFAULT_SHORTCUTS.dashboard }))).toBeUndefined()
+    expect(sameKeysAs("listen", given({ listen: DEFAULT_SHORTCUTS.mac.dashboard }))).toBeUndefined()
   })
 })

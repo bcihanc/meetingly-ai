@@ -119,7 +119,7 @@ export function ShortcutList({ settings, update }: {
       {error && <p role="alert" className="mt-1 break-words text-[11px] text-rose-300">{error}</p>}
       <div className="mt-1 flex items-center gap-2">
         <p className="min-w-0 flex-1 text-[10.5px] leading-snug text-white/40">{t("These keys work everywhere. While Meetingly runs, no other app gets them.")}</p>
-        <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void save(DEFAULT_SHORTCUTS)}>{t("Reset")}</Button>
+        <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void save(DEFAULT_SHORTCUTS[isMac ? "mac" : "other"])}>{t("Reset")}</Button>
       </div>
     </div>
   )

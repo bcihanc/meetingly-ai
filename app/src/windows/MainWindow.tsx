@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Camera, Captions, Check, EyeOff, MessageSquare, Mic, Pause, Play, Power, Settings, X } from "lucide-react"
 import { DEFAULT_SHORTCUTS } from "@shared/types"
 import { t } from "@shared/i18n"
-import { api, shortcutLabel } from "@/lib/api"
+import { api, isMac, shortcutLabel } from "@/lib/api"
 import { useElapsed, useEvent, useFitWindow, useSessionState, useSettings, useWindowsState } from "@/lib/hooks"
 import type { PanelTab, UpdateState } from "@shared/types"
 import { Button } from "@/components/ui/button"
@@ -16,7 +16,7 @@ export function MainWindow() {
   const session = useSessionState()
   const windows = useWindowsState()
   const [settings] = useSettings()
-  const KEYS = settings?.shortcuts ?? DEFAULT_SHORTCUTS
+  const KEYS = settings?.shortcuts ?? DEFAULT_SHORTCUTS[isMac ? "mac" : "other"]
   const elapsed = useElapsed(session.startedAt)
   const [error, setError] = useState<string | null>(null)
   const [update, setUpdate] = useState<UpdateState | null>(null)

@@ -131,57 +131,46 @@ export type ShortcutAction =
 
 export type Shortcuts = Record<ShortcutAction, string>
 
+/** Every action with its own key and the same keys held. */
+const holding = (held: string): Shortcuts => ({
+  showToolbar: `${held}+Space`,
+  toggleAll: `${held}+B`,
+  listen: `${held}+L`,
+  chat: `${held}+C`,
+  screenshot: `${held}+Enter`,
+  dashboard: `${held}+D`,
+  moveLeft: `${held}+Left`,
+  moveRight: `${held}+Right`,
+  moveUp: `${held}+Up`,
+  moveDown: `${held}+Down`
+})
+
 /**
- * Plain Ctrl/Cmd chords where they're free (owner's decision). Global shortcuts take the key from every
- * other app while Meetingly runs, so Toggle chat is Ctrl+Shift+C rather than Ctrl+C (which must keep
- * copying everywhere); Ctrl+arrows no longer jump by word elsewhere. Users change them in Settings, under
- * Shortcuts, and an empty value is off. This is the only place to change a default: a profile saves only the
- * shortcuts that the user has changed.
+ * Global shortcuts take their keys from every other app while Meetingly runs, so two keys are held that few apps use:
+ * Ctrl+Option on a Mac (the user's decision, 2026-12-28), and Alt+Shift on Windows and Linux. Windows takes Ctrl+Alt
+ * for AltGr, which types ł and ć in Polish, { in Hungarian and × on the Turkish F keyboard; Linux desktops lock the
+ * screen with Ctrl+Alt+L.
+ *
+ * Users change them in Settings, under Shortcuts, and an empty value is off. A profile saves only the shortcuts that
+ * the user has changed, so this is the only place to change a default.
  */
-export const DEFAULT_SHORTCUTS: Shortcuts = {
-  showToolbar: "CommandOrControl+Space",
-  toggleAll: "CommandOrControl+B",
-  listen: "CommandOrControl+L",
-  chat: "CommandOrControl+Shift+C",
-  screenshot: "CommandOrControl+Enter",
-  dashboard: "CommandOrControl+D",
-  moveLeft: "CommandOrControl+Left",
-  moveRight: "CommandOrControl+Right",
-  moveUp: "CommandOrControl+Up",
-  moveDown: "CommandOrControl+Down"
-}
+export const DEFAULT_SHORTCUTS = { mac: holding("Control+Alt"), other: holding("Alt+Shift") }
 
-/** Defaults before the switch to plain Ctrl chords; saved values still equal to these are migrated. */
-export const LEGACY_DEFAULT_SHORTCUTS: Shortcuts = {
-  showToolbar: "CommandOrControl+Alt+Space",
-  toggleAll: "CommandOrControl+Alt+B",
-  listen: "CommandOrControl+Alt+L",
-  chat: "CommandOrControl+Alt+C",
-  screenshot: "CommandOrControl+Alt+Enter",
-  dashboard: "CommandOrControl+Alt+D",
-  moveLeft: "CommandOrControl+Alt+Left",
-  moveRight: "CommandOrControl+Alt+Right",
-  moveUp: "CommandOrControl+Alt+Up",
-  moveDown: "CommandOrControl+Alt+Down"
-}
-
-/** The defaults as profiles up to settings version 3 saved them, changed or not. Not for new defaults. Rust app only. */
-export const SAVED_DEFAULT_SHORTCUTS: Shortcuts = {
-  showToolbar: "CommandOrControl+Space",
-  toggleAll: "CommandOrControl+B",
-  listen: "CommandOrControl+L",
-  chat: "CommandOrControl+Shift+C",
-  screenshot: "CommandOrControl+Enter",
-  dashboard: "CommandOrControl+D",
-  moveLeft: "CommandOrControl+Left",
-  moveRight: "CommandOrControl+Right",
-  moveUp: "CommandOrControl+Up",
-  moveDown: "CommandOrControl+Down"
-}
-
-/** Later defaults that were replaced; a saved value still equal to one of these follows the current default. */
-export const RETIRED_DEFAULT_SHORTCUTS: Partial<Shortcuts> = {
-  chat: "CommandOrControl+C"
+/**
+ * The defaults of earlier versions, each action with all of its own. A profile up to settings version 3 saved every
+ * shortcut, changed or not: there a value that is one of these follows the present default.
+ */
+export const RETIRED_DEFAULT_SHORTCUTS: Record<ShortcutAction, string[]> = {
+  showToolbar: ["CommandOrControl+Alt+Space", "CommandOrControl+Space"],
+  toggleAll: ["CommandOrControl+Alt+B", "CommandOrControl+B"],
+  listen: ["CommandOrControl+Alt+L", "CommandOrControl+L"],
+  chat: ["CommandOrControl+Alt+C", "CommandOrControl+C", "CommandOrControl+Shift+C"],
+  screenshot: ["CommandOrControl+Alt+Enter", "CommandOrControl+Enter"],
+  dashboard: ["CommandOrControl+Alt+D", "CommandOrControl+D"],
+  moveLeft: ["CommandOrControl+Alt+Left", "CommandOrControl+Left"],
+  moveRight: ["CommandOrControl+Alt+Right", "CommandOrControl+Right"],
+  moveUp: ["CommandOrControl+Alt+Up", "CommandOrControl+Up"],
+  moveDown: ["CommandOrControl+Alt+Down", "CommandOrControl+Down"]
 }
 
 export const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
@@ -373,7 +362,8 @@ export const DEFAULT_SETTINGS: Settings = {
   autoLaunch: false,
   prompts: [DEFAULT_PROMPT],
   activePromptId: DEFAULT_PROMPT.id,
-  shortcuts: DEFAULT_SHORTCUTS,
+  // The Rust app takes them from DEFAULT_SHORTCUTS, by its system.
+  shortcuts: DEFAULT_SHORTCUTS.other,
   cloud: null,
   ownKey: null,
   privateModel: null

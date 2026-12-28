@@ -114,7 +114,7 @@ A new setting needs:
 
 A new profile takes the system language for the meeting and for the answers (`load()` in `settings.rs`), whatever `DEFAULT_SETTINGS` says. A saved one keeps its own.
 
-`settings.json` holds only the shortcuts that the user has changed (`keep_chosen_shortcuts` in `settings.rs`), so `DEFAULT_SHORTCUTS` is the one place to change a default. An empty value turns a shortcut off. The keys are recorded in `panel/Shortcuts.tsx`; meanwhile `shortcuts:pause` takes the global ones away.
+`settings.json` holds only the shortcuts that the user has changed (`keep_chosen_shortcuts` in `settings.rs`), so `DEFAULT_SHORTCUTS` (`shared/types.ts`) is the one place to change a default. It has one set for the Mac (Ctrl+Option) and one for Windows and Linux (Alt+Shift), because Windows takes Ctrl+Alt for AltGr, which types letters. A default that is replaced goes into `RETIRED_DEFAULT_SHORTCUTS` only when a profile of settings version 3 or older can hold it. An empty value turns a shortcut off. The keys are recorded in `panel/Shortcuts.tsx`; meanwhile `shortcuts:pause` takes the global ones away.
 
 A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it has its own channels (`private:save`), `settings.view()` leaves the key out, and Electron's `view()` in `electron/services/settings.ts` needs a value for it or the typecheck fails.
 

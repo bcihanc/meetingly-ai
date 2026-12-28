@@ -147,18 +147,18 @@ describe("shortcuts", () => {
     const store = new SettingsStore(tmpFile())
     store.update({ shortcuts: { chat: "Alt+X" } as never })
     expect(store.get().shortcuts.chat).toBe("Alt+X")
-    expect(store.get().shortcuts.listen).toBe("CommandOrControl+L")
+    expect(store.get().shortcuts.listen).toBe("Alt+Shift+L")
   })
 
-  it("moves shortcuts still on the old Ctrl+Alt defaults to the plain Ctrl ones, keeping custom keys", () => {
+  it("moves shortcuts still on any earlier default to the present one, keeping custom keys", () => {
     const file = tmpFile()
     fs.writeFileSync(file, JSON.stringify({
-      shortcuts: { toggleAll: "CommandOrControl+Alt+B", chat: "CommandOrControl+Alt+C", listen: "Shift+F9", moveLeft: "CommandOrControl+Alt+Left" }
+      shortcuts: { toggleAll: "CommandOrControl+Alt+B", chat: "CommandOrControl+Shift+C", listen: "Shift+F9", moveLeft: "CommandOrControl+Left" }
     }))
     const shortcuts = new SettingsStore(file).get().shortcuts
-    expect(shortcuts.toggleAll).toBe("CommandOrControl+B")
-    expect(shortcuts.chat).toBe("CommandOrControl+Shift+C")
-    expect(shortcuts.moveLeft).toBe("CommandOrControl+Left")
+    expect(shortcuts.toggleAll).toBe("Alt+Shift+B")
+    expect(shortcuts.chat).toBe("Alt+Shift+C")
+    expect(shortcuts.moveLeft).toBe("Alt+Shift+Left")
     expect(shortcuts.listen).toBe("Shift+F9")
   })
 })
