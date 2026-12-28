@@ -1,7 +1,7 @@
 ---
 title: CLAUDE.md
 created: 2026-12-27
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 
 # CLAUDE.md
@@ -16,7 +16,7 @@ This fork runs on the user's own API key or a local model only. The code for the
 
 - `app/src-tauri/` (Rust, Tauri 2) is the shipped desktop app since 1.3.5 (the README still lists Linux on Electron 1.3.4). New desktop behaviour goes here.
 - `app/electron/` is the previous app. Most Rust services are ports of a file in `electron/services/` and name it in their module header (`chat.rs` ← `chat.ts`).
-- `app/src/` (React) is the interface of both. `app/shared/` holds the types, IPC contract, default prompts and settings, and translations.
+- `app/src/` (React) is written for the Rust app. The Meetings tab, the private model, documents, practice and the shortcuts have no handlers in the Electron app. `app/shared/` holds the types, IPC contract, default prompts and settings, and translations.
 - `relay/` is the Node service behind the original project's hosted plans; this fork doesn't use it. The account and sync service (`account.meetinglyai.com`) is not in this repo.
 
 The Electron code is still a live dependency:
@@ -114,6 +114,8 @@ A new setting needs:
 
 A new profile takes the system language for the meeting and for the answers (`load()` in `settings.rs`), whatever `DEFAULT_SETTINGS` says. A saved one keeps its own.
 
+`settings.json` holds only the shortcuts that the user has changed (`keep_chosen_shortcuts` in `settings.rs`), so `DEFAULT_SHORTCUTS` is the one place to change a default. An empty value turns a shortcut off. The keys are recorded in `panel/Shortcuts.tsx`; meanwhile `shortcuts:pause` takes the global ones away.
+
 A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it has its own channels (`private:save`), `settings.view()` leaves the key out, and Electron's `view()` in `electron/services/settings.ts` needs a value for it or the typecheck fails.
 
 ### From audio to answer
@@ -166,6 +168,10 @@ The rest of this section is about the relay. The app never picks a hosted model:
 - "You", "Them", "Speaker 2" and "Unknown" are data words in stored meetings and in prompts. They are translated only on the way out: on the page (`speakerText`) and in the .txt (`transcript_files.rs`), which the app never reads back.
 - The saved API keys and the account token are never sent back to the interface: it only sees `settings.view()`.
 - Change meetings with `meetings.update` on the stored copy, not by saving an older snapshot, because sync and reports write at the same time. `update` is a read then a write, not atomic. `import_meeting` in `cloud.rs` is the exception and replaces the whole record.
+
+### The log
+
+People paste lines of `logs/meetingly.log` into bug reports. No line may hold words of a meeting, a question, an answer, a prompt or a document, or a file name made from a title: log counts and folders. For an `LlmError` use `for_log()`; a server's own words are logged once, by `log_refusal` (`own_key.rs`), and only when they repeat nothing of the request. An error that goes to the page is logged as its length (`log_failure` in `lib.rs`). `the_log_holds_no_words_of_…` in `privacy_tests.rs` runs a meeting, chat, a report, a question, a document and a practice and looks for their words.
 
 ### Translations
 

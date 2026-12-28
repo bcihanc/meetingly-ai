@@ -124,8 +124,8 @@ pub fn delete_old_files(file: &Path) {
     }
 }
 
-/// Logs where the app panicked. The panic's own text can quote what was being worked on (a cut inside a letter repeats
-/// the whole string), so only a development build prints it.
+/// Logs where the app panicked. The panic's own text can quote what was being worked on, as `unwrap` does with an error,
+/// so only a development build prints it.
 pub fn log_panics() {
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
@@ -293,6 +293,16 @@ mod tests {
         ] {
             assert_eq!(without_quotes(told), written);
         }
+    }
+
+    #[test]
+    fn a_panic_is_logged_with_its_place_and_without_its_text() {
+        log_panics();
+        let panic = std::thread::spawn(|| "HAZELNUT".parse::<u8>().map_err(|_| "HAZELNUT is no number").unwrap()).join().unwrap_err();
+        assert!(panic.downcast_ref::<String>().unwrap().contains("HAZELNUT"));
+        let lines = lines();
+        assert!(lines.iter().any(|l| l.contains("[panic] at src/logger.rs:")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("HAZELNUT")));
     }
 
     #[test]

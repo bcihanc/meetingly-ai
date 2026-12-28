@@ -1,5 +1,5 @@
 //! Startup wiring and the IPC surface (port of electron/main.ts and electron/ipc/index.ts): the services, the
-//! renderer's invoke channels (shared/ipc.ts, unchanged), and the events pushed to the windows.
+//! renderer's invoke channels (shared/ipc.ts), and the events pushed to the windows.
 
 use crate::archive;
 use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};

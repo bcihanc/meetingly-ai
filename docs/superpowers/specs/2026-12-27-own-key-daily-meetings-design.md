@@ -1,7 +1,7 @@
 ---
 title: Own-key Meetingly for daily meetings
 created: 2026-12-27
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 
 # Own-key Meetingly for daily meetings
@@ -29,7 +29,7 @@ The user runs this fork with their own API key and wants it to serve people who 
 5. CV and other documents can be added as files.
 6. A conversation can be practised out loud beforehand.
 
-**Not in this round:** calendar sync, telling several remote speakers apart, phone app, sharing, editing shortcuts in the app, deleting meetings in the app, changes to `relay/` or the Electron app.
+**Not in this round:** calendar sync, telling several remote speakers apart, phone app, sharing, deleting meetings in the app, changes to `relay/`, or to the Electron app beyond the shared suggestions prompt and what the shared types need.
 
 ## Private meetings
 
@@ -96,7 +96,7 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
 
 - Opening a meeting shows its report first (summary, decisions, action items, next steps), then the transcript.
 - Search looks in titles, reports and transcripts, and opens the meeting at the matching line.
-- Buttons: copy report, copy transcript, make or retry the report.
+- Buttons: copy report, copy transcript, and, while a meeting has no report, make it or try again. A finished report is not made again.
 - Rust returns the list without transcripts, and only the matching lines for a search. The full archive never goes to the page.
 
 ## Part 3. Private model and reports
@@ -116,14 +116,14 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
 - Local word search picks the passages. One AI request gets the titles, dates and summaries of the best matching meetings plus up to 12,000 characters of numbered passages, or fewer when the private model's context size is smaller.
 - The answer cites passages as [1], [2]. A click opens the meeting at that line. Numbers that were not in the request are removed.
 - Private meetings are left out before the search, titles and summaries included, and the answer says how many were left out. Asking about one open private meeting uses the private model. "Include private meetings" sends the whole question to the private model and starts a fresh thread, so earlier private answers never go to the main key. It is disabled when no private model is set.
-- Word search lowercases, compares the first five letters of each word so Turkish endings still match, and uses letter pairs for Chinese and Japanese.
+- Word search lowercases. In Turkish texts a word also matches its other forms (Part 7). In other languages the first five letters decide, and Chinese and Japanese use letter pairs.
 
 ## Part 5. Instructions and documents
 
 - Settings gets "About me and instructions": the active prompt's instructions and background notes, editable in the app.
 - "Add file" takes PDF, DOCX, TXT and MD up to 10 MB. The extracted text is shown before saving. A scanned PDF without text gets a clear message.
 - Documents have their own file, `documents.json`, not the notes field. Each has an on/off switch.
-- Switched-on documents up to 12,000 characters in total go with every answer. Above that, only the passages that match the question go, found with the search from part 4.
+- Switched-on documents up to 12,000 characters in total go with every answer. Above that, the passages that match the question go first, found with the search from part 4, and the beginnings of the documents fill the rest.
 - The answer instructions gain one rule: a claim about the user's own experience must be in the notes or documents. Otherwise the answer says so and gives the general answer.
 - PDF text comes from `pdf-extract`, run apart from the app's main work so a broken file only fails that import. DOCX is read with `zip` and `quick-xml`.
 
@@ -134,7 +134,7 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
 - The user answers out loud and presses Next. The app never cuts in after a silence. The next question follows from the answer.
 - At the end one request writes the feedback: what worked, what to improve, and a stronger version of each answer that quotes what was said.
 - The practice is saved in the Meetings tab with a "Practice" label. It is left out of questions across meetings.
-- With "Keep meetings on this computer" on, practice uses the private model only, and does not start without one.
+- With "Keep meetings on this computer" on, practice uses the private model only, and does not start without one. A practice that turns private midway goes on with the private model, and ends when there is none.
 - Speech uses the system's voice: `say` on macOS, the Windows speech service, `spd-say` on Linux. Without a voice for the language, the question is only shown.
 - Auto-answer and suggested questions are off during practice.
 
@@ -142,7 +142,7 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
 
 The user said on 2026-12-27 that the app will be used mostly in Turkish, so Turkish must have the best quality it can reach.
 
-- **Speech.** Today Turkish has only the live model. A better model writes each finished Turkish sentence again, as English already has it. Which one is decided by measuring real Turkish speech. Sentences that a model invents over noise or silence never enter the transcript. Sentences are cut by sound, so speech that the live model does not hear is written too.
+- **Speech.** Today Turkish has only the live model. A better model writes each finished Turkish sentence again, as English already has it. Which one is decided by measuring real Turkish speech. The known invented sentences are refused. A few short ones over noise still get through (4 texts in 185 clips without speech). Sentences are cut by sound, so speech that the live model does not hear is written too. Whisper and the cut by sound are for Macs with an Apple chip; other computers use Qwen3-ASR and the live words.
 - **Finish.** The last sentence is completed and improved too. Finish may take up to 3 seconds for it.
 - **Answers.** A new installation answers in the system language. The instruction for Turkish asks for natural spoken Turkish, not translated English.
 - **Search.** Turkish endings and changing consonants match: "ürün" finds "ürünleri", "kitap" finds "kitabı".
@@ -160,11 +160,26 @@ The user said on 2026-12-27 that the app will be used mostly in Turkish, so Turk
 | Finding passages | Word search in the app | Embeddings: another model to download and an index to keep. Can be added behind the same search |
 | Spoken questions | System voice from Rust | Web view speech: missing on most Linux builds. Cloud voices: another provider and cost |
 
+## Decided while building
+
+- **Where text ends up.** The private model and the main model are named by where their text goes, so an Ollama cloud model on this computer reads "Ollama's cloud". An `http://` address outside this network is confirmed first.
+- **Typed keys.** A key goes only to the address it was typed for. A changed address clears it.
+- **Redirects.** The main endpoint follows them on its own server only, like the private model.
+- **The log.** It holds no words of meetings, questions or documents. A failed report keeps its reason on the meeting, without the server's own words.
+- **Report on a small model.** Notes on a part are at most 150 words. When notes stop getting shorter, the report fails with a message instead of asking on.
+- **Questions about one long meeting.** Its start and end fill the room that matching lines leave, because "What was decided?" may share no word with it.
+- **Reading a file.** It happens in a process of its own, because a damaged PDF can end the whole program. A document has at most 1,000,000 characters.
+- **Practice and chat.** During and after a practice nothing of it goes along with chat or suggestions, also when it is not private.
+- **Practice and its model.** A private practice keeps the model it began with. It is stored before the feedback is asked for, so an error loses nothing.
+- **Language of the feedback.** The stronger answers are in the language of the practice, because they are to be said. The rest is in the answer language.
+- **Finish and the X.** Finish keeps words that only the live model has written. The X asks once more when something was heard.
+- **Shortcuts.** They can be changed in the settings, because this fork has no web dashboard for it.
+
 ## Data
 
-- `meetings.json` keeps its format. New optional fields: `kind` ("practice").
+- `meetings.json` keeps its format. New optional fields: `kind` ("practice"), `practice` (who, topic, documents) and `reportError`. A practice keeps its feedback in `summary`.
 - Regenerate `src-tauri/generated` in every step that changes `app/shared`.
-- `settings.json` gains `answerMemoryMinutes` and `privateModel`. Its key is sealed like the own key, and the page only learns whether one is saved. Neither syncs.
+- `settings.json` gains `answerMemoryMinutes` and `privateModel`. Its key is sealed like the own key, and the page only learns whether one is saved. Neither syncs. Of the shortcuts only the changed ones are saved.
 - Old files load unchanged.
 
 ## Build order

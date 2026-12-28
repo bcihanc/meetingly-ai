@@ -9,8 +9,15 @@ It adds:
 - **A private model.** A second endpoint, such as Ollama on your computer. After a meeting that you keep on this computer, only this model gets its text, for the report and for your questions.
 - **Documents.** Your CV and notes as PDF, DOCX, TXT or MD files, as background for answers.
 - **Practice.** The app asks questions aloud, you answer aloud, and it writes feedback.
+- **Your own shortcuts.** *Settings*, at the end, lists the keys that work in every app. Change them there, or turn them off.
 
-There are no installers, so build it yourself: see [Development](#development). So far it was built and run on macOS only, not on Windows or Linux. It does not update itself. The speech models (0.6 to 1.2 GB, by meeting language) come from Hugging Face, or from the original project's server when that fails.
+There are no installers. After the steps in [Development](#development), build the app in `app/` (macOS):
+
+```bash
+npx -y @tauri-apps/cli@2.13.0 build --bundles app -c '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+The shorter command in the table there ends with an error, because it also wants the key that signs updates. So far the app was built and run on macOS only, not on Windows or Linux. It does not update itself. The speech models (0.6 to 1.2 GB, by meeting language) come from Hugging Face, or from the original project's server when that fails.
 
 Everything below is the original project's text. Its downloads, free account, plans and prices, web dashboard, sync, cloud transcription, automatic updates and privacy policy do not apply to this fork. *Keep meetings on this computer* also differs: such a meeting can have a report, from the private model, and its text file goes to the app's own folder instead of *Documents*.
 

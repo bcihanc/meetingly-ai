@@ -1,5 +1,6 @@
-//! Meetingly desktop app, Rust/Tauri port of the Electron app (app/electron). The React interface (app/src) runs
-//! unchanged: bridge.js gives it the same `window.api` the Electron preload did, over Tauri commands and events.
+//! Meetingly desktop app, Rust/Tauri port of the Electron app (app/electron). bridge.js gives the React interface
+//! (app/src) the same `window.api` the Electron preload did, over Tauri commands and events. Many of its channels have
+//! no handler in Electron.
 
 pub mod app;
 pub mod archive;

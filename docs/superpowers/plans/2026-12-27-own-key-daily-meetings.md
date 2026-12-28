@@ -554,13 +554,13 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 **Systems**
 
 - Windows and Linux: nothing was run or compiled there. New and untried on them: the system voices (System.Speech, `spd-say`), the choice of a "Natural" voice on Windows, the process that reads a document, windows and tray. On Windows also key storage, whose code in `secret_box.rs` changed. On Linux also the Answer button without system audio.
-- Linux: the list that `spd-say -L` prints was read in unit tests only, never from a real speech-dispatcher.
+- Linux: the list that `spd-say -L` prints was read in unit tests only, never from a real speech-dispatcher. That it reads a question from its input was read in the source of versions 0.9.1 to 0.12.1.
 - Turkish on Windows, Linux and Intel Macs: the second pass is Qwen there and sentences are not cut by sound. It was measured on the processor of the M4 only, where conversation stays far behind the Mac's result (`docs/turkish-speech.md`, "Other computers").
 - Intel Macs and older macOS versions.
 - A real profile of the original app, with its settings, meetings and key. Old files are read in unit tests only.
 - The workflows in `.github/`, because nothing was pushed.
 - The second server for the speech models. The download used Hugging Face only.
-- A release build, the installer, starting with the system, and an update from a feed. Only the rule "no feed, no update" has a test. The speed of the search was measured with a release build of the tests.
+- A release build was made once, on 2026-12-28, and never started. The installer, starting with the system and an update from a feed were not tried. Only the rule "no feed, no update" has a test. The speed of the search was measured with a release build of the tests.
 
 **AI**
 
@@ -586,7 +586,7 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 - The Meetings tab with search, an opened meeting, questions, documents, "About me" and practice were used in the preview only, not in the system's web view. The same goes for the language names, which need `Intl.DisplayNames` there.
 - The toolbar when it grows at the edge of the screen. The screen was locked when that was tried.
 - The native file picker: whether it opens above the panel, and whether it shows in a screen share while stealth mode is on.
-- Stealth mode in a real screen share, and the global shortcuts (the test profiles had none).
+- Stealth mode in a real screen share, and the global shortcuts (the test profiles had none). Recording new keys was tried in the preview only: whether the system's web view gets ⌘Q, ⌘W or ⌘H before the menu does, and whether macOS says that another app owns some keys, is not known.
 - New texts in the other languages are English until the translation script runs, so their width was not looked at.
 
 **Known gaps, not fixed**
