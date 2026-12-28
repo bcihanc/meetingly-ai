@@ -96,7 +96,7 @@ export function DocumentList({ documents }: { documents: Documents }) {
   // Both appear under the button that was pressed, which may be at the bottom of the page.
   const status = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    status.current?.scrollIntoView({ block: "nearest" })
+    if (error || reading !== null) status.current?.scrollIntoView({ block: "nearest" })
   }, [error, reading])
   const on = list.reduce((sum, d) => sum + (d.enabled ? d.chars : 0), 0)
 
@@ -175,6 +175,7 @@ export function DocumentReview({ documents, extracted }: { documents: Documents;
         <h3 className="min-w-0 flex-1 truncate text-[12px] font-medium text-white/90" title={extracted.name}>{extracted.name}</h3>
         <span className="shrink-0 text-[10.5px] tabular-nums text-white/40">{characters(chars)}</span>
       </div>
+      <p className="text-[10.5px] leading-snug text-white/40">{t("The text read from the file. Correct it if needed, then save it.")}</p>
       <Textarea
         value={extracted.text}
         onChange={(e) => documents.edit(e.target.value)}

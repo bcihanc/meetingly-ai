@@ -128,6 +128,7 @@ function Form({ practice, settings }: { practice: Practice; settings: SettingsVi
         </Button>
         <h2 className="text-[12.5px] font-semibold text-white">{t("Practice")}</h2>
       </div>
+      <p className="text-[11px] leading-snug text-white/45">{t("The app reads the questions aloud, and you answer aloud. At the end you get feedback.")}</p>
       <label className="block">
         <span className={LABEL}>{t("Who are you talking to?")}</span>
         <Input value={input.who} onChange={(e) => edit({ who: e.target.value })} className={FIELD} />
@@ -224,7 +225,7 @@ function Running({ practice }: { practice: Practice }) {
             {main && (
               <Button variant="primary" size="sm" className="min-w-[7.5rem]" disabled={!main.enabled} onClick={press}>{main.label}</Button>
             )}
-            {end && <Button variant="outline" size="sm" onClick={practice.finish}>{t("End now")}</Button>}
+            {end && <Button variant="outline" size="sm" onClick={practice.finish}>{end}</Button>}
             <Button variant="ghost" size="sm" className="ml-auto" onClick={() => (confirm ? setAsking(true) : practice.cancel())}>{cancel}</Button>
           </>
         )}

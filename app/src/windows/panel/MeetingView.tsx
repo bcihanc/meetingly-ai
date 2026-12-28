@@ -164,7 +164,7 @@ function Report({ meeting }: { meeting: Meeting }) {
       </div>
     )
   }
-  if (meeting.status === "processing") return <p className="animate-pulse text-white/45">{practice ? t("Writing the feedback…") : t("Making the report…")}</p>
+  if (meeting.status === "processing") return <p className="animate-pulse text-white/45">{practice ? t("Writing the feedback…") : t("Making the report… A local model can take a few minutes.")}</p>
   const host = settings?.privateModel?.destination
   if (meeting.localOnly && !host) {
     // Without settings it is not known yet which button belongs here.

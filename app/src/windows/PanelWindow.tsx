@@ -29,6 +29,7 @@ import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/ho
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
 import { languageNames, percent } from "@/lib/format"
 import { speakerText, startsNewSession } from "@/lib/meetings"
+import { ASK_MS, pressDiscard, type Asking } from "@/lib/toolbar"
 import { cn, copyText } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
@@ -56,9 +57,13 @@ export function PanelWindow() {
   useEffect(() => {
     void api.invoke("windows:state").then((s) => setTab(s.panelTab))
   }, [])
-  useEvent("panel:tab", setTab)
   // The page stays mounted while it is open, so typed text survives a tab switched from outside.
   const about = useAboutPage()
+  useEvent("panel:tab", (next) => {
+    setTab(next)
+    // Its question was about what the user wanted to do before.
+    about.stay()
+  })
   /** Ways out of the page ask first while it holds unsaved text. */
   const fromAbout = (then: () => void) => (about.open && tab === "settings" ? about.leave(then) : then())
   const hide = () => fromAbout(() => void api.invoke("windows:hide", "chat"))
@@ -344,6 +349,8 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
   const [busy, setBusy] = useState(false)
   const [input, setInput] = useState("")
   const [heard, setHeard] = useState<string | null>(null)
+  // The eraser's question: answers are kept nowhere else.
+  const [erasing, setErasing] = useState<Asking | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -374,6 +381,17 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
   }, [history.length, stream?.text.length])
+
+  useEffect(() => {
+    if (!erasing) return undefined
+    const timer = setTimeout(() => setErasing(null), erasing.since + ASK_MS - performance.now())
+    return () => clearTimeout(timer)
+  }, [erasing])
+  const erase = () => {
+    const press = pressDiscard(erasing, true, performance.now())
+    setErasing(press.asking)
+    if (press.discard) void api.invoke("chat:clear")
+  }
 
   const send = (text: string) => {
     if (!text.trim() || busy) return
@@ -447,8 +465,8 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
           placeholder={busy ? t("Waiting for reply…") : t("Type a message")}
           className="h-7 min-w-0 flex-1 rounded-md border border-white/[0.12] bg-white/5 px-2.5 text-[13px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none"
         />
-        <Button type="button" variant="ghost" size="icon-sm" onClick={() => api.invoke("chat:clear")} title={t("Clear conversation")} disabled={history.length === 0}>
-          <Eraser className="h-3.5 w-3.5" />
+        <Button type="button" variant={erasing ? "danger" : "ghost"} size={erasing ? "sm" : "icon-sm"} onClick={erase} onBlur={() => setErasing(null)} title={t("Clear conversation")} disabled={history.length === 0}>
+          {erasing ? t("Discard?") : <Eraser className="h-3.5 w-3.5" />}
         </Button>
         <Button type="submit" variant="primary" size="icon-sm" title={t("Send (Enter)")} disabled={busy || !input.trim()}>
           <SendHorizontal className="h-3.5 w-3.5" />

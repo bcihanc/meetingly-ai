@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from "react"
-import { Search } from "lucide-react"
+import { Lock, Search } from "lucide-react"
 import type { MeetingHit, MeetingItem } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
@@ -32,10 +32,15 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const privateModel = settings?.privateModel ?? null
   const [include, setInclude] = useState(false)
   const includePrivate = include && privateModel !== null
+  // What the switch was pressed to, while it waits for a yes: another setting starts a new conversation.
+  const [switching, setSwitching] = useState<boolean | null>(null)
   const toggleInclude = (on: boolean) => {
     setInclude(on)
+    setSwitching(null)
     asking.clear()
   }
+  const pressInclude = (on: boolean) => (asking.chat.exchanges.length > 0 ? setSwitching(on) : toggleInclude(on))
+  const asksFirst = switching !== null && asking.chat.exchanges.length > 0
   // Without a private model the switch goes off, and that starts a new conversation as turning it off does.
   useEffect(() => {
     if (include && settings && !settings.privateModel) toggleInclude(false)
@@ -129,6 +134,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
                   <button key={hit.id} type="button" onClick={() => show(hit.id, hit.line)} className={cn(ROW, "mt-0.5 block")}>
                     <span className="flex items-baseline gap-2">
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-white/90">{title(item)}</span>
+                      {item.localOnly && <PrivateMark />}
                       <span className="shrink-0 text-[11px] text-white/40">{new Date(item.startTime).toLocaleDateString(getLocale(), { month: "short", day: "numeric" })}</span>
                     </span>
                     <span className="line-clamp-2 break-words text-[11.5px] leading-snug text-white/50">
@@ -151,6 +157,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
                   return (
                     <button key={item.id} type="button" onClick={() => show(item.id, null)} className={cn(ROW, "flex items-baseline gap-2")}>
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-white/90" title={title(item)}>{title(item)}</span>
+                      {item.localOnly && <PrivateMark />}
                       <span className="shrink-0 text-[11px] tabular-nums text-white/40">{meetingDuration(item.duration)}</span>
                       <span className={cn("w-[34%] max-w-[150px] shrink-0 truncate text-right text-[11px]", item.status === "failed" && !item.hasReport ? "text-rose-300/80" : "text-white/40")} title={status}>
                         {status}
@@ -165,12 +172,19 @@ export const MeetingsTab = memo(function MeetingsTab() {
         {(Boolean(items?.length) || asking.shows("")) && (
           <AskBox asking={asking} scope="" label={t("Ask about your meetings")} includePrivate={includePrivate} onScreen={answering} onAsk={() => setQuery("")}>
             <div className="mt-1 flex items-start gap-1.5 px-1 text-[10.5px] leading-snug">
-              <Toggle size="sm" checked={includePrivate} disabled={!privateModel || asking.chat.pending !== null} onChange={toggleInclude} label={t("Include private meetings")} />
+              <Toggle size="sm" checked={includePrivate} disabled={!privateModel || asking.chat.pending !== null || asksFirst} onChange={pressInclude} label={t("Include private meetings")} />
               <p className="min-w-0 break-words text-white/40">
                 <span className="text-white/70">{t("Include private meetings")}.</span>{" "}
                 {privateModel ? t("The whole question then goes to {host}.", { host: privateModel.destination }) : settings && t("Set a private model first.")}
               </p>
             </div>
+            {asksFirst && (
+              <div role="alertdialog" aria-label={t("This deletes the answers on screen.")} className="mt-1 flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 p-1">
+                <p className="min-w-0 flex-1 pl-1 text-[11px] text-amber-100">{t("This deletes the answers on screen.")}</p>
+                <Button variant="danger" size="sm" className="h-6 px-2 text-[11px]" onClick={() => toggleInclude(switching)}>{t("Discard")}</Button>
+                <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => setSwitching(null)}>{t("Cancel")}</Button>
+              </div>
+            )}
           </AskBox>
         )}
       </div>
@@ -181,6 +195,15 @@ export const MeetingsTab = memo(function MeetingsTab() {
 const ROW = "w-full rounded-md px-1.5 py-1 text-left transition-colors hover:bg-white/[0.07]"
 
 const title = (item: MeetingItem) => item.title || t("Untitled meeting")
+
+/** Also on a private meeting whose status says something else, such as that its report is ready. */
+function PrivateMark() {
+  return (
+    <span role="img" aria-label={t("Private")} title={t("Private")} className="shrink-0 self-center text-white/40">
+      <Lock className="h-3 w-3" />
+    </span>
+  )
+}
 
 function Empty({ text }: { text: string }) {
   return <p className="px-4 py-6 text-center text-[11.5px] leading-relaxed text-white/45">{text}</p>

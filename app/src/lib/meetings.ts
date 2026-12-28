@@ -50,7 +50,7 @@ export function meetingStatus(item: MeetingItem): string {
   if (item.hasReport) return t("report ready")
   if (item.status === "processing") return t("making the report…")
   if (item.status === "failed") return t("report failed")
-  return item.localOnly ? t("on this computer") : ""
+  return item.localOnly ? t("private") : ""
 }
 
 /** The report's sections that have something in them, in reading order. */
@@ -131,8 +131,8 @@ export function practiceArrival(previous: PracticeState["phase"], next: Practice
 export function practiceControls({ phase, n, total, meetingId }: PracticeState): {
   /** Disabled, not gone, while a question is written: the other buttons must not move under the pointer. */
   main: { label: string; enabled: boolean } | null
-  /** "End now". */
-  end: boolean
+  /** The label of the button that ends it. */
+  end: string | null
   /** Whether Cancel asks first. */
   confirm: boolean
   cancel: string
@@ -148,5 +148,8 @@ export function practiceControls({ phase, n, total, meetingId }: PracticeState):
   }[phase]
   // From "feedback" on, also when it failed, the practice is kept whatever is pressed.
   const kept = phase === "feedback" || meetingId !== null
-  return { main, end: phase !== "feedback", confirm: !kept && n > 1, cancel: phase === "feedback" ? t("Stop writing") : t("Cancel") }
+  const confirm = !kept && n > 1
+  if (phase === "feedback") return { main, end: null, confirm, cancel: t("Stop writing") }
+  if (meetingId !== null) return { main, end: t("Open the practice"), confirm, cancel: t("Close") }
+  return { main, end: t("End now"), confirm, cancel: t("Cancel") }
 }

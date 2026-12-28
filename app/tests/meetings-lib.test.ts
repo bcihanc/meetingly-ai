@@ -88,8 +88,8 @@ describe("meetingStatus", () => {
       expect(status({ localOnly, status: "failed" })).toBe("report failed")
     }
   })
-  it("says that a private meeting nobody asked a report for stays on this computer", () => {
-    expect(status({ localOnly: true })).toBe("on this computer")
+  it("calls a private meeting that nobody asked a report for by that name", () => {
+    expect(status({ localOnly: true })).toBe("private")
     expect(status({})).toBe("")
   })
 })
@@ -196,14 +196,14 @@ describe("practiceControls", () => {
     expect(controls({ phase: "preparing" }).main).toEqual({ label: "Next", enabled: false })
   })
   it("asks before answers are thrown away", () => {
-    expect(controls({ phase: "answering" })).toMatchObject({ end: true, confirm: false, cancel: "Cancel" })
+    expect(controls({ phase: "answering" })).toMatchObject({ end: "End now", confirm: false, cancel: "Cancel" })
     for (const phase of ["preparing", "speaking", "answering", "error"] as const) {
       expect(controls({ phase, n: 2 }).confirm, phase).toBe(true)
     }
   })
   it("asks nothing once the practice is kept", () => {
-    expect(controls({ phase: "feedback", n: 3 })).toEqual({ main: null, end: false, confirm: false, cancel: "Stop writing" })
-    // The feedback failed: the practice is stored already, and Cancel throws nothing away.
-    expect(controls({ phase: "error", n: 3, meetingId: "m1" })).toMatchObject({ confirm: false, cancel: "Cancel" })
+    expect(controls({ phase: "feedback", n: 3 })).toEqual({ main: null, end: null, confirm: false, cancel: "Stop writing" })
+    // The feedback failed: the practice is stored already, so there is nothing left to end or to cancel.
+    expect(controls({ phase: "error", n: 3, meetingId: "m1" })).toEqual({ main: { label: "Try again", enabled: true }, end: "Open the practice", confirm: false, cancel: "Close" })
   })
 })
