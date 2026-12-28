@@ -439,8 +439,7 @@ mod tests {
     }
 
     fn services(tag: &str) -> (Arc<SettingsStore>, Arc<MeetingStore>, Arc<ReportGenerator>) {
-        let dir = std::env::temp_dir().join(format!("meetingly-reports-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::test_dir(&format!("reports-{tag}"));
         let meta = crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() };
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), meta));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));

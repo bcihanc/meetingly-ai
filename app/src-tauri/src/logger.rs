@@ -317,8 +317,7 @@ mod tests {
 
     #[test]
     fn log_files_from_before_are_deleted_once() {
-        let dir = std::env::temp_dir().join(format!("meetingly-oldlog-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::test_dir("oldlog");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("meetingly.log");
         let names = || {

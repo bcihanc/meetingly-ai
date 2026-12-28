@@ -290,7 +290,7 @@ mod tests {
     }
 
     fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("meetingly-archive-{name}-{}-{}", std::process::id(), crate::chat::new_id()));
+        let dir = crate::test_dir::test_dir(&format!("archive-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn half_a_file_of_a_killed_run_does_not_stay() {
-        let root = std::env::temp_dir().join(format!("meetingly-transcripts-half-{}-{}", std::process::id(), crate::chat::new_id()));
+        let root = crate::test_dir::test_dir("transcripts-half");
         let (documents, private) = (root.join("documents"), root.join("private"));
         for dir in [&documents, &private] {
             std::fs::create_dir_all(dir).unwrap();
@@ -310,7 +310,7 @@ mod tests {
 
     /// An autosave with one meeting going on, and the texts of the files in a folder.
     fn going_on(name: &str) -> (PathBuf, Arc<TranscriptAutosave>, Arc<Mutex<Meeting>>) {
-        let root = std::env::temp_dir().join(format!("meetingly-tx-{name}-{}-{}", std::process::id(), crate::chat::new_id()));
+        let root = crate::test_dir::test_dir(&format!("tx-{name}"));
         let meeting = Arc::new(Mutex::new(Meeting { title: "Weekly sync".into(), ..Default::default() }));
         let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
         let m = meeting.clone();

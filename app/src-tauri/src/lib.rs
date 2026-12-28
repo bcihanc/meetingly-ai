@@ -44,6 +44,8 @@ pub mod suggestions;
 #[cfg(target_os = "macos")]
 pub mod system_tap;
 #[cfg(test)]
+mod test_dir;
+#[cfg(test)]
 pub mod test_server;
 pub mod title;
 pub mod transcript_files;

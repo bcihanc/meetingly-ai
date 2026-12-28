@@ -44,7 +44,7 @@ struct World {
 }
 
 fn new_folder() -> PathBuf {
-    std::env::temp_dir().join(format!("meetingly-privacy-{}-{}", std::process::id(), crate::chat::new_id()))
+    crate::test_dir::test_dir("privacy")
 }
 
 fn world() -> World {

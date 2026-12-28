@@ -964,7 +964,7 @@ pub(crate) mod tests {
     }
 
     fn rehearsal_with(main: Vec<Reply>, private: Vec<Reply>, timing: Timing, create_socket: Option<CreateSocket>) -> Rehearsal {
-        let dir = std::env::temp_dir().join(format!("meetingly-practice-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_dir::test_dir("practice");
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
         let (main, private) = (TestServer::start(main), TestServer::start(private));
         settings.update(&json!({ "ownKey": { "baseUrl": main.url, "model": "m", "key": "" } }), Origin::Local);
@@ -1842,7 +1842,7 @@ pub(crate) mod tests {
         for end in ["Finish", "the X", "quit in a practice", "the X in a practice", "a practice to its end"] {
             let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], patient, None);
             keep_local(&r.session, end == "Finish"); // no report follows, which would change the archive again
-            let dir = std::env::temp_dir().join(format!("meetingly-unfinished-end-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+            let dir = crate::test_dir::test_dir("unfinished-end");
             let copies = || std::fs::read_dir(&dir).into_iter().flatten().count();
             let (session, practice) = (Arc::downgrade(&r.session), Arc::downgrade(&r.practice));
             let draft = move || session.upgrade().and_then(|s| s.draft()).or_else(|| practice.upgrade().and_then(|p| p.draft()));

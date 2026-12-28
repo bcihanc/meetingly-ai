@@ -1215,7 +1215,7 @@ pub(crate) mod tests {
     }
 
     fn setup_engines(on_started: Hook, on_discarded: Hook, create_socket: CreateSocket) -> (Arc<RecordingSession>, Arc<MeetingStore>) {
-        let dir = std::env::temp_dir().join(format!("meetingly-session-{}-{}", std::process::id(), crate::chat::new_id()));
+        let dir = crate::test_dir::test_dir("session");
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "win32".into(), locale: "en".into() }));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
         let session = RecordingSession::new(SessionDeps {
@@ -2373,7 +2373,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_second_model_that_arrives_during_a_meeting_joins_between_two_sentences() {
         use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL, PARAKEET};
-        let dir = std::env::temp_dir().join(format!("meetingly-session-second-{}-{}", std::process::id(), crate::chat::new_id()));
+        let dir = crate::test_dir::test_dir("session-second");
         let socket = LastSocket::default();
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "win32".into(), locale: "en".into() }));
         let session = RecordingSession::new(SessionDeps {

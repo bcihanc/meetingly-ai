@@ -879,7 +879,7 @@ mod tests {
     }
 
     fn stores() -> (Arc<SettingsStore>, Arc<MeetingStore>) {
-        let dir = std::env::temp_dir().join(format!("meetingly-questions-{}-{}", std::process::id(), crate::chat::new_id()));
+        let dir = crate::test_dir::test_dir("questions");
         let meta = Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() };
         (Arc::new(SettingsStore::new(dir.join("settings.json"), meta)), Arc::new(MeetingStore::new(dir.join("meetings.json"))))
     }

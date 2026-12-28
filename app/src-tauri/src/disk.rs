@@ -231,7 +231,7 @@ mod tests {
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("meetingly-disk-{name}-{}-{}", std::process::id(), crate::chat::new_id()))
+        crate::test_dir::test_dir(&format!("disk-{name}"))
     }
 
     #[cfg(unix)]

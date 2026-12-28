@@ -562,8 +562,7 @@ mod tests {
         let other = TestServer::start(vec![Reply::Text("stolen")]);
         let server = TestServer::start(vec![Reply::Redirect(format!("{}/chat/completions", other.url))]);
         let moved = TestServer::start(vec![Reply::Redirect("/v2/chat/completions".into()), Reply::Text("moved")]);
-        let file = std::env::temp_dir().join(format!("meetingly-redirect-{}", std::process::id())).join("settings.json");
-        let _ = std::fs::remove_file(&file);
+        let file = crate::test_dir::test_dir("redirect").join("settings.json");
         let settings = Arc::new(SettingsStore::new(file, crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
         let (llm, service) = (Llm::new(settings.clone()), OwnKeyService::new(settings.clone()));
         let set = |server: &TestServer| settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
@@ -582,7 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_that_is_not_encrypted_is_said_before_the_key_goes_out() {
-        let file = std::env::temp_dir().join(format!("meetingly-clear-{}", std::process::id())).join("settings.json");
+        let file = crate::test_dir::test_dir("clear").join("settings.json");
         let settings = Arc::new(SettingsStore::new(file, crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
         let service = OwnKeyService::new(settings.clone());
         // Names under .invalid lead nowhere, and a request to one would say "Cannot reach".

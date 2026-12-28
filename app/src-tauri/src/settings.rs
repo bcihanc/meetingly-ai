@@ -396,8 +396,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("meetingly-settings-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::test_dir(&format!("settings-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("settings.json")
     }

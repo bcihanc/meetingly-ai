@@ -450,7 +450,7 @@ mod tests {
     }
 
     fn setup() -> (Arc<SuggestionService>, Arc<ChatService>, Arc<Fake>) {
-        let dir = std::env::temp_dir().join(format!("meetingly-suggest-{}-{}", std::process::id(), crate::chat::new_id()));
+        let dir = crate::test_dir::test_dir("suggest");
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
         settings.update(&json!({ "ownKey": { "baseUrl": "http://localhost", "model": "m", "key": "" }, "suggestions": true }), Origin::Local);
         let fake = Arc::new(Fake::default());

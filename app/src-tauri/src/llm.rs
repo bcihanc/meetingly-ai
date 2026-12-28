@@ -569,8 +569,7 @@ mod tests {
     }
 
     fn temp_settings(tag: &str) -> Arc<SettingsStore> {
-        let file = std::env::temp_dir().join(format!("meetingly-llm-{tag}-{}", std::process::id())).join("settings.json");
-        let _ = std::fs::remove_file(&file);
+        let file = crate::test_dir::test_dir(&format!("llm-{tag}")).join("settings.json");
         Arc::new(SettingsStore::new(file, crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }))
     }
 

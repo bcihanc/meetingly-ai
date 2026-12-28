@@ -448,8 +448,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("meetingly-documents-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::test_dir(&format!("documents-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("documents.json")
     }

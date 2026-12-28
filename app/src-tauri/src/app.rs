@@ -1347,7 +1347,7 @@ mod tests {
 
     #[test]
     fn the_suggestions_rail_is_for_meetings() {
-        let file = std::env::temp_dir().join(format!("meetingly-rail-{}-{}.json", std::process::id(), crate::chat::new_id()));
+        let file = crate::test_dir::test_dir("rail").join("settings.json");
         let store = SettingsStore::new(file, Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() });
         assert!(!suggestions_visible(&store.get(), "recording", false), "off until it is turned on");
         store.update(&json!({ "suggestions": true }), Origin::Local);

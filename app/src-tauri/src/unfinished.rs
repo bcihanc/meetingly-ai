@@ -166,7 +166,7 @@ mod tests {
     }
 
     fn folder(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("meetingly-unfinished-{name}-{}-{}", std::process::id(), crate::chat::new_id()))
+        crate::test_dir::test_dir(&format!("unfinished-{name}"))
     }
 
     impl Desk {
