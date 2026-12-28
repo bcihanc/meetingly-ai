@@ -981,6 +981,7 @@ pub(crate) mod tests {
             on_finished: None,
             on_discarded: None,
             on_started: None,
+            on_sound: None,
             create_socket: Some(create_socket.unwrap_or_else(|| fake_sockets(socket.clone()))),
         });
         let voice = FakeVoice::new();

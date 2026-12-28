@@ -360,6 +360,7 @@ impl App {
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
                 on_started: Some(Arc::new(move || autosave_s.forget())),
+                on_sound: None,
                 create_socket: None,
             })
         };

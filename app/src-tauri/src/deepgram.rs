@@ -35,6 +35,8 @@ pub fn parse_deepgram_message(raw: &str) -> Option<TranscriptEvent> {
         confidence: alt["confidence"].as_f64().unwrap_or(0.0),
         speaker,
         channel: None,
+        from: None,
+        to: None,
     })
 }
 

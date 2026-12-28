@@ -11,10 +11,11 @@
 //!   6 finish        no more speech comes: the live worker ends the open sentences, and ignores audio from here on
 //! Worker → parent: one JSON object per line on stdout:
 //!   {"type":"ready"} | {"type":"partial","channel","text"}
-//!   {"type":"final","channel","text","speechFinal","audio"?,"clear"?}
-//!   {"type":"speaking","channel"} only with bySound: somebody has begun to speak, and a final follows
+//!   {"type":"final","channel","text","speechFinal","from","to","audio"?,"clear"?}
+//!   {"type":"speaking","channel","from"} only with bySound: somebody has begun to speak, and a final follows
 //!   {"type":"finished"} after the finals that `finish` brought out
 //!   {"type":"refined","id","text","ms","audioMs"} | {"type":"error","message"} | {"type":"log","message"}
+//!   `from` and `to` say where the sentence begins and ends, in ms since the first sample of the first audio frame.
 //!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on. With bySound the text of a final is
 //!   empty when the live model has heard nothing of it, and `clear` says whether its sound was surely speech. A refined text is empty when the
 //!   model failed or was guessing.
@@ -22,6 +23,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod history;
+pub mod loudness;
 pub mod segmenter;
 pub mod speech_gate;
 
@@ -119,9 +121,9 @@ fn hear_sides<E: engine::Engine>(segmenters: &mut [Segmenter<E>], sides: [&[i16]
 fn line(event: Event) -> Value {
     match event {
         Event::Partial { channel, text } => json!({ "type": "partial", "channel": channel, "text": text }),
-        Event::Speaking { channel } => json!({ "type": "speaking", "channel": channel }),
-        Event::Final { channel, text, speech_final, audio, clear } => {
-            let mut v = json!({ "type": "final", "channel": channel, "text": text, "speechFinal": speech_final });
+        Event::Speaking { channel, from_ms } => json!({ "type": "speaking", "channel": channel, "from": from_ms }),
+        Event::Final { channel, text, speech_final, audio, clear, from_ms, to_ms } => {
+            let mut v = json!({ "type": "final", "channel": channel, "text": text, "speechFinal": speech_final, "from": from_ms, "to": to_ms });
             if let Some(a) = audio {
                 let bytes: Vec<u8> = a.iter().flat_map(|s| s.to_le_bytes()).collect();
                 v["audio"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
@@ -339,10 +341,10 @@ mod tests {
 
     #[test]
     fn only_a_sentence_that_was_cut_by_sound_says_whether_it_is_clear() {
-        let sentence = |clear| Event::Final { channel: 1, text: "Yes.".into(), speech_final: true, audio: Some(vec![1, -1]), clear };
-        assert_eq!(line(sentence(None)), json!({ "type": "final", "channel": 1, "text": "Yes.", "speechFinal": true, "audio": "AQD//w==" }));
+        let sentence = |clear| Event::Final { channel: 1, text: "Yes.".into(), speech_final: true, audio: Some(vec![1, -1]), clear, from_ms: 1200, to_ms: 1680 };
+        assert_eq!(line(sentence(None)), json!({ "type": "final", "channel": 1, "text": "Yes.", "speechFinal": true, "from": 1200, "to": 1680, "audio": "AQD//w==" }));
         assert_eq!(line(sentence(Some(false)))["clear"], false);
-        assert_eq!(line(Event::Speaking { channel: 0 }), json!({ "type": "speaking", "channel": 0 }));
+        assert_eq!(line(Event::Speaking { channel: 0, from_ms: 960 }), json!({ "type": "speaking", "channel": 0, "from": 960 }));
     }
 
     #[test]

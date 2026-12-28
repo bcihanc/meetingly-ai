@@ -440,6 +440,12 @@ export interface TranscriptSegment {
   /** Diarized speaker index (0-based) when known. */
   speaker: number | null
   channel?: Channel | null
+  /**
+   * Where it begins and ends in the sound of its session, in ms. Pauses are not in that sound. Missing when the engine
+   * did not tell, and in older meetings.
+   */
+  from?: number
+  to?: number
 }
 
 export interface TranscriptEvent {
@@ -450,6 +456,9 @@ export interface TranscriptEvent {
   confidence: number
   speaker: number | null
   channel?: Channel | null
+  /** Of a finished sentence, as in TranscriptSegment. */
+  from?: number
+  to?: number
 }
 
 /** One finished utterance, the unit hands-free answering works on. */

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct FinalText {
     pub channel: u8,
     /// Empty when the live model has heard nothing of it. It then only goes on once the second pass has written it.
@@ -14,6 +14,9 @@ pub struct FinalText {
     pub speech_final: bool,
     /// Its sound was surely speech. Only known when the sentence was cut by sound.
     pub clear: bool,
+    /// Where it begins and ends, in ms since the first sound that the engine was given.
+    pub from: u64,
+    pub to: u64,
 }
 
 type Emit = Arc<dyn Fn(FinalText, bool) + Send + Sync>;
@@ -178,7 +181,7 @@ mod tests {
     }
 
     fn fin(channel: u8, text: &str) -> FinalText {
-        FinalText { channel, text: text.into(), speech_final: true, clear: false }
+        FinalText { channel, text: text.into(), speech_final: true, ..Default::default() }
     }
 
     #[tokio::test]

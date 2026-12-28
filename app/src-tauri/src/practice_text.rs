@@ -340,7 +340,7 @@ fn title(topic: &str) -> String {
 pub fn stored_meeting(about: &PracticeAbout, turns: &[Turn], start: f64, end: f64, language: String, private: bool) -> Meeting {
     let mut transcript = vec![];
     for turn in turns {
-        transcript.push(Segment { text: turn.question.clone(), timestamp: turn.asked_at, confidence: 1.0, speaker: None, channel: Some("them".into()) });
+        transcript.push(Segment { text: turn.question.clone(), timestamp: turn.asked_at, confidence: 1.0, channel: Some("them".into()), ..Default::default() });
         transcript.extend(turn.answer.iter().cloned());
     }
     Meeting {
@@ -686,7 +686,7 @@ mod tests {
     }
 
     fn said(text: &str, at: f64) -> Segment {
-        Segment { text: text.into(), timestamp: at, confidence: 1.0, channel: Some("you".into()), speaker: None }
+        Segment { text: text.into(), timestamp: at, confidence: 1.0, channel: Some("you".into()), ..Default::default() }
     }
 
     #[test]

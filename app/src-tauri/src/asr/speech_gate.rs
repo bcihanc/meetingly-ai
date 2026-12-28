@@ -39,7 +39,7 @@ struct Background {
     at_rest: usize,
 }
 /// Below this power a frame is digital silence, whatever the detector says.
-const SILENCE: f32 = 1e-8;
+pub const SILENCE: f32 = 1e-8;
 /// A sentence with this many frames that surely sound like a voice holds clear speech. In what goes on behind a speaker
 /// only those count that come within 12 dB of the speaker: Whisper writes "Teşekkürler." over the rest of a murmur.
 const SURE_SCORE: f32 = 0.9;
@@ -85,14 +85,16 @@ pub struct SpeechGate {
     voice: Voice,
     /// What was not looked at yet.
     rest: VecDeque<f32>,
-    /// Frames looked at so far, the power of the newest of them, and which of the last ones sounded like a voice (the
-    /// newest in the lowest bit).
+    /// Frames looked at so far, for the newest of them their power and whether a sentence goes on with them, and which
+    /// of the last ones sounded like a voice (the newest in the lowest bit).
     now: usize,
     power: VecDeque<f32>,
+    goes_on: VecDeque<bool>,
     voiced: u32,
     open: Option<Open>,
-    /// The frame after the last sentence that was given out.
+    /// The frame after the last sentence that was given out, and the frames in it in which somebody spoke.
     given: usize,
+    spoken: Range<usize>,
     clear: bool,
     cut: bool,
     words_rest: bool,
@@ -107,7 +109,7 @@ impl Default for SpeechGate {
 
 impl SpeechGate {
     pub fn with(voice: Voice) -> Self {
-        SpeechGate { voice, rest: VecDeque::new(), now: 0, power: VecDeque::with_capacity(LONGEST), voiced: 0, open: None, given: 0, clear: false, cut: false, words_rest: false }
+        SpeechGate { voice, rest: VecDeque::new(), now: 0, power: VecDeque::with_capacity(LONGEST), goes_on: VecDeque::with_capacity(LONGEST), voiced: 0, open: None, given: 0, spoken: 0..0, clear: false, cut: false, words_rest: false }
     }
 
     /// The next sound of the channel. One event at a time: what comes after it in this block is looked at in the next call.
@@ -153,9 +155,14 @@ impl SpeechGate {
         self.open.is_none() && self.voiced == 0
     }
 
-    /// Where the open sentence begins.
+    /// Where somebody spoke in the sentence that ended last. Its sound begins a little before that and ends a little after.
+    pub fn spoken(&self) -> Range<usize> {
+        self.spoken.start * FRAME..self.spoken.end * FRAME
+    }
+
+    /// Where somebody began to speak in the open sentence.
     pub fn began(&self) -> Option<usize> {
-        self.open.as_ref().map(|open| open.from * FRAME)
+        self.open.as_ref().map(|open| self.voice_in(open.from..self.now).start * FRAME)
     }
 
     /// Whether the sentence that ended last held clear speech, or only a sound that is a little like it.
@@ -174,8 +181,10 @@ impl SpeechGate {
         let score = if power < SILENCE { 0.0 } else { score };
         if self.power.len() == LONGEST {
             self.power.pop_front();
+            self.goes_on.pop_front();
         }
         self.power.push_back(power);
+        self.goes_on.push_back(score >= GO_ON_SCORE);
         self.now += 1;
         let loudness: f32 = self.power.iter().rev().take(WITHIN).sum();
         let begins = score >= BEGIN_SCORE;
@@ -217,14 +226,24 @@ impl SpeechGate {
             self.clear = open.sure >= SURE_FRAMES;
             self.cut = false;
             self.open = Some(Open::new(at, self.now, open.reference()));
-            return self.give(open.from, at);
+            return self.give(open.from, strong, at);
         }
         if self.now - open.from >= LONGEST { self.cut() } else { GateEvent::Nothing }
     }
 
-    fn give(&mut self, from: usize, to: usize) -> GateEvent {
+    /// Gives out a sentence whose speaker was done at `done`.
+    fn give(&mut self, from: usize, done: usize, to: usize) -> GateEvent {
         self.given = to;
+        self.spoken = self.voice_in(from..done);
         GateEvent::Ended { audio: from * FRAME..to * FRAME }
+    }
+
+    /// From the first to the last of these frames with a voice.
+    fn voice_in(&self, frames: Range<usize>) -> Range<usize> {
+        let oldest = self.now - self.goes_on.len();
+        let mut voices = frames.clone().filter(|frame| *frame >= oldest && self.goes_on[frame - oldest]);
+        let Some(first) = voices.next() else { return frames };
+        first..voices.next_back().unwrap_or(first) + 1
     }
 
     /// The middle of the quietest moment since this frame.
@@ -238,7 +257,7 @@ impl SpeechGate {
     fn end(&mut self, open: Open) -> GateEvent {
         self.clear = open.sure >= SURE_FRAMES;
         self.cut = false;
-        self.give(open.from, (open.to + AROUND).min(self.now))
+        self.give(open.from, open.to, (open.to + AROUND).min(self.now))
     }
 
     /// Gives out the longer part of a sentence that goes on.
@@ -247,15 +266,16 @@ impl SpeechGate {
         let (from, at) = (open.from, self.quietest(open.from + LONGEST / 4));
         self.clear = open.sure >= SURE_FRAMES;
         self.cut = open.strong[0] > at;
+        // With only somebody in the background behind the cut, the speaker was done before it.
+        let done = if open.to > at { open.strong[0].min(at) } else { open.to };
         if self.cut {
             // The rest counts as clear when the whole was.
             open.from = at;
             self.open = Some(open);
         } else if open.to > at {
-            // Only somebody in the background goes on.
             self.open = Some(Open { to: open.to, ..Open::new(at, self.now, open.reference()) });
         }
-        self.give(from, at)
+        self.give(from, done, at)
     }
 }
 
@@ -296,6 +316,43 @@ mod tests {
         let heard = events(&mut g, &sound(&[(960, 0.001), (1600, 0.3), (2000, 0.001)]), FRAME);
         assert_eq!(heard, [(960 + 96, GateEvent::Started), (2560 + 704, GateEvent::Ended { audio: (960 - 256) * MS..(2560 + 256) * MS })]);
         assert!(g.was_clear() && g.is_quiet());
+    }
+
+    /// Where somebody spoke in each sentence, in ms.
+    fn spoken(gate: &mut SpeechGate, sound: &[f32]) -> Vec<Range<usize>> {
+        let ended = |gate: &mut SpeechGate, event| matches!(event, GateEvent::Ended { .. }).then(|| gate.spoken().start / MS..gate.spoken().end / MS);
+        let mut all: Vec<_> = sound.chunks(FRAME).filter_map(|frame| { let event = gate.push(frame); ended(gate, event) }).collect();
+        let last = gate.finish();
+        all.extend(ended(gate, last));
+        all
+    }
+
+    #[test]
+    fn a_sentence_knows_where_its_voice_is() {
+        assert_eq!(spoken(&mut gate(), &sound(&[(960, 0.001), (1600, 0.3), (2000, 0.001), (800, 0.3)])), [960..2560, 4560..5360], "without the sound around it");
+        // Cut in a pause: the first part ends before it, and the second begins behind it.
+        let long = [(800, 0.001), (20_000, 0.3), (640, 0.001), (12_000, 0.3), (1600, 0.001)];
+        assert_eq!(spoken(&mut gate(), &sound(&long)), [800..20_800, 21_440..33_440]);
+        // Cut in the middle of a word.
+        let cut = spoken(&mut gate(), &sound(&[(40_000, 0.3), (1600, 0.001)]));
+        assert!(cut.len() >= 2 && cut[0].start == 0 && cut.windows(2).all(|two| two[0].end == two[1].start) && cut.last().unwrap().end == 40_000, "{cut:?}");
+        // It begins with the voice, and not a little before it.
+        let mut g = gate();
+        events(&mut g, &sound(&[(960, 0.001), (800, 0.3)]), FRAME);
+        assert_eq!(g.began(), Some(960 * MS));
+    }
+
+    #[test]
+    fn a_sentence_is_over_when_its_speaker_is_and_not_when_the_background_is() {
+        // The end is known a second later, or two. The loudness counts the last 160 ms.
+        for softer in [0.02, 0.1] {
+            let said = spoken(&mut fine_gate(), &sound(&[(800, 0.0), (3200, 0.5), (6400, softer)]));
+            assert!(said[0].start == 800 && (4000..=4160).contains(&said[0].end), "{said:?}");
+            assert!(said[1].start >= said[0].end && said.last().unwrap().end == 10_400, "{said:?}");
+        }
+        // The same when it is too long, and only the background is left at the limit.
+        let said = spoken(&mut fine_gate(), &sound(&[(27_200, 0.5), (304, 0.02), (144, 0.0005), (3200, 0.02), (1600, 0.0)]));
+        assert!((27_200..=27_360).contains(&said[0].end) && said[1] == (27_648..30_848), "{said:?}");
     }
 
     #[test]
