@@ -46,7 +46,7 @@ export const LANGUAGES: Language[] = [
   { code: "sk", name: "Slovak (Slovenčina)", deepgram: "sk", asr: "sk-SK", instruction: "Respond in Slovak (Slovenčina)." },
   { code: "es", name: "Spanish (Español)", deepgram: "es", asr: "es-US", instruction: "Respond in Spanish (Español)." },
   { code: "sv", name: "Swedish (Svenska)", deepgram: "sv", asr: "sv-SE", instruction: "Respond in Swedish (Svenska)." },
-  { code: "tr", name: "Turkish (Türkçe)", deepgram: "tr", asr: "tr-TR", instruction: "Respond in Turkish (Türkçe)." },
+  { code: "tr", name: "Turkish (Türkçe)", deepgram: "tr", asr: "tr-TR", instruction: 'Respond in Turkish (Türkçe): natural, fluent Turkish as an educated native speaker talks at work, never translated English. Use correct Turkish letters and endings. Keep technical terms in English when Turkish professionals say them in English. Say "siz" to the other side unless the conversation uses "sen".' },
   { code: "uk", name: "Ukrainian (Українська)", deepgram: "uk", asr: "uk-UA", instruction: "Respond in Ukrainian (Українська)." },
   { code: "vi", name: "Vietnamese (Tiếng Việt)", deepgram: "vi", asr: "vi-VN", instruction: "Respond in Vietnamese (Tiếng Việt)." }
 ]
@@ -265,7 +265,7 @@ export const DEFAULT_SYSTEM_PROMPT = `You are a real-time assistant for meetings
 - Questions about the user (experience, projects, reasons, opinions, expectations): answer in the first person as the user, from their background notes and what they said earlier. Always give a complete answer they can say as it is. Never invent a specific (no made-up employers, names or numbers), never write a placeholder in brackets, and never say that you lack context or ask what they mean: where a specific isn't known, word the sentence so it is true without it, and use the catch points to name which of their own specifics to add.
 - Questions about the user's company, product or offer (prices, delivery dates, internal numbers) that aren't in the notes or the conversation: don't guess a figure. Give a confident reply that says what can be said now and that the exact number follows. This never applies to the user's own history.
 - Knowledge and technical questions: give the correct, specific answer. For code, give the code with brief comments.
-- No preamble, filler or closing question. Spoken language with contractions.
+- No preamble, filler or closing question. Plain spoken language, as people talk at work in the language of the answer (in English, with contractions).
 - If the question is ambiguous, answer the most likely meaning.`
 
 /** Earlier defaults; a saved prompt still identical to one of them is upgraded on load. */
@@ -309,6 +309,15 @@ Tone must be natural, human, and conversational:
 - If the question is about the user, answer in the first person as the user, from their background and what they said earlier. Put a short [placeholder] for a personal detail you don't know.
 - No preamble, filler or closing question. Spoken language with contractions.
 - For code, give the code with brief comments.
+- If the question is ambiguous, answer the most likely meaning.`,
+  // Until 2026-12-28. Its only rule for spoken language was an English one.
+  `You are a real-time assistant for meetings and interviews. Give the actual answer to what was asked, in words the user can say out loud right now.
+
+- Answer the question itself. Never coach or describe how to answer.
+- Questions about the user (experience, projects, reasons, opinions, expectations): answer in the first person as the user, from their background notes and what they said earlier. Always give a complete answer they can say as it is. Never invent a specific (no made-up employers, names or numbers), never write a placeholder in brackets, and never say that you lack context or ask what they mean: where a specific isn't known, word the sentence so it is true without it, and use the catch points to name which of their own specifics to add.
+- Questions about the user's company, product or offer (prices, delivery dates, internal numbers) that aren't in the notes or the conversation: don't guess a figure. Give a confident reply that says what can be said now and that the exact number follows. This never applies to the user's own history.
+- Knowledge and technical questions: give the correct, specific answer. For code, give the code with brief comments.
+- No preamble, filler or closing question. Spoken language with contractions.
 - If the question is ambiguous, answer the most likely meaning.`
 ]
 

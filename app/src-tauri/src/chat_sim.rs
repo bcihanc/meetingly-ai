@@ -1,10 +1,11 @@
 //! The auto-answer simulator (scripts/autoanswer-sim.ts) for the Rust chat code: scripted "them" utterances with
 //! real pauses through the Rust ChatService and the real model, counting answers per scenario. Dev tool only.
 //!   meetingly.exe --chat-sim <scenarios.json> [runs] [gapMs] [set: all|quality]
+//! scripts/chat-sim-tr.json has the Turkish scenarios; the others come from scripts/export-sim-scenarios.ts.
 //! Env: UPSTREAM_BASE_URL, UPSTREAM_API_KEY, SIM_MODEL (default gpt-5.6-luna), SIM_MS_PER_CHAR (55), SIM_PARALLEL (6).
 
 use crate::chat::{Capture, ChatDeps, ChatService, ChatSettings, SessionView, Utterance};
-use crate::llm::{Chat, LlmError, LlmResult, Message, OnChunk, Task};
+use crate::llm::{Chat, LlmError, LlmResult, Message, OnChunk, StreamLines, Task};
 use crate::meetings::now_ms;
 use crate::settings::Prompt;
 use crate::shared::SHARED;
@@ -36,17 +37,14 @@ impl Chat for Upstream {
             return Err(LlmError { status: Some(res.status().as_u16()), message: res.text().await.unwrap_or_default().chars().take(200).collect(), ..Default::default() });
         }
         let mut stream = res.bytes_stream();
-        let (mut buf, mut out) = (String::new(), LlmResult::default());
+        let (mut lines, mut out) = (StreamLines::default(), LlmResult::default());
         loop {
             let next = match &cancel {
                 Some(c) => tokio::select! { _ = c.cancelled() => return Err(LlmError { aborted: true, message: "aborted".into(), ..Default::default() }), n = stream.next() => n },
                 None => stream.next().await,
             };
             let Some(Ok(chunk)) = next else { break };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(end) = buf.find('\n') {
-                let line = buf[..end].trim().to_string();
-                buf.drain(..=end);
+            for line in lines.add(&chunk) {
                 let Some(data) = line.strip_prefix("data:") else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { continue };
                 let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("").to_string();
@@ -110,6 +108,17 @@ impl SessionView for Session {
     }
 }
 
+/// What is said in a line of a scenario: a text, or { text, answer }, where `answer` says whether one is expected.
+fn words(line: &Value) -> &str {
+    line.as_str().or(line["text"].as_str()).unwrap_or("")
+}
+
+/// How many answers a scenario wants: its number, or its lines that are to be answered.
+fn wanted_of(scenario: &Value) -> usize {
+    let marked = |lines: &Vec<Value>| lines.iter().filter(|line| line["answer"] == true).count();
+    scenario["want"].as_u64().map_or_else(|| scenario["lines"].as_array().map_or(1, marked), |n| n as usize)
+}
+
 async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64, ms_per_char: u64) -> (usize, u64, u64, Vec<String>) {
     let lang = scenario["lang"].as_str().unwrap_or("en").to_string();
     let llm = Arc::new(Upstream { http: reqwest::Client::new(), base: base.into(), key: key.into(), model: model.into(), language: lang, calls: AtomicU64::new(0), tokens: AtomicU64::new(0) });
@@ -132,7 +141,7 @@ async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64,
     });
     let mut pending = vec![];
     for line in scenario["lines"].as_array().cloned().unwrap_or_default() {
-        let text = line.as_str().unwrap_or("").to_string();
+        let text = words(&line).to_string();
         session.lines.lock().unwrap().push(text.clone());
         let u = Utterance { text: text.clone(), speaker: None, channel: Some("them".into()), timestamp: now_ms() };
         *session.last.lock().unwrap() = Some(u.clone());
@@ -175,7 +184,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             workers.push(tokio::spawn(async move {
                 loop {
                     let Some((s, r)) = jobs.lock().unwrap().next() else { break };
-                    let want = s["want"].as_u64().unwrap_or(1) as usize;
+                    let want = wanted_of(&s);
                     let (answers, calls, tokens, log) = play(&s, &base, &key, &model, gap, ms_per_char).await;
                     let verdict = if answers == want { "OK  " } else if answers < want { "MISSED" } else { "EXTRA" };
                     let mut out = format!("{verdict} [{}] run {}: {} utterances -> {answers} answers (want {want})", s["name"].as_str().unwrap_or(""), r + 1, s["lines"].as_array().map_or(0, |l| l.len()));
@@ -205,4 +214,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("\nTOTAL: {} of {} runs right; {} with a question left unanswered, {} with an extra answer; {} AI calls, {} tokens", t.0, t.1, t.2, t.3, t.4, t.5);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Turkish check for the day there is a model to ask: cargo run -- --chat-sim ../scripts/chat-sim-tr.json
+    #[test]
+    fn the_turkish_scenarios_say_for_each_line_whether_it_is_answered() {
+        let file: Value = serde_json::from_str(include_str!("../../scripts/chat-sim-tr.json")).unwrap();
+        let scenarios = file["all"].as_array().unwrap();
+        assert!(scenarios.len() >= 12);
+        for scenario in scenarios {
+            let lines = scenario["lines"].as_array().unwrap();
+            assert!(scenario["lang"] == "tr" && !lines.is_empty() && lines.iter().all(|line| !words(line).is_empty() && line["answer"].is_boolean()), "{scenario}");
+        }
+        let wanted: Vec<usize> = scenarios.iter().map(wanted_of).collect();
+        assert!(wanted.contains(&0) && wanted.contains(&1) && wanted.contains(&2), "{wanted:?}");
+        // The files of the other simulator give plain lines and one number.
+        let plain = json!({ "want": 1, "lines": ["What is a deadlock?", "Okay."] });
+        assert_eq!((wanted_of(&plain), words(&plain["lines"][0])), (1, "What is a deadlock?"));
+    }
 }

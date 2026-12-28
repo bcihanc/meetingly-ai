@@ -3,7 +3,7 @@
 //! the private model; the main one gets nothing of such a meeting, also not through earlier answers.
 
 use crate::archive::{self, Line};
-use crate::fit::{estimate_tokens, shorten_to_chars, shorten_to_fit, RESERVED_TOKENS};
+use crate::fit::{estimate_tokens, language_in, shorten_to_chars, shorten_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
@@ -157,8 +157,8 @@ impl Picked {
     }
 }
 
-/// "Tuesday, December 22, 2026, 14:05"
-fn date(ms: f64) -> String {
+/// "Tuesday, December 22, 2026, 14:05": nobody can read the month as the day.
+pub(crate) fn date(ms: f64) -> String {
     chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d, %Y, %H:%M").to_string()).unwrap_or_default()
 }
 
@@ -382,7 +382,7 @@ fn part(meetings: &[Picked], line: Passage, room: usize) -> Option<Passage> {
 /// it, and never more than they leave for the thread and the passages. When not everything fits, the oldest exchanges go first, as long as the thread takes more than a third of what
 /// the summaries leave, and then the lowest passages.
 fn build(question: &str, found: &Found, exchanges: &[Exchange], language: &str, now: f64, budget: usize) -> Request {
-    let system = format!("{INSTRUCTIONS}\n{language}");
+    let system = format!("{INSTRUCTIONS}\n{}", language_in(language, budget));
     let today = format!("Today is {}.\n\n", date(now));
     let question = format!("QUESTION: {}", shorten_to_fit(question, budget / 4));
     let fixed: usize = [&system, &today, &question].into_iter().map(|text| estimate_tokens(text)).sum();

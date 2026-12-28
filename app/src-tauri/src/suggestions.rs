@@ -7,7 +7,7 @@
 
 use crate::chat::ChatService;
 use crate::events::Events;
-use crate::i18n::t;
+use crate::i18n::{lower, t};
 use crate::llm::{ai_ready, describe_relay_error, Chat, Message, Task};
 use crate::meetings::now_ms;
 use crate::settings::SettingsStore;
@@ -77,7 +77,7 @@ fn squash(text: &str) -> String {
 }
 
 fn key(text: &str) -> String {
-    squash(text).to_lowercase()
+    lower(&squash(text))
 }
 
 fn take_chars(s: &str, n: usize) -> String {
@@ -315,7 +315,7 @@ impl SuggestionService {
         if !notes.trim().is_empty() {
             system.push(format!("Background about the user:\n{}", notes.trim()));
         }
-        system.push(format!("Write the topic, the context and the questions in the language this names: {}", self.llm.language_instruction(None)));
+        system.push(format!("Write the topic, the context and the questions, but not the JSON keys, in the language and the manner that this asks for: {}", self.llm.language_instruction(None)));
 
         let chars: Vec<char> = recent.chars().collect();
         // Nothing new (a refresh): the end of it counts as new.
@@ -367,6 +367,15 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_names_the_language_and_keeps_the_keys_that_are_read() {
+        let (service, _chat, fake) = setup();
+        *fake.language.lock().unwrap() = crate::shared::language("tr").instruction.clone();
+        let system = service.messages("Them: Bir bakabilir misiniz", 0)[0].content.clone();
+        assert!(system.contains("Respond in Turkish (Türkçe): natural"), "{system}");
+        assert!(system.contains(r#"English keys: {"topic": "...", "context": "...", "questions": ["...", "..."]}"#), "{system}");
+    }
+
+    #[test]
     fn merging_keeps_ids_of_questions_already_shown() {
         let prev = vec![Suggestion { id: "q1".into(), text: "What is Kafka?".into() }];
         let next = merge_suggestions(&prev, vec!["what is kafka?".into(), "New one?".into()]);
@@ -383,6 +392,8 @@ mod tests {
         /// The (minutes, floor) of every window read.
         asked: Mutex<Vec<(u32, usize)>>,
         on_read: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// The sentence that names the answer language.
+        language: Mutex<String>,
     }
 
     #[async_trait::async_trait]
@@ -395,7 +406,7 @@ mod tests {
             Ok(LlmResult::default())
         }
         fn language_instruction(&self, _code: Option<&str>) -> String {
-            String::new()
+            self.language.lock().unwrap().clone()
         }
     }
 

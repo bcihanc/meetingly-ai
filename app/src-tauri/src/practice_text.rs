@@ -2,11 +2,12 @@
 //! No state and no I/O; practice.rs runs the conversation.
 
 use crate::archive::feedback_texts;
-use crate::fit::{estimate_tokens, shorten_to_fit};
+use crate::fit::{estimate_tokens, language_in, shorten_to_fit};
 use crate::i18n::tv;
 use crate::llm::Message;
 use crate::meeting_questions::without_marks;
 use crate::meetings::{now_ms, Meeting, PracticeAbout, Segment};
+use crate::reports::without_list_mark;
 use crate::session::format_transcript;
 use crate::shared::Language;
 use regex::Regex;
@@ -80,7 +81,7 @@ struct Frame {
 
 impl Frame {
     fn new(rules: &str, language: &str, about: &PracticeAbout, ask: String, budget: usize) -> Frame {
-        let system = format!("{rules}\n{language}");
+        let system = format!("{rules}\n{}", language_in(language, budget));
         let mut lines = String::new();
         for (name, text) in [("PERSON", &about.who), ("TOPIC", &about.topic)] {
             let text = quoted(&text.chars().take(MAX_ABOUT_CHARS).collect::<String>());
@@ -182,16 +183,21 @@ pub fn question_request(material: &Material, n: usize, total: usize, language: &
 /// background gets what whole answers leave, up to a third. The feedback is in the language `read`, but the stronger
 /// answers are in the one the user spoke, because they are to be said.
 pub fn feedback_request(material: &Material, read: &Language, spoken: &Language, budget: usize) -> (Vec<Message>, bool) {
-    let (mut language, mut in_spoken) = (read.instruction.clone(), String::new());
+    let (mut language, mut in_spoken) = (language_in(&read.instruction, budget).to_string(), String::new());
     if read.code != spoken.code {
-        language += &format!(" Write only the stronger answers in {}, the language that the user spoke.", spoken.name);
+        language += &format!(" Write only the stronger answers in {}, the language that the user spoke", spoken.name);
+        // Where its instruction says more than its name.
+        match language_in(&spoken.instruction, budget).split_once(": ") {
+            Some((_, manner)) => language += &format!(", like this: {manner}"),
+            None => language.push('.'),
+        }
         in_spoken = format!(" in {}", spoken.name);
     }
     let count = material.turns.len().max(1);
     let words = (BETTER_WORDS / count).min(120);
     let headers: String = (2..=count).map(|n| format!("ANSWER {n}\n")).collect();
     let ask = format!(
-        "\nReply with these headers, in English and each on its own line:\n\
+        "\nReply with these headers, each on its own line and always in English:\n\
         WORKED\n(2 to 4 short points on what worked, each starting with \"- \")\n\
         IMPROVE\n(the same on what to improve)\n\
         ANSWER 1\n(a stronger version of answer 1{in_spoken}, at most {words} words; then the same for every other answer)\n{headers}"
@@ -202,9 +208,6 @@ pub fn feedback_request(material: &Material, read: &Language, spoken: &Language,
     let background = background(material.background, left.min(budget / 3));
     (frame.request(&background, &conversation), shortened)
 }
-
-/// What stands in front of a line: a quote or heading mark, a bullet, or a number with a point.
-static LEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\s>#*•\-–]+|\d{1,2}[.)]\s+)+").unwrap());
 
 /// What is inside the quotation marks around a whole text. None when there are none, and when the first and the last
 /// one belong to two quotations in it: then there are more marks between them.
@@ -221,11 +224,11 @@ fn inside_quotes(text: &str) -> Option<&str> {
 fn bare(line: &str) -> String {
     static EMPHASIS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\p{L}\p{N}_])_{1,2}([^_]+)_{1,2}").unwrap());
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:(?i:question)|\p{L}+\s*#?\d{1,2}(?:\s*(?:/|of)\s*\d{1,2})?)\s*(?:[:：]\s*|$)").unwrap()
+        Regex::new(r"^(?:(?i:question|soru)|\p{L}+\s*#?\d{1,2}(?:\s*(?:/|of)\s*\d{1,2})?)\s*(?:[:：]\s*|$)").unwrap()
     });
     let plain = line.replace(['*', '`'], "");
     let plain = EMPHASIS.replace_all(&plain, "$1$2");
-    let mut text = LEAD.replace(plain.trim(), "").trim().to_string();
+    let mut text = without_list_mark(&plain, false).trim().to_string();
     loop {
         let mut next = LABEL.replace(&text, "").trim().to_string();
         if let Some(inside) = inside_quotes(&next) {
@@ -262,7 +265,7 @@ pub fn clean_question(reply: &str) -> Option<String> {
 /// The lines of a list, without their bullets and without remarks in brackets.
 fn points(text: &str) -> Vec<String> {
     let remark = |line: &String| line.starts_with('(') && line.ends_with(')');
-    text.lines().map(|line| LEAD.replace(line, "").trim().trim_matches(['*', '_']).to_string()).filter(|line| !line.is_empty() && !remark(line)).collect()
+    text.lines().map(|line| without_list_mark(line, true).trim().trim_matches(['*', '_']).to_string()).filter(|line| !line.is_empty() && !remark(line)).collect()
 }
 
 /// The feedback in a model's reply: { worked, improve, answers: [{ question, said, better }] }. `said` is always the
@@ -397,6 +400,9 @@ mod tests {
             ("**Question 2**\n\nWhat was the hardest part?", "What was the hardest part?"),
             ("### Question 2 of 3:\n\nWhat was the hardest part?", "What was the hardest part?"),
             ("Soru 2: En zor kısım neydi?", "En zor kısım neydi?"),
+            ("Soru: En zor kısım neydi?", "En zor kısım neydi?"),
+            ("3. çeyrekte ne bekliyorsunuz?", "3. çeyrekte ne bekliyorsunuz?"),
+            ("Sorun: ekip küçük. Ne yaparsınız?", "Sorun: ekip küçük. Ne yaparsınız?"),
             ("質問2：一番難しかったことは何ですか？", "一番難しかったことは何ですか？"),
             ("Question: What was the hardest part?", "What was the hardest part?"),
             ("2. What was the hardest part?", "What was the hardest part?"),
@@ -449,6 +455,12 @@ mod tests {
         let nothing = parse_feedback("I'm sorry, I can't help with that. What worked was the answer.", &turns);
         assert_eq!((&nothing["worked"], &nothing["improve"], &nothing["answers"][0]["better"]), (&json!([]), &json!([]), &json!("")));
         assert_eq!(nothing["answers"][0]["said"], "I like the, uh, product");
+    }
+
+    #[test]
+    fn a_point_about_the_third_question_keeps_its_number() {
+        let feedback = parse_feedback("WORKED\n- 3. soruda örnek verdiniz\n2. Sesiniz sakindi\nIMPROVE\n- 2 cümle yeterdi", &pairs(&[("Neden biz?", "Ürünü seviyorum")]));
+        assert_eq!((&feedback["worked"], &feedback["improve"]), (&json!(["3. soruda örnek verdiniz", "Sesiniz sakindi"]), &json!(["2 cümle yeterdi"])));
     }
 
     #[test]
@@ -567,8 +579,15 @@ mod tests {
         assert!(ask.contains("a stronger version of answer 1 in Turkish (Türkçe), at most") && !ask.contains("German"), "{ask}");
         // One language is named once.
         let (rules, ask) = text("tr", "tr");
-        assert!(rules.ends_with("\nRespond in Turkish (Türkçe)."), "{rules}");
-        assert_eq!((rules + &ask).matches("Turkish").count(), 1);
+        assert!(rules.ends_with(&format!("\n{}", language("tr").instruction)), "{rules}");
+        assert!(!ask.contains("Turkish") && !rules.contains("only the stronger answers"), "{rules}{ask}");
+        // The headers are read by the app, whatever language the rest is in.
+        assert!(ask.contains("always in English"), "{ask}");
+        // How Turkish is written goes along when only the stronger answers are in it.
+        let (rules, _) = text("en", "tr");
+        assert!(rules.contains("Respond in English.") && rules.contains("that the user spoke, like this: natural, fluent Turkish"), "{rules}");
+        let (rules, _) = text("tr", "de");
+        assert!(rules.ends_with("Write only the stronger answers in German (Deutsch), the language that the user spoke."), "{rules}");
     }
 
     #[test]
@@ -588,14 +607,14 @@ mod tests {
     #[test]
     fn every_request_fits_a_private_model() {
         let mut longest: Vec<&Language> = SHARED.languages.iter().collect();
-        longest.sort_by_key(|l| std::cmp::Reverse(estimate_tokens(&l.name)));
+        longest.sort_by_key(|l| std::cmp::Reverse(estimate_tokens(&l.instruction)));
         for letters in ["word", "会議"] {
             let (about, background, turns) = full(letters);
             for context in [2048, 4096, 8192, 32_768] {
                 let budget = context - RESERVED_TOKENS;
                 for n in 0..=turns.len() {
                     let material = Material { about: &about, background: &background, turns: &turns[..n] };
-                    let question = question_request(&material, n + 1, 9, "Respond in Portuguese (Português).", budget);
+                    let question = question_request(&material, n + 1, 9, &longest[0].instruction, budget);
                     assert!(size(&question) <= budget, "{letters} {context} question {n}: {} of {budget}", size(&question));
                     assert!(asked(&question).contains("TOPIC: ") && asked(&question).ends_with(&format!("question {} of 9.", n + 1)));
                     if n > 0 {

@@ -124,7 +124,7 @@ describe("prompt migration", () => {
 
   it("upgrades a saved copy of any earlier default, keeps custom prompts", async () => {
     const { LEGACY_DEFAULT_SYSTEM_PROMPTS, DEFAULT_SYSTEM_PROMPT } = await import("../shared/types")
-    expect(LEGACY_DEFAULT_SYSTEM_PROMPTS).toHaveLength(4)
+    expect(LEGACY_DEFAULT_SYSTEM_PROMPTS).toHaveLength(5)
     for (const old of LEGACY_DEFAULT_SYSTEM_PROMPTS) {
       const file = tmpFile()
       fs.writeFileSync(file, JSON.stringify({

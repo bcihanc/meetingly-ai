@@ -1,0 +1,48 @@
+{
+ "all": [
+  { "name": "açık soru", "lang": "tr", "lines": [
+   { "text": "Projenin teslim tarihi ne zaman?", "answer": true },
+   { "text": "Hı hı.", "answer": false },
+   { "text": "Tamam, anladım.", "answer": false } ] },
+  { "name": "kibar rica, sonra bekleme sözü", "lang": "tr", "lines": [
+   { "text": "Geçen ayın satış raporuna bir bakabilir misin acaba?", "answer": true },
+   { "text": "Acelesi yok.", "answer": false } ] },
+  { "name": "dolaylı rica, soru biçiminde değil", "lang": "tr", "lines": [
+   { "text": "Toplantı bitti sayılır.", "answer": false },
+   { "text": "Yeni fiyat listesinin mantığını bize kısaca anlatırsanız sevinirim.", "answer": true } ] },
+  { "name": "soru işaretsiz ve küçük harfli soru", "lang": "tr", "lines": [
+   { "text": "bu entegrasyonu ne kadar sürede bitirebiliriz sizce", "answer": true } ] },
+  { "name": "noktayla yazılmış soru", "lang": "tr", "lines": [
+   { "text": "Demoyu bu hafta yapabilir miyiz.", "answer": true } ] },
+  { "name": "yalnızca bilgi", "lang": "tr", "lines": [
+   { "text": "Dün müşteriyle görüştük.", "answer": false },
+   { "text": "Teklifi cuma günü öğleden sonra gönderiyoruz.", "answer": false } ] },
+  { "name": "noktalama olmadan bilgi", "lang": "tr", "lines": [
+   { "text": "test ortamı artık yeni sunucuda çalışıyor", "answer": false },
+   { "text": "ekip bu hafta uzaktan çalışıyor", "answer": false } ] },
+  { "name": "hoş beş", "lang": "tr", "lines": [
+   { "text": "Günaydın herkese.", "answer": false },
+   { "text": "Hafta sonu hava çok güzeldi, değil mi?", "answer": false },
+   { "text": "Herkes geldiyse başlayalım.", "answer": false } ] },
+  { "name": "sayılar, sonra bir soru", "lang": "tr", "lines": [
+   { "text": "Bütçe 12.000 dolardan 15.000 dolara çıktı.", "answer": false },
+   { "text": "Bu yüzde kaçlık bir artış oluyor?", "answer": true } ] },
+  { "name": "tarihli ve sıra sayılı soru", "lang": "tr", "lines": [
+   { "text": "15 Şubat’taki sürüm 3. sprint’in sonuna yetişir mi?", "answer": true },
+   { "text": "Takvime de bakabilirsiniz.", "answer": false } ] },
+  { "name": "İngilizce iş sözcükleri", "lang": "tr", "lines": [
+   { "text": "Backend’i staging’e deploy ettik ama pipeline fail oldu.", "answer": false },
+   { "text": "Rollback mi yapalım, hotfix mi çıkalım?", "answer": true } ] },
+  { "name": "duraklamayla bölünen soru", "lang": "tr", "lines": [
+   { "text": "Peki müşteri bizden", "answer": false },
+   { "text": "ek bir indirim isterse ne diyeceğiz?", "answer": true },
+   { "text": "Düşünün, acele etmeyin.", "answer": false } ] },
+  { "name": "art arda iki soru", "lang": "tr", "lines": [
+   { "text": "Bu kararı kim verdi?", "answer": true },
+   { "text": "Peki yazılı bir onay var mı?", "answer": true },
+   { "text": "Güzel.", "answer": false } ] },
+  { "name": "kapanış", "lang": "tr", "lines": [
+   { "text": "Vakit ayırdığınız için teşekkürler.", "answer": false },
+   { "text": "Haftaya aynı saatte görüşürüz.", "answer": false } ] }
+ ]
+}

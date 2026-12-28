@@ -53,6 +53,15 @@ pub fn estimate_tokens(text: &str) -> usize {
     Size::of(text).tokens()
 }
 
+/// The sentence that names the language, such as "Respond in Turkish (Türkçe): natural, …", in a request of `budget`
+/// tokens. How the language is to be written is left out when it would take more than an eighth of them.
+pub fn language_in(instruction: &str, budget: usize) -> std::borrow::Cow<'_, str> {
+    match instruction.split_once(": ") {
+        Some((name, _)) if estimate_tokens(instruction) > budget / 8 => format!("{name}.").into(),
+        _ => instruction.into(),
+    }
+}
+
 /// Up to the end of each sentence, with the white space after it.
 fn sentences(text: &str) -> Vec<&str> {
     static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[.!?…]["'»”’)\]]*\s+|[。！？]["'»”’)\]」』）]*\s*"#).unwrap());
@@ -172,6 +181,14 @@ mod tests {
         assert!(parts.iter().all(|p| estimate_tokens(p) <= max && !p.trim().is_empty()), "{parts:?}");
         assert_eq!(solid(&parts.join(" ")), solid(text));
         parts
+    }
+
+    #[test]
+    fn a_small_model_is_told_only_the_name_of_the_language() {
+        let turkish = &crate::shared::language("tr").instruction;
+        assert_eq!(language_in(turkish, 4096 - RESERVED_TOKENS), *turkish);
+        assert_eq!(language_in(turkish, 2048 - RESERVED_TOKENS), "Respond in Turkish (Türkçe).");
+        assert_eq!(language_in("Respond in German (Deutsch).", 1), "Respond in German (Deutsch).");
     }
 
     #[test]

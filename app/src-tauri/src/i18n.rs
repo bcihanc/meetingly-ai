@@ -54,6 +54,11 @@ pub fn locale() -> String {
     }
 }
 
+/// Lowercase, with a plain i for İ: Rust makes two characters of it, so that "İyi" would not be "iyi".
+pub fn lower(text: &str) -> String {
+    text.replace('İ', "i").to_lowercase()
+}
+
 /// Translates `text` into the interface language.
 pub fn t(text: &str) -> String {
     translate(&locale(), text)

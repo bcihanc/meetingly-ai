@@ -365,8 +365,8 @@ impl SettingsStore {
                 Err(e) => crate::error!("settings", "failed to read settings, using defaults: {e}"),
             }
         }
-        // A new install transcribes the system language, like the interface.
-        normalize(&merge(&SHARED.default_settings, &json!({ "audioLanguage": self.ui_locale() })))
+        // A new install hears and answers in the system language, like the interface.
+        normalize(&merge(&SHARED.default_settings, &json!({ "audioLanguage": self.ui_locale(), "outputLanguage": self.ui_locale() })))
     }
 
     fn persist(&self) {
@@ -421,6 +421,25 @@ mod tests {
         assert_eq!(again.get().answer_length, "short");
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(raw["__v"], 3);
+    }
+
+    #[test]
+    fn a_new_profile_hears_and_answers_in_the_system_language_and_an_old_one_keeps_its_choice() {
+        let languages = |file: &PathBuf, locale: &str| {
+            let s = SettingsStore::new(file.clone(), Meta { locale: locale.into(), ..meta() }).get();
+            (s.audio_language, s.output_language)
+        };
+        let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let file = tmp("turkish");
+        assert_eq!(languages(&file, "tr-TR"), is("tr", "tr"));
+        assert_eq!(languages(&file, "de-DE"), is("tr", "tr"), "it was new only once");
+        assert_eq!(languages(&tmp("unknown"), "xx-YY"), is("en", "en"));
+        // Also a file that never named the answer language keeps the one it had.
+        for (saved, kept) in [(r#"{"__v":3,"audioLanguage":"tr","outputLanguage":"en"}"#, is("tr", "en")), (r#"{"__v":3,"audioLanguage":"de"}"#, is("de", "en"))] {
+            let file = tmp("old");
+            std::fs::write(&file, saved).unwrap();
+            assert_eq!(languages(&file, "tr-TR"), kept);
+        }
     }
 
     #[test]

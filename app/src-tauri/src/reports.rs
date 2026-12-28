@@ -5,6 +5,7 @@ use crate::archive::{has_report, labelled};
 use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
+use crate::meeting_questions::date;
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::private_model::PrivateModelService;
 use crate::settings::SettingsStore;
@@ -76,17 +77,11 @@ impl Drop for Claim {
     }
 }
 
-fn format_local_time(ms: f64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms as i64)
-        .map(|d| d.with_timezone(&chrono::Local).format("%-m/%-d/%Y, %-I:%M:%S %p").to_string())
-        .unwrap_or_default()
-}
-
 /// `notes`, when given, stand in for the transcript.
 pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>) -> String {
     let minutes = ((meeting.duration / 60_000.0).round() as i64).max(1);
     let headers: Vec<String> = SECTIONS[2..].iter().map(|(_, h)| format!("**{h}:**")).collect();
-    let when = format_local_time(meeting.start_time);
+    let when = date(meeting.start_time);
     let source = match notes {
         None => format!("Analyze this meeting transcript ({minutes} min, {when}).\n\nTRANSCRIPT:\n\"\"\"\n{}\n\"\"\"", meeting.full_transcript_text),
         Some(notes) => format!(
@@ -94,7 +89,7 @@ pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>) -> String {
         ),
     };
     format!(
-        "{source}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
+        "{source}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies. Keep the headers in English, letter by letter, whatever language the text under them is in: a program reads them.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
         headers.join("\n")
     )
 }
@@ -119,11 +114,28 @@ fn section(text: &str, name: &str) -> String {
     rest[..end].trim().to_string()
 }
 
+/// The line without what stands in front of it: bullets, quote and heading marks, and the number of a list. A number
+/// before a small letter is part of the text ("3. çeyrek", the third quarter), unless the line is one of a list and
+/// starts with it.
+pub(crate) fn without_list_mark(line: &str, in_list: bool) -> &str {
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\s>#*•\-–]+|\d{1,2}[.)]\s+)").unwrap());
+    let (mut rest, mut marked) = (line, !in_list);
+    while let Some(mark) = MARK.find(rest) {
+        let after = &rest[mark.end()..];
+        let number = mark.as_str().starts_with(|c: char| c.is_ascii_digit());
+        if number && marked && after.starts_with(char::is_lowercase) {
+            break;
+        }
+        marked |= !mark.as_str().trim().is_empty();
+        rest = after;
+    }
+    rest
+}
+
 fn bullets(body: &str) -> Vec<String> {
-    static LEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s•\-*\d.)]+").unwrap());
     static PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(.*\)$").unwrap());
     body.split('\n')
-        .map(|l| LEAD.replace(l, "").trim().to_string())
+        .map(|l| without_list_mark(l, true).trim().to_string())
         .filter(|l| !l.is_empty() && !PAREN.is_match(l))
         .take(12)
         .collect()
@@ -131,7 +143,7 @@ fn bullets(body: &str) -> Vec<String> {
 
 /// Parses the sectioned reply. Tolerates missing sections and stray markdown.
 pub fn parse_report(text: &str, language: &str) -> Value {
-    static QUOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["']|["']$"#).unwrap());
+    static QUOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["'“„«]|["'”“»]$"#).unwrap());
     static PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(.*\)$").unwrap());
     let title_raw = section(text, "TITLE");
     let title = QUOTES.replace_all(title_raw.split('\n').next().unwrap_or(""), "").trim().to_string();
@@ -364,6 +376,33 @@ mod tests {
         assert_eq!(r["actionItems"], json!(["Send CV"]));
         assert_eq!(r["nextSteps"], json!([]));
         assert_eq!(r["topics"], json!(["hiring"]));
+    }
+
+    #[test]
+    fn a_report_in_turkish_is_asked_for_with_headers_in_english_and_a_date_that_reads_one_way() {
+        let at = |month, day| chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, month, day, 14, 5, 0).unwrap().timestamp_millis() as f64;
+        let meeting = Meeting { start_time: at(12, 7), duration: 60_000.0, full_transcript_text: "Them: Merhaba".into(), ..Default::default() };
+        for prompt in [build_report_prompt(&meeting, None), build_report_prompt(&meeting, Some("notes"))] {
+            assert!(prompt.contains("Keep the headers in English") && prompt.contains("**ACTION ITEMS:**"), "{prompt}");
+            // "12/7/2026" is the 12th of July to a Turkish reader.
+            assert!(prompt.contains("(1 min, Monday, December 7, 2026, 14:05)"), "{prompt}");
+        }
+        // What the model answers then: Turkish under the English headers.
+        let reply = "**TITLE:**\nÜçüncü çeyrek hedefleri\n\n**OVERVIEW:**\nİstanbul ekibi bütçeyi görüştü.\n\n**KEY POINTS:**\n- Bütçe %15 arttı\n\n**DECISIONS:**\n- Şubat’ta 12.000 adet";
+        let report = parse_report(reply, "tr");
+        assert_eq!((report["title"].as_str(), report["overview"].as_str()), (Some("Üçüncü çeyrek hedefleri"), Some("İstanbul ekibi bütçeyi görüştü.")));
+        assert_eq!((&report["keyPoints"], &report["decisions"]), (&json!(["Bütçe %15 arttı"]), &json!(["Şubat’ta 12.000 adet"])));
+    }
+
+    #[test]
+    fn a_point_keeps_the_number_it_starts_with() {
+        let text = "**TITLE:**\n“3. çeyrek planı”\n\n**DECISIONS:**\n- 15 Şubat’ta demo\n- 12.000 adet sipariş\n- 3. çeyrekte yeni sürüm\n* %20 indirim\n1. Bütçe onaylandı\n2) Ekip büyüyor\n- 3. Test ortamı taşınacak\n4 yeni sunucu\n1. 预算";
+        let report = parse_report(text, "tr");
+        assert_eq!(report["title"], "3. çeyrek planı");
+        assert_eq!(
+            report["decisions"],
+            json!(["15 Şubat’ta demo", "12.000 adet sipariş", "3. çeyrekte yeni sürüm", "%20 indirim", "Bütçe onaylandı", "Ekip büyüyor", "Test ortamı taşınacak", "4 yeni sunucu", "预算"])
+        );
     }
 
     fn services(tag: &str) -> (Arc<SettingsStore>, Arc<MeetingStore>, Arc<ReportGenerator>) {

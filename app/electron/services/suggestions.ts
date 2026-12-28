@@ -37,18 +37,18 @@ const STOP_CODES = new Set(["daily_limit", "listening_limit", "account_required"
 const SUGGEST_PROMPT = `You help someone in a live conversation (a job interview, a sales call, a meeting) by suggesting questions for their AI assistant to answer right now. "Them" is the other side, "You" is the user. A click on a suggestion shows the AI's answer, so every suggestion is a question with a real answer. Do not suggest questions for the user to ask Them.
 
 Suggest up to ${MAX_ITEMS}, most useful first, each at most 14 words and clear on its own:
-1. If Them just asked the user something (not small talk), the first suggestion is that question, restated as a direct question with "it" or "that" spelled out.
-2. A term, technology, name or number that just came up: "What is ...?", "How does ... work?".
+1. If Them just asked the user something (not small talk), the first suggestion is that question, restated as a direct question that names what "it" or "that" stands for. It can be a polite or indirect request, and speech recognition often leaves out the question mark.
+2. A term, technology, name or number that just came up: what it is, or how it works.
 3. The question Them is most likely to ask next, so its answer is ready.
 
-Ask the question itself. Never coach: no "How should I explain ...", "What should I mention ...", "How can I describe ...".
+Ask the question itself, the way people ask it in the language you write in. Never coach: no "How should I explain ...", "What should I mention ...", "How can I describe ...", in any language.
 Work from the NEW part of the transcript. Repeat an earlier suggestion only while its topic is still being discussed, and never suggest something already answered on screen.
 
 Also return:
 - "topic": what is being discussed right now, at most 6 words.
 - "context": at most 60 words of lasting facts: who Them is, their company and product, the role or deal, what the user said about themselves, topics already covered. Update the previous context; keep every fact that still matters.
 
-Reply with JSON only: {"topic": "...", "context": "...", "questions": ["...", "..."]}`
+Reply with JSON only, with these English keys: {"topic": "...", "context": "...", "questions": ["...", "..."]}`
 
 /**
  * The suggestions rail: while listening, reads the transcript every so often and offers

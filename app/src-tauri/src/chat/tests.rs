@@ -861,7 +861,7 @@ fn compose_system_prompt_adds_notes_layout_length_and_language() {
     // The rule against inventing facts holds with and without anything to take them from.
     for prompt in [&out, &bare] {
         assert!(prompt.contains("Facts about the user (experience, employers, projects, numbers) may come only from"), "{prompt}");
-        assert!(prompt.contains("starts with \"Not in your notes:\""), "{prompt}");
+        assert!(prompt.contains("starts with \"Not in your notes:\", in the language of the answer,"), "{prompt}");
     }
     let with = compose_system_prompt(&p, "short", "Respond in English.", "cv.pdf:\nAda, five years of Rust");
     let at = |part: &str| with.find(part).unwrap_or_else(|| panic!("{part}: {with}"));
@@ -934,4 +934,19 @@ async fn a_quick_action_takes_the_documents_by_the_last_thing_heard_alone() {
     tick().await;
     assert_eq!(*asked.lock().unwrap(), ["Tell me about your Rust work."]);
     assert_eq!(h.ask(0), "Recap the conversation.");
+}
+
+#[test]
+fn the_same_words_are_the_same_with_a_turkish_capital() {
+    assert_eq!(words_of("İyi mi, İSTANBUL?"), words_of("iyi mi  istanbul"));
+    assert_ne!(words_of("Kim geldi?"), words_of("Kim gitti?"));
+}
+
+#[tokio::test]
+async fn a_check_counts_indirect_requests_and_questions_without_a_mark() {
+    let h = setup("questions");
+    h.hear("Rapora bir bakabilir misin acaba.");
+    tick().await;
+    let asked = h.llm.calls.lock().unwrap()[0].messages.last().unwrap().content.clone();
+    assert!(asked.contains("polite or indirect request") && asked.contains("without its question mark"), "{asked}");
 }

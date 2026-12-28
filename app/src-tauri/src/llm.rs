@@ -352,6 +352,21 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
     }
 }
 
+/// Puts a streamed reply together line by line. A piece can end in the middle of a letter such as ş, so its bytes wait
+/// for the rest of the line.
+#[derive(Default)]
+pub(crate) struct StreamLines(Vec<u8>);
+
+impl StreamLines {
+    /// The lines that are whole now.
+    pub(crate) fn add(&mut self, piece: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(piece);
+        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else { return vec![] };
+        let whole: Vec<u8> = self.0.drain(..=end).collect();
+        String::from_utf8_lossy(&whole).lines().map(|line| line.trim().to_string()).collect()
+    }
+}
+
 fn own_error(route: &Route, err: LlmError) -> LlmError {
     match (&route.own, err.aborted) {
         (Some(own), false) => describe_own_key_error(err.status, &err.message, &own.base_url, &own.model),
@@ -386,7 +401,7 @@ pub(crate) async fn chat_over(
         });
     };
     let mut stream = res.bytes_stream();
-    let mut buf = String::new();
+    let mut lines = StreamLines::default();
     let mut out = LlmResult::default();
     loop {
         let next = match &cancel {
@@ -398,10 +413,7 @@ pub(crate) async fn chat_over(
         };
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| own_error(route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(end) = buf.find('\n') {
-            let line = buf[..end].trim().to_string();
-            buf.drain(..=end);
+        for line in lines.add(&chunk) {
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
@@ -481,6 +493,17 @@ mod tests {
             relay: Some(RelayError { code: code.into(), message: "english".into(), plan: plan.map(String::from), limit: Some(limit), hours: Some(json!(4)) }),
             message: "english".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_letter_that_arrives_in_two_pieces_stays_whole() {
+        let text = "data: Şubat’ta ağır çığ\ndata: 价格\nrest";
+        for cut in 1..text.len() {
+            let mut lines = StreamLines::default();
+            let (first, second) = text.as_bytes().split_at(cut);
+            let read: Vec<String> = lines.add(first).into_iter().chain(lines.add(second)).collect();
+            assert_eq!(read, ["data: Şubat’ta ağır çığ", "data: 价格"], "cut at {cut}");
         }
     }
 

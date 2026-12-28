@@ -4,7 +4,7 @@
 //! Events: "message" (ChatMessage), "chunk" ({id,text}), "busy" (bool), "cleared", "auto-answer" (ChatMessage)
 
 use crate::events::Events;
-use crate::i18n::t;
+use crate::i18n::{lower, t};
 use crate::llm::{describe_relay_error, Chat, LlmError, Message, OnChunk, Task};
 use crate::meetings::now_ms;
 use crate::settings::{Prompt, SettingsStore};
@@ -35,7 +35,7 @@ const DOCUMENTS_INTRO: &str = "The user's own documents, to take facts about the
 /// So that what comes after the documents is not read as part of one.
 const DOCUMENTS_END: &str = "End of the user's documents.";
 /// Invented experience is worse said out loud than admitted.
-const FACTS_RULE: &str = "Facts about the user (experience, employers, projects, numbers) may come only from the background, the documents or what the user said here. If the answer needs one that is missing, give the general answer without claiming it, and add one last catch point that starts with \"Not in your notes:\" and names it. That catch point is the only place to mention missing information.";
+const FACTS_RULE: &str = "Facts about the user (experience, employers, projects, numbers) may come only from the background, the documents or what the user said here. If the answer needs one that is missing, give the general answer without claiming it, and add one last catch point that starts with \"Not in your notes:\", in the language of the answer, and names it. That catch point is the only place to mention missing information.";
 /// Relay refusals that stop every check until something changes: said at once.
 const PROBE_STOP_CODES: [&str; 6] = ["answers_limit", "week_answers_limit", "daily_limit", "listening_limit", "network_limit", "account_required"];
 const PROBE_FAILURES_BEFORE_NOTICE: u32 = 3;
@@ -185,7 +185,7 @@ fn letter_count(text: &str) -> usize {
 
 /// The letters and digits of a text, lower-cased: equal for the same words whatever the punctuation or spacing.
 fn words_of(text: &str) -> String {
-    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+    lower(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 fn sentence_end(text: &str) -> bool {
@@ -492,7 +492,7 @@ impl ChatService {
             format!(" It has no punctuation at the end, so the sentence may or may not be finished: if it already reads as a complete question or request, answer it; reply {SKIP_TOKEN} only if it clearly breaks off mid-sentence or asks nothing.")
         };
         let ask = if may_decline {
-            format!("Heard in the meeting: \"{text}\"\n\nDecide whether the user now owes a reply that has not been given yet. If any part of this is a question, a request or a task for the user (in any language) that has not been answered above, {answer}; filler or waiting words around it change nothing. When it finishes a question that began just before it in the transcript, answer that whole question. Otherwise reply with exactly {SKIP_TOKEN} and nothing else: small talk or a plain statement; a sentence that clearly breaks off unfinished, because the rest is still being said; or words that only go with something you already answered above and ask nothing new (waiting, encouraging, acknowledging, an afterthought).{unfinished}")
+            format!("Heard in the meeting: \"{text}\"\n\nDecide whether the user now owes a reply that has not been given yet. If any part of this is a question, a request or a task for the user (in any language) that has not been answered above, {answer}; filler or waiting words around it change nothing. A polite or indirect request counts too, and so does a question that speech recognition wrote without its question mark. When it finishes a question that began just before it in the transcript, answer that whole question. Otherwise reply with exactly {SKIP_TOKEN} and nothing else: small talk or a plain statement; a sentence that clearly breaks off unfinished, because the rest is still being said; or words that only go with something you already answered above and ask nothing new (waiting, encouraging, acknowledging, an afterthought).{unfinished}")
         } else {
             format!("Heard in the meeting: \"{text}\"\n\nThe user wants an answer to this: {answer}.")
         };
