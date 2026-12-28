@@ -125,10 +125,15 @@ const answers = {
   "meetings:list": () => meetings.map(item),
   "meetings:search": (query) => {
     const word = query.trim().toLowerCase()
+    const parts = (text) => {
+      const at = text.toLowerCase().indexOf(word)
+      const cut = [text.slice(0, at), text.slice(at, at + word.length), text.slice(at + word.length, 160)]
+      return cut.map((text, i) => ({ text, mark: i === 1 })).filter((part) => part.text)
+    }
     return meetings.flatMap((m) => {
       const line = m.lines.find((l) => l.text.toLowerCase().includes(word))
-      if (line) return [{ id: m.id, line: line.n, snippet: line.text.slice(0, 160) }]
-      return m.title.toLowerCase().includes(word) ? [{ id: m.id, line: null, snippet: m.title }] : []
+      if (line) return [{ id: m.id, line: line.n, snippet: parts(line.text) }]
+      return m.title.toLowerCase().includes(word) ? [{ id: m.id, line: null, snippet: parts(m.title) }] : []
     })
   },
   // A copy each time, as over the real bridge.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView, PracticeFeedback, PracticeState } from "../shared/types"
 import {
-  deafMicrophone, fileRefusal, groupByDay, markParts, meetingStatus, practiceArrival, practiceControls, practiceModel, reportText,
+  deafMicrophone, fileRefusal, groupByDay, meetingStatus, practiceArrival, practiceControls, practiceModel, reportText,
   startsNewSession, transcriptText
 } from "../src/lib/meetings"
 
@@ -91,18 +91,6 @@ describe("meetingStatus", () => {
   it("says that a private meeting nobody asked a report for stays on this computer", () => {
     expect(status({ localOnly: true })).toBe("on this computer")
     expect(status({})).toBe("")
-  })
-})
-
-describe("markParts", () => {
-  const marked = (text: string, query: string) => markParts(text, query).filter((p) => p.mark).map((p) => p.text)
-  it("marks the query's words where a word starts, ignoring case", () => {
-    expect(marked("Pricing and repricing: the PRICE", "pric the")).toEqual(["Pric", "the", "PRIC"])
-    expect(markParts("a plain line", "plain").map((p) => p.text).join("")).toBe("a plain line")
-  })
-  it("reads the query as text, not as a pattern", () => {
-    expect(marked("what (now)?", "(now) ?")).toEqual(["now"])
-    expect(marked("abc", "   ")).toEqual([])
   })
 })
 

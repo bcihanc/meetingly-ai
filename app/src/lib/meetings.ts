@@ -91,17 +91,6 @@ export function transcriptText(view: MeetingView): string {
   return view.lines.map((line) => (line.label ? `${speakerText(line.label)}: ${line.text}` : line.text)).join("\n")
 }
 
-/** A search snippet cut up so the query's words can be marked where a word starts with one. */
-export function markParts(text: string, query: string): { text: string; mark: boolean }[] {
-  const words = query.match(/[\p{L}\p{N}]+/gu)
-  if (!words) return [{ text, mark: false }]
-  // Splitting on a capture group puts the matches at the odd places.
-  return text
-    .split(new RegExp(`(?<![\\p{L}\\p{N}])(${words.join("|")})`, "giu"))
-    .map((part, i) => ({ text: part, mark: i % 2 === 1 }))
-    .filter((part) => part.text)
-}
-
 /** The file kinds that documents are read from, as the file input takes them. */
 export const DOCUMENT_ENDINGS = [".pdf", ".docx", ".txt", ".md"]
 

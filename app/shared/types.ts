@@ -583,7 +583,8 @@ export interface PracticeState {
 export interface MeetingHit {
   id: string
   line: number | null
-  snippet: string
+  /** The text around it, in parts: those with `mark` are what was found. */
+  snippet: { text: string; mark: boolean }[]
 }
 
 /** A question about one meeting, or about all of them when `meetingId` is null. */

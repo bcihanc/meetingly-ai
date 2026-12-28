@@ -4,7 +4,7 @@ import type { MeetingHit, MeetingItem } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { useEvent, useSettings } from "@/lib/hooks"
-import { groupByDay, markParts, meetingDuration, meetingStatus } from "@/lib/meetings"
+import { groupByDay, meetingDuration, meetingStatus } from "@/lib/meetings"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Toggle } from "@/components/ui/fields"
@@ -19,7 +19,7 @@ import { PracticeView, usePractice } from "./Practice"
 export const MeetingsTab = memo(function MeetingsTab() {
   const [items, setItems] = useState<MeetingItem[] | null>(null)
   const [query, setQuery] = useState("")
-  const [found, setFound] = useState<{ query: string; hits: MeetingHit[] } | null>(null)
+  const [found, setFound] = useState<MeetingHit[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   // `times` remounts the view on every open, so the same search result scrolls to its line again.
@@ -78,7 +78,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
       api.invoke("meetings:search", query).then(
         (hits) => {
           if (stale) return
-          setFound({ query, hits })
+          setFound(hits)
           setSearchError(null)
         },
         (err: Error) => !stale && setSearchError(err.message)
@@ -119,10 +119,10 @@ export const MeetingsTab = memo(function MeetingsTab() {
         <Answers asking={asking} hidden={!answering} onSource={(source) => show(source.meetingId, source.line)} />
         <div className={cn("scroll min-h-0 flex-1 px-1 pb-1", answering && "hidden")}>
           {searching ? (
-            found?.hits.length === 0 ? (
+            found?.length === 0 ? (
               <Empty text={t("No meetings match your search.")} />
             ) : (
-              found?.hits.map((hit) => {
+              found?.map((hit) => {
                 const item = byId.get(hit.id)
                 if (!item) return null
                 return (
@@ -132,7 +132,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
                       <span className="shrink-0 text-[11px] text-white/40">{new Date(item.startTime).toLocaleDateString(getLocale(), { month: "short", day: "numeric" })}</span>
                     </span>
                     <span className="line-clamp-2 break-words text-[11.5px] leading-snug text-white/50">
-                      {markParts(hit.snippet, found.query).map((part, i) =>
+                      {hit.snippet.map((part, i) =>
                         part.mark ? <mark key={i} className="rounded-sm bg-amber-300/25 text-amber-100">{part.text}</mark> : part.text
                       )}
                     </span>

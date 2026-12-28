@@ -3,7 +3,7 @@
 
 use crate::meetings::Meeting;
 use crate::reports::SECTIONS;
-use crate::search::{each_term, terms};
+use crate::search::{each_word, Fit, Query};
 use crate::session::segment_label;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -170,79 +170,109 @@ pub fn view(m: &Meeting) -> Value {
     out
 }
 
-/// Which words of a query one meeting holds. The last one may still be being typed, so it matches as a prefix.
+/// What one meeting holds of a query.
 struct Matches<'a> {
-    words: &'a [String],
-    found: Vec<bool>,
+    query: &'a mut Query,
+    /// The endings of a Turkish word are known (search/endings.rs), so there a word that only starts like the searched
+    /// one is probably another one. In other languages it is as good as the word itself.
+    turkish: bool,
+    /// How well each word of the query was found so far.
+    best: Vec<Option<Fit>>,
 }
 
 impl Matches<'_> {
-    fn all(&self) -> bool {
-        self.found.iter().all(|f| *f)
+    /// Whether no more text can make it better.
+    fn perfect(&self) -> bool {
+        self.best.iter().all(|fit| *fit == Some(Fit::Word))
     }
 
-    /// Looks for the words in one more text; the place of the first one in it, if it has any.
-    fn scan(&mut self, text: &str) -> Option<usize> {
-        let mut first = None;
-        each_term(text, |term, at| {
-            for (i, word) in self.words.iter().enumerate() {
-                let last = i + 1 == self.words.len();
-                if term == word || (last && term.starts_with(word.as_str())) {
-                    self.found[i] = true;
-                    first.get_or_insert(at);
+    /// Looks for the words in one more text: how well the best one fits, and where the first of those is.
+    fn scan(&mut self, text: &str) -> Option<(Fit, usize)> {
+        let mut first: Option<(Fit, usize)> = None;
+        each_word(text, |word, at| {
+            for (i, fit) in self.query.fits(word, &text[at.clone()]) {
+                let fit = if self.turkish || *fit == Fit::OtherLetters { *fit } else { Fit::Word };
+                self.best[*i] = self.best[*i].max(Some(fit));
+                if first.is_none_or(|(before, _)| fit > before) {
+                    first = Some((fit, at.start));
                 }
             }
-            first.is_none() || !self.all()
+            first.is_none_or(|(fit, _)| fit < Fit::Word) || !self.perfect()
         });
         first
     }
 }
 
-/// Up to SNIPPET_CHARS characters of the text around the place `at`.
+/// Up to SNIPPET_CHARS characters of the text around the place `at` (in bytes).
 fn snippet(text: &str, at: usize) -> String {
-    let start = at.saturating_sub(SNIPPET_LEAD).min(text.chars().count().saturating_sub(SNIPPET_CHARS));
+    let start = text[..at].chars().count().saturating_sub(SNIPPET_LEAD).min(text.chars().count().saturating_sub(SNIPPET_CHARS));
     text.chars().skip(start).take(SNIPPET_CHARS).map(|c| if c.is_whitespace() { ' ' } else { c }).collect::<String>().trim().to_string()
 }
 
-fn hit(m: &Meeting, words: &[String]) -> Option<Value> {
-    let mut matches = Matches { words, found: vec![false; words.len()] };
-    // Where the report or the title first matched: shown when no transcript line does. The report comes first,
-    // because the list shows the title anyway.
-    let mut outside = None;
-    for text in report_texts(m).chain([m.title.as_str()]) {
-        if let Some(at) = matches.scan(text) {
-            outside.get_or_insert_with(|| snippet(text, at));
+/// The snippet in parts: { text, mark }, with the words of the query marked.
+fn parts(snippet: &str, query: &mut Query) -> Vec<Value> {
+    let mut out = vec![];
+    let mut push = |text: &str, mark: bool| {
+        if !text.is_empty() {
+            out.push(json!({ "text": text, "mark": mark }));
         }
-    }
-    let mut said = None;
-    for line in lines(m) {
-        if said.is_some() && matches.all() {
-            break;
-        }
-        if let Some(at) = matches.scan(&line.text) {
-            said.get_or_insert_with(|| (line.n, snippet(&line.text, at)));
-        }
-    }
-    if !matches.all() {
-        return None;
-    }
-    let (line, snippet) = match said {
-        Some((n, text)) => (json!(n), text),
-        None => (Value::Null, outside?),
     };
-    Some(json!({ "id": m.id, "line": line, "snippet": snippet }))
+    let mut done = 0;
+    for at in query.marks(snippet) {
+        push(&snippet[done..at.start], false);
+        push(&snippet[at.clone()], true);
+        done = at.end;
+    }
+    push(&snippet[done..], false);
+    out
 }
 
-/// One hit per meeting that holds every word of the query (in its title, report and transcript together), newest
-/// first.
+/// The hit of one meeting, and how well its worst word was found.
+fn hit(m: &Meeting, query: &mut Query) -> Option<(Fit, Value)> {
+    let mut matches = Matches { turkish: m.language == "tr", best: vec![None; query.len()], query };
+    // Where the report or the title matched best: shown when no transcript line does as well. The report comes first,
+    // because the list shows the title anyway.
+    let mut outside: Option<(Fit, String)> = None;
+    for text in report_texts(m).chain([m.title.as_str()]) {
+        if let Some((fit, at)) = matches.scan(text) {
+            if outside.as_ref().is_none_or(|(before, _)| fit > *before) {
+                outside = Some((fit, snippet(text, at)));
+            }
+        }
+    }
+    let mut said: Option<(Fit, usize, String)> = None;
+    for line in lines(m) {
+        if said.as_ref().is_some_and(|(fit, ..)| *fit == Fit::Word) && matches.perfect() {
+            break;
+        }
+        if let Some((fit, at)) = matches.scan(&line.text) {
+            if said.as_ref().is_none_or(|(before, ..)| fit > *before) {
+                said = Some((fit, line.n, snippet(&line.text, at)));
+            }
+        }
+    }
+    let worst = matches.best.iter().copied().collect::<Option<Vec<Fit>>>()?.into_iter().min()?;
+    let better_outside = matches!((&outside, &said), (Some((fit, _)), Some((line, ..))) if fit > line);
+    let (line, snippet) = match said {
+        Some((_, n, text)) if !better_outside => (json!(n), text),
+        _ => (Value::Null, outside?.1),
+    };
+    Some((worst, json!({ "id": m.id, "line": line, "snippet": parts(&snippet, matches.query) })))
+}
+
+/// One hit per meeting that holds every word of the query (in its title, report and transcript together). Those that
+/// hold the words as they were typed come first (Fit in search.rs), and equal ones from the newest on. The last word
+/// may still be being typed.
 pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
-    let words = terms(query);
-    if words.is_empty() {
+    let mut query = Query::typed(query);
+    if query.len() == 0 {
         return vec![];
     }
     let mut newest: Vec<&Meeting> = meetings.iter().collect();
     newest.sort_by(|a, b| b.start_time.total_cmp(&a.start_time));
-    newest.into_iter().filter_map(|m| hit(m, &words)).collect()
+    let mut hits: Vec<(Fit, Value)> = newest.into_iter().filter_map(|m| hit(m, &mut query)).collect();
+    hits.sort_by_key(|(fit, _)| std::cmp::Reverse(*fit));
+    hits.into_iter().map(|(_, hit)| hit).collect()
 }
 
 #[cfg(test)]
@@ -358,11 +388,66 @@ mod tests {
     fn the_snippet_is_around_the_first_match() {
         let text = format!("{} needle {}", words(40), words(100));
         let m = meeting("a", 1.0, vec![said("them", "Hello", 1.0), said("you", &text, 2.0)]);
-        let hit = &find(&[m], "needle")[0];
-        let snippet = hit["snippet"].as_str().unwrap();
+        let snippet = plain(&find(&[m], "needle")[0]);
         assert!(snippet.contains("needle") && snippet.chars().count() <= 160 && !snippet.contains("Hello"));
-        assert_eq!(find(&all(), "friday")[0]["snippet"], "Send the offer on Friday");
-        assert_eq!(find(&all(), "review")[0]["snippet"], "Pricing review");
+        assert_eq!(plain(&find(&all(), "friday")[0]), "Send the offer on Friday");
+        assert_eq!(find(&all(), "review")[0]["snippet"], json!([{ "text": "Pricing ", "mark": false }, { "text": "review", "mark": true }]));
+    }
+
+    /// A Turkish meeting in which the other side said these things.
+    fn turkish(id: &str, start: f64, lines: &[&str]) -> Meeting {
+        let transcript = lines.iter().enumerate().map(|(i, text)| said(["them", "you"][i % 2], text, i as f64)).collect();
+        Meeting { language: "tr".into(), ..meeting(id, start, transcript) }
+    }
+
+    #[test]
+    fn turkish_words_are_found_with_their_endings_and_marked() {
+        let m = turkish("a", 1.0, &["Merhaba", "Kitabı ve yeni ürünlerimizi Şubat'ta tanıttık"]);
+        for (query, marked) in [("ürün", "ürün"), ("urun", "ürün"), ("kitap", "Kitabı"), ("şubat", "Şubat"), ("yeniler", "yeni")] {
+            let hits = find(&[m.clone()], query);
+            assert_eq!(hits.len(), 1, "{query}");
+            let parts = hits[0]["snippet"].as_array().unwrap();
+            let on: Vec<&str> = parts.iter().filter(|p| p["mark"] == true).map(|p| p["text"].as_str().unwrap()).collect();
+            assert_eq!((hits[0]["line"].as_u64(), on), (Some(1), vec![marked]), "{query}");
+            assert_eq!(plain(&hits[0]), "Kitabı ve yeni ürünlerimizi Şubat'ta tanıttık");
+        }
+        assert!(find(&[m], "karar").is_empty());
+    }
+
+    #[test]
+    fn the_word_as_it_was_typed_comes_before_other_words() {
+        let order = |meetings: &[Meeting], query: &str| find(meetings, query).iter().map(|h| h["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let all = [
+            turkish("form", 1.0, &["Toplantıda konuştuk"]),
+            turkish("word", 2.0, &["Bu toplantı uzun"]),
+            turkish("ascii", 3.0, &["toplanti notlari"]),
+            turkish("other word", 4.0, &["Toplam bütçe"]),
+        ];
+        assert_eq!(order(&all, "toplantı"), ["word", "form", "ascii", "other word"]);
+        // Without Turkish letters the one in the same letters comes first, then the others from the newest on.
+        assert_eq!(order(&all, "toplanti"), ["ascii", "word", "form", "other word"]);
+        // Every word of the query counts, and the worst one decides.
+        assert_eq!(order(&[turkish("a", 1.0, &["Toplantı bütçesi"]), turkish("b", 2.0, &["Toplantı butcesi"])], "bütçe toplantı"), ["a", "b"]);
+        // In other languages the endings are not known, so words with the same beginning stay from the newest on.
+        let english = [meeting("schedule", 1.0, vec![said("them", "The schedule", 1.0)]), meeting("scheduling", 2.0, vec![said("them", "The scheduling", 1.0)])];
+        assert_eq!(order(&english, "schedule"), ["scheduling", "schedule"]);
+    }
+
+    #[test]
+    fn the_best_line_is_shown() {
+        let line = |m: &Meeting, query: &str| find(&[m.clone()], query)[0]["line"].clone();
+        let m = turkish("a", 1.0, &["Bir işaret koyalım", "İyi olur", "Bu işler yarına kalsın", "İş bitti"]);
+        assert_eq!(line(&m, "iş"), 2);
+        assert_eq!(line(&m, "işa"), 0);
+        // The title holds the word itself, the transcript only one that starts like it.
+        let titled = Meeting { title: "Haftalık toplantı".into(), ..turkish("b", 1.0, &["Toplam bütçe"]) };
+        assert_eq!(line(&titled, "toplantı"), Value::Null);
+        assert_eq!(line(&Meeting { title: "Toplam bütçe".into(), ..turkish("c", 1.0, &["Toplantı bitti"]) }, "toplantı"), 0);
+    }
+
+    /// The snippet of a hit without its marks.
+    fn plain(hit: &Value) -> String {
+        hit["snippet"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap()).collect()
     }
 
     #[test]
@@ -420,7 +505,7 @@ mod tests {
         }
         m.summary = Some(stored);
         assert_eq!(shown(&m), (json!(true), feedback));
-        assert_eq!(find(&[m.clone()], "numbers")[0]["snippet"], "Clear; Add numbers");
+        assert_eq!(plain(&find(&[m.clone()], "numbers")[0]), "Clear; Add numbers");
 
         // Whatever the record holds, the page gets every field; and what was said is no feedback.
         m.summary = Some(json!({ "answers": [{ "better": "Daily" }, 7] }));
@@ -454,22 +539,33 @@ mod tests {
     #[test]
     #[ignore]
     fn search_speed() {
-        const VOCABULARY: [&str; 12] = ["toplantı", "fiyatları", "schedule", "müşteri", "the", "budget", "İstanbul", "teklif", "and", "release", "haftaya", "about"];
+        const VOCABULARY: [&str; 12] = ["toplantı", "fiyat", "schedule", "müşteri", "the", "budget", "İstanbul", "teklif", "and", "release", "hafta", "about"];
+        const ENDINGS: [&str; 30] = [
+            "", "", "", "", "lar", "ler", "ları", "leri", "da", "de", "dan", "den", "a", "e", "ı", "i", "ya", "ye", "yı", "yi", "nın", "nin", "sı", "si", "mız", "miz",
+            "larda", "lerde", "lik", "la",
+        ];
         let meetings: Vec<Meeting> = (0..200)
             .map(|i| {
                 let (mut segments, mut chars, mut k) = (vec![], 0, i);
                 while chars < 54_000 {
-                    let text = (0..9).map(|_| { k += 7; VOCABULARY[(k + k / 11) % VOCABULARY.len()] }).collect::<Vec<_>>().join(" ");
+                    let word = |k: usize| format!("{}{}", VOCABULARY[(k + k / 11) % VOCABULARY.len()], ENDINGS[(k * 13 + k / 7) % ENDINGS.len()]);
+                    let text = (0..9).map(|_| { k += 7; word(k) }).collect::<Vec<_>>().join(" ");
                     chars += text.chars().count() + 1;
                     segments.push(said(if segments.len() % 3 == 0 { "you" } else { "them" }, &text, segments.len() as f64));
                 }
-                meeting(&format!("m{i}"), i as f64, segments)
+                Meeting { language: "tr".into(), ..meeting(&format!("m{i}"), i as f64, segments) }
             })
             .collect();
-        for query in ["zzzz", "budget zzzz", "budget release"] {
+        // Not there at all, in the text only without its letters, and as the user begins to type.
+        for query in ["zzzz", "budget zzzz", "budget release", "musteriler", "toplantı fiyatı teklifi", "t"] {
             let started = std::time::Instant::now();
             let hits = find(&meetings, query).len();
             println!("SEARCH_SPEED {query:?}: {hits} hits in {:?}", started.elapsed());
         }
+        let lines: Vec<Line> = meetings.iter().flat_map(lines).collect();
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        let started = std::time::Instant::now();
+        let found = crate::search::rank("Geçen hafta müşteriyle yaptığımız toplantıda ürünlerin fiyatı ve teklif için ne karar verdik?", &texts).len();
+        println!("SEARCH_SPEED a question: {found} of {} lines in {:?}", texts.len(), started.elapsed());
     }
 }
