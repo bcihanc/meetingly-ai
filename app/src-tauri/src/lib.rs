@@ -40,6 +40,7 @@ pub mod speech_out;
 pub mod suggestions;
 #[cfg(test)]
 pub mod test_server;
+pub mod title;
 pub mod transcript_files;
 pub mod transcription;
 pub mod updater;
