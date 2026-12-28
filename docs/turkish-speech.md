@@ -14,8 +14,9 @@ Which model should write each finished Turkish sentence again? Measured on 2026-
 
 - It makes fewer mistakes than both Qwen models. On clean read speech it gets 4 words in 100 wrong, the live model 11.
 - The 8-bit version and the twice as large `whisper-large-v3` are not measurably better, so the smallest one wins.
-- On the processor alone, as the app runs the second pass today, it needs more than 10 seconds per sentence. That is over the limit of 3 seconds and over the 8 seconds after which the app gives up.
-- Without a graphics chip only `Qwen3-ASR-0.6B` is fast enough. It helps in conversation and hardly changes read speech.
+- On the processor alone it needs more than 10 seconds per sentence. That is over the limit of 3 seconds and over the 8 seconds after which the app gives up.
+- On a processor only `Qwen3-ASR-0.6B` is fast enough. It helps in conversation and hardly changes read speech.
+- So the app uses Whisper on Macs with an Apple chip, and Qwen3-ASR 0.6B on the processor everywhere else, where no graphics chip was measured (`refine_model_for` in `asr_model.rs`).
 
 | File | Repository | Bytes | SHA-256 | Licence |
 |---|---|---|---|---|
@@ -90,6 +91,13 @@ At the speed of speech, with the live model busy on both channels: 20 clips, 23 
 - When Whisper is unsure, the library tries again with random choices. That happened in 14 of 786 sentences and mostly gave nonsense, such as "T overtsk Repsi Osmanlı herhal Burke", different each time.
 - Keeping the live text in both cases lowers the errors by 0.3 points (0.1 to 0.5).
 
+The app does that. It also keeps the live text when the better text is in another alphabet, or repeats itself with more words than fit into the time (`keep_refined` in `local_asr.rs`). Of the 786 sentences it refuses 20:
+
+- The 6 invented ones. The rules about the text refused nothing that was right.
+- The 14 that Whisper guessed. Two or three of those were better than the live text, but a guess is different each time.
+
+"Evet." and similar short answers cannot be told from real ones.
+
 ## The larger loss: speech that the live model does not hear
 
 The second pass only gets a sentence when the live model wrote something. In conversation it often writes nothing: 22 of 179 clean clips and 91 of 179 call clips had no text at all. The same 120 clips in two ways, Turbo Q5_K_M, WER over both conditions:
@@ -131,8 +139,8 @@ The times in the Real-TurnTurk transcripts are 0.3 to 1 second behind the sound.
 In `app/src-tauri/`, after `cargo build --release`, with a list of `path<TAB>reference` lines (WAV, 16 kHz mono 16-bit):
 
 ```bash
-ASR_BENCH_REFINE_BACKEND=2 target/release/meetingly --asr-bench list.tsv ../vendor/transcribe/mac-arm64 <live model> <second model> tr > results.jsonl
+target/release/meetingly --asr-bench list.tsv ../vendor/transcribe/mac-arm64 <live model> app tr > results.jsonl
 python3 ../scripts/asr_wer.py results.jsonl list.tsv
 ```
 
-Add `ASR_BENCH_REALTIME=1` to measure times. Use `-` as the live model to give whole files to the second one.
+`app` is the app's own second model, from the folder of the live one. To compare another one, name its file instead, with `ASR_BENCH_REFINE_BACKEND=2` for the graphics chip. Add `ASR_BENCH_REALTIME=1` to measure times. Use `-` as the live model to give whole files to the second one.

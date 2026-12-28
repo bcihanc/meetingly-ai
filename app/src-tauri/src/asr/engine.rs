@@ -143,8 +143,14 @@ impl OfflineModel {
     pub fn load(lib_dir: &Path, model_path: &Path, threads: i32, backend: i32) -> Result<OfflineModel, String> {
         let lib = Lib::load(lib_dir)?;
         let model = lib.load_model(model_path, backend)?;
-        let session = lib.session(model, threads)?;
-        Ok(OfflineModel { lib, model, session })
+        match lib.session(model, threads) {
+            Ok(session) => Ok(OfflineModel { lib, model, session }),
+            Err(e) => {
+                // On the graphics chip, a model that is not freed makes the process crash when it ends.
+                unsafe { (lib.model_free)(model) };
+                Err(e)
+            }
+        }
     }
 
     pub fn run(&mut self, pcm: &[f32], language: &str) -> Result<String, String> {
@@ -157,6 +163,11 @@ impl OfflineModel {
             self.lib.check((self.lib.run)(self.session, pcm.as_ptr(), pcm.len() as i32, &mut rp), "transcribing the utterance again")?;
             Ok(clean_text(&ffi::text_of((self.lib.full_text)(self.session), 0)))
         }
+    }
+
+    /// Whether the last text is a guess (see `whisper_was_guessing` in ffi.rs).
+    pub fn was_guessing(&self) -> bool {
+        self.lib.whisper_was_guessing(self.session)
     }
 }
 

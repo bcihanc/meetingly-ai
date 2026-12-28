@@ -69,6 +69,11 @@ impl RefineQueue {
         self.release(id, if t.is_empty() { None } else { Some(t.to_string()) });
     }
 
+    /// What the live model wrote, while the utterance still waits.
+    pub fn live_text(&self, id: u32) -> Option<String> {
+        self.waiting.lock().unwrap().0.get(&id).map(|f| f.text.clone())
+    }
+
     /// Text still waiting on a channel, oldest first: shown in front of that channel's live words meanwhile.
     pub fn waiting_text(&self, channel: u8) -> String {
         self.waiting.lock().unwrap().0.values().filter(|f| f.channel == channel).map(|f| f.text.clone()).collect::<Vec<_>>().join(" ")

@@ -6,12 +6,13 @@
 //!   1 start         JSON { libDir, modelPath, language, threads, keepAudio }
 //!   2 audio         16 kHz stereo signed 16-bit, interleaved: left = microphone (you), right = system audio (them)
 //!   3 stop
-//!   4 start-refine  JSON { libDir, modelPath, threads }      (the second pass, in a worker of its own)
+//!   4 start-refine  JSON { libDir, modelPath, threads, backend }   (the second pass, in a worker of its own)
 //!   5 refine        u32 id, u8 language length, language, then 16 kHz mono 16-bit PCM
 //! Worker → parent: one JSON object per line on stdout:
 //!   {"type":"ready"} | {"type":"partial","channel","text"} | {"type":"final","channel","text","speechFinal","audio"?}
-//!   {"type":"refined","id","text","ms"} | {"type":"error","message"} | {"type":"log","message"}
-//!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on.
+//!   {"type":"refined","id","text","ms","audioMs"} | {"type":"error","message"} | {"type":"log","message"}
+//!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on. A refined text is empty when the
+//!   model failed or was guessing.
 
 pub mod engine;
 pub mod ffi;
@@ -61,8 +62,13 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((head[0], payload)))
 }
 
-fn backend() -> i32 {
-    std::env::var("MEETINGLY_ASR_BACKEND").ok().and_then(|v| v.parse().ok()).unwrap_or(1) // 1 = CPU
+/// What the app asked for in the start frame, or the processor. MEETINGLY_ASR_BACKEND overrides it for both workers.
+fn backend(start: &Value) -> i32 {
+    backend_from(std::env::var("MEETINGLY_ASR_BACKEND").ok(), start)
+}
+
+fn backend_from(forced: Option<String>, start: &Value) -> i32 {
+    forced.and_then(|v| v.parse().ok()).or(start["backend"].as_i64().map(|b| b as i32)).unwrap_or(ffi::BACKEND_CPU)
 }
 
 fn cpus() -> i64 {
@@ -97,7 +103,7 @@ pub fn worker_main() {
                     let threads = msg["threads"].as_i64().unwrap_or(cpus() / 2).clamp(2, 4) as i32;
                     let language = msg["language"].as_str().unwrap_or("en-US").to_string();
                     let keep = msg["keepAudio"] == true;
-                    let m = engine::Model::load(&PathBuf::from(msg["libDir"].as_str().unwrap_or_default()), &PathBuf::from(msg["modelPath"].as_str().unwrap_or_default()), &language, threads, backend())?;
+                    let m = engine::Model::load(&PathBuf::from(msg["libDir"].as_str().unwrap_or_default()), &PathBuf::from(msg["modelPath"].as_str().unwrap_or_default()), &language, threads, backend(&msg))?;
                     segmenters = vec![Segmenter::with_audio(m.open_stream()?, 0, keep), Segmenter::with_audio(m.open_stream()?, 1, keep)];
                     model = Some(m);
                     post(&mut out, json!({ "type": "log", "message": format!("model ready in {} ms, {threads} threads, {language}, 2 channels{}", started.elapsed().as_millis(), if keep { ", second pass on" } else { "" }) }));
@@ -108,7 +114,7 @@ pub fn worker_main() {
                     let msg: Value = serde_json::from_slice(&frame.1).map_err(|e| e.to_string())?;
                     let threads = msg["threads"].as_i64().unwrap_or(2).clamp(1, 4) as i32;
                     let path = PathBuf::from(msg["modelPath"].as_str().unwrap_or_default());
-                    offline = Some(engine::OfflineModel::load(&PathBuf::from(msg["libDir"].as_str().unwrap_or_default()), &path, threads, backend())?);
+                    offline = Some(engine::OfflineModel::load(&PathBuf::from(msg["libDir"].as_str().unwrap_or_default()), &path, threads, backend(&msg))?);
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     post(&mut out, json!({ "type": "log", "message": format!("second pass ready in {} ms, {threads} threads, {name}", started.elapsed().as_millis()) }));
                     post(&mut out, json!({ "type": "ready" }));
@@ -123,14 +129,19 @@ pub fn worker_main() {
                     let lang_len = p[4] as usize;
                     let language = String::from_utf8_lossy(&p[5..(5 + lang_len).min(p.len())]).into_owned();
                     let pcm: Vec<f32> = p[(5 + lang_len).min(p.len())..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-                    let text = match offline.as_mut() {
+                    let mut text = match offline.as_mut() {
                         Some(m) if !pcm.is_empty() => m.run(&pcm, &language).unwrap_or_else(|e| {
                             post(&mut out, json!({ "type": "log", "message": format!("second pass failed: {e}") }));
                             String::new()
                         }),
                         _ => String::new(),
                     };
-                    post(&mut out, json!({ "type": "refined", "id": id, "text": text, "ms": started.elapsed().as_millis() as u64 }));
+                    if !text.is_empty() && offline.as_ref().is_some_and(|m| m.was_guessing()) {
+                        post(&mut out, json!({ "type": "log", "message": "second pass: the model was guessing, so its text is refused" }));
+                        text = String::new();
+                    }
+                    let ms = started.elapsed().as_millis() as u64;
+                    post(&mut out, json!({ "type": "refined", "id": id, "text": text, "ms": ms, "audioMs": pcm.len() * 1000 / segmenter::SAMPLE_RATE as usize }));
                 }
                 FRAME_AUDIO if segmenters.len() == 2 => {
                     let samples: Vec<i16> = frame.1.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -176,4 +187,17 @@ pub fn worker_main() {
     drop(segmenters);
     drop(model);
     drop(offline);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_chooses_where_a_model_runs_unless_the_environment_does() {
+        let (none, metal) = (json!({}), json!({ "backend": ffi::BACKEND_METAL }));
+        assert_eq!([backend_from(None, &none), backend_from(None, &metal)], [ffi::BACKEND_CPU, ffi::BACKEND_METAL]);
+        assert_eq!([backend_from(Some("3".into()), &none), backend_from(Some("3".into()), &metal)], [3, 3]);
+        assert_eq!(backend_from(Some("metal".into()), &metal), ffi::BACKEND_METAL, "not a number");
+    }
 }

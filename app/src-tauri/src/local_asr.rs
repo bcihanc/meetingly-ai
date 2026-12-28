@@ -1,6 +1,7 @@
 //! On-device transcription (port of electron/services/localAsr.ts): the speech worker process (asr/mod.rs) for the
 //! live model, and with a second-pass model another worker that writes each finished utterance again before it goes
-//! out as final (the live words stay the streaming model's). If that is slow or fails, the live text goes out.
+//! out as final (the live words stay the streaming model's). If that is slow, fails or writes what nobody said, the
+//! live text goes out.
 
 use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::{AsrModel, RefineOptions};
@@ -9,13 +10,14 @@ use crate::refine_queue::{FinalText, RefineQueue};
 use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -85,6 +87,78 @@ impl Worker {
             let _ = child.lock().unwrap().kill();
         });
     }
+}
+
+/// The start frame of a second-pass worker.
+fn refine_start(refine: &RefineOptions) -> Vec<u8> {
+    // A quarter of the cores (2 to 4): it only works for a moment after each utterance.
+    let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) / 4).clamp(2, 4);
+    json!({ "libDir": native_lib_dir(), "modelPath": refine.model_path, "threads": threads, "backend": refine.backend }).to_string().into_bytes()
+}
+
+/// The first worker that a new copy of the app starts takes 16 s on a Mac, because macOS compiles the code for the
+/// graphics chip. This one does it on a second of silence, so that the first meeting does not have to.
+pub fn warm_up(refine: &RefineOptions) {
+    let started = Instant::now();
+    let on_line = |msg: Value| {
+        if msg["type"] == "error" {
+            crate::warn!("asr", "warming up the second pass: {}", msg["message"].as_str().unwrap_or(""));
+        }
+    };
+    match Worker::spawn("second pass", on_line, move |code| crate::info!("asr", "second pass warmed up in {} ms (code {code})", started.elapsed().as_millis())) {
+        Ok(worker) => {
+            worker.send(FRAME_START_REFINE, refine_start(refine));
+            worker.send(FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]));
+            worker.send(FRAME_STOP, vec![]);
+        }
+        Err(e) => crate::warn!("asr", "second pass could not be warmed up: {e}"),
+    }
+}
+
+/// What Whisper wrote over noise in Turkish when nobody had said it (docs/turkish-speech.md). Its own values do not give
+/// these away.
+const MADE_UP: [&str; 4] = ["altyazı mk", "izlediğiniz için teşekkür", "sıra sonuna kadar devam ediyor", "g bild sidde"];
+/// People reach about 3 words in a second of an utterance, with its pauses. This many do not fit.
+const MAX_WORDS_PER_SECOND: usize = 5;
+
+/// The words of a text without case, punctuation and the marks of Turkish letters.
+fn plain_words(text: &str) -> Vec<String> {
+    let plain = |c: char| match c {
+        'ı' | 'î' => 'i',
+        'ş' => 's',
+        'ç' => 'c',
+        'ğ' => 'g',
+        'ü' | 'û' => 'u',
+        'ö' => 'o',
+        'â' => 'a',
+        c => c,
+    };
+    let word = |w: &str| w.chars().flat_map(char::to_lowercase).filter(|c| c.is_alphanumeric()).map(plain).collect::<String>();
+    text.split_whitespace().map(word).filter(|w| !w.is_empty()).collect()
+}
+
+/// Whether the second pass of a Turkish utterance replaces its live text. Whisper sometimes writes what nobody said: a
+/// known sentence, words in circles, or another alphabet. The live text then stays.
+pub fn keep_refined(live: &str, refined: &str, audio_ms: u32) -> bool {
+    let (heard, words) = (plain_words(live), plain_words(refined));
+    if words.is_empty() {
+        return false;
+    }
+    let text = words.concat();
+    let made_up = MADE_UP.iter().map(|sentence| plain_words(sentence)).any(|sentence| {
+        let heard_too = sentence.iter().filter(|word| heard.contains(word)).count();
+        text.contains(&sentence.concat()) && heard_too * 2 <= sentence.len()
+    });
+    let different = words.iter().collect::<HashSet<_>>().len();
+    let circles = different * 2 <= words.len() && words.len() * 1000 > MAX_WORDS_PER_SECOND * audio_ms as usize;
+    let latin = |c: char| c <= '\u{2ff}' || ('\u{1e00}'..='\u{1eff}').contains(&c);
+    let foreign = refined.chars().any(|c| c.is_alphabetic() && !latin(c)) && live.chars().any(|c| c.is_alphabetic() && latin(c));
+    !made_up && !circles && !foreign
+}
+
+/// The other languages were measured without a filter, and an empty text never replaces anything.
+pub fn replaces_live(language: &str, live: &str, refined: &str, audio_ms: u32) -> bool {
+    language != "tr" || keep_refined(live, refined, audio_ms)
 }
 
 pub struct LocalAsrSocket {
@@ -210,10 +284,7 @@ impl LocalAsrSocket {
                 let Some(me) = weak.upgrade() else { return };
                 match msg["type"].as_str().unwrap_or("") {
                     "ready" => ready.store(true, Ordering::SeqCst),
-                    "refined" => {
-                        me.utterances.lock().unwrap().2 += msg["ms"].as_u64().unwrap_or(0);
-                        me.queue().resolve(msg["id"].as_u64().unwrap_or(0) as u32, msg["text"].as_str().unwrap_or(""));
-                    }
+                    "refined" => me.on_refined(&msg),
                     "error" => crate::warn!("asr", "second pass: {}", msg["message"].as_str().unwrap_or("")),
                     "log" => crate::info!("asr", "{}", msg["message"].as_str().unwrap_or("")),
                     _ => {}
@@ -231,14 +302,23 @@ impl LocalAsrSocket {
         );
         match worker {
             Ok(w) => {
-                // A quarter of the cores (2 to 4): it only works for a moment after each utterance.
-                let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) / 4).clamp(2, 4);
-                let start = json!({ "libDir": native_lib_dir(), "modelPath": refine.model_path, "threads": threads });
-                w.send(FRAME_START_REFINE, start.to_string().into_bytes());
+                w.send(FRAME_START_REFINE, refine_start(refine));
                 *self.refiner.lock().unwrap() = Some(w);
             }
             Err(e) => crate::warn!("asr", "second pass could not start: {e}"),
         }
+    }
+
+    fn on_refined(&self, msg: &Value) {
+        self.utterances.lock().unwrap().2 += msg["ms"].as_u64().unwrap_or(0);
+        let id = msg["id"].as_u64().unwrap_or(0) as u32;
+        let Some(live) = self.queue().live_text(id) else { return }; // too late
+        let (text, audio_ms) = (msg["text"].as_str().unwrap_or(""), msg["audioMs"].as_u64().unwrap_or(0) as u32);
+        let keep = replaces_live(self.refine.as_ref().map_or("", |r| &r.language), &live, text, audio_ms);
+        if !keep && !text.is_empty() {
+            crate::info!("asr", "second pass: a text that nobody said was refused");
+        }
+        self.queue().resolve(id, if keep { text } else { "" });
     }
 
     fn on_final(self: &Arc<Self>, f: FinalText, audio: Option<Vec<i16>>) {
@@ -393,6 +473,10 @@ mod tests {
 
     /// An engine without its workers: the tests write what those would. Finished sentences land in the list.
     fn engine(on_final: impl Fn(&str) + Send + Sync + 'static) -> (Arc<LocalAsrSocket>, Arc<Mutex<Vec<String>>>) {
+        engine_with(None, on_final)
+    }
+
+    fn engine_with(refine: Option<RefineOptions>, on_final: impl Fn(&str) + Send + Sync + 'static) -> (Arc<LocalAsrSocket>, Arc<Mutex<Vec<String>>>) {
         let out = Arc::new(Mutex::new(vec![]));
         let list = out.clone();
         let sink: SocketSink = Arc::new(move |event| {
@@ -403,7 +487,7 @@ mod tests {
                 }
             }
         });
-        (LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), None, sink), out)
+        (LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), refine, sink), out)
     }
 
     impl LocalAsrSocket {
@@ -477,5 +561,77 @@ mod tests {
         asr.ends(); // Finish saves the meeting right after this
         assert_eq!(*out.lock().unwrap(), ["them: We ship in May."]);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_text_that_the_second_model_made_up_is_refused() {
+        assert!(keep_refined("herkes egün aydın", "Herkese günaydın.", 1500));
+        assert!(!keep_refined("teklifi cuma günü gönderiyoruz", "", 2000));
+        assert!(!keep_refined("teklifi cuma günü gönderiyoruz", " ... ", 2000), "nothing but dots");
+
+        // Whisper writes these over noise, in any spelling.
+        for made_up in ["İzlediğiniz için teşekkür ederim.", "IZLEDIGINIZ ICIN TESEKKUR EDERIM", "Bu videoyu izlediğiniz için teşekkür ederim.", "Altyazı M.K.", "ALTYAZI M. K.", "Altyazı M.K. Altyazı M.K."] {
+            assert!(!keep_refined("hı hı", made_up, 900), "{made_up}");
+            assert!(!keep_refined("yaptığı telefon görüşmesinden sonra", made_up, 2500), "{made_up}");
+        }
+        // Behind words that were said, too: the live text has those.
+        assert!(!keep_refined("teklifi cuma günü gönderiyoruz", "Teklifi cuma günü gönderiyoruz. Altyazı M.K.", 4000));
+    }
+
+    #[test]
+    fn a_sentence_that_the_live_model_heard_too_is_kept() {
+        for live in ["izlediğiniz için teşekkür ederim", "Izlediginiz icin tesekur ederim", "sunumu izlediğiniz için teşekkürler"] {
+            assert!(keep_refined(live, "İzlediğiniz için teşekkür ederim.", 2500), "{live}");
+        }
+        assert!(!keep_refined("teşekkür mü", "İzlediğiniz için teşekkür ederim.", 2500), "one word of it is not enough");
+        assert!(!keep_refined("altyazı", "Altyazı M.K.", 2000), "half of it is not most of it");
+        // Words of such a sentence in another one.
+        assert!(keep_refined("tesekur ederim toplantı için", "Teşekkür ederim toplantı için.", 2500));
+        assert!(keep_refined("altyazı dosyasını yollar mısın", "Altyazı dosyasını yollar mısın?", 2500));
+    }
+
+    #[test]
+    fn a_text_that_runs_in_circles_is_refused_when_nobody_can_speak_that_fast() {
+        let circles = "ve bu da bir şey ".repeat(20);
+        assert!(!keep_refined("ve bu da bir", &circles, 4000));
+        assert!(!keep_refined("ve bu da bir", &format!("Önce teklifi konuştuk, {circles}"), 4000), "also after real words");
+        assert!(!keep_refined("evet", &"evet ".repeat(40), 3000));
+        // People do repeat themselves.
+        assert!(keep_refined("evet evet evet evet", "Evet, evet, evet, evet.", 2500));
+        assert!(keep_refined("tamam", &"tamam ".repeat(12), 6000));
+        // And speak fast without going in circles: never seen, but no reason to throw words away.
+        assert!(keep_refined("a", "Bir iki üç dört beş altı yedi sekiz dokuz on on bir on iki.", 2000));
+    }
+
+    #[test]
+    fn a_text_in_another_alphabet_is_refused_when_the_live_words_are_in_latin_letters() {
+        assert!(!keep_refined("tatlı", "Сладкий.", 1500));
+        assert!(!keep_refined("sahadaki ekip", "sahательki ekip", 1500), "in the middle of a word");
+        assert!(!keep_refined("ilk oynadığın", "Aigu真 Wayansı ama", 2000));
+        assert!(keep_refined("сладкий", "Сладкий.", 1500), "the live model hears it, too");
+        assert!(keep_refined("kafede hala kar var", "Kâğıt, façade, naïve, Łódź, release’i ve %20.", 4000));
+    }
+
+    fn turkish() -> Option<RefineOptions> {
+        Some(RefineOptions { model_path: "whisper.gguf".into(), language: "tr".into(), backend: 2 })
+    }
+
+    #[tokio::test]
+    async fn the_live_text_goes_on_for_a_refused_one_and_only_in_turkish() {
+        let made_up = json!("Altyazı M.K.");
+        let wait = |asr: &Arc<LocalAsrSocket>| asr.queue().hold(FinalText { channel: 1, text: "Teklifi cuma günü yolluyoruz.".into(), speech_final: true });
+        let (asr, out) = engine_with(turkish(), |_| {});
+        for text in [made_up.clone(), json!("Teklifi cuma günü gönderiyoruz."), json!("")] {
+            let id = wait(&asr);
+            asr.on_refined(&json!({ "id": id, "text": text, "ms": 600, "audioMs": 2500 }));
+        }
+        assert_eq!(*out.lock().unwrap(), ["them: Teklifi cuma günü yolluyoruz.", "them: Teklifi cuma günü gönderiyoruz.", "them: Teklifi cuma günü yolluyoruz."]);
+        assert_eq!(asr.utterances.lock().unwrap().1, 1, "one of three was written again");
+
+        // Other languages go on as they are.
+        let (asr, out) = engine_with(Some(RefineOptions { language: "en".into(), ..turkish().unwrap() }), |_| {});
+        let id = wait(&asr);
+        asr.on_refined(&json!({ "id": id, "text": made_up, "ms": 600, "audioMs": 2500 }));
+        assert_eq!(*out.lock().unwrap(), ["them: Altyazı M.K."]);
     }
 }

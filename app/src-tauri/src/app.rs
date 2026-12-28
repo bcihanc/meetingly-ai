@@ -167,7 +167,7 @@ impl App {
         let documents = Arc::new(DocumentStore::new(user_data.join("documents.json")));
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
-        let refine = RefineModels::new(model_dir);
+        let refine = RefineModels::new(model_dir, Arc::new(crate::local_asr::warm_up));
         let lib_dir = handle.path().resource_dir().map(|d| d.join("transcribe")).ok().filter(|d| d.join(if cfg!(windows) { "transcribe.dll" } else if cfg!(target_os = "macos") { "libtranscribe.dylib" } else { "libtranscribe.so" }).exists());
         crate::local_asr::set_native_lib_dir(lib_dir.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("transcribe").join(dev_platform_dir())));
 
@@ -921,7 +921,7 @@ impl App {
     }
 }
 
-fn dev_platform_dir() -> String {
+pub(crate) fn dev_platform_dir() -> String {
     let os = if cfg!(windows) { "win" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
     format!("{os}-{arch}")

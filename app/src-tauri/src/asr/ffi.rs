@@ -79,7 +79,25 @@ pub struct StreamText {
     pub raw_tentative_start_bytes: u64,
 }
 
+/// What Whisper reports about each 30 s window of a run (include/transcribe/whisper.h).
+#[repr(C)]
+pub struct WhisperChunkTrace {
+    pub struct_size: u64,
+    pub t0_ms: i64,
+    pub t1_ms: i64,
+    pub temperature_used: f32,
+    pub compression_ratio: f32,
+    pub avg_logprob: f32,
+    pub no_speech_prob: f32,
+    pub no_speech_triggered: bool,
+    pub n_fallbacks: i32,
+}
+
 pub const EXT_KIND_PARAKEET_STREAM: u32 = 1414744912;
+
+/// transcribe_backend_request: the processor (predictable on every machine), and the graphics chip of a Mac.
+pub const BACKEND_CPU: c_int = 1;
+pub const BACKEND_METAL: c_int = 2;
 
 type Status = c_int;
 
@@ -105,6 +123,9 @@ pub struct Lib {
     pub stream_text_init: unsafe extern "C" fn(*mut StreamText),
     pub run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *mut RunParams) -> Status,
     pub full_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    whisper_chunk_count: unsafe extern "C" fn(*const c_void) -> c_int,
+    whisper_chunk_trace_init: unsafe extern "C" fn(*mut WhisperChunkTrace),
+    whisper_chunk_trace: unsafe extern "C" fn(*const c_void, c_int, *mut WhisperChunkTrace) -> Status,
 }
 
 fn lib_file(dir: &Path) -> std::path::PathBuf {
@@ -138,9 +159,16 @@ macro_rules! sym {
 impl Lib {
     /// Loads the library from `dir` and initialises its compute backends.
     pub fn load(dir: &Path) -> Result<Lib, String> {
+        let l = Self::open(dir)?;
+        let dir_c = CString::new(dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        l.check(unsafe { (l.init_backends)(dir_c.as_ptr()) }, "loading compute backends")?;
+        Ok(l)
+    }
+
+    fn open(dir: &Path) -> Result<Lib, String> {
         unsafe {
             let lib = open(&lib_file(dir)).map_err(|e| format!("loading the speech library: {e}"))?;
-            let l = Lib {
+            Ok(Lib {
                 init_backends: sym!(lib, "transcribe_init_backends"),
                 status_string: sym!(lib, "transcribe_status_string"),
                 model_params_init: sym!(lib, "transcribe_model_load_params_init"),
@@ -160,11 +188,11 @@ impl Lib {
                 stream_text_init: sym!(lib, "transcribe_stream_text_init"),
                 run: sym!(lib, "transcribe_run"),
                 full_text: sym!(lib, "transcribe_full_text"),
+                whisper_chunk_count: sym!(lib, "transcribe_get_whisper_chunk_count"),
+                whisper_chunk_trace_init: sym!(lib, "transcribe_whisper_chunk_trace_init"),
+                whisper_chunk_trace: sym!(lib, "transcribe_get_whisper_chunk_trace"),
                 _lib: lib,
-            };
-            let dir_c = CString::new(dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-            l.check((l.init_backends)(dir_c.as_ptr()), "loading compute backends")?;
-            Ok(l)
+            })
         }
     }
 
@@ -180,11 +208,23 @@ impl Lib {
         unsafe {
             let mut p: ModelLoadParams = std::mem::zeroed();
             (self.model_params_init)(&mut p);
-            p.backend = backend; // 1 = CPU: predictable on every machine
+            p.backend = backend;
             let path_c = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
             let mut out: *mut c_void = std::ptr::null_mut();
             self.check((self.model_load)(path_c.as_ptr(), &mut p, &mut out), "loading the speech model")?;
             Ok(out)
+        }
+    }
+
+    /// Whether Whisper was so unsure of the last run that it tried again with random choices. That text is mostly
+    /// nonsense, and another one each time. False for every other model.
+    pub fn whisper_was_guessing(&self, session: *mut c_void) -> bool {
+        unsafe {
+            (0..(self.whisper_chunk_count)(session)).any(|i| {
+                let mut trace: WhisperChunkTrace = std::mem::zeroed();
+                (self.whisper_chunk_trace_init)(&mut trace);
+                (self.whisper_chunk_trace)(session, i, &mut trace) == 0 && trace.temperature_used > 0.0
+            })
         }
     }
 
@@ -209,5 +249,25 @@ pub unsafe fn text_of(ptr: *const c_char, bytes: u64) -> String {
         String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, bytes as usize)).into_owned()
     } else {
         CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The library writes its own size into the struct and touches nothing behind it, so a field that is missing here
+    /// or has another type is found without a model.
+    #[test]
+    fn the_whisper_report_has_the_size_the_library_writes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/transcribe").join(crate::app::dev_platform_dir());
+        let lib = Lib::open(&dir).expect("npm run fetch:asr");
+        let size = std::mem::size_of::<WhisperChunkTrace>();
+        let mut bytes = vec![0xffu8; size + 64];
+        unsafe { (lib.whisper_chunk_trace_init)(bytes.as_mut_ptr().cast()) };
+        assert_eq!(bytes[..8], (size as u64).to_le_bytes());
+        assert!(bytes[8..size].iter().all(|b| *b == 0) && bytes[size..].iter().all(|b| *b == 0xff));
+        // Without a session, or with one that is not Whisper's, there is nothing to report.
+        assert!(!lib.whisper_was_guessing(std::ptr::null_mut()));
     }
 }

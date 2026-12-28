@@ -1,19 +1,25 @@
 //! Measures speech models on recordings, with the workers, segmenter and thread counts of a real meeting. Each file
 //! (WAV, 16 kHz mono 16-bit) is played as the "them" channel, and the second pass writes each finished sentence again.
-//!   meetingly --asr-bench <list.tsv> <libDir> <liveModel> <refineModel or -> <language>
-//! The list holds `path<TAB>reference`; scripts/asr_wer.py scores the output against it. One JSON line per file:
-//!   { file, live, refined, audioMs, refineMs, sentences: [{ audioMs, refineMs, waitMs }] }
-//! refineMs is the model's work, waitMs the time from the end of a sentence to its better text.
+//!   meetingly --asr-bench <list.tsv> <libDir> <liveModel> <refineModel, app or -> <language>
+//! `app` takes the app's own second model for the language, from the folder of the live one, on the backend that the
+//! app gives it. The list holds `path<TAB>reference`; scripts/asr_wer.py scores the output against it. One JSON line
+//! per file:
+//!   { file, live, refined, audioMs, refineMs, sentences: [{ audioMs, refineMs, waitMs, refused }] }
+//! refineMs is the model's work, waitMs the time from the end of a sentence to its better text. Of a refused sentence
+//! the live text stays, as in the app.
 //!   - as the live model gives the whole file to the second pass, also when nobody speaks in it.
 //!   ASR_BENCH_REALTIME=1 plays at the speed of speech with a faint noise as the microphone, so that the live model
 //!   works on both channels all the time: only then do the times mean anything.
-//!   ASR_BENCH_REFINE_BACKEND=2 runs the second pass on the graphics chip (numbers as in ffi.rs `backend`).
+//!   ASR_BENCH_REFINE_BACKEND=2 runs the second pass on the graphics chip (numbers as in ffi.rs, BACKEND_*).
 
 use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
+use crate::asr_model::refine_model_for;
 use crate::asr_spike::read_wav_mono16;
+use crate::local_asr::replaces_live;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -155,19 +161,20 @@ impl Bench {
                 _ => {}
             }
         }
-        let join = |f: fn(&Sentence) -> &str| sentences.iter().map(f).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-        // Without an answer from the second pass the live text stays, as in the app.
-        let refined = join(|s| s.refined.as_deref().filter(|t| !t.is_empty()).unwrap_or(&s.live));
+        let join = |texts: Vec<&str>| texts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        let better = |s: &Sentence| s.refined.clone().filter(|t| !t.is_empty() && replaces_live(&self.language.code, &s.live, t, s.audio_ms as u32));
+        let refined: Vec<Option<String>> = sentences.iter().map(better).collect();
         Ok(json!({
             "file": path,
-            "live": join(|s| &s.live),
-            "refined": self.refiner.is_some().then_some(refined),
+            "live": join(sentences.iter().map(|s| s.live.as_str()).collect()),
+            "refined": self.refiner.is_some().then(|| join(refined.iter().zip(&sentences).map(|(r, s)| r.as_deref().unwrap_or(&s.live)).collect())),
             "audioMs": audio_ms,
             "refineMs": sentences.iter().map(|s| s.refine_ms).sum::<u64>(),
-            "sentences": sentences.iter().map(|s| json!({
+            "sentences": sentences.iter().zip(&refined).map(|(s, r)| json!({
                 "audioMs": s.audio_ms,
                 "refineMs": s.refined.as_ref().map(|_| s.refine_ms),
                 "waitMs": s.refined.as_ref().map(|_| s.wait_ms as u64),
+                "refused": s.refined.is_some() && r.is_none(),
             })).collect::<Vec<_>>(),
         }))
     }
@@ -179,7 +186,7 @@ fn cpus() -> usize {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let [list, lib_dir, live_model, refine_model, language] = args else {
-        return Err("usage: --asr-bench <list.tsv> <libDir> <liveModel> <refineModel or -> <language>".into());
+        return Err("usage: --asr-bench <list.tsv> <libDir> <liveModel> <refineModel, app or -> <language>".into());
     };
     let list = std::fs::read_to_string(list).map_err(|e| format!("{list}: {e}"))?;
     let (to, lines) = channel();
@@ -195,7 +202,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut refine_worker = None;
     if refine_model != "-" {
         let threads = (cpus() / 4).clamp(2, 4); // as in local_asr.rs
-        let (child, stdin) = start_worker(Role::Refine, json!({ "libDir": lib_dir, "modelPath": refine_model, "threads": threads }), &bench.to)?;
+        let (model, backend) = if refine_model == "app" {
+            let refine = refine_model_for(&bench.language.code).ok_or("the app has no second model for this language")?;
+            (Path::new(live_model).with_file_name(refine.model.file), Some(refine.backend))
+        } else {
+            (refine_model.into(), None)
+        };
+        let (child, stdin) = start_worker(Role::Refine, json!({ "libDir": lib_dir, "modelPath": model, "threads": threads, "backend": backend }), &bench.to)?;
         loop {
             match bench.lines.recv().map_err(text)?.1 {
                 Some(line) if line["type"] == "ready" => break,

@@ -1,6 +1,7 @@
 //! Speech model files (port of electron/services/asrModel.ts and refine.ts): found in <userData>/models or
 //! downloaded once (Hugging Face first, then the project's server), resumable, checked against their SHA-256.
 
+use crate::asr::ffi::{BACKEND_CPU, BACKEND_METAL};
 use crate::i18n::tv;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -29,8 +30,8 @@ pub const ASR_MODEL: ModelSpec = ModelSpec {
     bytes: 559_647_200,
     sha256: "86429e8c4f7fdcf9b3312269ad1ca6669478ba7805331c4aea7a2e33e9910d65",
 };
-/// Parakeet Ultra (25 European languages) and Qwen3-ASR 0.6B (zh, ja, ko, vi): the second pass, chosen by
-/// measurement (see asrModel.ts for the numbers).
+/// Parakeet Ultra (25 European languages) and Qwen3-ASR 0.6B (zh, ja, ko, vi, and tr where Whisper is too slow): the
+/// second pass, chosen by measurement (see asrModel.ts for the numbers).
 pub const PARAKEET: ModelSpec = ModelSpec {
     file: "parakeet-ultra-Q5_K_M.gguf",
     repo: "parakeet-ultra-gguf",
@@ -44,13 +45,32 @@ pub const QWEN: ModelSpec = ModelSpec {
     sha256: "062a7bcb18675c2fe5ffd0e8b354eac6a1ceada9b2af9ef7168746ae16b54358",
 };
 
+/// Whisper large-v3-turbo (MIT): the second pass for Turkish, see docs/turkish-speech.md.
+pub const WHISPER: ModelSpec = ModelSpec {
+    file: "whisper-large-v3-turbo-Q5_K_M.gguf",
+    repo: "whisper-large-v3-turbo-gguf",
+    bytes: 619_628_096,
+    sha256: "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2",
+};
+
+/// A second-pass model and the part of the computer it runs on (BACKEND_* in asr/ffi.rs).
+pub struct Refine {
+    pub model: &'static ModelSpec,
+    pub backend: i32,
+}
+
 /// Which model writes each finished utterance again, per meeting language; the others keep the live text.
-pub fn refine_model_for(language: &str) -> Option<&'static ModelSpec> {
-    match language {
-        "en" | "bg" | "hr" | "cs" | "da" | "nl" | "et" | "fi" | "fr" | "de" | "hu" | "it" | "pl" | "pt" | "ro" | "ru" | "sk" | "es" | "sv" | "uk" => Some(&PARAKEET),
-        "zh" | "ja" | "ko" | "vi" => Some(&QWEN),
-        _ => None,
-    }
+pub fn refine_model_for(language: &str) -> Option<Refine> {
+    let model = match language {
+        // On the graphics chip Whisper needs 0.6 s for a Turkish sentence, on a processor 10 s. There, Qwen is the best
+        // that keeps up.
+        "tr" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => return Some(Refine { model: &WHISPER, backend: BACKEND_METAL }),
+        "tr" => &QWEN,
+        "en" | "bg" | "hr" | "cs" | "da" | "nl" | "et" | "fi" | "fr" | "de" | "hu" | "it" | "pl" | "pt" | "ro" | "ru" | "sk" | "es" | "sv" | "uk" => &PARAKEET,
+        "zh" | "ja" | "ko" | "vi" => &QWEN,
+        _ => return None,
+    };
+    Some(Refine { model, backend: BACKEND_CPU })
 }
 
 type Progress = Arc<dyn Fn(u8) + Send + Sync>;
@@ -185,25 +205,29 @@ impl AsrModel {
 pub struct RefineModels {
     parakeet: Arc<AsrModel>,
     qwen: Arc<AsrModel>,
+    whisper: Arc<AsrModel>,
     downloading: Mutex<Vec<&'static str>>,
+    warm_up: WarmUp,
+    warmed_up: Mutex<Vec<&'static str>>,
 }
 
 pub struct RefineOptions {
     pub model_path: PathBuf,
     pub language: String,
+    pub backend: i32,
 }
 
+/// Runs a model once ahead of the first meeting (local_asr::warm_up).
+pub type WarmUp = Arc<dyn Fn(&RefineOptions) + Send + Sync>;
+
 impl RefineModels {
-    pub fn new(dir: PathBuf) -> Arc<RefineModels> {
-        Arc::new(RefineModels { parakeet: AsrModel::new(dir.clone(), &PARAKEET), qwen: AsrModel::new(dir, &QWEN), downloading: Default::default() })
+    pub fn new(dir: PathBuf, warm_up: WarmUp) -> Arc<RefineModels> {
+        let model = |spec| AsrModel::new(dir.clone(), spec);
+        Arc::new(RefineModels { parakeet: model(&PARAKEET), qwen: model(&QWEN), whisper: model(&WHISPER), downloading: Default::default(), warm_up, warmed_up: Default::default() })
     }
 
     fn model(&self, spec: &ModelSpec) -> Arc<AsrModel> {
-        if spec.file == PARAKEET.file {
-            self.parakeet.clone()
-        } else {
-            self.qwen.clone()
-        }
+        [&self.parakeet, &self.qwen, &self.whisper].into_iter().find(|m| m.spec.file == spec.file).expect("a second-pass model").clone()
     }
 
     fn off() -> bool {
@@ -212,27 +236,41 @@ impl RefineModels {
 
     /// The second pass for a meeting language when its model is on disk; otherwise None, and the download starts.
     pub fn for_language(self: &Arc<Self>, code: &str) -> Option<RefineOptions> {
-        let spec = refine_model_for(code)?;
+        let refine = refine_model_for(code)?;
         if Self::off() {
             return None;
         }
-        let model = self.model(spec);
+        let model = self.model(refine.model);
         if model.is_ready() {
-            return Some(RefineOptions { model_path: model.path(), language: code.into() });
+            return Some(RefineOptions { model_path: model.path(), language: code.into(), backend: refine.backend });
         }
         self.prefetch(code);
         None
     }
 
-    /// Downloads the language's second-pass model in the background, if it has one and it isn't here yet.
+    /// Runs the language's model once, when it uses the graphics chip and this app has not run it yet.
+    fn warm_up(&self, code: &str) {
+        let Some(refine) = refine_model_for(code).filter(|r| r.backend != BACKEND_CPU) else { return };
+        {
+            let mut warmed_up = self.warmed_up.lock().unwrap();
+            if warmed_up.contains(&refine.model.file) {
+                return;
+            }
+            warmed_up.push(refine.model.file);
+        }
+        (self.warm_up)(&RefineOptions { model_path: self.model(refine.model).path(), language: code.into(), backend: refine.backend });
+    }
+
+    /// Makes the language's second-pass model ready in the background, if it has one: downloads it when it isn't here
+    /// yet, and warms it up.
     pub fn prefetch(self: &Arc<Self>, code: &str) {
-        let Some(spec) = refine_model_for(code) else { return };
+        let Some(Refine { model: spec, .. }) = refine_model_for(code) else { return };
         if Self::off() {
             return;
         }
         let model = self.model(spec);
         if model.is_ready() {
-            return;
+            return self.warm_up(code);
         }
         {
             let mut d = self.downloading.lock().unwrap();
@@ -241,7 +279,7 @@ impl RefineModels {
             }
             d.push(spec.file);
         }
-        let me = self.clone();
+        let (me, code) = (self.clone(), code.to_string());
         tauri::async_runtime::spawn(async move {
             let logged = Arc::new(Mutex::new(-10i32));
             let l = logged.clone();
@@ -254,7 +292,10 @@ impl RefineModels {
                 }
             });
             match model.ensure().await {
-                Ok(_) => crate::info!("asr-model", "{file} ready"),
+                Ok(_) => {
+                    crate::info!("asr-model", "{file} ready");
+                    me.warm_up(&code);
+                }
                 Err(e) => crate::warn!("asr-model", "{file} download failed: {e}"),
             }
             model.off_progress(id);
@@ -269,9 +310,48 @@ mod tests {
 
     #[test]
     fn second_pass_models_per_language() {
-        assert_eq!(refine_model_for("ru").unwrap().file, PARAKEET.file);
-        assert_eq!(refine_model_for("ja").unwrap().file, QWEN.file);
-        assert!(refine_model_for("ar").is_none() && refine_model_for("no").is_none());
+        let choice = |code: &str| refine_model_for(code).map(|r| (r.model.file, r.backend));
+        assert_eq!(choice("ru"), Some((PARAKEET.file, BACKEND_CPU)));
+        assert_eq!(choice("ja"), Some((QWEN.file, BACKEND_CPU)));
+        assert!(choice("ar").is_none() && choice("no").is_none());
+        // Whisper needs 10 s for a sentence on a processor, and other graphics chips were not measured.
+        let apple_chip = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        assert_eq!(choice("tr"), Some(if apple_chip { (WHISPER.file, BACKEND_METAL) } else { (QWEN.file, BACKEND_CPU) }));
+    }
+
+    /// A models folder in which these files are complete.
+    fn models_with(files: &[&ModelSpec], warm_up: WarmUp) -> Arc<RefineModels> {
+        let dir = std::env::temp_dir().join(format!("meetingly-refine-{}-{}", std::process::id(), crate::chat::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for spec in files {
+            std::fs::File::create(dir.join(spec.file)).unwrap().set_len(spec.bytes).unwrap();
+        }
+        RefineModels::new(dir, warm_up)
+    }
+
+    #[test]
+    fn each_language_gets_its_own_model_with_its_backend() {
+        let models = models_with(&[&PARAKEET, &QWEN, &WHISPER], Arc::new(|_| {}));
+        for code in ["en", "ko", "tr"] {
+            let (chosen, options) = (refine_model_for(code).unwrap(), models.for_language(code).unwrap());
+            assert!(options.model_path.ends_with(chosen.model.file), "{code}: {}", options.model_path.display());
+            assert_eq!((options.language.as_str(), options.backend), (code, chosen.backend));
+        }
+        let _ = std::fs::remove_dir_all(&models.qwen.dir);
+    }
+
+    #[test]
+    fn only_a_model_on_the_graphics_chip_is_warmed_up_and_only_once() {
+        let warmed = Arc::new(Mutex::new(vec![]));
+        let log = warmed.clone();
+        let models = models_with(&[&PARAKEET, &QWEN, &WHISPER], Arc::new(move |r| log.lock().unwrap().push((r.language.clone(), r.backend))));
+        // At the start of the app, and at every change of a setting.
+        for code in ["en", "tr", "ko", "tr", "en", "tr"] {
+            models.prefetch(code);
+        }
+        let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec![("tr".to_string(), BACKEND_METAL)] } else { vec![] };
+        assert_eq!(*warmed.lock().unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&models.qwen.dir);
     }
 
     #[test]
