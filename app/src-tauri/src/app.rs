@@ -642,7 +642,8 @@ impl App {
         *paused = pause.unwrap_or(*paused);
         let gs = self.handle.global_shortcut();
         let _ = gs.unregister_all();
-        if *paused {
+        // Quit has taken them away for good, also when the press on it ended a recording of new keys. `stay` asks again.
+        if *paused || self.windows.is_quitting() {
             return;
         }
         let mut failed = vec![];
