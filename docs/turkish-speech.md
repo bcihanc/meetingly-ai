@@ -86,10 +86,10 @@ At the speed of speech, with the live model busy on both channels: 20 clips, 23 
 
 - The time runs from the end of a sentence, as the segmenter reports it, to the better text. The segmenter itself waits 0.7 to 1.5 seconds before that.
 - Whisper on the processor, 8 sentences without the live model: Turbo Q5_K_M 10.6 to 10.8 s, Turbo Q8_0 6.6 to 14.4 s, large-v3 12 s and more.
-- Loading takes 0.2 to 0.4 s for both turbo files, 0.4 to 0.8 s for large-v3 and 0.5 to 0.6 s for Qwen3-ASR 1.7B on the graphics chip, and 0.3 s for Qwen3-ASR 0.6B on the processor.
+- Loading takes 0.2 to 0.4 s for both turbo files, 0.3 to 0.6 s for large-v3 and 0.4 to 0.8 s for Qwen3-ASR 1.7B on the graphics chip, and 0.3 to 0.4 s for Qwen3-ASR 0.6B on the processor.
 - The first start of a new app version took 16 to 18 s, because macOS compiles the code for the graphics chip. It sometimes compiles again later: in 1 of 60 starts of the live model, and once for Turbo in a program that had been used for an hour.
 - The app starts Turbo once in the background after its launch. When it is late all the same, the live text goes on.
-- The live model runs on the processor, but the library starts the chip for it too. The app therefore hides the chip from the live worker (`GGML_METAL_DEVICES=0`, `worker_command` in `asr/mod.rs`). On 60 clips, in Turkish cut by sound and in English cut by the words, the worker wrote the same 1524 lines, byte for byte. It is ready after 0.17 instead of 0.20 s and takes 1.13 instead of 1.19 GB at most. A first start is then as fast as any other, so it needs no warm-up.
+- The live model runs on the processor, but the library starts the chip for it too. The app therefore hides the chip from the live worker (`GGML_METAL_DEVICES=0`, `worker_command` in `asr/mod.rs`). On 60 clips, in Turkish cut by sound and in English cut by the words, the worker wrote the same 1527 lines, byte for byte. It is ready after 0.17 instead of 0.20 s and takes 1.13 instead of 1.19 GB at most. A first start is then as fast as any other, so it needs no warm-up.
 
 ## Invented sentences
 
@@ -269,15 +269,15 @@ There the second model is Qwen3-ASR 0.6B on the processor. The same 240 clips of
 | | Cut by the live words | Cut by sound | Difference |
 |---|---|---|---|
 | Read, clean | 14.8 | 15.4 | +0.6 (-1.1 to +2.5) |
-| Read, call | 36.1 | 34.1 | -1.9 (-6.1 to +1.9) |
-| Conversation, clean | 45.0 | 34.4 | -10.6 (-18.0 to -4.7) |
-| Conversation, call | 81.7 | 62.6 | -19.1 (-26.3 to -12.2) |
-| Model time for all clips | 373 s | 387 s | |
+| Read, call | 36.1 | 34.6 | -1.5 (-6.1 to +3.0) |
+| Conversation, clean | 45.0 | 34.7 | -10.3 (-17.7 to -4.5) |
+| Conversation, call | 81.7 | 66.4 | -15.3 (-24.0 to -4.8) |
+| Model time for all clips | 295 s | 360 s | +22% |
 
 **It stays off there**, although it would help in conversation:
 
 - Over the 155 recorded sounds 32 texts got through, with Whisper 4: "Çeşitli", "Bab.", "Yok.", "Hahaha.". The filter was made for what Whisper invents.
-- One sentence took up to 5.7 s on this fast processor. Slower ones were not measured.
+- One sentence took up to 3.8 s on this fast processor, 0.9 s in half of them. Slower processors were not measured.
 
 ## Method
 
@@ -297,6 +297,7 @@ Limits:
 - The conversation transcripts are not checked by hand, and only six people speak. Compare the models with these numbers, but do not read them as the share of wrong words in a real meeting.
 - One computer. Windows, Linux and Macs without an Apple chip were not measured.
 - Loud voices behind the speaker make a sentence end late, see [Voices in the background](#voices-in-the-background).
+- Speech that only the live model hears ends by its words, but not while the detector flickers between voice and no voice. In 413 minutes of recordings that lasted 0.8 s at most. A sound that flickers on and on would hold such a sentence without a limit.
 - A soft word right before or behind a sentence, which the gate misses and only the live model hears, is in the live text but not in the sound of the sentence. The better text then drops it.
 - Without headphones the other side comes out of the loudspeakers and into the microphone, and is written a second time as "you". That was so before, but the gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. It was not measured with real loudspeakers.
 
