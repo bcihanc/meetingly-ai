@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { keysLabel, readKeys, sameKeysAs, SHORTCUT_ACTIONS } from "../src/lib/shortcuts"
+import { keysLabel, readKeys, sameKeysAs, SHORTCUT_ACTIONS, takenFromApps } from "../src/lib/shortcuts"
 import { DEFAULT_SHORTCUTS, type Shortcuts } from "../shared/types"
 
 const press = (code: string, held = "") => ({
@@ -40,13 +40,41 @@ describe("readKeys", () => {
   })
 
   it("refuses keys that would stop normal typing, except a function key", () => {
-    expect(readKeys(press("KeyL"), true)).toEqual({ refused: "Hold one of these keys as well: ⌘ ⌃ ⌥." })
+    expect(readKeys(press("ArrowUp"), true)).toEqual({ refused: "Hold one of these keys as well: ⌘ ⌃ ⌥." })
     expect(readKeys(press("KeyL", "⇧"), false)).toEqual({ refused: "Hold one of these keys as well: Ctrl, Alt, Win." })
     expect(readKeys(press("F9"), true)).toEqual({ keys: "F9" })
   })
 
+  it("refuses ⌥ and ⇧ alone with a letter or a digit on a Mac: ⌥Q types @ on the Turkish keyboard", () => {
+    for (const held of ["", "⇧", "⌥", "⌥⇧"]) {
+      for (const code of ["KeyQ", "Digit3"]) expect(readKeys(press(code, held), true), held + code).toEqual({ refused: "Hold one of these keys as well: ⌘ ⌃." })
+    }
+    // These type nothing.
+    expect(readKeys(press("ArrowUp", "⌥"), true)).toEqual({ keys: "Alt+Up" })
+    expect(readKeys(press("KeyQ", "⌃⌥"), true)).toEqual({ keys: "Control+Alt+Q" })
+    expect(readKeys(press("KeyQ", "⌥⇧"), false)).toEqual({ keys: "Alt+Shift+Q" })
+  })
+
+  it("refuses the keys that every app needs, and only them", () => {
+    for (const code of ["KeyC", "KeyV", "KeyX", "KeyZ", "KeyA", "KeyS", "KeyQ", "KeyW", "Space"]) {
+      const key = code === "Space" ? code : code.slice(3)
+      expect(readKeys(press(code, "⌘"), true)).toEqual({ refused: `Every app needs ⌘${key}. Choose other keys.` })
+      expect(readKeys(press(code, "⌃"), false)).toEqual({ refused: `Every app needs Ctrl+${key}. Choose other keys.` })
+      expect(readKeys(press(code, "⌃⌥"), true)).toEqual({ keys: `Control+Alt+${key}` })
+    }
+    expect(readKeys(press("Tab", "⌘"), true)).toHaveProperty("refused")
+    expect(readKeys(press("KeyL", "⌘"), true)).toEqual({ keys: "CommandOrControl+L" })
+  })
+
   it("refuses keys whose sign depends on the keyboard: this one is ş in Turkish", () => {
-    expect(readKeys(press("Semicolon", "⌘"), true)).toEqual({ refused: "Use a letter from A to Z, a digit, an arrow, Space, Enter or a function key." })
+    expect(readKeys(press("Semicolon", "⌘"), true)).toEqual({ refused: "Use a plain letter from A to Z, a digit, an arrow, Space, Enter or a function key." })
+  })
+})
+
+describe("takenFromApps", () => {
+  it("is for ⌘ or Ctrl with one more key, and for no default", () => {
+    expect(["CommandOrControl+L", "CommandOrControl+Enter", "CommandOrControl+Shift+L", "Control+Alt+L", "F9", ""].map(takenFromApps)).toEqual([true, true, false, false, false, false])
+    expect(Object.values(DEFAULT_SHORTCUTS).flatMap((defaults) => Object.values(defaults)).filter(takenFromApps)).toEqual([])
   })
 })
 

@@ -54,38 +54,79 @@ pub(crate) fn describe_connection_error(detail: &str, no_answer: bool, base_url:
     LlmError { message, own_key: true, network: true, no_answer, ..Default::default() }
 }
 
-/// Writes a server's refusal to the log. Its own words go along only when they repeat nothing of `request`, because some
+/// Writes a server's refusal to the log. Of `body`, what the server answered, only the known fields of an error are
+/// looked at (error.message, code and type), and its words go along only when they repeat nothing of `request`: some
 /// servers quote what they were sent.
-pub(crate) fn log_refusal(url: &str, status: u16, code: &str, words: &str, request: &Value) {
-    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,60}$").unwrap());
-    let code = if CODE.is_match(code) && !repeats(code, request) { format!(" ({code})") } else { String::new() };
-    // Without keys before it is cut: half a key would not be found again.
-    let words = crate::logger::redact(&words.split_whitespace().collect::<Vec<_>>().join(" "));
-    let said = match words.chars().count() {
-        0 => "nothing said".into(),
-        n if repeats(&words, request) => format!("{n} characters that repeat the request"),
-        _ => words.chars().take(200).collect::<String>(),
+pub(crate) fn log_refusal(url: &str, status: u16, body: &str, request: &Value) {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,60}$").unwrap());
+    let asked = Asked::new(request);
+    let answer: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &answer["error"];
+    let names: Vec<&str> = [&error["code"], &error["type"]].into_iter().filter_map(Value::as_str).filter(|name| NAME.is_match(name) && !asked.is_in(name)).collect();
+    let names = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
+    let said = match error["message"].as_str().map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|text| !text.is_empty()) {
+        None => format!("{} characters", body.trim().chars().count()),
+        Some(words) if asked.is_in(&words) => format!("{} characters that repeat the request", words.chars().count()),
+        // A short quotation of the request is found by itself. Without keys before it is cut: half a key would not be
+        // found again.
+        Some(words) => crate::logger::redact(&crate::logger::keep_quotes(&words, |quoted| crate::logger::is_code(quoted) && !asked.has_word(quoted))).chars().take(200).collect(),
     };
-    crate::warn!("ai", "{} answered {status}{code}: {said}", host_of(url));
+    crate::warn!("ai", "{} answered {status}{names}: {said}", host_of(url));
 }
 
-/// Whether `words` hold a piece of the request's messages: 16 letters and digits in a row, which is about 20 characters
-/// of text, or a whole message that is shorter. Spaces, marks and capitals do not count, and an escaped letter
-/// ("\u015f") is the letter.
-fn repeats(words: &str, request: &Value) -> bool {
-    const RUN: usize = 16;
-    static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+u([0-9a-fA-F]{4})|\\+[nrt]").unwrap());
-    let plain = |text: &str| -> String {
-        let letter = |c: &regex::Captures| c.get(1).and_then(|hex| u32::from_str_radix(hex.as_str(), 16).ok()).and_then(char::from_u32).unwrap_or(' ').to_string();
-        crate::i18n::lower(&ESCAPED.replace_all(text, letter)).chars().filter(|c| c.is_alphanumeric()).collect()
+/// The texts of a request, to be found again in a server's words.
+struct Asked(Vec<(String, String)>);
+
+impl Asked {
+    fn new(request: &Value) -> Asked {
+        // The content is a text, or a list of a text and a picture.
+        let text_of = |m: &Value| m["content"].as_str().or(m["content"][0]["text"].as_str()).map(|text| (letters(text), plain_letters(text)));
+        Asked(request["messages"].as_array().into_iter().flatten().filter_map(text_of).collect())
+    }
+
+    /// Whether `words` hold a piece of it: 16 letters and digits in a row, which is about 20 characters of text, or a
+    /// whole message that is shorter. A server can also write ş as s or as a sign that nobody knows, so that no long
+    /// piece is left of a Turkish sentence. Therefore 12 letters count too when only those from a to z are looked at.
+    fn is_in(&self, words: &str) -> bool {
+        let pieces = |text: &str, run: usize| -> Vec<String> {
+            let text: Vec<char> = text.chars().collect();
+            text.windows(run).map(|piece| piece.iter().collect()).collect()
+        };
+        let (all, plain) = (letters(words), plain_letters(words));
+        let (long, short) = (pieces(&all, all.chars().count().clamp(1, 16)), pieces(&plain, 12));
+        self.0.iter().any(|(text, plain)| {
+            long.iter().any(|piece| text.contains(piece)) || short.iter().any(|piece| plain.contains(piece)) || (text.chars().count() > 3 && all.contains(text))
+        })
+    }
+
+    /// Whether a quoted word or name is in it.
+    fn has_word(&self, quoted: &str) -> bool {
+        let word = letters(quoted);
+        word.chars().count() > 2 && self.0.iter().any(|(text, _)| text.contains(&word))
+    }
+}
+
+/// The letters and digits of a text, in small letters and with escaped ones read: \u015f, \u{15f}, &#351;, &#x15f;,
+/// \xc5\x9f and %C5%9F are all ş.
+fn letters(text: &str) -> String {
+    static ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\+u\{?(?P<hex>[0-9a-fA-F]{4}|[0-9a-fA-F]{1,6}\})|&#(?P<number>[0-9]{1,7});?|&#[xX](?P<html>[0-9a-fA-F]{1,6});?|(?P<bytes>(?:(?:\\+x|%)[0-9a-fA-F]{2})+)|&[A-Za-z]+;|\\+[nrt]").unwrap()
+    });
+    let read = |c: &regex::Captures| -> String {
+        if let Some(bytes) = c.name("bytes") {
+            let hex: Vec<char> = bytes.as_str().chars().filter(|c| !matches!(c, '\\' | 'x' | '%')).collect();
+            let bytes: Vec<u8> = hex.chunks(2).filter_map(|pair| u8::from_str_radix(&pair.iter().collect::<String>(), 16).ok()).collect();
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        let hex = c.name("hex").or(c.name("html")).and_then(|hex| u32::from_str_radix(hex.as_str().trim_end_matches('}'), 16).ok());
+        let code = hex.or(c.name("number").and_then(|n| n.as_str().parse().ok()));
+        code.and_then(char::from_u32).unwrap_or(' ').to_string()
     };
-    // The content is a text, or a list of a text and a picture.
-    let text_of = |m: &Value| m["content"].as_str().or(m["content"][0]["text"].as_str()).map(plain);
-    let asked: Vec<String> = request["messages"].as_array().into_iter().flatten().filter_map(text_of).collect();
-    let words = plain(words);
-    let letters: Vec<char> = words.chars().collect();
-    let pieces: Vec<String> = letters.windows(RUN.min(letters.len()).max(1)).map(|piece| piece.iter().collect()).collect();
-    asked.iter().any(|text| pieces.iter().any(|piece| text.contains(piece)) || (text.chars().count() > 3 && words.contains(text)))
+    crate::i18n::lower(&ESCAPED.replace_all(text, read)).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn plain_letters(text: &str) -> String {
+    letters(text).chars().filter(char::is_ascii).collect()
 }
 
 /// A provider error in words a person can act on; marked so the relay's wording is never applied to it.
@@ -96,6 +137,11 @@ pub fn describe_own_key_error(status: u16, raw: &str, base_url: &str, model: &st
         401 | 403 => tv("{host} rejected the API key. Check the key and try again.", &[("host", host)]),
         404 => tv("{host} answered 404: check the API address and the model name ({model}).", &[("host", host), ("model", model.into())]),
         429 => tv("{host} says you are over your rate limit or out of credits.", &[("host", host)]),
+        // Redirects on the same server are followed (same_server), so from http this is nearly always the way to https.
+        300..=399 if base_url.trim().to_lowercase().starts_with("http://") => {
+            tv("{host} sends requests on to another address ({status}). Try the API address with https://.", &[("host", host), ("status", status.to_string())])
+        }
+        300..=399 => tv("{host} sends requests on to another address ({status}). Check the API address.", &[("host", host), ("status", status.to_string())]),
         s => tv("{host} answered with an error ({status}): {detail}", &[("host", host), ("status", s.to_string()), ("detail", detail.clone())]),
     };
     LlmError { status: Some(status), message, own_key: true, server_text: detail, ..Default::default() }
@@ -172,7 +218,7 @@ pub(crate) async fn list_models(http: &reqwest::Client, base: &str, key: &str) -
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        log_refusal(base, status, "", &text, &Value::Null);
+        log_refusal(base, status, &text, &Value::Null);
         return Err(describe_own_key_error(status, &text, base, "").message);
     }
     let body: Value = res.json().await.map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base).message)?;
@@ -215,8 +261,8 @@ pub(crate) async fn check(http: &reqwest::Client, base_url: &str, model: &str, k
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
+        log_refusal(base_url, status, &text, &body);
         let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
-        log_refusal(base_url, status, "", &detail, &body);
         return Err(describe_own_key_error(status, &detail, base_url, model).message);
     }
     Ok(stored)
@@ -333,35 +379,73 @@ mod tests {
         assert!(e.own_key && e.network && e.server_text.is_empty());
     }
 
-    #[test]
-    fn a_server_that_quotes_the_request_is_not_quoted_in_the_log() {
+    /// What the log has after "answered" when a server refuses this request with this body.
+    fn logged(body: &str, said: &str) -> String {
+        static HOSTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let host = format!("refusing-{}.example", HOSTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
         let request = json!({ "messages": [
-            { "role": "system", "content": "Notes about the user:\nAyşe leads the İzmir office." },
-            { "role": "user", "content": [{ "type": "text", "text": "Is Mr. Brown leaving in March?" }, { "type": "image_url" }] },
+            { "role": "system", "content": "Notes about the user:\nMs. Brown leads the office." },
+            { "role": "user", "content": [{ "type": "text", "text": said }, { "type": "image_url" }] },
             { "role": "user", "content": "Kod 4711" },
         ] });
-        for words in [
-            "Is Mr. Brown leaving in March?",
-            "cannot parse 'is mr brown, leaving in'",
-            r#"bad input: {"content":"Ay\u015fe leads the \u0130zmir office."}"#,
-            r"you said ay\\u015fe leads the izmir",
-            "no answer to: kod 4711",
+        log_refusal(&format!("https://{host}/v1"), 400, body, &request);
+        let line = crate::logger::lines().into_iter().find(|l| l.contains(&format!("{host} answered"))).unwrap();
+        line.split_once("answered ").unwrap().1.trim_end().to_string()
+    }
+
+    const SAID: &str = "Ayşe Hanım mart sonunda ayrılıyor, kodu GİZLİ-42, bunu Ömer Şahin de biliyor.";
+
+    #[test]
+    fn a_server_that_quotes_the_request_is_not_quoted_in_the_log() {
+        let error = |message: &str| logged(&json!({ "error": { "message": message } }).to_string(), SAID);
+        let html: String = SAID.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("&#{};", c as u32) }).collect();
+        let bytes = |mark: &str| SAID.chars().map(|c| if c.is_ascii() { c.to_string() } else { c.to_string().bytes().map(|b| format!("{mark}{b:02x}")).collect() }).collect::<String>();
+        // Neither has 16 letters in a row that are the same as in the request.
+        let (without_marks, unknown_signs) = ("Ayse Hanim mart sonunda ayriliyor", "Ay?e Han?m mart sonunda ayr?l?yor");
+        for echo in [
+            SAID.to_string(),
+            SAID.to_uppercase(),
+            SAID.chars().skip(5).take(24).collect(),
+            SAID.replace('ş', "\\u015f").replace('ı', "\\\\u0131"),
+            SAID.replace('ş', "\\u{15f}").replace('ı', "\\u{131}"),
+            html,
+            SAID.replace('ş', "&#x15F;").replace('ı', "&inodot;"),
+            bytes("\\x"),
+            bytes("%"),
+            without_marks.to_string(),
+            unknown_signs.to_string(),
+            "no answer to: kod 4711".to_string(),
         ] {
-            assert!(repeats(words, &request), "{words}");
+            assert!(error(&format!("cannot read {echo}")).contains("characters that repeat the request"), "{echo}: {}", error(&echo));
         }
-        for words in ["", "This model's maximum context length is 4096 tokens.", "model not found", "Mr. Green is leaving"] {
-            assert!(!repeats(words, &request), "{words}");
+        // In letters of which none is from a to z.
+        let russian = "Анна уходит в марте, никому не говорите";
+        let echo: String = russian.chars().map(|c| format!("&#{};", c as u32)).collect();
+        assert!(logged(&json!({ "error": { "message": echo } }).to_string(), russian).contains("repeat the request"));
+        // Quotations that are too short for that.
+        assert_eq!(error("unknown names 'Ömer Şahin', 'GİZLİ-42', \"biliyor\" and `kodu`"), "400: unknown names “…”, “…”, “…” and “…”");
+    }
+
+    #[test]
+    fn a_server_s_own_words_are_logged_from_the_known_fields_of_an_error() {
+        let body = json!({ "error": { "message": "This model's maximum\n context length is 4096 tokens, not `gpt-4o-mini`.", "code": "too_long", "type": "invalid_request", "param": "Ayşe" } });
+        assert_eq!(logged(&body.to_string(), SAID), "400 (too_long, invalid_request): This model's maximum context length is 4096 tokens, not `gpt-4o-mini`.");
+        // A number for a code, and a code that is a sentence.
+        assert_eq!(logged(r#"{"error":{"message":"model not found","code":404,"type":"Ayşe Hanım"}}"#, SAID), "400: model not found");
+        for (body, line) in [("", "400: 0 characters"), ("<html>Ömer</html>", "400: 17 characters"), (r#"{"detail":"Ömer"}"#, "400: 17 characters"), (r#"{"error":"Ömer"}"#, "400: 16 characters")] {
+            assert_eq!(logged(body, SAID), line);
         }
-        let logged = |port: u16, code: &str, words: &str| {
-            log_refusal(&format!("http://localhost:{port}/v1"), 400, code, words, &request);
-            let line = crate::logger::lines().into_iter().find(|l| l.contains(&format!("localhost:{port} answered"))).unwrap();
-            line.split_once("answered ").unwrap().1.trim_end().to_string()
-        };
-        assert_eq!(logged(64001, "too_long", "This model's maximum\n context length is 4096 tokens."), "400 (too_long): This model's maximum context length is 4096 tokens.");
-        assert_eq!(logged(64002, "Is_Mr_Brown_leaving_in", "You asked: Is Mr. Brown leaving in March?"), "400: 41 characters that repeat the request");
-        assert_eq!(logged(64003, "", ""), "400: nothing said");
-        let long = format!("{} key: abcdefghijklmnop", "x".repeat(190));
-        assert!(!logged(64004, "", &long).contains("abc"));
+        let long = json!({ "error": { "message": format!("{} key: abcdefghijklmnop", "x".repeat(190)) } });
+        assert!(!logged(&long.to_string(), SAID).contains("abc"));
+    }
+
+    #[test]
+    fn a_redirect_that_is_not_followed_says_what_to_change() {
+        let text = |status, base: &str| describe_own_key_error(status, "", base, "m").message;
+        for status in [301, 307, 308] {
+            assert_eq!(text(status, "HTTP://llm.example.com/v1"), format!("llm.example.com sends requests on to another address ({status}). Try the API address with https://."));
+            assert_eq!(text(status, "https://llm.example.com/v1"), format!("llm.example.com sends requests on to another address ({status}). Check the API address."));
+        }
     }
 
     #[tokio::test]

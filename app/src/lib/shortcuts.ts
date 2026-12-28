@@ -43,15 +43,25 @@ export function readKeys(press: KeyPress, mac: boolean): Pressed {
   if (/^(Meta|Control|Alt|Shift|OS|Fn|CapsLock)/.test(press.code)) return null
   const named = /^(?:Key([A-Z])|Digit(\d)|Arrow(Up|Down|Left|Right)|(F\d+|Space|Enter|Home|End|PageUp|PageDown))$/.exec(press.code)
   const key = named?.slice(1).find(Boolean)
-  if (!key) return { refused: t("Use a letter from A to Z, a digit, an arrow, Space, Enter or a function key.") }
+  if (!key) return { refused: t("Use a plain letter from A to Z, a digit, an arrow, Space, Enter or a function key.") }
   const main = mac ? press.metaKey : press.ctrlKey
   const other = mac ? press.ctrlKey : press.metaKey
-  if (!main && !other && !press.altKey && !/^F\d/.test(key)) {
-    return { refused: t("Hold one of these keys as well: {keys}.", { keys: mac ? "⌘ ⌃ ⌥" : "Ctrl, Alt, Win" }) }
+  // On a Mac ⌥ with a letter or a digit types a character: ⌥Q is @ on the Turkish keyboard.
+  const typed = mac && /^[A-Z\d]$/.test(key)
+  if (!main && !other && (typed || !press.altKey) && !/^F\d/.test(key)) {
+    return { refused: t("Hold one of these keys as well: {keys}.", { keys: mac ? (typed ? "⌘ ⌃" : "⌘ ⌃ ⌥") : "Ctrl, Alt, Win" }) }
   }
   const held = [main && "CommandOrControl", other && (mac ? "Control" : "Super"), press.altKey && "Alt", press.shiftKey && "Shift"]
-  return { keys: [...held, key].filter(Boolean).join("+") }
+  const keys = [...held, key].filter(Boolean).join("+")
+  if (NEEDED_EVERYWHERE.test(keys)) return { refused: t("Every app needs {keys}. Choose other keys.", { keys: keysLabel(keys, mac) }) }
+  return { keys }
 }
+
+/** Copy, paste, cut, undo, select all, save, quit, close, and what the system does with Space. Tab cannot be chosen at all. */
+const NEEDED_EVERYWHERE = /^CommandOrControl\+([CVXZASQW]|Space)$/
+
+/** Whether these keys do something in many apps, which then no longer get them: ⌘ or Ctrl and one more key. */
+export const takenFromApps = (keys: string): boolean => /^CommandOrControl\+[^+]+$/.test(keys)
 
 /** The other action that has the same keys, whatever their order. */
 export function sameKeysAs(action: ShortcutAction, shortcuts: Shortcuts): ShortcutAction | undefined {

@@ -92,17 +92,27 @@ pub fn redact(text: &str) -> String {
     out
 }
 
-/// An error of the page can quote the text that it stumbled over (`Unexpected token 'A', "Anna said"… is not valid
-/// JSON`), so of what stands in quotation marks only code stays.
-pub fn without_quotes(text: &str) -> String {
+/// The text with only those of its quotations for which `keep` says so.
+pub fn keep_quotes(text: &str, keep: impl Fn(&str) -> bool) -> String {
     static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)"?|“([^”]*)”?|`([^`]*)`?|\B'([^']*)'?"#).unwrap());
-    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_$.\[\]()]*$").unwrap());
     QUOTED
         .replace_all(text, |c: &regex::Captures| {
             let inside = c.iter().skip(1).flatten().next().map_or("", |m| m.as_str());
-            if CODE.is_match(inside) { c[0].to_string() } else { "“…”".to_string() }
+            if keep(inside) { c[0].to_string() } else { "“…”".to_string() }
         })
         .into_owned()
+}
+
+/// A name in a program or of a model, and nothing that somebody says.
+pub fn is_code(text: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_$.:/\-\[\]()]*$").unwrap());
+    CODE.is_match(text)
+}
+
+/// An error of the page can quote the text that it stumbled over (`Unexpected token 'A', "Anna said"… is not valid
+/// JSON`), so of what stands in quotation marks only code stays.
+pub fn without_quotes(text: &str) -> String {
+    keep_quotes(text, is_code)
 }
 
 /// Earlier versions wrote words from meetings into the log. Their files are deleted once; the mark beside them says that

@@ -150,7 +150,7 @@ export function PanelWindow() {
         </header>
         {settings && settings.shortcutConflicts.length > 0 && (
           <div className="flex items-baseline gap-2 border-b border-amber-400/20 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">
-            <span className="min-w-0 flex-1">{t("Another app already uses {keys}.", { keys: settings.shortcutConflicts.map((a) => shortcutLabel(settings.shortcuts[a])).join(", ") })}</span>
+            <span className="min-w-0 flex-1">{t("{keys} does not work. Another app may be using it.", { keys: settings.shortcutConflicts.map((a) => shortcutLabel(settings.shortcuts[a])).join(", ") })}</span>
             <button type="button" className="shrink-0 font-medium text-amber-100 underline-offset-2 hover:underline" onClick={editShortcuts}>{t("Change")}</button>
           </div>
         )}

@@ -350,7 +350,7 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
                 let parsed: Option<Value> = serde_json::from_str(&text).ok();
                 let relay = parsed.as_ref().and_then(|v| v.get("error")).and_then(|e| serde_json::from_value::<RelayError>(e.clone()).ok());
                 let message = relay.as_ref().map(|r| r.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{status} {}", text.chars().take(200).collect::<String>()));
-                log_refusal(&route.url, status, relay.as_ref().map_or("", |r| &r.code), &message, body);
+                log_refusal(&route.url, status, &text, body);
                 return Err(LlmError { status: Some(status), relay, server_text: message.clone(), message, ..Default::default() });
             }
             Err(e) => {

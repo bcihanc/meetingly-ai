@@ -152,7 +152,8 @@ const holding = (held: string): Shortcuts => ({
  * screen with Ctrl+Alt+L.
  *
  * Left out because other apps have them: with Ctrl+Option the arrows and C (Rectangle places windows with them), with
- * Alt+Shift the arrows (Word, VS Code) and C (Word, VS Code).
+ * Alt+Shift the arrows (Word, VS Code) and C (Word, VS Code). Ctrl+Option+Enter is Rectangle's Maximize by default; the
+ * user has other keys for that.
  *
  * Users change them in Settings, under Shortcuts, and an empty value is off. A profile saves only the shortcuts that
  * the user has changed, so this is the only place to change a default.
@@ -380,7 +381,7 @@ export interface SettingsView extends Omit<Settings, "ownKey" | "privateModel"> 
   platform: string
   /** The interface language in use: the system language when Meetingly speaks it, else English. */
   uiLocale: LanguageCode
-  /** Shortcuts that could not be registered because another app owns them. */
+  /** Shortcuts that the system refused, on Windows and Linux because another app has them. A Mac gives keys to both. */
   shortcutConflicts: ShortcutAction[]
 }
 

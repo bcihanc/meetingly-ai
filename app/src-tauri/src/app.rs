@@ -62,6 +62,8 @@ pub struct App {
     /// The meeting `meetings:show` asked for, until the panel takes it.
     meeting_pending: Mutex<Option<String>>,
     last_shortcuts: Mutex<String>,
+    /// New keys are being recorded, so none of the present ones is registered.
+    shortcuts_paused: Mutex<bool>,
 }
 
 fn platform() -> &'static str {
@@ -374,6 +376,7 @@ impl App {
             own_key_pending: AtomicBool::new(false),
             meeting_pending: Mutex::new(None),
             last_shortcuts: Mutex::new(String::new()),
+            shortcuts_paused: Mutex::new(false),
         });
         app.wire_events();
         app.apply_settings();
@@ -468,14 +471,21 @@ impl App {
             changed
         };
         if changed {
-            self.register_shortcuts();
+            self.register_shortcuts(None);
         }
     }
 
-    /// Global shortcuts from the settings; the ones another app owns are reported to the Settings tab.
-    fn register_shortcuts(self: &Arc<Self>) {
+    /// Global shortcuts from the settings. The ones that the system refuses are reported to the Settings tab; a Mac
+    /// refuses none because of another app. `pause` turns them off while new keys are recorded, or on again. Only one
+    /// change at a time, and never on the main thread once the app runs: registering waits for that thread.
+    fn register_shortcuts(self: &Arc<Self>, pause: Option<bool>) {
+        let mut paused = self.shortcuts_paused.lock().unwrap();
+        *paused = pause.unwrap_or(*paused);
         let gs = self.handle.global_shortcut();
         let _ = gs.unregister_all();
+        if *paused {
+            return;
+        }
         let mut failed = vec![];
         let shortcuts = self.settings.get().shortcuts;
         if let Some(tray) = self.handle.tray_by_id("main") {
@@ -763,11 +773,7 @@ impl App {
                 Ok(self.settings.view())
             }
             "shortcuts:pause" => {
-                if arg(0) == true {
-                    let _ = self.handle.global_shortcut().unregister_all();
-                } else {
-                    self.register_shortcuts();
-                }
+                self.register_shortcuts(Some(arg(0) == true));
                 ok
             }
             "windows:state" => Ok(self.windows.state()),

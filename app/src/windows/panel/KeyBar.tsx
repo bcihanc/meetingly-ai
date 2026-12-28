@@ -32,7 +32,7 @@ export function KeyBar() {
         title={t("Main model (your own API key)")}
         note={`${sent} ${t("The key stays on this computer.")}`}
         current={ownKey}
-        localHint={t("For long meetings, give the model a larger context size. Ollama often uses 4096.")}
+        localHint={t("For long meetings and documents, give the model a larger context size. Ollama often uses 4096.")}
         question={({ host }) => t("The connection to {host} is not encrypted. On the way, others can read your key and your conversations. Use it anyway?", { host })}
         onModels={(input) => api.invoke("ownkey:models", input)}
         onSave={async (input) => {

@@ -171,7 +171,7 @@ The rest of this section is about the relay. The app never picks a hosted model:
 
 ### The log
 
-People paste lines of `logs/meetingly.log` into bug reports. No line may hold words of a meeting, a question, an answer, a prompt or a document, or a file name made from a title: log counts and folders. For an `LlmError` use `for_log()`; a server's own words are logged once, by `log_refusal` (`own_key.rs`), and only when they repeat nothing of the request. An error that goes to the page is logged as its length (`log_failure` in `lib.rs`). `the_log_holds_no_words_of_…` in `privacy_tests.rs` runs a meeting, chat, a report, a question, a document and a practice and looks for their words.
+People paste lines of `logs/meetingly.log` into bug reports. No line may hold words of a meeting, a question, an answer, a prompt or a document, or a file name made from a title: log counts and folders. For an `LlmError` use `for_log()`; a server's own words are logged once, by `log_refusal` (`own_key.rs`): only from the known fields of an error, and only when they repeat nothing of the request, however it is written. An error that goes to the page is logged as its length (`log_failure` in `lib.rs`). `the_log_holds_no_words_of_…` in `privacy_tests.rs` runs a meeting, chat, a report, a question, a document and a practice and looks for their words.
 
 ### Translations
 

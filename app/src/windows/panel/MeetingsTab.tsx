@@ -37,10 +37,12 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const toggleInclude = (on: boolean) => {
     setInclude(on)
     setSwitching(null)
-    asking.clear()
+    // The questions about one meeting have nothing to do with the switch, and stay.
+    if (asking.chat.scope === "") asking.clear()
   }
-  const pressInclude = (on: boolean) => (asking.chat.exchanges.length > 0 ? setSwitching(on) : toggleInclude(on))
-  const asksFirst = switching !== null && asking.chat.exchanges.length > 0
+  const hasAnswers = asking.chat.scope === "" && asking.chat.exchanges.length > 0
+  const pressInclude = (on: boolean) => (hasAnswers ? setSwitching(on) : toggleInclude(on))
+  const asksFirst = switching !== null && hasAnswers
   // Without a private model the switch goes off, and that starts a new conversation as turning it off does.
   useEffect(() => {
     if (include && settings && !settings.privateModel) toggleInclude(false)
@@ -179,8 +181,8 @@ export const MeetingsTab = memo(function MeetingsTab() {
               </p>
             </div>
             {asksFirst && (
-              <div role="alertdialog" aria-label={t("This deletes the answers on screen.")} className="mt-1 flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 p-1">
-                <p className="min-w-0 flex-1 pl-1 text-[11px] text-amber-100">{t("This deletes the answers on screen.")}</p>
+              <div role="alertdialog" aria-label={t("The earlier answers will be deleted.")} className="mt-1 flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 p-1">
+                <p className="min-w-0 flex-1 pl-1 text-[11px] text-amber-100">{t("The earlier answers will be deleted.")}</p>
                 <Button variant="danger" size="sm" className="h-6 px-2 text-[11px]" onClick={() => toggleInclude(switching)}>{t("Discard")}</Button>
                 <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => setSwitching(null)}>{t("Cancel")}</Button>
               </div>

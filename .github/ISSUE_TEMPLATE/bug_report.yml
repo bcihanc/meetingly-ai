@@ -25,5 +25,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Dashboard → Settings → Logs opens the log folder. Paste the relevant lines (tokens are redacted automatically).
+      description: The tray menu has an entry that opens the log folder. Read the lines before you paste them. The app leaves out what was said in your meetings and hides keys, but anybody can read what you paste here.
       render: text
