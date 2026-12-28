@@ -47,6 +47,8 @@ struct Pace {
     grace: Duration,
     /// A microphone and a tap always deliver something. One that does not for this long is opened again.
     stall: Duration,
+    /// A tap without any sound is opened again after `stall`, then after twice that, and so on up to this.
+    again_max: Duration,
     /// The rate at which a tap delivers is counted over this time.
     count: Duration,
     /// Digital silence, and nothing else, for this long after a side was opened can mean that a permission is missing.
@@ -59,6 +61,7 @@ const PACE: Pace = Pace {
     retry_max: Duration::from_secs(10),
     grace: Duration::from_secs(3),
     stall: Duration::from_secs(10),
+    again_max: Duration::from_secs(300),
     count: Duration::from_secs(4),
     silence: Duration::from_secs(30),
 };
@@ -275,6 +278,16 @@ fn device_id(d: &cpal::Device) -> Option<String> {
     d.id().ok().map(|id| id.id().to_string())
 }
 
+/// Why nothing can be opened after macOS has asked about system audio in vain.
+const UNANSWERED: &str = "the question about system audio was not answered";
+
+fn is_unanswered() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::system_tap::is_unanswered();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 impl Devices for Computer {
     fn wanted(&self, side: Side) -> Option<(String, bool)> {
         #[cfg(target_os = "macos")]
@@ -285,6 +298,12 @@ impl Devices for Computer {
     }
 
     fn open(&self, side: Side) -> Result<Opened, String> {
+        self.open_side(side).map_err(|why| if is_unanswered() { UNANSWERED.into() } else { why })
+    }
+}
+
+impl Computer {
+    fn open_side(&self, side: Side) -> Result<Opened, String> {
         #[cfg(target_os = "macos")]
         if side == Side::System && self.loopback {
             return open_tap();
@@ -371,6 +390,8 @@ struct Input {
     /// Since when this one has been listened to, as `Heard` names it. Opening it again does not start that anew.
     listening: Option<(String, Instant)>,
     heard: Heard,
+    /// When a tap without any sound is opened again, and how long that waited.
+    again: Option<(Instant, Duration)>,
 }
 
 /// What the user should know, with the most urgent first. The toolbar has room for one.
@@ -390,7 +411,7 @@ type Change = (Side, Option<Track>);
 impl Input {
     /// Opens the side for the first time.
     fn new(side: Side, devices: &dyn Devices, pace: &Pace, heard: Heard) -> Input {
-        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard };
+        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard, again: None };
         input.look(devices, pace);
         if input.open.is_none() {
             // It is missing for sure, and not only while a device changes.
@@ -437,7 +458,7 @@ impl Input {
         let wanted = devices.wanted(self.side);
         self.stands_in = wanted.as_ref().is_some_and(|w| w.1);
         let id = wanted.map(|w| w.0).unwrap_or_default();
-        let right = self.open.as_ref().is_some_and(|open| open.id == id || id.is_empty());
+        let right = self.open.as_ref().is_some_and(|open| open.id == id || id.is_empty()) && !self.is_worth_another_try(pace);
         let unsettled = self.open.is_some() && self.seen != id;
         let too_soon = self.failed.as_ref().is_some_and(|failed| failed.id == id && Instant::now() < failed.again);
         self.seen = id.clone();
@@ -471,6 +492,22 @@ impl Input {
         changed |= self.has_another_rate(pace);
         self.missing_since = if self.works(pace) { None } else { self.missing_since.or_else(|| Some(Instant::now())) };
         changed.then(|| (self.side, self.track()))
+    }
+
+    /// A tap without the permission delivers silence, and nobody tells when the user gives it. A new one is made before the
+    /// old one goes. It may also be a quiet meeting in one room, so the tries get rare.
+    fn is_worth_another_try(&mut self, pace: &Pace) -> bool {
+        if !self.open.as_ref().is_some_and(|open| open.steady) || !self.is_silent(pace) {
+            self.again = None;
+            return false;
+        }
+        let (at, waited) = *self.again.get_or_insert_with(|| (Instant::now() + pace.stall, pace.stall));
+        let now = Instant::now() >= at;
+        if now {
+            let wait = (waited * 2).min(pace.again_max);
+            self.again = Some((Instant::now() + wait, wait));
+        }
+        now
     }
 
     /// With a wrong rate everybody would speak too fast or too slowly, and be written wrong.
@@ -521,6 +558,9 @@ impl Input {
     }
 
     fn missing_text(&self) -> String {
+        if self.refused.as_deref() == Some(UNANSWERED) {
+            return t("macOS asked about system audio and got no answer, so it hands out no sound now. Quit Meetingly, start it again and answer the question.");
+        }
         match self.side {
             Side::Microphone => mic_error(self.refused.as_deref().unwrap_or("")),
             Side::System => format!("{} {}", t("The other side is not heard."), system_hint()),
@@ -565,7 +605,7 @@ fn silent_mic_hint() -> String {
 }
 
 /// Nobody may have spoken yet, so this only says what to look at if somebody has. Without the permission macOS hands out
-/// silence, and no error. Elsewhere a call can play on another device than the default one.
+/// silence, and no error. Pause and Resume open the tap at once, and not only at the next try. Elsewhere a call can play on another device than the default one.
 fn silent_hint() -> String {
     if cfg!(target_os = "macos") {
         t("No sound has come from the other side yet. If somebody is speaking, allow Meetingly in System Settings → Privacy & Security → Screen & System Audio Recording, then press Pause and Resume.")
@@ -1037,6 +1077,8 @@ pub(crate) mod tests {
         breaking: Vec<&'static str>,
         /// Whether the other side is a tap.
         steady: bool,
+        /// Why a device cannot be opened.
+        unanswered: bool,
         /// Of all devices.
         rate: Rate,
         /// How often each was tried.
@@ -1090,7 +1132,7 @@ pub(crate) mod tests {
             let (id, works) = desk.devices.iter().find(|(name, _)| **name == id).map(|(name, works)| (*name, *works)).unwrap();
             *desk.tries.entry(id).or_default() += 1;
             if !works {
-                return Err("it does not work".into());
+                return Err(if desk.unanswered { UNANSWERED } else { "it does not work" }.into());
             }
             let inbox = Arc::new(Mutex::new(Inbox::default()));
             if !desk.dead.contains(&id) {
@@ -1111,6 +1153,7 @@ pub(crate) mod tests {
         retry_max: Duration::from_millis(40),
         grace: Duration::from_millis(100),
         stall: Duration::from_secs(60),
+        again_max: Duration::from_secs(60),
         count: Duration::from_millis(100),
         silence: Duration::from_secs(60),
     };
@@ -1517,6 +1560,55 @@ pub(crate) mod tests {
         assert_eq!((t.open(), t.notice()), (vec!["airpods", "built-in"], None));
         t.desk(|desk| { desk.devices.insert("headset", true); });
         t.is_on(&["built-in", "headset"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_tap_without_any_sound_is_opened_again_more_and_more_rarely() {
+        let pace = Pace { silence: Duration::from_millis(100), again_max: Duration::from_millis(1000), stall: Duration::from_millis(250), ..QUICK };
+        let devices = FakeDevices::default();
+        *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", steady: true, ..Default::default() };
+        let mut input = Input::new(Side::System, &devices, &pace, Heard::default());
+        let tries = || devices.desk.lock().unwrap().tries["speakers"];
+        let began = Instant::now();
+        let mut at = vec![];
+        while at.len() < 4 && began.elapsed() < Duration::from_secs(20) {
+            let before = tries();
+            input.open.as_ref().unwrap().inbox.lock().unwrap().take_in([0.0].into_iter());
+            let changed = input.look(&devices, &pace).is_some();
+            assert_eq!(changed, tries() > before, "the mixer hears the new one");
+            assert_eq!(devices.desk.lock().unwrap().streams.len(), 1);
+            if changed {
+                at.push(began.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waits: Vec<u128> = at.windows(2).map(|pair| (pair[1] - pair[0]).as_millis()).collect();
+        assert!(at[0] >= Duration::from_millis(350) && waits[0] >= 500 && waits[1] >= 1000 && waits[2] >= 1000, "{at:?}");
+        assert!(input.trouble(&pace).is_some_and(|(_, line)| line.starts_with("No sound has come from the other side yet")), "the line stays all the time");
+        // The user has allowed it. From now on nothing is opened again, however quiet the call gets.
+        input.open.as_ref().unwrap().inbox.lock().unwrap().take_in([0.2].into_iter());
+        let before = tries();
+        for _ in 0..100 {
+            input.open.as_ref().unwrap().inbox.lock().unwrap().take_in([0.0].into_iter());
+            assert!(input.look(&devices, &pace).is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((tries(), input.trouble(&pace).is_none()), (before, true));
+    }
+
+    #[tokio::test]
+    async fn after_a_question_that_nobody_answered_the_user_is_told_to_start_the_app_again() {
+        let devices = FakeDevices::default();
+        *devices.desk.lock().unwrap() = Desk { devices: [("built-in", true), ("speakers", false)].into(), input: "built-in", output: "speakers", unanswered: true, ..Default::default() };
+        let t = listen_on("both", QUICK, devices).unwrap();
+        t.says("Quit Meetingly, start it again and answer the question").await;
+        assert_eq!(t.hears.lock().unwrap().last(), Some(&false));
+        // Core Audio fails for the microphone as well then, and connecting it again does not help.
+        t.desk(|desk| { desk.devices.insert("built-in", false); });
+        t.breaks("built-in");
+        until("the microphone to go", || t.open().is_empty()).await;
+        tokio::time::sleep(QUICK.grace * 2).await;
+        assert!(t.notice().unwrap().contains("start it again"), "{:?}", t.notice());
     }
 
     #[tokio::test]

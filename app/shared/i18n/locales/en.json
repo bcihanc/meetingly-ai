@@ -366,6 +366,7 @@
  "Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's data folder: {file}",
  "Your settings could not be saved.",
  "Your turn",
+ "macOS asked about system audio and got no answer, so it hands out no sound now. Quit Meetingly, start it again and answer the question.",
  "making the report…",
  "on this computer",
  "report failed",

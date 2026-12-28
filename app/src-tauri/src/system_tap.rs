@@ -24,7 +24,7 @@ use objc2_core_foundation::CFDictionary;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString};
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,16 @@ const ALIVE_WITHIN: Duration = Duration::from_secs(1);
 
 /// How the name of every such device begins. This process sees them among its own devices.
 pub const UID: &str = "com.meetingly.tap.";
+
+/// macOS waits this long for the answer to its question. After that Core Audio fails for this process, whatever it is
+/// asked, until the process starts anew (so says Chromium's catap_audio_input_stream.mm).
+const ANSWER_WITHIN: Duration = Duration::from_secs(59);
+static UNANSWERED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user has let the question pass, so that only a new start of the app helps.
+pub fn is_unanswered() -> bool {
+    UNANSWERED.load(Ordering::SeqCst)
+}
 
 /// The taps that are not completely gone yet.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
@@ -150,9 +160,14 @@ impl SystemTap {
 
     pub fn listen(&mut self, take: Take) -> Result<(), String> {
         self.0.outlet = Box::into_raw(Box::new(Mutex::new(Some(take))));
+        let began = Instant::now();
+        // Chromium learns here that the permission is missing: it writes the tap's description back, which fails then. That
+        // write can bring up the question too, and until it is answered no program on the Mac has any sound.
         // Safety: the outlet stays until the reader is gone (`Parts::undo`).
-        check("the reader", unsafe { AudioDeviceCreateIOProcID(self.0.device, Some(read), self.0.outlet.cast(), NonNull::from(&mut self.0.reader)) })?;
-        check("the start", unsafe { AudioDeviceStart(self.0.device, self.0.reader) })
+        let listens = check("the reader", unsafe { AudioDeviceCreateIOProcID(self.0.device, Some(read), self.0.outlet.cast(), NonNull::from(&mut self.0.reader)) })
+            .and_then(|_| check("the start", unsafe { AudioDeviceStart(self.0.device, self.0.reader) }));
+        UNANSWERED.store(listens.is_err() && (is_unanswered() || began.elapsed() >= ANSWER_WITHIN), Ordering::SeqCst);
+        listens
     }
 }
 
