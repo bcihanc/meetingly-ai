@@ -640,7 +640,7 @@ impl App {
         let _ = self.handle.global_shortcut().unregister_all();
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
-            me.stop_audio();
+            me.finish_audio().await;
             me.practice.stop().await;
             if std::env::var("IGPT_SMOKE").is_ok() {
                 me.session.cancel();
@@ -651,6 +651,14 @@ impl App {
             crate::updater::install_pending();
             me.handle.exit(0);
         });
+    }
+
+    /// Before Finish: what was said up to the press is still on its way through the mixer, and belongs to the session.
+    async fn finish_audio(&self) {
+        let capture = self.audio.lock().unwrap().take();
+        if let Some(c) = capture {
+            c.finish().await;
+        }
     }
 
     fn stop_audio(&self) {
@@ -752,7 +760,10 @@ impl App {
             "session:start" => self.session.start().await,
             "session:pause" => Ok(self.session.pause()),
             "session:resume" => Ok(self.session.resume()),
-            "session:finish" => Ok(serde_json::to_value(self.session.finish().await).unwrap_or(Value::Null)),
+            "session:finish" => {
+                self.finish_audio().await;
+                Ok(serde_json::to_value(self.session.finish().await).unwrap_or(Value::Null))
+            }
             "session:cancel" => Ok(self.session.cancel()),
             "session:audio" => ok, // the Rust app captures audio itself (audio:start)
             "session:transcript" => Ok(json!(self.session.transcript())),

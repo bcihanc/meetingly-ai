@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const FINISH_CHECK: Duration = Duration::from_millis(20);
+/// A warm-up that takes longer hangs in the graphics driver, with almost a gigabyte of memory.
+const WARM_UP_LIMIT: Duration = Duration::from_secs(60);
 
 static LIB_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -79,14 +81,19 @@ impl Worker {
         let _ = self.tx.send((kind, payload));
     }
 
+    /// Ends it after this time, unless it has ended by itself.
+    fn kill_after(&self, time: Duration) {
+        let child = self.child.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            let _ = child.lock().unwrap().kill();
+        });
+    }
+
     /// Asks it to stop (it flushes the last utterance and exits), and kills it if it hangs.
     fn stop(&self) {
         self.send(FRAME_STOP, vec![]);
-        let child = self.child.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            let _ = child.lock().unwrap().kill();
-        });
+        self.kill_after(Duration::from_millis(1500));
     }
 }
 
@@ -106,19 +113,25 @@ pub fn warm_up(refine: &RefineOptions) {
             crate::warn!("asr", "warming up the second pass: {}", msg["message"].as_str().unwrap_or(""));
         }
     };
-    match Worker::spawn("second pass", on_line, move |code| crate::info!("asr", "second pass warmed up in {} ms (code {code})", started.elapsed().as_millis())) {
+    let on_exit = move |code| match code {
+        0 => crate::info!("asr", "second pass warmed up in {} ms", started.elapsed().as_millis()),
+        _ => crate::warn!("asr", "second pass: the warm-up stopped after {} ms (code {code})", started.elapsed().as_millis()),
+    };
+    match Worker::spawn("second pass", on_line, on_exit) {
         Ok(worker) => {
             worker.send(FRAME_START_REFINE, refine_start(refine));
             worker.send(FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]));
             worker.send(FRAME_STOP, vec![]);
+            worker.kill_after(WARM_UP_LIMIT);
         }
         Err(e) => crate::warn!("asr", "second pass could not be warmed up: {e}"),
     }
 }
 
-/// What Whisper wrote over noise in Turkish when nobody had said it (docs/turkish-speech.md). Its own values do not give
-/// these away.
-const MADE_UP: [&str; 4] = ["altyazı mk", "izlediğiniz için teşekkür", "sıra sonuna kadar devam ediyor", "g bild sidde"];
+/// What Whisper wrote over noise in Turkish when nobody had said it (docs/turkish-speech.md), and its spellings. Its own
+/// values do not give these away.
+const MADE_UP: [&str; 6] =
+    ["altyazı mk", "altyazı m k", "izlediğiniz için teşekkür", "izlediğiniz için teşekkürler", "sıra sonuna kadar devam ediyor", "g bild sidde"];
 /// People reach about 3 words in a second of an utterance, with its pauses. This many do not fit.
 const MAX_WORDS_PER_SECOND: usize = 5;
 
@@ -145,10 +158,9 @@ pub fn keep_refined(live: &str, refined: &str, audio_ms: u32) -> bool {
     if words.is_empty() {
         return false;
     }
-    let text = words.concat();
     let made_up = MADE_UP.iter().map(|sentence| plain_words(sentence)).any(|sentence| {
         let heard_too = sentence.iter().filter(|word| heard.contains(word)).count();
-        text.contains(&sentence.concat()) && heard_too * 2 <= sentence.len()
+        words.windows(sentence.len()).any(|part| part == sentence) && heard_too * 2 <= sentence.len()
     });
     let different = words.iter().collect::<HashSet<_>>().len();
     let circles = different * 2 <= words.len() && words.len() * 1000 > MAX_WORDS_PER_SECOND * audio_ms as usize;
@@ -588,7 +600,7 @@ mod tests {
         assert!(!keep_refined("teklifi cuma günü gönderiyoruz", " ... ", 2000), "nothing but dots");
 
         // Whisper writes these over noise, in any spelling.
-        for made_up in ["İzlediğiniz için teşekkür ederim.", "IZLEDIGINIZ ICIN TESEKKUR EDERIM", "Bu videoyu izlediğiniz için teşekkür ederim.", "Altyazı M.K.", "ALTYAZI M. K.", "Altyazı M.K. Altyazı M.K."] {
+        for made_up in ["İzlediğiniz için teşekkür ederim.", "IZLEDIGINIZ ICIN TESEKKUR EDERIM", "Bu videoyu izlediğiniz için teşekkür ederim.", "İzlediğiniz için teşekkürler.", "Altyazı M.K.", "ALTYAZI M. K.", "Altyazı M.K. Altyazı M.K."] {
             assert!(!keep_refined("hı hı", made_up, 900), "{made_up}");
             assert!(!keep_refined("yaptığı telefon görüşmesinden sonra", made_up, 2500), "{made_up}");
         }
@@ -603,7 +615,10 @@ mod tests {
         }
         assert!(!keep_refined("teşekkür mü", "İzlediğiniz için teşekkür ederim.", 2500), "one word of it is not enough");
         assert!(!keep_refined("altyazı", "Altyazı M.K.", 2000), "half of it is not most of it");
-        // Words of such a sentence in another one.
+        // Words of such a sentence in another one, and longer ones that only begin like them.
+        assert!(keep_refined("altyazi emkevi dosyasını yolla", "Altyazı MKV dosyasını yolla.", 2500));
+        assert!(keep_refined("alt yazı mı kaldı", "Altyazı mı kaldı?", 2000));
+        assert!(keep_refined("altyazılar ne zaman hazır olur", "Altyazılar ne zaman hazır olur?", 2500));
         assert!(keep_refined("tesekur ederim toplantı için", "Teşekkür ederim toplantı için.", 2500));
         assert!(keep_refined("altyazı dosyasını yollar mısın", "Altyazı dosyasını yollar mısın?", 2500));
     }
@@ -628,6 +643,19 @@ mod tests {
         assert!(!keep_refined("ilk oynadığın", "Aigu真 Wayansı ama", 2000));
         assert!(keep_refined("сладкий", "Сладкий.", 1500), "the live model hears it, too");
         assert!(keep_refined("kafede hala kar var", "Kâğıt, façade, naïve, Łódź, release’i ve %20.", 4000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_hangs_is_killed_after_its_time() {
+        let hanging = Worker { tx: mpsc::channel().0, child: Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap())) };
+        hanging.kill_after(Duration::from_millis(200));
+        assert!(hanging.child.lock().unwrap().try_wait().unwrap().is_none(), "not at once");
+        let began = Instant::now();
+        while hanging.child.lock().unwrap().try_wait().unwrap().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(5), "it still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn turkish() -> Option<RefineOptions> {

@@ -109,6 +109,7 @@ impl<E: Engine> Segmenter<E> {
             self.text = text;
             self.last_change_ms = self.audio_ms;
             if self.text.is_empty() {
+                self.first_text = None;
                 out.push(Event::Partial { channel: self.channel, text: String::new() });
             } else if self.audio_ms - self.last_partial_ms >= PARTIAL_EVERY_MS {
                 self.last_partial_ms = self.audio_ms;
@@ -320,6 +321,39 @@ mod tests {
         s.push(&block(true), &mut out).unwrap();
         s.finish(&mut out).unwrap();
         assert_eq!(out, [Event::Final { channel: 0, text: "Yes.".into(), speech_final: true, audio: None }]);
+    }
+
+    #[test]
+    fn a_word_from_long_ago_that_was_taken_back_does_not_widen_the_last_window() {
+        /// Hears "uh" in its first block only, and at the end the word that was really said.
+        struct Late(usize);
+        impl Engine for Late {
+            fn feed(&mut self, _pcm: &[f32]) -> Result<(), String> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn finalize(&mut self) -> Result<String, String> {
+                Ok("Yes.".into())
+            }
+            fn text(&mut self) -> Result<String, String> {
+                Ok(if self.0 == 1 { "uh".into() } else { String::new() })
+            }
+            fn begin(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        for uh in [true, false] {
+            let mut out = vec![];
+            let mut s = Segmenter::with_audio(Late(if uh { 0 } else { 5 }), 0, true);
+            for _ in 0..125 {
+                s.push(&block(true), &mut out).unwrap(); // 20 s of noise
+            }
+            s.finish(&mut out).unwrap();
+            match out.last() {
+                Some(Event::Final { audio: Some(a), .. }) => assert_eq!(a.len(), 5 * SAMPLE_RATE as usize, "taken back: {uh}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

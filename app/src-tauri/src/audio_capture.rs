@@ -18,6 +18,9 @@ const CHUNK_FRAMES: usize = 1600;
 const LEVEL_EVERY: Duration = Duration::from_millis(120);
 /// A captured side that falls this far behind the other is padded with silence instead of holding the chunk.
 const MAX_LAG_FRAMES: usize = 4 * CHUNK_FRAMES;
+/// The mixing thread looks for new sound this often, so it needs little longer to hand on its last.
+const MIX_EVERY: Duration = Duration::from_millis(40);
+const FINISH_LIMIT: Duration = Duration::from_millis(300);
 
 #[derive(Serialize, Clone)]
 pub struct InputDevice {
@@ -132,11 +135,56 @@ fn open_input(device: &cpal::Device, config: cpal::SupportedStreamConfig, inbox:
     Ok(stream)
 }
 
+/// (is the microphone, inbox, resampler)
+type Side = (bool, Arc<Mutex<Inbox>>, Resampler);
+
+/// The two sides at 16 kHz, on their way into chunks. A captured side that lags far behind the other is padded with
+/// silence, so that it never holds the other back.
+#[derive(Default)]
+struct Mixer {
+    mic: Vec<f32>,
+    sys: Vec<f32>,
+    has_mic: bool,
+    has_sys: bool,
+}
+
+impl Mixer {
+    fn collect(&mut self, sides: &mut [Side]) {
+        for (is_mic, inbox, resampler) in sides {
+            let raw = std::mem::take(&mut inbox.lock().unwrap().samples);
+            resampler.process(&raw, if *is_mic { &mut self.mic } else { &mut self.sys });
+        }
+    }
+
+    /// 100 ms of each side, once there is enough.
+    fn next_chunk(&mut self) -> Option<(Vec<f32>, Vec<f32>)> {
+        let ready = (!self.has_mic || self.mic.len() >= CHUNK_FRAMES) && (!self.has_sys || self.sys.len() >= CHUNK_FRAMES);
+        if ready || self.mic.len().max(self.sys.len()) >= MAX_LAG_FRAMES { self.last_chunk() } else { None }
+    }
+
+    /// The same when the capture ends and nothing more comes: whatever is left.
+    fn last_chunk(&mut self) -> Option<(Vec<f32>, Vec<f32>)> {
+        if self.mic.is_empty() && self.sys.is_empty() {
+            return None;
+        }
+        let take = |q: &mut Vec<f32>| -> Vec<f32> {
+            let mut part: Vec<f32> = q.drain(..q.len().min(CHUNK_FRAMES)).collect();
+            part.resize(CHUNK_FRAMES, 0.0);
+            part
+        };
+        Some((take(&mut self.mic), take(&mut self.sys)))
+    }
+}
+
 pub type OnChunk = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 pub type OnLevels = Arc<dyn Fn(Option<f32>, Option<f32>) + Send + Sync>;
 
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
+    /// Set before `stop`: the sound that is still in the mixer goes out, too.
+    hand_on: Arc<AtomicBool>,
+    /// Closed when the last chunk is out.
+    done: tokio::sync::mpsc::Receiver<()>,
     pub warnings: Vec<String>,
     /// Whether system audio (the other side) opened; false when only the microphone is captured.
     pub captures_system: bool,
@@ -145,6 +193,14 @@ pub struct AudioCapture {
 impl AudioCapture {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops, and hands on what came in before this call: the mixer holds the last 100 ms back, and 400 ms when one side
+    /// delivers nothing. Returns when all of it is out.
+    pub async fn finish(mut self) {
+        self.hand_on.store(true, Ordering::SeqCst);
+        self.stop();
+        let _ = tokio::time::timeout(FINISH_LIMIT, self.done.recv()).await;
     }
 }
 
@@ -176,18 +232,67 @@ fn system_hint() -> String {
     }
 }
 
+/// Mixes the sides until it is told to stop: resampled into their queues, and from there out in chunks.
+fn mix(mut sides: Vec<Side>, stop: &AtomicBool, hand_on: &AtomicBool, on_chunk: &OnChunk, on_levels: &OnLevels) {
+    let mut mixer = Mixer { has_mic: sides.iter().any(|s| s.0), has_sys: sides.iter().any(|s| !s.0), ..Default::default() };
+    let mut last_levels = Instant::now();
+    let mut last_report = Instant::now();
+    let mut peak = (0f32, 0f32);
+    let (mut mic_level, mut sys_level) = (0f32, 0f32);
+    let send = |(m, s): (Vec<f32>, Vec<f32>)| {
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let to16 = |v: f32| {
+            let s = v.clamp(-1.0, 1.0);
+            (if s < 0.0 { s * 32768.0 } else { s * 32767.0 }) as i16
+        };
+        let mut pcm = Vec::with_capacity(CHUNK_FRAMES * 4);
+        for i in 0..CHUNK_FRAMES {
+            pcm.extend_from_slice(&to16(m[i]).to_le_bytes());
+            pcm.extend_from_slice(&to16(s[i]).to_le_bytes());
+        }
+        on_chunk(pcm);
+        ((rms(&m) * 4.0).min(1.0), (rms(&s) * 4.0).min(1.0))
+    };
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(MIX_EVERY);
+        mixer.collect(&mut sides);
+        while let Some(chunk) = mixer.next_chunk() {
+            (mic_level, sys_level) = send(chunk);
+        }
+        if last_levels.elapsed() >= LEVEL_EVERY {
+            last_levels = Instant::now();
+            on_levels(mixer.has_mic.then_some(mic_level), mixer.has_sys.then_some(sys_level));
+            peak = (peak.0.max(mic_level), peak.1.max(sys_level));
+        }
+        // The loudest level of each side every 10 s, in the debug log (diagnosing "it hears nothing").
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            last_report = Instant::now();
+            crate::debug!("audio", "peak levels: microphone {:.3}, system {:.3}", peak.0, peak.1);
+            peak = (0.0, 0.0);
+        }
+    }
+    if hand_on.load(Ordering::SeqCst) {
+        mixer.collect(&mut sides);
+        while let Some(chunk) = mixer.last_chunk() {
+            send(chunk);
+        }
+    }
+}
+
 /// Starts capturing. The streams live on a thread of their own (they can't move between threads everywhere).
 pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLevels) -> Result<AudioCapture, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(Vec<String>, bool), String>>();
-    let (source, device_id, stop_flag) = (source.to_string(), device_id.to_string(), stop.clone());
+    let hand_on = Arc::new(AtomicBool::new(false));
+    let (is_done, done) = tokio::sync::mpsc::channel(1);
+    let (source, device_id, stop_flag, hands_on) = (source.to_string(), device_id.to_string(), stop.clone(), hand_on.clone());
     std::thread::Builder::new()
         .name("audio-capture".into())
         .spawn(move || {
             let host = cpal::default_host();
             let mut warnings = vec![];
             let mut streams = vec![];
-            let mut sides: Vec<(bool, Arc<Mutex<Inbox>>, Resampler)> = vec![]; // (is_microphone, inbox, resampler)
+            let mut sides: Vec<Side> = vec![];
             if source == "microphone" || source == "both" {
                 crate::info!("audio", "opening the microphone");
                 let device = if device_id.is_empty() {
@@ -246,72 +351,15 @@ pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLeve
             let has_sys = sides.iter().any(|s| !s.0);
             let _ = ready_tx.send(Ok((warnings, has_sys)));
 
-            // Mixing: both sides resampled into their queues; a chunk goes out when every captured side has 100 ms
-            // (a side that lags far behind is padded with silence so the other never stalls).
-            let mut mic_q: Vec<f32> = vec![];
-            let mut sys_q: Vec<f32> = vec![];
-            let has_mic = sides.iter().any(|s| s.0);
-            let mut last_levels = Instant::now();
-            let mut last_report = Instant::now();
-            let mut peak = (0f32, 0f32);
-            let (mut mic_level, mut sys_level) = (0f32, 0f32);
-            while !stop_flag.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(40));
-                for (is_mic, inbox, resampler) in sides.iter_mut() {
-                    let raw = std::mem::take(&mut inbox.lock().unwrap().samples);
-                    let q = if *is_mic { &mut mic_q } else { &mut sys_q };
-                    resampler.process(&raw, q);
-                }
-                loop {
-                    let mic_ready = !has_mic || mic_q.len() >= CHUNK_FRAMES;
-                    let sys_ready = !has_sys || sys_q.len() >= CHUNK_FRAMES;
-                    let lagging = mic_q.len().max(sys_q.len()) >= MAX_LAG_FRAMES;
-                    if !(mic_ready && sys_ready) && !lagging {
-                        break;
-                    }
-                    if mic_q.is_empty() && sys_q.is_empty() {
-                        break;
-                    }
-                    let take = |q: &mut Vec<f32>| -> Vec<f32> {
-                        let n = q.len().min(CHUNK_FRAMES);
-                        let mut part: Vec<f32> = q.drain(..n).collect();
-                        part.resize(CHUNK_FRAMES, 0.0);
-                        part
-                    };
-                    let (m, s) = (take(&mut mic_q), take(&mut sys_q));
-                    let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-                    mic_level = (rms(&m) * 4.0).min(1.0);
-                    sys_level = (rms(&s) * 4.0).min(1.0);
-                    let to16 = |v: f32| {
-                        let s = v.clamp(-1.0, 1.0);
-                        (if s < 0.0 { s * 32768.0 } else { s * 32767.0 }) as i16
-                    };
-                    let mut pcm = Vec::with_capacity(CHUNK_FRAMES * 4);
-                    for i in 0..CHUNK_FRAMES {
-                        pcm.extend_from_slice(&to16(m[i]).to_le_bytes());
-                        pcm.extend_from_slice(&to16(s[i]).to_le_bytes());
-                    }
-                    on_chunk(pcm);
-                }
-                if last_levels.elapsed() >= LEVEL_EVERY {
-                    last_levels = Instant::now();
-                    on_levels(has_mic.then_some(mic_level), has_sys.then_some(sys_level));
-                    peak = (peak.0.max(mic_level), peak.1.max(sys_level));
-                }
-                // The loudest level of each side every 10 s, in the debug log (diagnosing "it hears nothing").
-                if last_report.elapsed() >= Duration::from_secs(10) {
-                    last_report = Instant::now();
-                    crate::debug!("audio", "peak levels: microphone {:.3}, system {:.3}", peak.0, peak.1);
-                    peak = (0.0, 0.0);
-                }
-            }
+            mix(sides, &stop_flag, &hands_on, &on_chunk, &on_levels);
+            drop(is_done);
             drop(streams);
             crate::info!("audio", "capture stopped");
         })
         .map_err(|e| e.to_string())?;
     // The first time, macOS asks the user to allow the microphone and system audio: opening waits for that answer.
     match ready_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Ok((warnings, captures_system))) => Ok(AudioCapture { stop, warnings, captures_system }),
+        Ok(Ok((warnings, captures_system))) => Ok(AudioCapture { stop, hand_on, done, warnings, captures_system }),
         Ok(Err(e)) => Err(e),
         Err(_) => {
             stop.store(true, Ordering::SeqCst);
@@ -336,6 +384,73 @@ mod tests {
         assert!((out.len() as i64 - 16_000).abs() <= 2, "{}", out.len());
         let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
         assert!(rms > 0.3 && rms < 0.37, "{rms}"); // 0.5 amplitude sine: rms 0.354, barely touched by the filter
+    }
+
+    #[test]
+    fn at_the_end_the_mixer_gives_out_what_it_held_back() {
+        // The other side delivers nothing, so 350 ms of speech wait for it.
+        let mut m = Mixer { has_mic: true, has_sys: true, ..Default::default() };
+        m.mic = (0..5600).map(|i| i as f32).collect();
+        assert!(m.next_chunk().is_none());
+        let mut out = vec![];
+        while let Some((mic, sys)) = m.last_chunk() {
+            assert_eq!((mic.len(), sys), (CHUNK_FRAMES, vec![0.0; CHUNK_FRAMES]));
+            out.extend(mic);
+        }
+        assert_eq!(out[..5600], (0..5600).map(|i| i as f32).collect::<Vec<_>>());
+        assert!(out.len() == 4 * CHUNK_FRAMES && out[5600..].iter().all(|x| *x == 0.0), "filled up with silence");
+        assert!(m.last_chunk().is_none());
+
+        // While it runs, a chunk waits for both sides, but not forever.
+        m.mic = vec![0.5; CHUNK_FRAMES];
+        assert!(m.next_chunk().is_none());
+        m.sys = vec![0.25; CHUNK_FRAMES];
+        assert_eq!(m.next_chunk(), Some((vec![0.5; CHUNK_FRAMES], vec![0.25; CHUNK_FRAMES])));
+        m.mic = vec![0.5; MAX_LAG_FRAMES];
+        assert_eq!(m.next_chunk(), Some((vec![0.5; CHUNK_FRAMES], vec![0.0; CHUNK_FRAMES])));
+        assert!(m.next_chunk().is_none(), "only until it is less far behind");
+    }
+
+    /// A capture without devices: the test puts the microphone's sound into the inbox. The other side stays empty.
+    fn capture(on_chunk: OnChunk) -> (AudioCapture, Arc<Mutex<Inbox>>) {
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let sides: Vec<Side> = vec![(true, inbox.clone(), Resampler::new(16_000)), (false, Default::default(), Resampler::new(16_000))];
+        let (stop, hand_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (is_done, done) = tokio::sync::mpsc::channel(1);
+        let (stops, hands_on) = (stop.clone(), hand_on.clone());
+        std::thread::spawn(move || {
+            mix(sides, &stops, &hands_on, &on_chunk, &(Arc::new(|_, _| {}) as OnLevels));
+            drop(is_done);
+        });
+        (AudioCapture { stop, hand_on, done, warnings: vec![], captures_system: true }, inbox)
+    }
+
+    #[tokio::test]
+    async fn finish_hands_on_all_that_was_said_before_it_and_stop_does_not() {
+        for finish in [true, false] {
+            let heard = Arc::new(Mutex::new(vec![]));
+            let h = heard.clone();
+            let (capture, inbox) = capture(Arc::new(move |pcm| h.lock().unwrap().extend(pcm.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])))));
+            inbox.lock().unwrap().samples = vec![0.5; 3200];
+            tokio::time::sleep(MIX_EVERY * 3).await;
+            assert!(heard.lock().unwrap().is_empty(), "it waits for the other side");
+            inbox.lock().unwrap().samples = vec![0.5; 800]; // right before the press
+            if finish { capture.finish().await } else { drop(capture) }
+            let at_once = heard.lock().unwrap().len();
+            tokio::time::sleep(MIX_EVERY * 3).await;
+            let loud = heard.lock().unwrap().iter().filter(|s| **s > 10_000).count();
+            assert_eq!(heard.lock().unwrap().len(), at_once, "nothing comes later");
+            assert!(if finish { (3990..=4000).contains(&loud) } else { loud == 0 }, "{loud} samples");
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_does_not_wait_forever() {
+        let (_never, done) = tokio::sync::mpsc::channel(1);
+        let hanging = AudioCapture { stop: Default::default(), hand_on: Default::default(), done, warnings: vec![], captures_system: false };
+        let began = Instant::now();
+        hanging.finish().await;
+        assert!((FINISH_LIMIT..FINISH_LIMIT * 4).contains(&began.elapsed()), "{:?}", began.elapsed());
     }
 
     #[test]

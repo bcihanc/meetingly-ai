@@ -78,6 +78,15 @@ fn cpus() -> i64 {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i64
 }
 
+/// Ends the open sentence of each side, the one that began first before the other. A side that fails does not keep the
+/// other from its last words; the first error comes back.
+fn finish_sides<E: engine::Engine>(segmenters: &mut [Segmenter<E>], events: &mut Vec<Event>) -> Result<(), String> {
+    let mut sides: Vec<_> = segmenters.iter_mut().collect();
+    sides.sort_by(|a, b| a.began_ms().total_cmp(&b.began_ms()));
+    let results: Vec<_> = sides.into_iter().map(|s| s.finish(events)).collect();
+    results.into_iter().collect()
+}
+
 /// The worker's main loop. Returns when told to stop or when the parent goes away.
 pub fn worker_main() {
     let stdin = std::io::stdin();
@@ -157,12 +166,7 @@ pub fn worker_main() {
                 }
                 FRAME_FINISH => {
                     finished = true;
-                    // The sentence that began first comes first.
-                    let mut sides: Vec<_> = segmenters.iter_mut().collect();
-                    sides.sort_by(|a, b| a.began_ms().total_cmp(&b.began_ms()));
-                    for s in sides {
-                        s.finish(&mut events)?;
-                    }
+                    finish_sides(&mut segmenters, &mut events)?;
                 }
                 FRAME_STOP => {
                     for s in segmenters.iter_mut() {
@@ -208,6 +212,45 @@ pub fn worker_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (words, breaks when the sentence ends, has heard something)
+    struct Side(&'static str, bool, bool);
+
+    impl engine::Engine for Side {
+        fn feed(&mut self, _pcm: &[f32]) -> Result<(), String> {
+            self.2 = true;
+            Ok(())
+        }
+        fn finalize(&mut self) -> Result<String, String> {
+            if self.1 { Err(format!("{} broke", self.0)) } else { self.text().inspect(|_| self.2 = false) }
+        }
+        fn text(&mut self) -> Result<String, String> {
+            Ok(if self.2 { self.0.into() } else { String::new() })
+        }
+        fn begin(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn at_the_end_both_sides_finish_in_the_order_they_began_also_when_one_breaks() {
+        let loud = vec![3000i16; 2560];
+        for (first, broken) in [(0, None), (1, None), (0, Some(0)), (0, Some(1)), (1, Some(1))] {
+            let mut sides = vec![Segmenter::new(Side("you", broken == Some(0), false), 0), Segmenter::new(Side("them", broken == Some(1), false), 1)];
+            let mut events = vec![];
+            for n in [first, 1 - first] {
+                for (i, side) in sides.iter_mut().enumerate() {
+                    side.push(&if i == n { loud.clone() } else { vec![0; 2560] }, &mut events).unwrap();
+                }
+            }
+            events.clear();
+            let result = finish_sides(&mut sides, &mut events);
+            let finals: Vec<u8> = events.iter().filter_map(|e| if let Event::Final { channel, .. } = e { Some(*channel) } else { None }).collect();
+            let expected: Vec<u8> = [first as u8, 1 - first as u8].into_iter().filter(|c| broken != Some(*c)).collect();
+            assert_eq!(finals, expected, "{first} began, {broken:?} broke");
+            assert_eq!(result.err(), broken.map(|b| format!("{} broke", ["you", "them"][b as usize])), "the reason still goes to the log");
+        }
+    }
 
     #[test]
     fn the_app_chooses_where_a_model_runs_unless_the_environment_does() {
