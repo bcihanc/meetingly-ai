@@ -592,7 +592,7 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 
 **Known gaps, not fixed**
 
-- On Linux "system audio" is the default microphone: the sound library knows one default device for both directions. The other side needs the "Monitor of …" device as the microphone.
+- On Linux there is no system audio: the sound library knows one default device for both directions, and it hands out the microphone. The other side is heard only through a "Monitor of …" device chosen as the microphone, and the app says so. Whether the sound library lists such a device was not tried.
 - On Windows system audio is the sound of the default output. A call that plays on another device is not heard; after 30 seconds without any sound the app says what to look at. A Mac hears every output.
 - A crash loses what was said since the last minute, and a sentence that was not finished then.
 - Other voices behind the speaker, less than 18 dB below, make a Turkish sentence end late, by up to 28 seconds. Its text is complete, but an automatic answer to it is late too.

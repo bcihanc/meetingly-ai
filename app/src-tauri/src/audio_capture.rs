@@ -2,7 +2,8 @@
 //! chunks, interleaved: left = microphone (you), right = system audio (them), plus input levels for the toolbar.
 //!
 //! "microphone": the default or chosen input device. "system": what the user hears (WASAPI loopback on Windows,
-//! a CoreAudio tap on macOS 14.6+, see system_tap.rs, a "Monitor of …" input on Linux). "both": one per channel.
+//! a CoreAudio tap on macOS 14.6+, see system_tap.rs, nothing on Linux). "both": one per channel. On Linux the other side
+//! is heard through a "Monitor of …" device that is chosen as the microphone.
 //! Not carried over from the browser: echo cancellation, noise suppression and automatic gain on the microphone.
 //!
 //! Devices come and go in the middle of a meeting. One thread owns the streams: it opens a side again when its device
@@ -241,12 +242,24 @@ struct Computer {
     host: cpal::Host,
     /// The name of a microphone, or empty for the default one.
     microphone: String,
+    loopback: bool,
+}
+
+/// Whether the sound of the computer can be captured as such. On Linux cpal knows one default device for both directions,
+/// and what it hands out is the default microphone: the user's own words would be the other side's.
+const LOOPBACK: bool = cfg!(any(windows, target_os = "macos"));
+
+/// What is captured of the chosen source. A "Monitor of …" device as the microphone is the other side itself, so where
+/// there is no loopback nothing is missing then.
+fn source_with<'a>(source: &'a str, microphone: &str, loopback: bool) -> &'a str {
+    if !loopback && source == "both" && is_monitor(microphone) { "microphone" } else { source }
 }
 
 impl Computer {
     /// The device that cpal opens for this side. On a Mac never for the other side.
     fn device(&self, side: Side) -> Option<(cpal::Device, bool)> {
         match side {
+            Side::System if !self.loopback => None,
             // Loopback: an input stream opened on the output device records what the computer plays.
             Side::System => self.host.default_output_device().map(|d| (d, false)),
             Side::Microphone if self.microphone.is_empty() => self.host.default_input_device().map(|d| (d, false)),
@@ -265,7 +278,7 @@ fn device_id(d: &cpal::Device) -> Option<String> {
 impl Devices for Computer {
     fn wanted(&self, side: Side) -> Option<(String, bool)> {
         #[cfg(target_os = "macos")]
-        if side == Side::System {
+        if side == Side::System && self.loopback {
             return crate::system_tap::output().map(|id| (id, false));
         }
         self.device(side).and_then(|(d, stands_in)| Some((device_id(&d)?, stands_in)))
@@ -273,7 +286,7 @@ impl Devices for Computer {
 
     fn open(&self, side: Side) -> Result<Opened, String> {
         #[cfg(target_os = "macos")]
-        if side == Side::System {
+        if side == Side::System && self.loopback {
             return open_tap();
         }
         let (device, _) = self.device(side).ok_or("there is none")?;
@@ -891,7 +904,7 @@ fn watch(mut inputs: Vec<Input>, devices: &dyn Devices, pace: &Pace, goes_on: &m
 /// Starts capturing. The streams live on a thread of their own (they can't move between threads everywhere).
 pub fn start(source: &str, device_id: &str, heard: Heard, listeners: Listeners) -> Result<AudioCapture, String> {
     let microphone = device_id.to_string();
-    start_on(source, heard, listeners, PACE, move || Computer { host: cpal::default_host(), microphone })
+    start_on(source_with(source, device_id, LOOPBACK), heard, listeners, PACE, move || Computer { host: cpal::default_host(), microphone, loopback: LOOPBACK })
 }
 
 fn start_on<D: Devices>(source: &str, heard: Heard, listeners: Listeners, pace: Pace, devices: impl FnOnce() -> D + Send + 'static) -> Result<AudioCapture, String> {
@@ -1515,6 +1528,17 @@ pub(crate) mod tests {
         let tries = t.devices.desk.lock().unwrap().tries["speakers"];
         tokio::time::sleep(QUICK.look * 5).await;
         assert_eq!((t.open(), t.devices.desk.lock().unwrap().tries["speakers"]), (vec!["speakers"], tries), "once is enough");
+    }
+
+    #[test]
+    fn where_there_is_no_loopback_the_microphone_is_never_opened_as_the_other_side() {
+        let linux = Computer { host: cpal::default_host(), microphone: String::new(), loopback: false };
+        assert_eq!(linux.wanted(Side::System), None);
+        assert!(linux.open(Side::System).is_err());
+        // The monitor of the speakers is chosen as the microphone: the other side is heard, and no line says that it is not.
+        let monitor = "Monitor of Built-in Audio";
+        assert_eq!([("both", monitor), ("both", "Built-in Audio"), ("both", ""), ("system", monitor), ("microphone", "")].map(|(source, microphone)| source_with(source, microphone, false)), ["microphone", "both", "both", "system", "microphone"]);
+        assert_eq!(source_with("both", monitor, true), "both");
     }
 
     #[test]
