@@ -127,7 +127,7 @@ impl SystemTap {
         // Safety: an NSDictionary is a CFDictionary, and this one has the keys and values that Core Audio describes.
         check("the device of the tap", unsafe { AudioHardwareCreateAggregateDevice(&*Retained::as_ptr(&composition).cast::<CFDictionary>(), NonNull::from(&mut made.0.device)) })?;
         let began = Instant::now();
-        while property(made.0.device, kAudioDevicePropertyDeviceIsAlive, None, 0u32) != Some(1) {
+        while !made.is_alive() {
             if began.elapsed() >= ALIVE_WITHIN {
                 return Err("the device of the tap does not come up".into());
             }
@@ -145,17 +145,14 @@ impl SystemTap {
         property(self.0.device, kAudioDevicePropertyStreamFormat, None, unsafe { std::mem::zeroed() })
     }
 
-    /// The rate at which the samples come. The tap's own format says 48000 also when they do not.
+    /// The rate at which the samples come, as the device names it now. That can change once sound runs. The tap's own
+    /// format says 48000 also when they do not.
     pub fn rate(&self) -> Option<u32> {
         rate(self.0.device)
     }
 
-    /// What has become of the device since then. It is there and at this rate, or it has to be made again.
-    pub fn trouble(&self, rate: u32) -> Option<String> {
-        if property(self.0.device, kAudioDevicePropertyDeviceIsAlive, None, 0u32) != Some(1) {
-            return Some("the device of the tap is gone".into());
-        }
-        self.rate().filter(|now| *now != rate).map(|now| format!("the tap is at {now} Hz now"))
+    pub fn is_alive(&self) -> bool {
+        property(self.0.device, kAudioDevicePropertyDeviceIsAlive, None, 0u32) == Some(1)
     }
 
     pub fn listen(&mut self, take: Take) -> Result<(), String> {
@@ -331,8 +328,7 @@ mod tests {
         println!("the output: {:?}\nbefore: {before:?}", output());
         let tap = SystemTap::make().unwrap();
         println!("while it is there: {:?}, at {:?} Hz, {:?}", ours(), tap.rate(), tap.format());
-        let rate = tap.rate().unwrap();
-        assert_eq!((ours().len(), tap.trouble(rate), tap.trouble(rate + 1)), (before.len() + 1, None, Some(format!("the tap is at {rate} Hz now"))));
+        assert_eq!((ours().len(), tap.is_alive(), tap.rate().is_some()), (before.len() + 1, true, true));
         assert_eq!(theirs(), seen, "nobody else sees it");
         let microphones: Vec<_> = crate::audio_capture::list_inputs().into_iter().map(|input| input.label).collect();
         println!("microphones to choose: {microphones:?}");

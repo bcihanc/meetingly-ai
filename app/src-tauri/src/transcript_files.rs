@@ -83,9 +83,16 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     candidate
 }
 
+/// A run that was killed in the middle of a write leaves half a file with the words of its meeting.
+fn remove_half_written(dir: &Path) {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-\d\d \d\d-\d\d.*\.txt$").unwrap());
+    disk::remove_half_written(dir, |file| NAME.is_match(file));
+}
+
 /// Writes the meeting's file. `previous` (this session's own file) is rewritten or renamed; others are never touched.
 /// Also gives the previous one back when it should be gone and could not be deleted.
 fn write_transcript_file(dir: &Path, m: &Meeting, previous: Option<&Path>) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    remove_half_written(dir);
     let name = transcript_file_name(m.start_time, &m.title);
     let file = match previous {
         Some(p) if p.parent() == Some(dir) && is_name_or_copy(p, &name) => p.to_path_buf(),
@@ -132,6 +139,8 @@ pub struct TranscriptAutosave {
 
 impl TranscriptAutosave {
     pub fn new(dir: PathBuf, private_dir: PathBuf) -> Arc<TranscriptAutosave> {
+        // Not in Documents: macOS would ask for that folder at every first start. There it goes with the next write.
+        remove_half_written(&private_dir);
         Arc::new(TranscriptAutosave { dir, private_dir, draft: Mutex::new(None), state: Mutex::default() })
     }
 
@@ -232,6 +241,26 @@ impl TranscriptAutosave {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_a_file_of_a_killed_run_does_not_stay() {
+        let root = std::env::temp_dir().join(format!("meetingly-transcripts-half-{}-{}", std::process::id(), crate::chat::new_id()));
+        let (documents, private) = (root.join("documents"), root.join("private"));
+        for dir in [&documents, &private] {
+            std::fs::create_dir_all(dir).unwrap();
+            for name in ["2026-12-28 14-05 Weekly.txt.tmp", "2026-12-28 14-05 Weekly.txt", "2026-12-28 notes.txt.tmp"] {
+                std::fs::write(dir.join(name), "between us").unwrap();
+            }
+        }
+        let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        let autosave = TranscriptAutosave::new(documents.clone(), private.clone());
+        assert_eq!((count(&documents), count(&private)), (3, 2), "nobody asked for Documents yet");
+        let segment = crate::meetings::Segment { text: "Hello".into(), ..Default::default() };
+        autosave.finish(&Meeting { id: "m".into(), title: "New".into(), start_time: 1_796_390_220_000.0, transcript: vec![segment], ..Default::default() }).unwrap();
+        assert_eq!(count(&documents), 3, "one is new, and the user's own file stays");
+        assert!(!documents.join("2026-12-28 14-05 Weekly.txt.tmp").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn file_names_drop_characters_no_file_system_accepts() {
