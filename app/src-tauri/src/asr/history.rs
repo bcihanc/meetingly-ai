@@ -42,11 +42,11 @@ impl AudioHistory {
 
 /// The samples of an utterance that just ended at `end`. The window opens 2 s before the first words appeared, but
 /// never earlier than shortly (200 ms) before the previous utterance ended, and is at most 29.5 s long. When the live
-/// model had no words yet, they can only be in the last moment: then it is 5 s, because a second model invents text
-/// over a long stretch of noise.
+/// model had no words yet, they can only be in the last moment: then it is the last 10 s before the silence that the end
+/// adds, because a second model invents text over a long stretch of noise.
 pub fn utterance_window(end: usize, prev_end: usize, first_text: Option<usize>) -> (usize, usize) {
     let ms = |n: usize| (n * SAMPLE_RATE / 1000) as i64;
-    let words = first_text.map_or(end as i64 - ms(5000), |first| first as i64 - ms(2000));
+    let words = first_text.map_or(end as i64 - ms(10_000) - ms(1600), |first| first as i64 - ms(2000));
     let start = words.max(prev_end as i64 - ms(200)).max(end as i64 - ms(29_500)).max(0);
     ((start as usize).min(end), end)
 }
@@ -77,7 +77,8 @@ mod tests {
     #[test]
     fn without_live_words_the_window_holds_the_last_seconds_and_not_all_the_noise_before() {
         let s = SAMPLE_RATE;
-        assert_eq!(utterance_window(60 * s, 10 * s, None), (55 * s, 60 * s));
+        // 10 s, and the 1.6 s of silence that the end adds.
+        assert_eq!(utterance_window(60 * s, 10 * s, None), (60 * s - 116 * s / 10, 60 * s));
         assert_eq!(utterance_window(60 * s, 58 * s, None), (58 * s - s / 5, 60 * s), "but nothing of the utterance before");
         assert_eq!(utterance_window(2 * s, 0, None), (0, 2 * s));
     }

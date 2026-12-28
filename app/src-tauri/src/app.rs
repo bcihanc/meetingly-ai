@@ -55,7 +55,7 @@ pub struct App {
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
     pub autosave: Arc<TranscriptAutosave>,
-    audio: Mutex<Option<AudioCapture>>,
+    audio: Arc<Mutex<Option<AudioCapture>>>,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
     own_key_pending: AtomicBool,
     /// The meeting `meetings:show` asked for, until the panel takes it.
@@ -235,6 +235,8 @@ impl App {
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
+        let audio: Arc<Mutex<Option<AudioCapture>>> = Default::default();
+        let captured = audio.clone();
         let practice = PracticeService::new(PracticeDeps {
             session: session.clone(),
             llm: llm.clone(),
@@ -243,6 +245,14 @@ impl App {
             settings: settings.clone(),
             documents: documents.clone(),
             voice: Arc::new(SystemVoice::default()),
+            hand_on_sound: Arc::new(move || {
+                let out = captured.lock().unwrap().as_ref().map(AudioCapture::hand_on);
+                Box::pin(async move {
+                    if let Some(out) = out {
+                        out.await;
+                    }
+                })
+            }),
         });
         let opener = handle.clone();
         let cloud = CloudSync::new(
@@ -277,7 +287,7 @@ impl App {
             asr_model,
             refine,
             autosave,
-            audio: Mutex::new(None),
+            audio,
             last_transcript: last_transcript.clone(),
             own_key_pending: AtomicBool::new(false),
             meeting_pending: Mutex::new(None),

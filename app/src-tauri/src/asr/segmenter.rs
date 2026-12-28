@@ -350,7 +350,10 @@ mod tests {
             }
             s.finish(&mut out).unwrap();
             match out.last() {
-                Some(Event::Final { audio: Some(a), .. }) => assert_eq!(a.len(), 5 * SAMPLE_RATE as usize, "taken back: {uh}"),
+                Some(Event::Final { audio: Some(a), .. }) => {
+                    let heard = a.iter().filter(|s| **s != 0).count();
+                    assert_eq!((heard, a.len() - heard), (10 * SAMPLE_RATE as usize, 10 * BLOCK_SAMPLES), "10 s of what was heard, and the silence after it. Taken back: {uh}");
+                }
                 other => panic!("{other:?}"),
             }
         }

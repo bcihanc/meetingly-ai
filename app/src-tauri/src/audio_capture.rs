@@ -8,9 +8,11 @@
 use crate::i18n::t;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 const RATE: usize = 16_000;
 /// One chunk: 100 ms of stereo audio.
@@ -181,10 +183,8 @@ pub type OnLevels = Arc<dyn Fn(Option<f32>, Option<f32>) + Send + Sync>;
 
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
-    /// Set before `stop`: the sound that is still in the mixer goes out, too.
-    hand_on: Arc<AtomicBool>,
-    /// Closed when the last chunk is out.
-    done: tokio::sync::mpsc::Receiver<()>,
+    /// Asks the mixer for the sound that it still holds. It drops what it got here when that is out.
+    hand_on: std::sync::mpsc::Sender<oneshot::Sender<()>>,
     pub warnings: Vec<String>,
     /// Whether system audio (the other side) opened; false when only the microphone is captured.
     pub captures_system: bool,
@@ -195,12 +195,21 @@ impl AudioCapture {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Stops, and hands on what came in before this call: the mixer holds the last 100 ms back, and 400 ms when one side
-    /// delivers nothing. Returns when all of it is out.
-    pub async fn finish(mut self) {
-        self.hand_on.store(true, Ordering::SeqCst);
+    /// Hands on what came in before this call: the mixer holds the last 100 ms back, and 400 ms when one side delivers
+    /// nothing. The future ends when all of it is out. The capture goes on.
+    pub fn hand_on(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (is_out, out) = oneshot::channel();
+        let _ = self.hand_on.send(is_out);
+        async move {
+            let _ = tokio::time::timeout(FINISH_LIMIT, out).await;
+        }
+    }
+
+    /// The same, and stops.
+    pub async fn finish(self) {
+        let out = self.hand_on();
         self.stop();
-        let _ = tokio::time::timeout(FINISH_LIMIT, self.done.recv()).await;
+        out.await
     }
 }
 
@@ -232,8 +241,9 @@ fn system_hint() -> String {
     }
 }
 
-/// Mixes the sides until it is told to stop: resampled into their queues, and from there out in chunks.
-fn mix(mut sides: Vec<Side>, stop: &AtomicBool, hand_on: &AtomicBool, on_chunk: &OnChunk, on_levels: &OnLevels) {
+/// Mixes the sides until it is told to stop: resampled into their queues, and from there out in chunks. When somebody
+/// asks for it, what does not fill a chunk goes out too.
+fn mix(mut sides: Vec<Side>, stop: &AtomicBool, hand_on: &std::sync::mpsc::Receiver<oneshot::Sender<()>>, on_chunk: &OnChunk, on_levels: &OnLevels) {
     let mut mixer = Mixer { has_mic: sides.iter().any(|s| s.0), has_sys: sides.iter().any(|s| !s.0), ..Default::default() };
     let mut last_levels = Instant::now();
     let mut last_report = Instant::now();
@@ -253,8 +263,18 @@ fn mix(mut sides: Vec<Side>, stop: &AtomicBool, hand_on: &AtomicBool, on_chunk: 
         on_chunk(pcm);
         ((rms(&m) * 4.0).min(1.0), (rms(&s) * 4.0).min(1.0))
     };
+    let hand_on_rest = |mixer: &mut Mixer, sides: &mut [Side]| {
+        let asked: Vec<_> = hand_on.try_iter().collect();
+        if !asked.is_empty() {
+            mixer.collect(sides);
+            while let Some(chunk) = mixer.last_chunk() {
+                send(chunk);
+            }
+        }
+    };
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(MIX_EVERY);
+        hand_on_rest(&mut mixer, &mut sides);
         mixer.collect(&mut sides);
         while let Some(chunk) = mixer.next_chunk() {
             (mic_level, sys_level) = send(chunk);
@@ -271,21 +291,15 @@ fn mix(mut sides: Vec<Side>, stop: &AtomicBool, hand_on: &AtomicBool, on_chunk: 
             peak = (0.0, 0.0);
         }
     }
-    if hand_on.load(Ordering::SeqCst) {
-        mixer.collect(&mut sides);
-        while let Some(chunk) = mixer.last_chunk() {
-            send(chunk);
-        }
-    }
+    hand_on_rest(&mut mixer, &mut sides);
 }
 
 /// Starts capturing. The streams live on a thread of their own (they can't move between threads everywhere).
 pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLevels) -> Result<AudioCapture, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(Vec<String>, bool), String>>();
-    let hand_on = Arc::new(AtomicBool::new(false));
-    let (is_done, done) = tokio::sync::mpsc::channel(1);
-    let (source, device_id, stop_flag, hands_on) = (source.to_string(), device_id.to_string(), stop.clone(), hand_on.clone());
+    let (hand_on, asked) = std::sync::mpsc::channel();
+    let (source, device_id, stop_flag) = (source.to_string(), device_id.to_string(), stop.clone());
     std::thread::Builder::new()
         .name("audio-capture".into())
         .spawn(move || {
@@ -351,15 +365,14 @@ pub fn start(source: &str, device_id: &str, on_chunk: OnChunk, on_levels: OnLeve
             let has_sys = sides.iter().any(|s| !s.0);
             let _ = ready_tx.send(Ok((warnings, has_sys)));
 
-            mix(sides, &stop_flag, &hands_on, &on_chunk, &on_levels);
-            drop(is_done);
+            mix(sides, &stop_flag, &asked, &on_chunk, &on_levels);
             drop(streams);
             crate::info!("audio", "capture stopped");
         })
         .map_err(|e| e.to_string())?;
     // The first time, macOS asks the user to allow the microphone and system audio: opening waits for that answer.
     match ready_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Ok((warnings, captures_system))) => Ok(AudioCapture { stop, hand_on, done, warnings, captures_system }),
+        Ok(Ok((warnings, captures_system))) => Ok(AudioCapture { stop, hand_on, warnings, captures_system }),
         Ok(Err(e)) => Err(e),
         Err(_) => {
             stop.store(true, Ordering::SeqCst);
@@ -415,14 +428,11 @@ mod tests {
     fn capture(on_chunk: OnChunk) -> (AudioCapture, Arc<Mutex<Inbox>>) {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let sides: Vec<Side> = vec![(true, inbox.clone(), Resampler::new(16_000)), (false, Default::default(), Resampler::new(16_000))];
-        let (stop, hand_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (is_done, done) = tokio::sync::mpsc::channel(1);
-        let (stops, hands_on) = (stop.clone(), hand_on.clone());
-        std::thread::spawn(move || {
-            mix(sides, &stops, &hands_on, &on_chunk, &(Arc::new(|_, _| {}) as OnLevels));
-            drop(is_done);
-        });
-        (AudioCapture { stop, hand_on, done, warnings: vec![], captures_system: true }, inbox)
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hand_on, asked) = std::sync::mpsc::channel();
+        let stops = stop.clone();
+        std::thread::spawn(move || mix(sides, &stops, &asked, &on_chunk, &(Arc::new(|_, _| {}) as OnLevels)));
+        (AudioCapture { stop, hand_on, warnings: vec![], captures_system: true }, inbox)
     }
 
     #[tokio::test]
@@ -445,9 +455,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_the_mixer_holds_can_go_out_while_the_capture_goes_on() {
+        let heard = Arc::new(Mutex::new(vec![]));
+        let h = heard.clone();
+        let (capture, inbox) = capture(Arc::new(move |pcm| h.lock().unwrap().extend(pcm.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])))));
+        let loud = || heard.lock().unwrap().iter().filter(|s| **s > 10_000).count();
+        for n in 1..=3 {
+            inbox.lock().unwrap().samples = vec![0.5; 2000];
+            capture.hand_on().await;
+            assert!((n * 2000 - 10..=n * 2000).contains(&loud()), "{} samples, time {n}", loud());
+        }
+        // And it does not hold back less for the others now.
+        inbox.lock().unwrap().samples = vec![0.5; 800];
+        tokio::time::sleep(MIX_EVERY * 3).await;
+        assert!(loud() <= 6000);
+    }
+
+    #[tokio::test]
     async fn finish_does_not_wait_forever() {
-        let (_never, done) = tokio::sync::mpsc::channel(1);
-        let hanging = AudioCapture { stop: Default::default(), hand_on: Default::default(), done, warnings: vec![], captures_system: false };
+        let (hand_on, _never) = std::sync::mpsc::channel();
+        let hanging = AudioCapture { stop: Default::default(), hand_on, warnings: vec![], captures_system: false };
         let began = Instant::now();
         hanging.finish().await;
         assert!((FINISH_LIMIT..FINISH_LIMIT * 4).contains(&began.elapsed()), "{:?}", began.elapsed());

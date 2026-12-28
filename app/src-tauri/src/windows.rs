@@ -44,6 +44,27 @@ fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     v.max(lo).min(hi.max(lo))
 }
 
+/// The toolbar's place: where the user had it, and where `fit` has put it since.
+#[derive(Clone, Copy)]
+struct Place {
+    home: Rect,
+    set: (f64, f64),
+}
+
+/// Where the toolbar goes when it gets this size: around the middle of the place where the user had it, and completely
+/// on its screen. At the size that it had there it goes back to that place.
+fn refit(area: Rect, now: Rect, last: Option<Place>, (w, h): (f64, f64)) -> Place {
+    let near = |a: f64, b: f64| (a - b).abs() < 2.0;
+    // Not where the last fit put it: the user has moved it.
+    let home = last.filter(|p| near(now.0, p.set.0) && near(now.1, p.set.1)).map_or(now, |p| p.home);
+    let set = if near(w, home.2) && near(h, home.3) {
+        (home.0, home.1)
+    } else {
+        (clamp(home.0 + (home.2 - w) / 2.0, area.0, area.0 + area.2 - w).round(), clamp(home.1, area.1, area.1 + area.3 - h).round())
+    };
+    Place { home, set }
+}
+
 #[derive(Default)]
 struct State {
     stealth: bool,
@@ -51,6 +72,7 @@ struct State {
     panel_tab: String,
     panel_extra: f64,
     drag_origin: Option<(f64, f64)>,
+    place: Option<Place>,
     quitting: bool,
     /// Windows whose page hasn't loaded yet, and whether a reveal waits for it (Electron's ready-to-show).
     loading: std::collections::HashMap<String, bool>,
@@ -315,14 +337,20 @@ impl WindowManager {
         let extra = if kind == "chat" { self.state.lock().unwrap().panel_extra } else { 0.0 };
         let nw = clamp(width.ceil(), sp.min_w + extra, sp.max_w + extra);
         let nh = clamp(height.ceil(), sp.min_h, sp.max_h);
-        let (x, y, cw, ch) = Self::rect(&w);
-        if (cw - nw).abs() < 2.0 && (ch - nh).abs() < 2.0 {
+        let now = Self::rect(&w);
+        if (now.2 - nw).abs() < 2.0 && (now.3 - nh).abs() < 2.0 {
             return;
         }
+        let area = self.work_area();
         let _ = w.set_size(LogicalSize::new(nw, nh));
         if kind == "main" {
-            // Keep the toolbar centered on its own midpoint while it grows or shrinks.
-            let _ = w.set_position(LogicalPosition::new((x + (cw - nw) / 2.0).round(), y));
+            let place = {
+                let mut s = self.state.lock().unwrap();
+                let place = refit(area, now, s.place, (nw, nh));
+                s.place = Some(place);
+                place
+            };
+            let _ = w.set_position(LogicalPosition::new(place.set.0, place.set.1));
             self.layout_children();
         }
     }
@@ -503,7 +531,59 @@ impl WindowManager {
 
 #[cfg(test)]
 mod tests {
-    use super::is_app_url;
+    use super::*;
+
+    const SCREEN: Rect = (0.0, 25.0, 1440.0, 875.0);
+
+    /// The toolbar on a screen: (x, y, width, height), and what `fit` remembers.
+    struct Bar(Rect, Option<Place>, Rect);
+
+    impl Bar {
+        fn at(x: f64, y: f64, width: f64) -> Bar {
+            Bar((x, y, width, 44.0), None, SCREEN)
+        }
+        fn fits(&mut self, width: f64, height: f64) -> Rect {
+            let place = refit(self.2, self.0, self.1, (width, height));
+            self.1 = Some(place);
+            self.0 = (place.set.0, place.set.1, width, height);
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_toolbar_grows_around_its_middle_and_comes_back() {
+        let mut bar = Bar::at(500.0, 40.0, 283.0);
+        for _ in 0..50 {
+            assert_eq!(bar.fits(424.0, 44.0), (430.0, 40.0, 424.0, 44.0));
+            assert_eq!(bar.fits(283.0, 44.0), (500.0, 40.0, 283.0, 44.0), "an odd width does not make it wander");
+        }
+    }
+
+    #[test]
+    fn at_the_edge_the_toolbar_grows_into_the_screen_and_goes_back_to_where_the_user_had_it() {
+        for (x, wide) in [(1440.0 - 283.0, 1440.0 - 424.0), (0.0, 0.0), (1440.0 - 100.0, 1440.0 - 424.0), (-60.0, 0.0)] {
+            let mut bar = Bar::at(x, 40.0, 283.0);
+            assert_eq!(bar.fits(424.0, 44.0).0, wide);
+            assert_eq!(bar.fits(448.0, 44.0).0, if x > 700.0 { 1440.0 - 448.0 } else { 0.0 }, "wider still");
+            assert_eq!(bar.fits(283.0, 44.0).0, x);
+        }
+        // At the bottom a line of text appears under the buttons.
+        let mut bar = Bar::at(500.0, 900.0 - 44.0, 283.0);
+        assert_eq!(bar.fits(283.0, 72.0), (500.0, 900.0 - 72.0, 283.0, 72.0));
+        assert_eq!(bar.fits(283.0, 44.0), (500.0, 900.0 - 44.0, 283.0, 44.0));
+    }
+
+    #[test]
+    fn a_toolbar_that_the_user_moves_meanwhile_stays_there() {
+        let mut bar = Bar::at(1440.0 - 283.0, 40.0, 283.0);
+        bar.fits(424.0, 44.0);
+        bar.0 .0 = 300.0;
+        assert_eq!(bar.fits(283.0, 44.0).0, 371.0, "around the middle of the new place");
+        // On another screen, left of the first.
+        let mut bar = Bar((-300.0, 40.0, 283.0, 44.0), None, (-1920.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(bar.fits(424.0, 44.0).0, -424.0);
+        assert_eq!(bar.fits(283.0, 44.0).0, -300.0);
+    }
 
     #[test]
     fn only_the_apps_own_page_may_load() {

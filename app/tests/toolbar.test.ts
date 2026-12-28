@@ -43,10 +43,18 @@ describe("the X of the toolbar", () => {
 })
 
 describe("a press right after the buttons have moved", () => {
+  const at = [1000, 1200, 1399, 1400, 1999, 2000]
+  const ignored = (button?: string) => at.map((now) => tooSoon(1000, button, now))
+
   it("was meant for the button that stood there before", () => {
-    const at = [1000, 1200, 1399, 1400, 1999, 2000]
-    expect(at.map((now) => tooSoon(1000, false, now))).toEqual([true, true, true, false, false, false])
-    // After Finish, Listen stands in its place.
-    expect(at.map((now) => tooSoon(1000, true, now))).toEqual([true, true, true, true, true, false])
+    expect(ignored()).toEqual([true, true, true, false, false, false])
+  })
+
+  it("does not start a new recording for a whole second, because Listen stands where Finish was", () => {
+    expect(ignored("listen")).toEqual([true, true, true, true, true, false])
+  })
+
+  it("always hides the windows and quits: somebody who shares the screen cannot wait", () => {
+    expect(ignored("always")).toEqual([false, false, false, false, false, false])
   })
 })

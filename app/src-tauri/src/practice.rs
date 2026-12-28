@@ -18,6 +18,7 @@ use crate::session::RecordingSession;
 use crate::settings::SettingsStore;
 use crate::shared::{is_language, language};
 use crate::speech_out::Voice;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -37,6 +38,8 @@ pub struct PracticeDeps {
     pub settings: Arc<SettingsStore>,
     pub documents: Arc<DocumentStore>,
     pub voice: Arc<dyn Voice>,
+    /// Hands on the captured sound that is still on its way to the session.
+    pub hand_on_sound: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
 }
 
 #[derive(Deserialize)]
@@ -610,6 +613,9 @@ impl PracticeService {
             return false;
         };
         next.cancelled().await;
+        if !run.over.is_cancelled() {
+            (self.deps.hand_on_sound)().await;
+        }
         self.deps.session.set_muted(true);
         // Shown at once, because the last words can take a while.
         self.enter(run, |view| {
@@ -855,6 +861,8 @@ pub(crate) mod tests {
         private: TestServer,
         /// Every state that the page was told.
         states: Arc<Mutex<Vec<Value>>>,
+        /// Sound that the capture has not handed on yet.
+        in_mixer: Arc<Mutex<Vec<u8>>>,
     }
 
     const FEEDBACK: &str = "**WORKED:**\n- Clear\n\n**IMPROVE:**\n- Add numbers\n\n**ANSWER 1:**\nThe first one, better\n\n**ANSWER 2:**\nThe second one, better";
@@ -887,7 +895,13 @@ pub(crate) mod tests {
             create_socket: Some(create_socket.unwrap_or_else(|| fake_sockets(socket.clone()))),
         });
         let voice = FakeVoice::new();
+        let in_mixer = Arc::new(Mutex::new(vec![]));
+        let (mixer, listener) = (in_mixer.clone(), session.clone());
         let deps = PracticeDeps {
+            hand_on_sound: Arc::new(move || {
+                let (sound, session) = (std::mem::take(&mut *mixer.lock().unwrap()), listener.clone());
+                Box::pin(async move { session.send_audio(&sound) })
+            }),
             session: session.clone(),
             llm: Arc::new(Llm::new(settings.clone())),
             private: PrivateModelService::new(settings.clone()),
@@ -900,7 +914,7 @@ pub(crate) mod tests {
         let states = Arc::new(Mutex::new(vec![]));
         let log = states.clone();
         practice.events.on("state", move |s| log.lock().unwrap().push(s.clone()));
-        Rehearsal { settings, meetings, documents, session, socket, voice, practice, main, private, states }
+        Rehearsal { settings, meetings, documents, session, socket, voice, practice, main, private, states, in_mixer }
     }
 
     fn input(topic: &str, questions: u8) -> PracticeInput {
@@ -1085,6 +1099,30 @@ pub(crate) mod tests {
         r.ended().await;
         assert_eq!(r.turns(), pairs(&[("Why us?", "Answer 1"), ("Why now?", "Answer 2")]));
         assert!(r.main.requests().iter().all(|b| !b.contains("Echo") && !b.contains("loudspeaker")));
+    }
+
+    #[tokio::test]
+    async fn what_was_said_right_before_next_still_reaches_the_engine() {
+        let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text("Why you?"), Reply::Text(FEEDBACK)]);
+        r.start(3).await.unwrap();
+        for n in 1..=3 {
+            r.at("answering", n).await;
+            r.say(&format!("Answer {n}"));
+            r.engine().audio.lock().unwrap().clear();
+            *r.in_mixer.lock().unwrap() = vec![7; 8];
+            if n < 3 { r.practice.next() } else { r.practice.finish() }
+            until(&format!("the end of answer {n}"), || *r.engine().audio.lock().unwrap() == [7; 8]).await;
+        }
+        r.ended().await;
+
+        // After the X nobody needs it.
+        let r = rehearsal(vec![Reply::Text("Why us?")]);
+        r.start(1).await.unwrap();
+        r.at("answering", 1).await;
+        *r.in_mixer.lock().unwrap() = vec![7; 8];
+        r.practice.cancel();
+        r.is_over().await;
+        assert_eq!(r.in_mixer.lock().unwrap().len(), 8);
     }
 
     #[tokio::test]

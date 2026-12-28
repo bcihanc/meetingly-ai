@@ -57,12 +57,16 @@ export function MainWindow() {
   const showing = (tab: PanelTab) => windows.chat && windows.panelTab === tab
 
   // The window keeps its middle when the toolbar gets wider or narrower, so another button can land under the pointer.
-  // A press that was meant for the one before does nothing.
+  // A press that was meant for the one before does nothing. Hiding the windows and quitting always work.
   const layout = session.status === "idle" || session.status === "connecting" ? session.status : "session"
   const moved = useRef(0)
   useLayoutEffect(() => {
     moved.current = performance.now()
   }, [layout, session.practice])
+  const ignoreEarlyPress = (e: React.MouseEvent) => {
+    const button = (e.target as Element).closest<HTMLElement>("[data-press]")?.dataset.press
+    if (tooSoon(moved.current, button, performance.now())) e.stopPropagation()
+  }
 
   const [asking, setAsking] = useState<Asking | null>(null)
   const discardRef = useRef<HTMLButtonElement | null>(null)
@@ -96,16 +100,16 @@ export function MainWindow() {
 
   return (
     <div ref={ref} className="inline-block p-1">
-      <div className="glass drag flex h-10 items-center gap-0.5 px-1" onClickCapture={(e) => tooSoon(moved.current, layout === "idle", performance.now()) && e.stopPropagation()}>
+      <div className="glass drag flex h-10 items-center gap-0.5 px-1" onClickCapture={ignoreEarlyPress}>
         <Grip />
-        <Button variant="ghost" size="icon" onClick={() => api.invoke("windows:toggle-all")} title={t("Hide all windows ({shortcut})", { shortcut: shortcutLabel(KEYS.toggleAll) })}>
+        <Button data-press="always" variant="ghost" size="icon" onClick={() => api.invoke("windows:toggle-all")} title={t("Hide all windows ({shortcut})", { shortcut: shortcutLabel(KEYS.toggleAll) })}>
           <EyeOff className="h-4 w-4" />
         </Button>
 
         <Divider />
 
         {session.status === "idle" ? (
-          <Button variant="ghost" size="md" onClick={listen} title={t("Start listening ({shortcut})", { shortcut: shortcutLabel(KEYS.listen) })}>
+          <Button data-press="listen" variant="ghost" size="md" onClick={listen} title={t("Start listening ({shortcut})", { shortcut: shortcutLabel(KEYS.listen) })}>
             <Mic className="h-4 w-4" />
             {t("Listen")}
           </Button>
@@ -173,7 +177,7 @@ export function MainWindow() {
 
         <Divider />
 
-        <Button variant="ghost" size="icon" className="text-rose-300/80 hover:text-rose-300" onClick={() => api.invoke("app:quit")} title={t("Quit Meetingly")}>
+        <Button data-press="always" variant="ghost" size="icon" className="text-rose-300/80 hover:text-rose-300" onClick={() => api.invoke("app:quit")} title={t("Quit Meetingly")}>
           <Power className="h-4 w-4" />
         </Button>
         <Grip />

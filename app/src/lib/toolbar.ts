@@ -8,7 +8,7 @@ export interface Asking {
 export const ASK_MS = 4000
 /** A press that comes sooner after another one, or after the buttons have moved, is a double click and not a decision. */
 export const DOUBLE_CLICK_MS = 400
-/** The same when a session has ended: "Listen" then stands where Finish was, and an impatient click would record again. */
+/** The same for "Listen", which stands where Finish was when a session has ended: an impatient click would record again. */
 export const AFTER_SESSION_MS = 1000
 
 /**
@@ -23,7 +23,10 @@ export function pressDiscard(asking: Asking | null, heard: boolean, now: number)
   return { discard: true, asking: null }
 }
 
-/** Whether a press was meant for the button that stood there before the toolbar changed. `idle`: no session runs now. */
-export function tooSoon(moved: number, idle: boolean, now: number): boolean {
-  return now - moved < (idle ? AFTER_SESSION_MS : DOUBLE_CLICK_MS)
+/**
+ * Whether a press was meant for the button that stood there before the toolbar changed. `button` is the data-press of the
+ * pressed one: "always" for those that must work at once, such as hiding the windows while the screen is shared.
+ */
+export function tooSoon(moved: number, button: string | undefined, now: number): boolean {
+  return button !== "always" && now - moved < (button === "listen" ? AFTER_SESSION_MS : DOUBLE_CLICK_MS)
 }

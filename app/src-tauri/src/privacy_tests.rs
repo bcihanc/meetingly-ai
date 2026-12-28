@@ -70,7 +70,7 @@ fn world() -> World {
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
     let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
-    let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents, voice: FakeVoice::new() }, QUICK);
+    let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents, voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
     World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice }
 }
 
