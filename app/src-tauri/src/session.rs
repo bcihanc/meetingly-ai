@@ -1031,7 +1031,7 @@ pub(crate) mod tests {
 
     /// The engines in the order the session opened them. Each starts, or fails to, when the test says so.
     #[derive(Clone, Default)]
-    struct SlowEngines(Arc<Mutex<Vec<(Arc<FakeSocket>, Option<oneshot::Sender<Result<(), String>>>)>>>);
+    struct SlowEngines(Arc<Mutex<Vec<(Arc<FakeSocket>, Option<oneshot::Sender<Result<(), String>>>)>>>, Arc<Mutex<Weak<RecordingSession>>>);
 
     impl SlowEngines {
         fn setup() -> (Arc<RecordingSession>, SlowEngines, Arc<MeetingStore>) {
@@ -1044,6 +1044,7 @@ pub(crate) mod tests {
                 s
             });
             let (session, meetings) = setup_engines(None, None, create);
+            *engines.1.lock().unwrap() = Arc::downgrade(&session);
             (session, engines, meetings)
         }
         fn count(&self) -> usize {
@@ -1069,10 +1070,20 @@ pub(crate) mod tests {
             start.await.unwrap().unwrap();
             assert_eq!(session.status(), "recording");
         }
-        /// Engine `n` reports. The session has dealt with it when this returns.
+        /// Engine `n` reports. The session has dealt with it when this returns: whoever opened the engine has let go of it.
         async fn report(&self, n: usize, result: Result<(), String>) {
-            self.0.lock().unwrap()[n].1.take().unwrap().send(result).unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let start = self.0.lock().unwrap()[n].1.take().unwrap();
+            start.send(result).unwrap();
+            let session = self.1.lock().unwrap().upgrade().unwrap();
+            let let_go = || {
+                let engine = self.get(n);
+                // Counted while the session cannot change its engine.
+                let st = session.state.lock().unwrap();
+                let in_use = st.socket.as_ref().is_some_and(|s| std::ptr::addr_eq(Arc::as_ptr(s), Arc::as_ptr(&engine)));
+                // This look, the list, and the session when it is its engine.
+                Arc::strong_count(&engine) == 2 + usize::from(in_use)
+            };
+            until("the session to deal with it", let_go).await;
         }
         /// Starts a session, up to the moment where it waits for its engine.
         async fn connecting(&self, session: &Arc<RecordingSession>, practice: bool) -> tokio::task::JoinHandle<Result<(), String>> {

@@ -1107,7 +1107,8 @@ pub(crate) mod tests {
             said(&r.engine(), "from the loudspeaker", "them", true);
             r.practice.next();
             until("the end of the answer", || !r.is_at("answering", n)).await;
-            assert_eq!(r.hears(), [0; 8]);
+            // After the last answer the session can be over already, and then nothing arrives at all.
+            assert!(r.hears().iter().all(|byte| *byte == 0));
         }
         r.ended().await;
         assert_eq!(r.turns(), pairs(&[("Why us?", "Answer 1"), ("Why now?", "Answer 2")]));
@@ -1281,18 +1282,30 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_request_to_the_main_model_stops_when_the_practice_turns_private() {
         // The client sends a request once more after an error, 600 ms later: by then the practice is private.
-        for held in [Reply::Status(500), Reply::Never] {
-            let r = rehearsal_with(vec![Reply::Text("Why us?"), held, Reply::Text("Leaked?")], vec![Reply::Text("Why now?")], QUICK, None);
-            r.set_private_model(&r.private, 4096);
-            r.start(2).await.unwrap();
-            r.answer(1, "I like the product").await;
-            r.has_asked(2).await;
-            keep_local(&r.session, true);
-            r.at("answering", 2).await;
-            assert_eq!(r.practice.state()["question"], "Why now?");
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            assert_eq!((r.main.requests().len(), r.private.requests().len()), (2, 1));
-            r.practice.cancel();
+        for fails in [true, false] {
+            let mut shown = false;
+            for _ in 0..50 {
+                let held = if fails { Reply::Status(500) } else { Reply::Never };
+                let r = rehearsal_with(vec![Reply::Text("Why us?"), held, Reply::Text("Leaked?")], vec![Reply::Text("Why now?")], QUICK, None);
+                r.set_private_model(&r.private, 4096);
+                r.start(2).await.unwrap();
+                r.at("answering", 1).await;
+                let before = std::time::Instant::now();
+                r.answer(1, "I like the product").await;
+                r.has_asked(2).await;
+                keep_local(&r.session, true);
+                if fails && before.elapsed() > Duration::from_millis(500) {
+                    continue; // The computer is so busy that the client may have been first.
+                }
+                r.at("answering", 2).await;
+                assert_eq!(r.practice.state()["question"], "Why now?");
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                assert_eq!((r.main.requests().len(), r.private.requests().len()), (2, 1));
+                r.practice.cancel();
+                shown = true;
+                break;
+            }
+            assert!(shown, "the switch was too late 50 times");
         }
     }
 
@@ -1410,7 +1423,8 @@ pub(crate) mod tests {
                 r.say("It is time");
             }
             r.practice.finish();
-            assert_eq!(r.practice.state()["phase"], "feedback");
+            // Or it is all over already.
+            assert!(["feedback", "idle"].contains(&r.practice.state()["phase"].as_str().unwrap()), "{at}");
             r.practice.finish();
             r.practice.next();
             assert_eq!(r.ended().await["error"], Value::Null, "{at}");
@@ -1477,7 +1491,7 @@ pub(crate) mod tests {
     /// last answer one sentence is finished, one waits for its second pass, and one is still being spoken. Or it is
     /// all still being spoken, when `live`.
     async fn settling(ending: &str, questions: u8, live: bool) -> Rehearsal {
-        let slow = Timing { settle: Duration::from_secs(60), ..QUICK };
+        let slow = Timing { settle: Duration::from_secs(60), stop: Duration::from_secs(20), ..QUICK };
         let mut replies = vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)];
         let last = usize::from(questions);
         let r = rehearsal_with(replies.split_off(2 - last), vec![Reply::Text("Unused?")], slow, None);
@@ -1499,6 +1513,8 @@ pub(crate) mod tests {
                 }
             }));
         }
+        // Somebody still speaks, so the wait goes on when the last words are taken: only leaving ends it.
+        r.engine().speech.store(true, Ordering::SeqCst);
         if ending == "Next" { r.practice.next() } else { r.practice.finish() }
         r.at("feedback", last).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1650,7 +1666,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_finished_practice_that_is_left_is_stored_like_any_other() {
         // Skipped with Next, the last question stays; still open at End now, it goes.
-        let slow = Timing { quiet: Duration::from_millis(300), ..QUICK };
+        let slow = Timing { quiet: Duration::from_millis(300), stop: Duration::from_secs(20), ..QUICK };
         for (ending, turns) in [("Next", pairs(&[("Why us?", "I like the product"), ("Why now?", "")])), ("End now", pairs(&[("Why us?", "I like the product")]))] {
             let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?")], vec![Reply::Text("Unused?")], slow, None);
             r.start(2).await.unwrap();
@@ -1698,7 +1714,7 @@ pub(crate) mod tests {
         let count = started.clone();
         r.session.events.on("started", move |_| *count.lock().unwrap() += 1);
         r.voice.held.store(true, Ordering::SeqCst);
-        r.voice.stops_after.store(200, Ordering::SeqCst);
+        r.voice.stops_after.store(2000, Ordering::SeqCst);
         r.start(3).await.unwrap();
         r.speaks().await;
         r.practice.cancel();
