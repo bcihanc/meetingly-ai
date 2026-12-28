@@ -53,7 +53,7 @@ cargo test --lib
 cargo test --lib chat::tests                    # one module, or a full test path
 IGPT_SMOKE=1 MEETINGLY_USER_DATA=<temp dir> cargo run   # end-to-end self-check, prints SMOKE_REPORT and quits
 cargo run -- --extract-text cv.pdf < cv.pdf     # the document reader alone: text on stdout, or exit code 2 and the reason
-cargo run -- --audio-spike 5 system             # the app's own capture for 5 s (microphone, system or both): peaks and notices. Records, and macOS may ask the terminal for permission
+cargo run -- --audio-spike 5 system             # the app's own capture for 5 s (microphone, system or both): peaks and notices. Records. macOS asks for the permission in the name of the terminal, and never for its own Terminal.app, which then hears only silence on the system side
 ```
 
 In `relay/`: `npm ci`, `npm test`, `node --test plans.test.mjs` for one file.
