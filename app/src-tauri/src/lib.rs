@@ -10,6 +10,7 @@ pub mod chat;
 mod chat_sim;
 pub mod cloud;
 pub mod deepgram;
+pub mod disk;
 pub mod documents;
 pub mod events;
 pub mod fit;
@@ -43,6 +44,7 @@ pub mod test_server;
 pub mod title;
 pub mod transcript_files;
 pub mod transcription;
+pub mod unfinished;
 pub mod updater;
 pub mod windows;
 mod asr_bench;
@@ -134,6 +136,10 @@ pub fn run() {
             tauri_app.manage(app.clone());
             #[cfg(target_os = "macos")]
             tauri_app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            #[cfg(target_os = "macos")]
+            if let Err(e) = app.create_menu() {
+                crate::warn!("app", "menu: {e}");
+            }
             app.windows.create_main();
             if let Err(e) = app.create_tray() {
                 crate::warn!("app", "tray: {e}");
@@ -159,13 +165,14 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Meetingly")
-        .run(|handle, event| {
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                // Closing the last window hides everything (the tray stays); only Quit exits.
-                if code.is_none() {
-                    api.prevent_exit();
+        .run(|handle, event| match event {
+            // Closing the last window hides everything (the tray stays); only Quit exits.
+            tauri::RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
+            tauri::RunEvent::Exit => {
+                if let Some(a) = handle.try_state::<Arc<app::App>>() {
+                    a.save_at_exit();
                 }
-                let _ = handle;
             }
+            _ => {}
         });
 }

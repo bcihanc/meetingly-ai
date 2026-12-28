@@ -22,6 +22,7 @@ use crate::settings::{Meta, Origin, Settings, SettingsStore};
 use crate::speech_out::SystemVoice;
 use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
+use crate::unfinished::Unfinished;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -55,6 +56,7 @@ pub struct App {
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
     pub autosave: Arc<TranscriptAutosave>,
+    unfinished: Arc<Unfinished>,
     audio: Arc<Mutex<Option<AudioCapture>>>,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
     own_key_pending: AtomicBool,
@@ -62,6 +64,11 @@ pub struct App {
     meeting_pending: Mutex<Option<String>>,
     last_shortcuts: Mutex<String>,
 }
+
+/// The system waits about this long for an app that it ends.
+const EXIT_LIMIT: Duration = Duration::from_secs(4);
+/// The menu bar's own Quit. The tray's item is "quit", and both handlers hear of every item.
+const MENU_QUIT: &str = "menu-quit";
 
 fn platform() -> &'static str {
     if cfg!(windows) {
@@ -154,9 +161,13 @@ impl App {
     /// Builds every service and wires them together. Runs inside Tauri's setup.
     pub fn start(handle: &AppHandle, bridge: String) -> Result<Arc<App>, String> {
         let user_data = user_data_dir();
+        let closed = crate::disk::close_dir(&user_data);
         Logger::new(user_data.join("logs").join("meetingly.log"), Level::parse(&std::env::var("IGPT_LOG_LEVEL").unwrap_or_default())).install();
         let version = handle.package_info().version.to_string();
         crate::info!("app", "starting {version} {} (Rust)", platform());
+        if let Err(e) = closed {
+            crate::warn!("app", "the data folder cannot be closed to others: {e}");
+        }
         let locale = std::env::var("IGPT_SMOKE_LOCALE").ok().or_else(sys_locale::get_locale).unwrap_or_else(|| "en".into());
         let settings = Arc::new(SettingsStore::new(user_data.join("settings.json"), Meta { version, platform: platform().into(), locale }));
         i18n::set_locale(&settings.ui_locale());
@@ -255,6 +266,12 @@ impl App {
                 })
             }),
         });
+        let unfinished = {
+            let (session, practice) = (session.clone(), practice.clone());
+            Arc::new(Unfinished::new(user_data.join("unfinished.json"), Arc::new(move || session.draft().or_else(|| practice.draft()))))
+        };
+        // Before the reports that the last run left are looked for: this meeting can be one of them.
+        unfinished.recover(&meetings, settings.get().keep_meetings_local);
         let opener = handle.clone();
         let cloud = CloudSync::new(
             settings.clone(),
@@ -288,6 +305,7 @@ impl App {
             asr_model,
             refine,
             autosave,
+            unfinished,
             audio,
             last_transcript: last_transcript.clone(),
             own_key_pending: AtomicBool::new(false),
@@ -301,6 +319,8 @@ impl App {
             app.settings.on_change(move |_, _| {
                 if let Some(a) = a.upgrade() {
                     a.autosave.follow_privacy(&a.session);
+                    // The copy for the next start must know at once that it is private.
+                    a.save_unfinished();
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();
@@ -326,11 +346,12 @@ impl App {
             }
         }
         // While listening, the transcript so far is saved every minute.
-        let autosave = self.autosave.clone();
+        let me = self.clone();
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                if let Err(e) = autosave.save() {
+                me.save_unfinished();
+                if let Err(e) = me.autosave.save() {
                     crate::warn!("session", "could not save the transcript so far: {e}");
                 }
             }
@@ -359,6 +380,13 @@ impl App {
             });
         } else {
             self.prefetch_refine();
+        }
+    }
+
+    /// What is going on, for the next start in case this run does not get to the end of it.
+    fn save_unfinished(&self) {
+        if let Err(e) = self.unfinished.save() {
+            crate::warn!("session", "could not save the unfinished meeting: {e}");
         }
     }
 
@@ -495,12 +523,16 @@ impl App {
                 session_changed(*was, now, &a.chat, &a.suggestions);
                 *was = now;
             }
-            a.fit_panel();
             // The microphone is free as soon as Finish is pressed.
-            if state["status"] == "idle" || state["finishing"] == true {
+            let over = state["status"] == "idle" || state["finishing"] == true;
+            if over {
                 a.stop_audio();
-            } else {
-                a.windows.ensure("chat");
+            }
+            if !a.windows.is_quitting() {
+                a.fit_panel();
+                if !over {
+                    a.windows.ensure("chat");
+                }
             }
             a.windows.broadcast("session:state", state.clone());
         });
@@ -538,6 +570,24 @@ impl App {
         self.meetings.on_changed(move |_| {
             let _ = handle.emit("meetings:changed", Value::Null);
         });
+        // The copy for the next start goes when the archive has the meeting, or it was discarded.
+        let tidy = {
+            let (unfinished, meetings) = (self.unfinished.clone(), Arc::downgrade(&self.meetings));
+            move || {
+                if let Some(meetings) = meetings.upgrade() {
+                    unfinished.tidy(&meetings);
+                }
+            }
+        };
+        let after = tidy.clone();
+        self.meetings.on_changed(move |_| after());
+        let after = tidy.clone();
+        self.practice.events.on("settled", move |_| after());
+        self.session.events.on("state", move |state| {
+            if state["status"] == "idle" {
+                tidy();
+            }
+        });
         let w8 = w.clone();
         self.cloud.events.on("state", move |s| {
             crate::info!("cloud", "status {}", s["status"].as_str().unwrap_or(""));
@@ -570,6 +620,27 @@ impl App {
             // Session state carries the audio source, so the capture restarts when it changes mid-session.
             a.windows.broadcast("session:state", a.session.state());
         });
+    }
+
+    /// The menu that a Mac app has even when it shows none: Cmd+C and Cmd+V come from it, and Cmd+Q. The system's own
+    /// Quit ends the app without a word to it, so this one takes its place.
+    #[cfg(target_os = "macos")]
+    pub fn create_menu(self: &Arc<Self>) -> tauri::Result<()> {
+        let menu = Menu::default(&self.handle)?;
+        let items = menu.items()?;
+        let app_menu = items.first().and_then(|item| item.as_submenu()).ok_or_else(|| std::io::Error::other("no app menu"))?;
+        if let Some(quit) = app_menu.items()?.last() {
+            app_menu.remove(quit)?;
+        }
+        app_menu.append(&MenuItem::with_id(&self.handle, MENU_QUIT, t("Quit Meetingly"), true, Some("CmdOrCtrl+Q"))?)?;
+        self.handle.set_menu(menu)?;
+        let me = Arc::downgrade(self);
+        self.handle.on_menu_event(move |_, event| {
+            if let Some(a) = me.upgrade().filter(|_| event.id().as_ref() == MENU_QUIT) {
+                a.quit();
+            }
+        });
+        Ok(())
     }
 
     pub fn create_tray(self: &Arc<Self>) -> tauri::Result<()> {
@@ -642,26 +713,41 @@ impl App {
         self.windows.send("chat", "meetings:open", json!(id));
     }
 
-    /// Quitting mid-session saves it like Finish, within the same 3 seconds: the meeting and its .txt now, the report on
-    /// the next start. When Finish is already at it, this waits until the meeting is stored. A practice
-    /// stops speaking; it is stored, without its feedback, only when the conversation was over already.
+    /// Quitting mid-session saves it, see `end_session`. When Finish is already at it, this waits until the meeting is
+    /// stored.
     pub fn quit(self: &Arc<Self>) {
         crate::info!("app", "quitting");
         self.windows.set_quitting();
         let _ = self.handle.global_shortcut().unregister_all();
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
-            me.finish_audio().await;
-            me.practice.stop().await;
-            if std::env::var("IGPT_SMOKE").is_ok() {
-                me.session.cancel();
-            } else {
-                me.session.finish().await;
-            }
+            me.end_session().await;
             // A downloaded update goes in now; its installer restarts the app.
             crate::updater::install_pending();
             me.handle.exit(0);
         });
+    }
+
+    /// Like Finish, within the same 3 seconds: the meeting and its .txt now, the report on the next start. A practice
+    /// stops speaking, and is stored with the answers so far, without feedback.
+    async fn end_session(&self) {
+        self.finish_audio().await;
+        self.practice.stop().await;
+        if crate::smoke::discards() {
+            self.session.cancel();
+        } else {
+            self.session.finish().await;
+        }
+    }
+
+    /// The app ends now, whoever wanted that: after `quit` there is nothing left to do, but a log out or a restart of
+    /// the computer comes without a word, and gives a few seconds. What is not done by then waits for the next start.
+    /// Runs on the thread of the windows, so nothing in here may wait for a window.
+    pub fn save_at_exit(&self) {
+        self.windows.set_quitting();
+        self.save_unfinished();
+        let ended = tauri::async_runtime::block_on(async { tokio::time::timeout(EXIT_LIMIT, self.end_session()).await });
+        crate::info!("app", "{}", if ended.is_ok() { "ended" } else { "ended before everything was saved" });
     }
 
     /// Before Finish: what was said up to the press is still on its way through the mixer, and belongs to the session.

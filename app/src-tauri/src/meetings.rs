@@ -1,6 +1,7 @@
 //! Meetings persisted as one JSON array, newest first (port of electron/services/meetings.ts; same file,
 //! <userData>/meetings.json). Records are typed where the app reads them and keep any other field as it was.
 
+use crate::disk::{self, Access};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -64,6 +65,9 @@ pub struct Meeting {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub practice: Option<PracticeAbout>,
+    /// The app ended while it was going on (unfinished.rs), so its end can be missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished: Option<bool>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]
@@ -86,88 +90,157 @@ pub fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
 }
 
+pub fn new_meeting_id(start: f64) -> String {
+    format!("meeting_{}_{}", start as u64, &crate::chat::new_id()[..6].to_lowercase())
+}
+
 type Listener = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// The archive in memory, and what the disk does not have of it.
+#[derive(Default)]
+struct Archive {
+    meetings: Vec<Meeting>,
+    /// Records of the file that this version cannot read. They are written back as they were.
+    unreadable: Vec<Value>,
+    /// Why the last write failed: the memory is ahead of the disk.
+    unsaved: Option<String>,
+    /// The file could not be read and is still in its place, so nothing may be written there.
+    in_the_way: bool,
+    set_aside: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Record<'a> {
+    Meeting(&'a Meeting),
+    Unreadable(&'a Value),
+}
 
 /// Events: listeners get `quiet` (true for sync's own writes, which windows still refresh on but sync ignores).
 pub struct MeetingStore {
     file: PathBuf,
-    cache: Mutex<Option<Vec<Meeting>>>,
+    archive: Mutex<Option<Archive>>,
     listeners: Mutex<Vec<Listener>>,
 }
 
 impl MeetingStore {
     pub fn new(file: PathBuf) -> MeetingStore {
-        MeetingStore { file, cache: Mutex::new(None), listeners: Default::default() }
+        MeetingStore { file, archive: Mutex::new(None), listeners: Default::default() }
     }
 
     pub fn on_changed(&self, listener: impl Fn(bool) + Send + Sync + 'static) {
         self.listeners.lock().unwrap().push(Arc::new(listener));
     }
 
-    fn with_all<R>(&self, f: impl FnOnce(&mut Vec<Meeting>) -> R) -> R {
-        let mut cache = self.cache.lock().unwrap();
-        if cache.is_none() {
-            let loaded = match std::fs::read_to_string(&self.file) {
-                Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
-                    // One unreadable record must not cost the rest.
-                    Ok(list) => list.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
-                    Err(e) => {
-                        crate::error!("meetings", "failed to read store: {e}");
-                        vec![]
+    fn with_all<R>(&self, f: impl FnOnce(&mut Archive) -> R) -> R {
+        f(self.archive.lock().unwrap().get_or_insert_with(|| self.load()))
+    }
+
+    fn load(&self) -> Archive {
+        let mut archive = Archive::default();
+        match disk::read_json::<Vec<Value>>(&self.file) {
+            Ok(records) => {
+                for record in records.unwrap_or_default() {
+                    match Meeting::deserialize(&record) {
+                        Ok(m) => archive.meetings.push(m),
+                        // One unreadable record must not cost the rest, nor itself.
+                        Err(e) => {
+                            crate::error!("meetings", "a record cannot be read, and stays as it is: {e}");
+                            archive.unreadable.push(record);
+                        }
                     }
-                },
-                Err(_) => vec![],
-            };
-            *cache = Some(loaded);
+                }
+            }
+            Err(e) => {
+                crate::error!("meetings", "failed to read store: {e}");
+                archive.in_the_way = true;
+                let _ = self.clear_the_way(&mut archive);
+            }
         }
-        f(cache.as_mut().unwrap())
+        archive
+    }
+
+    fn clear_the_way(&self, archive: &mut Archive) -> std::io::Result<()> {
+        if archive.in_the_way {
+            archive.set_aside = Some(disk::set_aside(&self.file)?);
+            archive.in_the_way = false;
+        }
+        Ok(())
+    }
+
+    /// Where the file went when it could not be read, for the one time that the user is told.
+    pub fn take_set_aside(&self) -> Option<PathBuf> {
+        self.with_all(|archive| archive.set_aside.take())
+    }
+
+    /// Why the disk does not have the newest state. None when it has.
+    pub fn unsaved(&self) -> Option<String> {
+        self.with_all(|archive| archive.unsaved.clone())
+    }
+
+    /// Writes again what could not be written.
+    pub fn retry(&self) -> Result<(), String> {
+        self.with_all(|archive| {
+            if archive.unsaved.is_some() {
+                self.persist(archive);
+            }
+            archive.unsaved.clone().map_or(Ok(()), Err)
+        })
     }
 
     /// Looks at the stored meetings without copying them. The store stays locked, so `f` must not call it.
     pub fn read<R>(&self, f: impl FnOnce(&[Meeting]) -> R) -> R {
-        self.with_all(|all| f(all))
+        self.with_all(|archive| f(&archive.meetings))
     }
 
     pub fn list(&self) -> Vec<Meeting> {
-        self.with_all(|all| all.clone())
+        self.read(|all| all.to_vec())
     }
 
     pub fn get(&self, id: &str) -> Option<Meeting> {
-        self.with_all(|all| all.iter().find(|m| m.id == id).cloned())
+        self.read(|all| all.iter().find(|m| m.id == id).cloned())
     }
 
     /// `quiet` writes without bumping updatedAt and is ignored by sync (used by sync itself to avoid echo loops).
-    pub fn save(&self, meeting: Meeting, quiet: bool) {
-        self.with_all(|all| {
-            let mut stamped = meeting;
+    pub fn save(&self, mut meeting: Meeting, quiet: bool) {
+        self.with_all(|archive| {
             if !quiet {
-                stamped.updated_at = now_ms();
+                meeting.updated_at = now_ms();
             }
-            match all.iter().position(|m| m.id == stamped.id) {
-                Some(i) => all[i] = stamped,
-                None => all.insert(0, stamped),
+            let all = &mut archive.meetings;
+            match all.iter().position(|m| m.id == meeting.id) {
+                Some(i) => all[i] = meeting,
+                None => all.insert(0, meeting),
             }
-            all.sort_by(|a, b| b.start_time.partial_cmp(&a.start_time).unwrap_or(std::cmp::Ordering::Equal));
-            self.persist(all);
+            self.persist(archive);
         });
         self.emit(quiet);
     }
 
-    /// Changes a stored meeting in place, if it still exists (reads the current copy, never a stale one).
+    /// Changes a stored meeting in place, if it still exists. Nobody else changes it meanwhile: the store stays locked,
+    /// so `f` must not call it.
     pub fn update(&self, id: &str, quiet: bool, f: impl FnOnce(&mut Meeting)) -> Option<Meeting> {
-        let mut current = self.get(id)?;
-        f(&mut current);
-        self.save(current.clone(), quiet);
-        self.get(id)
+        let changed = self.with_all(|archive| {
+            let meeting = archive.meetings.iter_mut().find(|m| m.id == id)?;
+            f(meeting);
+            if !quiet {
+                meeting.updated_at = now_ms();
+            }
+            let changed = meeting.clone();
+            self.persist(archive);
+            Some(changed)
+        })?;
+        self.emit(quiet);
+        Some(changed)
     }
 
     pub fn delete(&self, id: &str) -> bool {
-        let removed = self.with_all(|all| {
-            let before = all.len();
-            all.retain(|m| m.id != id);
-            let removed = all.len() != before;
+        let removed = self.with_all(|archive| {
+            let before = archive.meetings.len();
+            archive.meetings.retain(|m| m.id != id);
+            let removed = archive.meetings.len() != before;
             if removed {
-                self.persist(all);
+                self.persist(archive);
             }
             removed
         });
@@ -177,16 +250,14 @@ impl MeetingStore {
         removed
     }
 
-    fn persist(&self, all: &[Meeting]) {
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = self.file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = self.file.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(all).unwrap_or_else(|_| "[]".into()))?;
-            std::fs::rename(&tmp, &self.file)
-        })();
-        if let Err(e) = result {
+    fn persist(&self, archive: &mut Archive) {
+        archive.meetings.sort_by(|a, b| b.start_time.partial_cmp(&a.start_time).unwrap_or(std::cmp::Ordering::Equal));
+        let written = self.clear_the_way(archive).and_then(|_| {
+            let records: Vec<Record> = archive.meetings.iter().map(Record::Meeting).chain(archive.unreadable.iter().map(Record::Unreadable)).collect();
+            disk::replace(&self.file, &serde_json::to_vec_pretty(&records)?, Access::Private)
+        });
+        archive.unsaved = written.as_ref().err().map(disk::why);
+        if let Err(e) = written {
             crate::error!("meetings", "failed to write store: {e}");
         }
     }

@@ -56,6 +56,7 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     hasReport,
     localOnly: i === 1,
     kind: null,
+    unfinished: i === 6,
     summary: hasReport ? REPORT : null,
     reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
     lines

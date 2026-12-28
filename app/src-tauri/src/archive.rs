@@ -176,6 +176,7 @@ pub fn view(m: &Meeting) -> Value {
     out["summary"] = if m.is_practice() { Value::Null } else { report(m) };
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
+    out["unfinished"] = json!(m.unfinished == Some(true));
     out["lines"] = json!(lines(m));
     out
 }

@@ -545,6 +545,8 @@ export interface MeetingView extends MeetingItem {
    * written again keeps the old one: then `status` is "completed", and this says why nothing changed.
    */
   reportError: string | null
+  /** The app ended while it was going on, so its end can be missing. */
+  unfinished: boolean
   /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
   lines: { n: number; label: string; text: string; at: number }[]
 }

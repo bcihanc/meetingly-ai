@@ -113,6 +113,10 @@ impl WindowManager {
         self.state.lock().unwrap().quitting = true;
     }
 
+    pub fn is_quitting(&self) -> bool {
+        self.state.lock().unwrap().quitting
+    }
+
     pub fn set_stealth(&self, enabled: bool) {
         self.state.lock().unwrap().stealth = enabled;
         for k in KINDS {

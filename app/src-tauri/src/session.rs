@@ -10,7 +10,7 @@ use crate::events::Events;
 use crate::i18n::{t, tv};
 use crate::llm::relay_identity;
 use crate::local_asr::LocalAsrSocket;
-use crate::meetings::{now_ms, Meeting, MeetingStore, Segment};
+use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingStore, Segment};
 use crate::reports::ReportGenerator;
 use crate::settings::SettingsStore;
 use crate::suggestions::TranscriptSource;
@@ -51,6 +51,10 @@ pub struct SessionDeps {
 struct State {
     status: String,
     started_at: Option<f64>,
+    /// The meeting's id in the archive. A copy that is made before the end has it too.
+    meeting_id: String,
+    /// The finished meeting, until the archive has it.
+    storing: Option<Meeting>,
     notice: Option<String>,
     socket: Option<Arc<dyn TranscriptionSocket>>,
     /// Counts the sessions. Whoever waits, for an engine or a timer, sees by it that its own session is over.
@@ -337,7 +341,9 @@ impl RecordingSession {
             st.ending = false;
             st.reconnects = 0;
             st.notice = None;
-            st.started_at = Some(now_ms());
+            let now = now_ms();
+            st.started_at = Some(now);
+            st.meeting_id = new_meeting_id(now);
             st.session
         };
         if let Some(f) = &self.deps.on_started {
@@ -446,9 +452,9 @@ impl RecordingSession {
         }
     }
 
-    /// The last step of Finish and Discard, taken at once: the session is over, and its engine is closed. True for the
-    /// one call that ended it.
-    fn end(&self, session: u64, keep_words: bool) -> bool {
+    /// The last step of Finish and Discard, taken at once: the session is over, and its engine is closed. `storing` is
+    /// the meeting that goes into the archive now. True for the one call that ended it.
+    fn end(&self, session: u64, keep_words: bool, storing: Option<Meeting>) -> bool {
         let socket = {
             let mut st = self.state.lock().unwrap();
             if !st.is_there(session) {
@@ -460,6 +466,7 @@ impl RecordingSession {
             st.notice = None;
             st.generation += 1;
             st.reconnect_pending = false;
+            st.storing = storing;
             if !keep_words {
                 st.segments.clear();
                 st.pending.clear();
@@ -506,7 +513,7 @@ impl RecordingSession {
         self.take_last_words(session);
         self.sync_privacy(); // the switch may have been turned on since
         let meeting = self.to_meeting(now_ms());
-        if !self.end(session, true) {
+        if !self.end(session, true, meeting.clone()) {
             return None; // discarded meanwhile
         }
         let mut saved = meeting?;
@@ -516,6 +523,7 @@ impl RecordingSession {
             saved.status = "completed".into();
         }
         self.deps.meetings.save(saved.clone(), false);
+        self.state.lock().unwrap().storing = None;
         if let Some(f) = &self.deps.on_finished {
             f(&saved);
         }
@@ -532,13 +540,16 @@ impl RecordingSession {
         (st.session, st.practice)
     }
 
-    /// The session so far, saved nowhere (the transcript file is written from it every minute).
+    /// The meeting so far, until the archive has it. The text file and the copy for the next start are written from it
+    /// every minute.
     pub fn draft(&self) -> Option<Meeting> {
-        if self.status() == "idle" {
-            None
-        } else {
-            self.to_meeting(now_ms())
+        {
+            let st = self.state.lock().unwrap();
+            if st.status == "idle" || st.storing.is_some() {
+                return st.storing.clone();
+            }
         }
+        self.to_meeting(now_ms())
     }
 
     /// Discard. Changes nothing when the session is over.
@@ -553,7 +564,7 @@ impl RecordingSession {
                     st.pending.clear();
                 }
             }
-        } else if self.begin_ending(session) && self.end(session, false) {
+        } else if self.begin_ending(session) && self.end(session, false, None) {
             if let Some(f) = &self.deps.on_discarded {
                 f();
             }
@@ -574,7 +585,7 @@ impl RecordingSession {
             return false;
         }
         self.take_last_words(session);
-        self.end(session, true)
+        self.end(session, true, None)
     }
 
     /// How many finished pieces of speech there are, to read later ones of a practice with `practised_from`.
@@ -654,7 +665,7 @@ impl RecordingSession {
         let segments = st.segments.clone();
         let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
         Some(Meeting {
-            id: format!("meeting_{}_{}", start as u64, &crate::chat::new_id()[..6].to_lowercase()),
+            id: st.meeting_id.clone(),
             title: title_from_transcript(&text),
             start_time: start,
             end_time: end,
@@ -1142,6 +1153,40 @@ pub(crate) mod tests {
         assert_eq!(meetings.list().len(), 1);
         assert_eq!(session.status(), "idle");
         assert!(!s.is_open());
+    }
+
+    #[tokio::test]
+    async fn until_the_archive_has_the_meeting_there_is_a_draft_of_it() {
+        // A copy on the disk is made from the draft, and goes when there is none (unfinished.rs).
+        let (session, socket, meetings) = setup();
+        let ids = Arc::new(Mutex::new(vec![]));
+        let (log, s) = (ids.clone(), Arc::downgrade(&session));
+        let look = move || log.lock().unwrap().push(s.upgrade().unwrap().draft().map(|m| (m.id, m.full_transcript_text)));
+        let at_change = look.clone();
+        meetings.on_changed(move |_| at_change());
+        let s = Arc::downgrade(&session);
+        session.events.on("state", move |_| {
+            if s.upgrade().unwrap().status() == "idle" {
+                look();
+            }
+        });
+        session.start().await.unwrap();
+        assert!(session.draft().is_none(), "nothing was said");
+        said(&socket.lock().unwrap().clone().unwrap(), "The launch is in May", "them", true);
+        let draft = session.draft().unwrap();
+        let saved = session.finish().await.unwrap();
+        assert_eq!((saved.id.as_str(), saved.start_time), (draft.id.as_str(), draft.start_time));
+        let there = Some((saved.id.clone(), saved.full_transcript_text.clone()));
+        assert_eq!(*ids.lock().unwrap(), [there.clone(), there], "when the session is over, and when the archive has it");
+        assert!(session.draft().is_none());
+
+        // The next meeting is another one. Discarded, nothing of it is left at once.
+        session.start().await.unwrap();
+        said(&socket.lock().unwrap().clone().unwrap(), "Hello", "them", true);
+        assert_ne!(session.draft().unwrap().id, saved.id);
+        ids.lock().unwrap().clear();
+        session.cancel();
+        assert_eq!((ids.lock().unwrap().as_slice(), session.draft()), (&[None][..], None));
     }
 
     #[tokio::test]
@@ -1643,7 +1688,7 @@ pub(crate) mod tests {
             session.take_last_words_of_practice();
             session.settle(Duration::ZERO, Duration::ZERO).await;
             session.settle_for_good(Duration::ZERO, Duration::ZERO).await;
-            assert!(!session.end(ended, false));
+            assert!(!session.end(ended, false, None));
             session.end_practice();
             assert_eq!((*asked.lock().unwrap(), engine.finished.lock().unwrap().len()), (0, 0));
             assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: The next meeting. And who");
