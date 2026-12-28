@@ -3,6 +3,7 @@ import type { Channel, SessionState } from "@shared/types"
 import { api, log } from "@/lib/api"
 import { startAudioCapture, type AudioCapture, type AudioLevels } from "@/lib/audio"
 import { useEvent } from "@/lib/hooks"
+import { captureFor, startsOver } from "@/lib/sessions"
 
 const NO_LEVELS: AudioLevels = { microphone: null, system: null }
 
@@ -29,7 +30,7 @@ export function useAudioCapture(session: SessionState): { levels: AudioLevels; e
   const [warnings, setWarnings] = useState<string[]>([])
   const [failed, setFailed] = useState(false)
   const captureRef = useRef<AudioCapture | null>(null)
-  const listening = session.status === "connecting" || session.status === "recording"
+  const wanted = captureFor(session)
 
   useEffect(() => {
     if (captureRef.current) {
@@ -39,7 +40,7 @@ export function useAudioCapture(session: SessionState): { levels: AudioLevels; e
     }
     setFailed(false)
     setWarnings([])
-    if (!listening) return undefined
+    if (wanted === null) return undefined
     let cancelled = false
     startAudioCapture(
       session.audioSource,
@@ -63,7 +64,7 @@ export function useAudioCapture(session: SessionState): { levels: AudioLevels; e
     return () => {
       cancelled = true
     }
-  }, [listening, session.audioSource, session.audioDeviceId])
+  }, [wanted])
   // A session that cannot hear anything pauses. One that still connects cannot do that yet.
   useEffect(() => {
     if (failed && session.status === "recording") void api.invoke("session:pause")
@@ -91,11 +92,13 @@ export function useLiveTranscript(session: SessionState): { lines: TranscriptLin
       setInterim((cur) => ({ ...cur, [side]: e.text }))
     }
   })
+  const shown = useRef<number | null>(null)
   useEffect(() => {
-    if (session.status === "idle") {
+    if (startsOver(shown.current, session)) {
       setLines([])
       setInterim({})
     }
-  }, [session.status])
+    shown.current = session.startedAt
+  }, [session.status, session.startedAt])
   return { lines, interim }
 }

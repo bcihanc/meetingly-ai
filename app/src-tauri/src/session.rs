@@ -2278,7 +2278,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_listener_that_comes_late_leaves_the_next_meeting_its_sound() {
-        // As in App::wire_events and "audio:start". The page opens the microphone of each session.
+        // As in App::wire_events and "audio:start". That the page opens the microphone of each session is in tests/sessions.test.ts.
         let (session, _, _m) = setup();
         let deps = ChatDeps {
             settings: session.deps.settings.clone(),
