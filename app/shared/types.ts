@@ -419,6 +419,8 @@ export interface Notices {
   sound?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
   model?: string
+  /** The same for the model that tells the people on the other side apart. */
+  people?: string
 }
 
 /**

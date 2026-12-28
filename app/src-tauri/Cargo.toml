@@ -66,6 +66,11 @@ objc2-core-audio-types = { version = "0.3", default-features = false, features =
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDictionary"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSObject", "NSProcessInfo", "NSString", "NSUUID", "NSValue"] }
 
+# Who spoke when (people_worker.rs), on Core ML. Without its feature "online" it downloads nothing itself: the app does
+# (PEOPLE_MODEL in asr_model.rs), and that list belongs to exactly this version.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+speakrs = { version = "=0.8.1", default-features = false, features = ["coreml"] }
+
 [profile.dev]
 # Dependencies optimised once, our own code builds fast.
 [profile.dev.package."*"]

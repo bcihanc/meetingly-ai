@@ -24,6 +24,7 @@ pub mod meeting_questions;
 pub mod meetings;
 pub mod notices;
 pub mod own_key;
+pub mod people_worker;
 pub mod plan;
 pub mod practice;
 pub mod practice_text;
@@ -56,6 +57,7 @@ pub mod windows;
 mod asr_bench;
 mod asr_spike;
 mod audio_spike;
+mod people_bench;
 
 use serde_json::Value;
 use std::sync::Arc;
@@ -114,11 +116,14 @@ fn dev_tool(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
         // The same executable is also the speech worker (asr/mod.rs).
         Some("--asr-worker") => asr::worker_main(),
+        // The one that tells people apart (people_worker.rs).
+        Some("--people-worker") => people_worker::worker_main(),
         // And the one that reads a document, so that a broken file cannot close the app (documents.rs).
         Some("--extract-text") => documents::worker(args.get(2).map_or("", String::as_str)),
         Some("--audio-spike") => run(audio_spike::run(&args[2..]), "audio spike"),
         Some("--asr-spike") => run(asr_spike::run(&args[2..]), "asr spike"),
         Some("--asr-bench") => run(asr_bench::run(&args[2..]), "asr bench"),
+        Some("--people-bench") => run(people_bench::run(&args[2..]), "people bench"),
         Some("--chat-sim") => run(chat_sim::run(&args[2..]), "chat simulator"),
         _ => return false,
     }

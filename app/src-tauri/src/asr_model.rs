@@ -1,5 +1,6 @@
 //! Speech model files (port of electron/services/asrModel.ts and refine.ts): found in <userData>/models or
 //! downloaded once (Hugging Face first, then the project's server), resumable, checked against their SHA-256.
+//! The model that tells people apart (people_worker.rs) is a set of files, which only Hugging Face has.
 
 use crate::asr::ffi::{BACKEND_CPU, BACKEND_METAL};
 use crate::disk;
@@ -7,7 +8,8 @@ use crate::i18n::t;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -154,8 +156,9 @@ impl AsrModel {
         }
         let saving = |e: std::io::Error| format!("{} {}", t("The speech model could not be saved."), disk::why(&e));
         std::fs::create_dir_all(&self.dir).map_err(saving)?;
+        let received = percents(self.spec.bytes, |p| self.progress(p));
         for url in self.spec.urls() {
-            match self.fetch_from(&url).await {
+            match fetch(&url, &self.path(), self.spec.bytes, self.spec.sha256, &received).await {
                 Ok(()) => return Ok(self.path()),
                 Err(Failed::Network(e)) => crate::warn!("asr-model", "download failed from {url} - {e}"),
                 Err(Failed::Disk(e)) => {
@@ -166,66 +169,208 @@ impl AsrModel {
         }
         Err(t("The speech model could not be downloaded. Check your internet connection and press Listen again."))
     }
+}
 
-    async fn fetch_from(&self, url: &str) -> Result<(), Failed> {
-        let part = PathBuf::from(format!("{}.part", self.path().display()));
-        // Resume a partial download when the server supports ranges.
-        let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        if have >= self.spec.bytes {
-            let _ = std::fs::remove_file(&part);
-            have = 0;
+/// Tells how much of the whole has come, each percent once.
+fn percents(whole: u64, tell: impl Fn(u8)) -> impl Fn(u64) {
+    let last = AtomicU8::new(255);
+    move |received| {
+        let percent = ((received as f64 / whole as f64) * 100.0).floor().min(100.0) as u8;
+        if last.swap(percent, Ordering::Relaxed) != percent {
+            tell(percent);
         }
-        let client = reqwest::Client::new();
-        let mut req = client.get(url);
-        if have > 0 {
-            req = req.header("Range", format!("bytes={have}-"));
-        }
-        let res = req.send().await.map_err(|e| Failed::Network(e.to_string()))?;
-        let status = res.status().as_u16();
-        if status == 200 && have > 0 {
-            have = 0; // server ignored the range: start over
-        } else if status != 200 && status != 206 {
-            return Err(Failed::Network(format!("HTTP {status}")));
-        }
-        let mut hash = Sha256::new();
-        if have > 0 {
-            // Hash the bytes already here so the checksum covers the whole file.
-            let mut f = std::fs::File::open(&part)?;
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buf[..n]);
+    }
+}
+
+/// Downloads one file and checks it. `on_received` hears how many bytes of it are here.
+async fn fetch(url: &str, path: &Path, bytes: u64, sha256: &str, on_received: &(impl Fn(u64) + Send + Sync)) -> Result<(), Failed> {
+    let part = PathBuf::from(format!("{}.part", path.display()));
+    // Resume a partial download when the server supports ranges.
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if have >= bytes {
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+    }
+    let client = reqwest::Client::new();
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+    }
+    let res = req.send().await.map_err(|e| Failed::Network(e.to_string()))?;
+    let status = res.status().as_u16();
+    if status == 200 && have > 0 {
+        have = 0; // server ignored the range: start over
+    } else if status != 200 && status != 206 {
+        return Err(Failed::Network(format!("HTTP {status}")));
+    }
+    let mut hash = Sha256::new();
+    if have > 0 {
+        // Hash the bytes already here so the checksum covers the whole file.
+        let mut f = std::fs::File::open(&part)?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
             }
+            hash.update(&buf[..n]);
         }
-        let mut out = std::fs::OpenOptions::new().create(true).write(true).append(have > 0).truncate(have == 0).open(&part)?;
-        let mut received = have;
-        let mut last_percent = 255u8;
-        let mut stream = res.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| Failed::Network(e.to_string()))?;
-            hash.update(&chunk);
-            out.write_all(&chunk)?;
-            received += chunk.len() as u64;
-            let percent = ((received as f64 / self.spec.bytes as f64) * 100.0).floor().min(100.0) as u8;
-            if percent != last_percent {
-                last_percent = percent;
-                self.progress(percent);
+    }
+    let mut out = std::fs::OpenOptions::new().create(true).write(true).append(have > 0).truncate(have == 0).open(&part)?;
+    let mut received = have;
+    let mut stream = res.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Failed::Network(e.to_string()))?;
+        hash.update(&chunk);
+        out.write_all(&chunk)?;
+        received += chunk.len() as u64;
+        on_received(received);
+    }
+    out.flush()?;
+    drop(out);
+    if received != bytes {
+        return Err(Failed::Network(format!("incomplete download ({received} of {bytes} bytes)")));
+    }
+    let digest = format!("{:x}", hash.finalize());
+    if digest != sha256 {
+        let _ = std::fs::remove_file(&part);
+        return Err(Failed::Network("checksum mismatch".into()));
+    }
+    Ok(std::fs::rename(&part, path)?)
+}
+
+/// A model of many files, all from one revision of a repository at Hugging Face. The project's own server does not have
+/// them.
+pub struct ModelSet {
+    /// Its folder in the models folder. The files lie in it as they do in the repository.
+    pub folder: &'static str,
+    pub repo: &'static str,
+    pub revision: &'static str,
+    /// Path, size and SHA-256 of each.
+    pub files: &'static [(&'static str, u64, &'static str)],
+    /// Folders in which nothing is read, but which have to be there.
+    pub empty: &'static [&'static str],
+}
+
+/// Who spoke when: the segmentation and voice prints of pyannote community-1 (CC-BY-4.0), made for Core ML by the speakrs
+/// project, at the revision that speakrs 0.8.1 names itself. These are the files that it reads with one window at a time
+/// (docs/turkish-speakers.md). For four more bundles it only checks that their folders exist.
+pub const PEOPLE_MODEL: ModelSet = ModelSet {
+    folder: "speakrs-67f963b6",
+    repo: "avencera/speakrs-models",
+    revision: "67f963b6a1d94fcd4678948237b3cc8bd69bf1d8",
+    files: &[
+        ("plda_lda.npy", 131_200, "e20c9b012bebd1aabda5a38a127e63a43cf35debdc502715fc143e2fb6bc3c4b"),
+        ("plda_mean1.npy", 2_176, "e424c0c352182aa8e0f555dec1f3b30e29a20b9ed6b25d339f112af92e51e36f"),
+        ("plda_mean2.npy", 640, "6f6fb708a2037197b5b84ffeaa8f140cb878088fbecd6ab042ad26a7691bd2cf"),
+        ("plda_mu.npy", 1_152, "d286d48acf99bbc1ed1502fed0a3e361ae5626ce1870c8be9f7397c5e47886c6"),
+        ("plda_psi.npy", 1_152, "d7128c9ed2f28a9781971805131129f077c04f948e2df12e52dcdb99f2b4e5f5"),
+        ("plda_tr.npy", 131_200, "e700b68cb319de3fafb5fa093eb9222c23c447084741f8d3a533640d425510ee"),
+        ("wespeaker-voxceleb-resnet34.min_num_samples.txt", 4, "e4df891c484d7abb985dadf539fa1883a646dab6337af5cae4159c587b7050cc"),
+        ("segmentation-3.0.mlmodelc/analytics/coremldata.bin", 243, "129d4f2316a01d29c2636cb72fea64880086685250918bd6a89ea2b770286e68"),
+        ("segmentation-3.0.mlmodelc/coremldata.bin", 439, "ac710fb9bcd0310d0c40fd82f2350ca5287b18596da33470bf5185be148aad81"),
+        ("segmentation-3.0.mlmodelc/model.mil", 37_089, "cb2ee400e54e7cd1ba1dfac3d60dc36c3d01f0152e5d4a559f7873eb7715d96f"),
+        ("segmentation-3.0.mlmodelc/weights/weight.bin", 5_959_360, "c3189a64946c75bc24fcb98afe89ad78c52bdbadfdf65e857fb1b81e2cc9fbb2"),
+        ("wespeaker-chunk-emb-p1s-w21.mlmodelc/analytics/coremldata.bin", 243, "1387900f3e56403c2f81861c3b93ec69028cb9a29fe73ad2fbc03433a4003e5b"),
+        ("wespeaker-chunk-emb-p1s-w21.mlmodelc/coremldata.bin", 170, "31e3299dfb25d8165c0e7783f753d323572f988406dda7970310b9cc8f9d313f"),
+        ("wespeaker-chunk-emb-p1s-w21.mlmodelc/model.mil", 114_391, "61f48809599ce8e7ebbb6bbd02c5298d61089e4f092f764c8b066e5988da169f"),
+        ("wespeaker-chunk-emb-p1s-w21.mlmodelc/weights/weight.bin", 27_185_408, "a2e7c10340339c18bb7bddeb952f9b36b081d09bb15b372d6003a46667fb7d7e"),
+        ("wespeaker-chunk-emb-p1s-w36.mlmodelc/analytics/coremldata.bin", 243, "7a5a434d7a10e7903a8a4ccd52227139870f41dc5a76e907d6a83ca7ba24779e"),
+        ("wespeaker-chunk-emb-p1s-w36.mlmodelc/coremldata.bin", 170, "a16ac9accd7f945b02d03cd3b15885152d698cdb87e4ac3641350882d308f87c"),
+        ("wespeaker-chunk-emb-p1s-w36.mlmodelc/model.mil", 114_293, "1c9618aba9457b30e095f6fbbeed9b40787d415854150146b7ec1f91e048edf2"),
+        ("wespeaker-chunk-emb-p1s-w36.mlmodelc/weights/weight.bin", 27_644_672, "35c2339da4c98b2f76140611c549608b3087277cd0de4e81456e55b0d4c15cd3"),
+        ("wespeaker-chunk-emb-p1s-w51.mlmodelc/analytics/coremldata.bin", 243, "9b46b26429aa1b0f585cf919335995bfa272c49398d5f06bf8e882ff446cb2a9"),
+        ("wespeaker-chunk-emb-p1s-w51.mlmodelc/coremldata.bin", 172, "d67e24cf8b151090f18a99031511f4a7fe8185b32503afcdadbb986b12f0c901"),
+        ("wespeaker-chunk-emb-p1s-w51.mlmodelc/model.mil", 114_489, "9390b75222de14826f908633fe3d5cf5cb17f37069edf94d5c66e903aeb0d047"),
+        ("wespeaker-chunk-emb-p1s-w51.mlmodelc/weights/weight.bin", 28_122_176, "c4cd6f10933cf89fbcc6e2c7b5060b584e33cd7f446dadfbcabca3cea6ada4ee"),
+        ("wespeaker-chunk-emb-p1s-w81.mlmodelc/analytics/coremldata.bin", 243, "2c6ee3bf20d79830dafbf6c082d6183ab9487684896549ccc0db3f4a866edf79"),
+        ("wespeaker-chunk-emb-p1s-w81.mlmodelc/coremldata.bin", 172, "420854829b005a33bb865bfe9f7796124f7c4b368c440302155f94764e365b97"),
+        ("wespeaker-chunk-emb-p1s-w81.mlmodelc/model.mil", 114_525, "ad8a5a72c351a532d30dde0cf13c9e951c1e7cab5bbfc43c18bf7cc174fd6878"),
+        ("wespeaker-chunk-emb-p1s-w81.mlmodelc/weights/weight.bin", 29_058_880, "a7b2228cae71118b65b325492fc7a8d4c3120913d532ef234ad2857c2f5a82c1"),
+        ("wespeaker-chunk-emb-p1s-w111.mlmodelc/analytics/coremldata.bin", 243, "0182f87233c3333be26446c1134f21145d0dc7c8a0ea97e09fb88fdafdcffce4"),
+        ("wespeaker-chunk-emb-p1s-w111.mlmodelc/coremldata.bin", 172, "7ca6093680e486d7c0a9c13bfdf21fafd77dc08ec345a43981aa0ac1131e54a1"),
+        ("wespeaker-chunk-emb-p1s-w111.mlmodelc/model.mil", 114_574, "46f7ede43705b74e626693fc7d01b7cc21652bf0fdf95888f388374932d9ee34"),
+        ("wespeaker-chunk-emb-p1s-w111.mlmodelc/weights/weight.bin", 29_995_520, "b4c0cb7d03b8fd43923a3a4c002321d381113789a27273aa070da4eae693f3c7"),
+        ("wespeaker-fbank.mlmodelc/analytics/coremldata.bin", 243, "b4a6a692403029bf4d417d17ba0e43ab89482e9d862d4ed7d897b309d7455910"),
+        ("wespeaker-fbank.mlmodelc/coremldata.bin", 168, "4241bd2543b6face59368f98e9cb7a049c46db8cc5ebd70a12814d3382324ede"),
+        ("wespeaker-fbank.mlmodelc/model.mil", 7_997, "acee98c155b533afa6a7eb3d5e2158cb4005f85999be06f12276f94c7fab9d34"),
+        ("wespeaker-fbank.mlmodelc/weights/weight.bin", 1_778_432, "27396cb0afdd09164a9d6b2dbd10688bed15230948b3e0a6692ec490c03ae4d7"),
+        ("wespeaker-fbank-30s.mlmodelc/analytics/coremldata.bin", 243, "413a9d484295f712f6a496624abd9a663e72149d2fe43f8ad101dc1dc09981d0"),
+        ("wespeaker-fbank-30s.mlmodelc/coremldata.bin", 153, "d52fb49c6521e14c9366e0194e1e91f4550d8ba39d31e03e72bfe014b1e826fe"),
+        ("wespeaker-fbank-30s.mlmodelc/model.mil", 7_131, "34a76696a6318312ce0557b93e0d4defabfdbc540a682ae5dfbdc80d1f52f52d"),
+        ("wespeaker-fbank-30s.mlmodelc/weights/weight.bin", 1_778_432, "27396cb0afdd09164a9d6b2dbd10688bed15230948b3e0a6692ec490c03ae4d7"),
+    ],
+    empty: &["wespeaker-fbank-b32.mlmodelc", "wespeaker-multimask-tail-b32.mlmodelc", "wespeaker-voxceleb-resnet34-tail.mlmodelc", "wespeaker-voxceleb-resnet34-tail-b3.mlmodelc"],
+};
+
+/// Finds or downloads such a model. One download at a time.
+pub struct SetModel {
+    dir: PathBuf,
+    set: &'static ModelSet,
+    /// The address in front of each file's path.
+    from: String,
+    download: tokio::sync::Mutex<()>,
+}
+
+impl SetModel {
+    pub fn new(models_dir: &Path, set: &'static ModelSet) -> SetModel {
+        let from = format!("https://huggingface.co/{}/resolve/{}", set.repo, set.revision);
+        SetModel { dir: models_dir.join(set.folder), set, from, download: Default::default() }
+    }
+
+    /// With its files at another address.
+    #[cfg(test)]
+    pub fn at(self, from: &str) -> SetModel {
+        SetModel { from: from.into(), ..self }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Present and complete (size check; the checksums are verified when downloading).
+    pub fn is_ready(&self) -> bool {
+        self.set.files.iter().all(|file| self.has(file)) && self.set.empty.iter().all(|folder| self.dir.join(folder).is_dir())
+    }
+
+    fn has(&self, (path, bytes, _): &(&str, u64, &str)) -> bool {
+        std::fs::metadata(self.dir.join(path)).is_ok_and(|m| m.len() == *bytes)
+    }
+
+    /// `progress` gets the percent of the whole.
+    pub async fn ensure(&self, progress: impl Fn(u8) + Send + Sync) -> Result<(), String> {
+        let _guard = self.download.lock().await;
+        if self.is_ready() {
+            return Ok(());
+        }
+        self.fetch_all(progress).await.map_err(|failed| match failed {
+            Failed::Network(e) => {
+                crate::warn!("asr-model", "download failed from {} - {e}", self.from);
+                t("The model that tells people apart could not be downloaded.")
             }
+            Failed::Disk(e) => {
+                crate::warn!("asr-model", "the model cannot be written: {e}");
+                format!("{} {}", t("The model that tells people apart could not be saved."), disk::why(&e))
+            }
+        })
+    }
+
+    async fn fetch_all(&self, progress: impl Fn(u8) + Send + Sync) -> Result<(), Failed> {
+        let received = percents(self.set.files.iter().map(|(_, bytes, _)| bytes).sum(), progress);
+        for folder in self.set.empty {
+            std::fs::create_dir_all(self.dir.join(folder))?;
         }
-        out.flush()?;
-        drop(out);
-        if received != self.spec.bytes {
-            return Err(Failed::Network(format!("incomplete download ({received} of {} bytes)", self.spec.bytes)));
+        let mut done = 0;
+        for file in self.set.files {
+            let (name, bytes, sha256) = *file;
+            if !self.has(file) {
+                let path = self.dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap_or(&self.dir))?;
+                fetch(&format!("{}/{name}", self.from), &path, bytes, sha256, &|n| received(done + n)).await?;
+            }
+            done += bytes;
         }
-        let digest = format!("{:x}", hash.finalize());
-        if digest != self.spec.sha256 {
-            let _ = std::fs::remove_file(&part);
-            return Err(Failed::Network("checksum mismatch".into()));
-        }
-        Ok(std::fs::rename(&part, self.path())?)
+        Ok(())
     }
 }
 
@@ -315,20 +460,21 @@ impl RefineModels {
     }
 
     /// Makes the language's second-pass model ready in the background, if it has one: downloads it when it isn't here
-    /// yet, and warms it up.
-    pub fn prefetch(self: &Arc<Self>, code: &str) {
-        let Some(Refine { model: spec, .. }) = refine_model_for(code) else { return };
+    /// yet, and warms it up. Whether it is being downloaded; then `on_download` hears of the end.
+    pub fn prefetch(self: &Arc<Self>, code: &str) -> bool {
+        let Some(Refine { model: spec, .. }) = refine_model_for(code) else { return false };
         if Self::off() {
-            return;
+            return false;
         }
         let model = self.model(spec);
         if model.is_ready() {
-            return self.warm_up(code);
+            self.warm_up(code);
+            return false;
         }
         {
             let mut d = self.downloading.lock().unwrap();
             if d.contains(&spec.file) {
-                return;
+                return true;
             }
             d.push(spec.file);
         }
@@ -361,6 +507,7 @@ impl RefineModels {
                 }
             }
         });
+        true
     }
 }
 
@@ -429,6 +576,90 @@ mod tests {
         std::fs::File::create(models.parakeet.path()).unwrap().set_len(PARAKEET.bytes).unwrap();
         assert!(models.is_ready("en"));
         let _ = std::fs::remove_dir_all(&models.qwen.dir);
+    }
+
+    const SET: ModelSet = ModelSet {
+        folder: "people",
+        repo: "someone/models",
+        revision: "0123abc",
+        files: &[
+            ("numbers.npy", 5, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
+            ("a.mlmodelc/weights/weight.bin", 15, "1fcbcc4bed58dadb6e69661dc767a3edfb9a5cec01f95b84142eb52f7788e29f"),
+        ],
+        empty: &["b.mlmodelc"],
+    };
+
+    /// Answers like a file server, also to a request for the rest of a file, and says which paths it was asked for.
+    fn file_server(files: &'static [(&'static str, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, asked) = (format!("http://{}", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head: Vec<String> = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+                let path = head[0].split(' ').nth(1).unwrap().to_string();
+                let from: usize = head.iter().find_map(|line| line.to_lowercase().strip_prefix("range: bytes=")?.strip_suffix('-')?.parse().ok()).unwrap_or(0);
+                log.lock().unwrap().push(if from > 0 { format!("{path} from {from}") } else { path.clone() });
+                let body = files.iter().find(|(name, _)| path == format!("/{name}")).map(|(_, body)| &body[from..]);
+                let status = match body {
+                    Some(_) if from > 0 => "206 Partial Content",
+                    Some(_) => "200 OK",
+                    None => "404 Not Found",
+                };
+                let body = body.unwrap_or_default();
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, asked)
+    }
+
+    fn set_from(url: String) -> SetModel {
+        SetModel::new(&crate::test_dir::test_dir("set"), &SET).at(&url)
+    }
+
+    #[tokio::test]
+    async fn a_set_of_files_is_downloaded_into_the_folders_of_its_repository() {
+        let (url, asked) = file_server(&[("numbers.npy", "hello"), ("a.mlmodelc/weights/weight.bin", "heavy as a rock")]);
+        let model = set_from(url);
+        let told = Mutex::new(vec![]);
+        assert!(!model.is_ready());
+        assert_eq!(model.ensure(|p| told.lock().unwrap().push(p)).await, Ok(()));
+        assert!(model.is_ready());
+        assert_eq!(std::fs::read_to_string(model.dir().join("a.mlmodelc/weights/weight.bin")).unwrap(), "heavy as a rock");
+        assert!(model.dir().join("b.mlmodelc").is_dir());
+        // Of the whole, and each number once.
+        assert_eq!(*told.lock().unwrap(), [25, 100]);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        model.ensure(|_| panic!("everything is here")).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 2, "nothing is loaded twice");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_set_goes_on_where_it_stopped() {
+        let (url, asked) = file_server(&[("numbers.npy", "hello"), ("a.mlmodelc/weights/weight.bin", "heavy as a rock")]);
+        let model = set_from(url);
+        std::fs::create_dir_all(model.dir().join("a.mlmodelc/weights")).unwrap();
+        std::fs::write(model.dir().join("numbers.npy"), "hello").unwrap();
+        std::fs::write(model.dir().join("a.mlmodelc/weights/weight.bin.part"), "heavy").unwrap();
+        assert_eq!(model.ensure(|_| {}).await, Ok(()));
+        assert_eq!(*asked.lock().unwrap(), ["/a.mlmodelc/weights/weight.bin from 5"]);
+        assert_eq!(std::fs::read_to_string(model.dir().join("a.mlmodelc/weights/weight.bin")).unwrap(), "heavy as a rock");
+    }
+
+    #[tokio::test]
+    async fn a_set_with_a_changed_or_missing_file_is_not_ready_and_says_why() {
+        for files in [&[("numbers.npy", "hallo"), ("a.mlmodelc/weights/weight.bin", "heavy as a rock")][..], &[("numbers.npy", "hello")]] {
+            let model = set_from(file_server(files).0);
+            assert_eq!(model.ensure(|_| {}).await.unwrap_err(), "The model that tells people apart could not be downloaded.");
+            assert!(!model.is_ready());
+        }
+        // Where its folder should be there is a file.
+        let model = set_from(file_server(&[("numbers.npy", "hello")]).0);
+        std::fs::create_dir_all(model.dir().parent().unwrap()).unwrap();
+        std::fs::write(model.dir(), "").unwrap();
+        let why = model.ensure(|_| {}).await.unwrap_err();
+        assert!(why.starts_with("The model that tells people apart could not be saved."), "{why}");
     }
 
     #[test]

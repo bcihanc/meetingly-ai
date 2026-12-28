@@ -223,6 +223,8 @@ To keep meetings off our servers, turn on *Keep meetings on this computer* in th
 
 On-device speech recognition runs through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) with [NVIDIA Nemotron 3.5 ASR Streaming](https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf) (OpenMDW-1.1), [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) by Moondream (CC-BY-4.0) and [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) by the Qwen team, Alibaba (Apache-2.0).
 
+On Macs with an Apple chip, the people on the other side are told apart by [speakrs](https://github.com/avencera/speakrs) (Apache-2.0) with the models of [pyannote community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) by pyannote (CC-BY-4.0), which the speakrs project converted to Core ML.
+
 ## Contributing
 
 Contributions are welcome, see [CONTRIBUTING](.github/CONTRIBUTING.md). Security issues: [SECURITY](.github/SECURITY.md).

@@ -20,6 +20,8 @@ pub enum Cause {
     Sound,
     /// A speech model is being downloaded, or could not be.
     Model,
+    /// The same for the model that tells people apart.
+    People,
 }
 
 impl Cause {
@@ -31,6 +33,7 @@ impl Cause {
             Cause::Shortcut => "shortcut",
             Cause::Sound => "sound",
             Cause::Model => "model",
+            Cause::People => "people",
         }
     }
 }

@@ -2,7 +2,7 @@
 //! renderer's invoke channels (shared/ipc.ts), and the events pushed to the windows.
 
 use crate::archive;
-use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, ASR_MODEL};
+use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, SetModel, ASR_MODEL, PEOPLE_MODEL};
 use crate::audio_capture::{self, CurrentCapture, Listeners};
 use crate::chat::{ChatDeps, ChatService};
 use crate::disk;
@@ -15,6 +15,7 @@ use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
 use crate::notices::{Cause, Notices};
 use crate::own_key::{OwnKeyInput, OwnKeyService, Saved};
+use crate::people_worker::PeopleWorker;
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
@@ -58,6 +59,7 @@ pub struct App {
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
+    pub people: Arc<PeopleWorker>,
     pub autosave: Arc<TranscriptAutosave>,
     unfinished: Arc<Unfinished>,
     /// Why the last copy of it could not be written.
@@ -319,6 +321,7 @@ impl App {
         let documents = Arc::new(DocumentStore::new(user_data.join("documents.json")));
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
+        let people = Arc::new(PeopleWorker::new(Arc::new(SetModel::new(&model_dir, &PEOPLE_MODEL))));
         let refine = RefineModels::new(model_dir, Arc::new(crate::local_asr::warm_up));
         let lib_dir = handle.path().resource_dir().map(|d| d.join("transcribe")).ok().filter(|d| d.join(if cfg!(windows) { "transcribe.dll" } else if cfg!(target_os = "macos") { "libtranscribe.dylib" } else { "libtranscribe.so" }).exists());
         crate::local_asr::set_native_lib_dir(lib_dir.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("transcribe").join(dev_platform_dir())));
@@ -439,6 +442,7 @@ impl App {
             windows,
             asr_model,
             refine,
+            people,
             autosave,
             unfinished,
             unfinished_failed: Default::default(),
@@ -542,6 +546,9 @@ impl App {
     /// The second model of a meeting language is on its way. Until it is there the transcript is the live model's, which
     /// makes far more mistakes in some languages, so the Transcript tab says so.
     fn second_model(self: &Arc<Self>, file: &str, download: Download) {
+        if !matches!(download, Download::Percent(_)) {
+            self.prefetch_people();
+        }
         if refine_model_for(&self.settings.get().audio_language).is_none_or(|refine| refine.model.file != file) {
             return; // for a language that is not spoken any more
         }
@@ -616,8 +623,27 @@ impl App {
         let s = self.settings.get();
         let on_device = s.transcription_engine == "local" || s.keep_meetings_local || self.plan.plan_name().as_deref() != Some("unlimited");
         if on_device && self.asr_model.is_ready() && std::env::var("IGPT_SMOKE").is_err() {
-            self.refine.prefetch(&s.audio_language);
+            let on_its_way = self.refine.prefetch(&s.audio_language);
+            if !on_its_way {
+                self.prefetch_people();
+            }
         }
+    }
+
+    /// The model that tells people apart comes after the speech models. Without those there is nothing to tell apart.
+    fn prefetch_people(&self) {
+        if std::env::var("IGPT_SMOKE").is_ok() {
+            return;
+        }
+        let notices = self.notices.clone();
+        self.people.prefetch(move |download| {
+            let line = match download {
+                Download::Percent(p) => Some(tv("Downloading the model that tells people apart, {percent}%. This happens once.", &[("percent", p.to_string())])),
+                Download::Ready => None,
+                Download::Failed(why) => Some(format!("{why} {}", t("Without it the transcript does not say which person on the other side spoke. Meetingly tries again at its next start."))),
+            };
+            notices.set(Cause::People, line);
+        });
     }
 
     fn apply_settings(self: &Arc<Self>) {

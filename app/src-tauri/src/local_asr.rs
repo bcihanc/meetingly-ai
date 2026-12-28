@@ -12,8 +12,8 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::Child;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -36,15 +36,16 @@ pub fn native_lib_dir() -> PathBuf {
 }
 
 /// A worker process: frames go to it through a writer thread, so audio capture never waits on the pipe.
-struct Worker {
+pub(crate) struct Worker {
     tx: mpsc::Sender<(u8, Vec<u8>)>,
     child: Arc<Mutex<Child>>,
 }
 
 impl Worker {
-    fn spawn(name: &str, live: bool, on_line: impl Fn(Value) + Send + 'static, on_exit: impl FnOnce(i32) + Send + 'static) -> Result<Worker, String> {
+    /// `command` makes the command from the path of this executable.
+    pub(crate) fn spawn(name: &str, command: impl FnOnce(&Path) -> Command, on_line: impl Fn(Value) + Send + 'static, on_exit: impl FnOnce(i32) + Send + 'static) -> Result<Worker, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut cmd = worker_command(&exe, live);
+        let mut cmd = command(&exe);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -76,8 +77,12 @@ impl Worker {
         Ok(Worker { tx, child })
     }
 
-    fn send(&self, kind: u8, payload: Vec<u8>) {
+    pub(crate) fn send(&self, kind: u8, payload: Vec<u8>) {
         let _ = self.tx.send((kind, payload));
+    }
+
+    pub(crate) fn kill(&self) {
+        let _ = self.child.lock().unwrap().kill();
     }
 
     /// Ends it after this time, unless it has ended by itself.
@@ -123,7 +128,7 @@ pub fn warm_up(refine: &RefineOptions) {
         0 => crate::info!("asr", "second pass warmed up in {} ms", started.elapsed().as_millis()),
         _ => crate::warn!("asr", "second pass: the warm-up stopped after {} ms (code {code})", started.elapsed().as_millis()),
     };
-    match Worker::spawn("second pass", false, on_line, on_exit) {
+    match Worker::spawn("second pass", |exe| worker_command(exe, false), on_line, on_exit) {
         Ok(worker) => {
             worker.send(FRAME_START_REFINE, refine_start(refine));
             worker.send(FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]));
@@ -345,7 +350,7 @@ impl LocalAsrSocket {
         let ready = self.refiner_ready.clone();
         let worker = Worker::spawn(
             "second pass",
-            false,
+            |exe| worker_command(exe, false),
             move |msg| {
                 let Some(me) = weak.upgrade() else { return };
                 match msg["type"].as_str().unwrap_or("") {
@@ -384,7 +389,7 @@ impl LocalAsrSocket {
             let Some(me) = weak.upgrade().filter(|me| !me.refiner_ready.load(Ordering::SeqCst)) else { return };
             let Some(worker) = me.refiner.lock().unwrap().take() else { return };
             crate::warn!("asr", "second pass was not ready after {} s, so it is stopped", limit.as_secs());
-            let _ = worker.child.lock().unwrap().kill();
+            worker.kill();
             me.queue().flush();
         });
     }
@@ -478,7 +483,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         let exit_tx = ready_tx.clone();
         let worker = Worker::spawn(
             "speech recognition",
-            true,
+            |exe| worker_command(exe, true),
             move |msg| me.on_message(msg, &rt),
             move |code| {
                 let Some(me) = exit_me.upgrade() else { return };
@@ -501,7 +506,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
             Ok(Err(_)) => return Err(t("The speech engine stopped unexpectedly (code {code}).").replace("{code}", "?")),
             Err(_) => {
                 if let Some(w) = self.child.lock().unwrap().take() {
-                    let _ = w.child.lock().unwrap().kill();
+                    w.kill();
                 }
                 return Err(t("The speech model took too long to start."));
             }
