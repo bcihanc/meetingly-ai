@@ -370,6 +370,8 @@ export interface SessionState {
   practice?: boolean
   /** Finish waits for the last sentence, 3 seconds at most. Only Discard still works. Rust app only. */
   finishing?: boolean
+  /** False until the first words of this session: then Discard loses nothing and need not ask. Rust app only. */
+  heard?: boolean
 }
 
 /**

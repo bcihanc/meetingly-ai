@@ -74,6 +74,8 @@ struct State {
     /// The sides whose last words were live ones, so that their sentence is still open.
     open_sentences: HashSet<String>,
     last_words_at: Option<Instant>,
+    /// Something was said in this session, so discarding it loses words.
+    heard: bool,
     /// Finish or Discard has begun; the status is not "idle" yet.
     ending: bool,
     engine_key: String,
@@ -240,7 +242,7 @@ impl RecordingSession {
             "status": st.status, "startedAt": st.started_at, "notice": st.notice,
             "connected": st.socket.as_ref().map_or(false, |x| x.is_open()),
             "audioSource": if practice { "microphone" } else { s.audio_source.as_str() }, "audioDeviceId": s.audio_device_id,
-            "practice": practice, "finishing": st.finishing()
+            "practice": practice, "finishing": st.finishing(), "heard": st.heard
         })
     }
 
@@ -331,6 +333,7 @@ impl RecordingSession {
             st.muted = false;
             st.open_sentences.clear();
             st.last_words_at = None;
+            st.heard = false;
             st.segments.clear();
             st.pending.clear();
             st.last_utterance = None;
@@ -794,27 +797,33 @@ impl RecordingSession {
     fn on_transcript(&self, session: u64, event: TranscriptEvent) {
         self.events.emit("transcript", &serde_json::to_value(&event).unwrap_or_default());
         let key = event.channel.clone().unwrap_or_else(|| "all".into());
-        let close = {
+        let (close, first_words) = {
             let mut st = self.state.lock().unwrap();
             // The listeners took so long that the next session has begun.
             if st.session != session {
                 return;
             }
             st.last_words_at = Some(Instant::now());
-            if event.is_final || event.text.trim().is_empty() {
+            let words = !event.text.trim().is_empty();
+            let first_words = words && !st.heard;
+            st.heard |= words;
+            if event.is_final || !words {
                 st.open_sentences.remove(&key);
             } else {
                 st.open_sentences.insert(key.clone());
             }
-            if !event.is_final {
-                return;
-            }
-            let segment = Segment { text: event.text, timestamp: now_ms(), confidence: event.confidence, speaker: event.speaker, channel: event.channel };
-            st.segments.push(segment.clone());
-            let pending = st.pending.entry(key.clone()).or_default();
-            pending.push(segment);
-            event.speech_final || now_ms() - pending[0].timestamp > UTTERANCE_MAX_MS
+            let close = event.is_final && {
+                let segment = Segment { text: event.text, timestamp: now_ms(), confidence: event.confidence, speaker: event.speaker, channel: event.channel };
+                st.segments.push(segment.clone());
+                let pending = st.pending.entry(key.clone()).or_default();
+                pending.push(segment);
+                event.speech_final || now_ms() - pending[0].timestamp > UTTERANCE_MAX_MS
+            };
+            (close, first_words)
         };
+        if first_words {
+            self.emit_state();
+        }
         if close {
             self.close_utterance(&key);
         }
@@ -1141,6 +1150,29 @@ pub(crate) mod tests {
         // An engine that mixes both sides gives no channel.
         (current().sink)(SocketEvent::Transcript(TranscriptEvent { text: "And the deadline?".into(), is_final: true, speech_final: true, confidence: 1.0, speaker: None, channel: None }));
         assert_eq!(answered().as_deref(), Some("And the deadline?"));
+    }
+
+    #[tokio::test]
+    async fn the_page_is_told_once_that_something_was_heard() {
+        for practice in [false, true] {
+            let (session, socket, _m) = setup();
+            let told = Arc::new(Mutex::new(vec![]));
+            let log = told.clone();
+            session.events.on("state", move |s| log.lock().unwrap().push(s["heard"].clone()));
+            for _ in 0..2 {
+                if practice { session.start_practice().await.unwrap() } else { drop(session.start().await.unwrap()) }
+                let engine = socket.lock().unwrap().clone().unwrap();
+                live_from(&engine, "", "them"); // words that the engine took back before they were shown
+                assert_eq!(session.state()["heard"], false);
+                told.lock().unwrap().clear();
+                // Live words count: they are in the meeting when it is finished now.
+                live_from(&engine, "The launch", "you");
+                live_from(&engine, "The launch is", "you");
+                said(&engine, "The launch is in May.", "you", true);
+                assert_eq!((session.state()["heard"].clone(), told.lock().unwrap().clone()), (json!(true), vec![json!(true)]));
+                session.cancel();
+            }
+        }
     }
 
     /// The engine is gone, and no reconnect has worked.

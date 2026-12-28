@@ -79,6 +79,7 @@
  "Discard": "Sil",
  "Discard session": "Kaydetmeden bitir",
  "Discard your changes?": "Değişiklikleriniz silinsin mi?",
+ "Discard?": "Silinsin mi?",
  "Documents": "Belgeler",
  "Downloading the speech model, {percent}%. This happens once.": "Konuşma tanıma modeli indiriliyor, %{percent}. Yalnızca bir kez indirilir.",
  "Earlier messages are not sent with new questions": "Önceki mesajlar yeni sorulara eklenmez",
