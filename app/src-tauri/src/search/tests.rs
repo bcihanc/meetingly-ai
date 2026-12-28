@@ -2,27 +2,87 @@ use super::word_pairs::*;
 use super::*;
 
 /// Whether a search for the one word finds a text that holds only the other.
-fn finds(wanted: &str, word: &str) -> bool {
-    rank(wanted, &[word]).len() == 1
+fn finds(wanted: &str, word: &str, turkish: bool) -> bool {
+    rank(wanted, &[(word, turkish)]).len() == 1
 }
 
-/// How many of the pairs the search gets right, and the others.
-fn right(same: &[(&str, &str)], other: &[(&str, &str)]) -> (usize, Vec<String>) {
-    let all = same.iter().map(|pair| (pair, true)).chain(other.iter().map(|pair| (pair, false)));
-    let wrong: Vec<String> = all.filter(|((a, b), same)| finds(a, b) != *same).map(|((a, b), _)| format!("{a}/{b}")).collect();
-    (same.len() + other.len() - wrong.len(), wrong)
+/// Whether it found one when a word was its first five letters, in every language.
+fn found_by_five_letters(wanted: &str, word: &str) -> bool {
+    finds(wanted, word, false)
 }
 
-/// Right are 176 of the 182 Turkish pairs and 48 of the 56 English ones. When a word was its first five letters, it was
-/// 105 and 48. The six Turkish pairs that are still wrong are "altın" (gold), which can also be of "alt", "hata", which
-/// looks like "hat" with an ending, and four with the same first five letters, such as "toplantı" and "toplam".
+/// How many of the pairs that belong together are found, how many of the others are kept apart, and all that go wrong.
+fn right(rule: impl Fn(&str, &str) -> bool, same: &[(&str, &str)], other: &[(&str, &str)]) -> (usize, usize, Vec<String>) {
+    let wrong = |pairs: &[(&str, &str)], same: bool| pairs.iter().filter(|(a, b)| rule(a, b) != same).map(|(a, b)| format!("{a}/{b}")).collect::<Vec<_>>();
+    let (missed, false_ones) = (wrong(same, true), wrong(other, false));
+    (same.len() - missed.len(), other.len() - false_ones.len(), [missed, false_ones].concat())
+}
+
+type Pairs = Vec<(&'static str, &'static str)>;
+
+/// One part of reviewed_pairs.txt: the pairs that belong together, and the others.
+fn reviewed(part: &str) -> (Pairs, Pairs) {
+    let (mut same, mut other) = (vec![], vec![]);
+    let text = include_str!("reviewed_pairs.txt").split(&format!("[{part}]\n")).nth(1).unwrap();
+    for (word, forms) in text.lines().take_while(|line| !line.starts_with('[')).filter_map(|line| line.split_once(':')) {
+        let (belong, stand_apart) = forms.split_once('|').unwrap_or((forms, ""));
+        same.extend(belong.split_whitespace().map(|form| (word, form)));
+        other.extend(stand_apart.split_whitespace().map(|form| (word, form)));
+    }
+    (same, other)
+}
+
+/// Right are, of the pairs that belong together and of the others:
+///
+/// | | Pairs | First five letters | Turkish rule |
+/// |---|---|---|---|
+/// | word_pairs.rs, Turkish | 104 + 81 | 31 + 76 | 104 + 79 |
+/// | reviewed_pairs.txt, Turkish | 585 + 449 | 268 + 420 | 575 + 420 |
+/// | reviewed_pairs.txt, verbs | 95 + 3 | 23 + 3 | 95 + 3 |
+/// | word_pairs.rs, English | 22 + 37 | 18 + 33 | not used |
+/// | reviewed_pairs.txt, English | 57 + 74 | 21 + 71 | not used |
+///
+/// Some of the lists of words in endings.rs were made after reading both, so they say what the rule can do and not how
+/// good it is with words that nobody has thought of.
 #[test]
-fn turkish_words_are_found_in_all_their_forms_and_english_ones_as_before() {
-    let (turkish, wrong) = right(TURKISH_SAME, TURKISH_OTHER);
-    assert_eq!((turkish, TURKISH_SAME.len() + TURKISH_OTHER.len()), (176, 182), "{wrong:?}");
-    assert!(wrong.iter().all(|pair| TURKISH_OTHER.iter().any(|(a, b)| *pair == format!("{a}/{b}"))), "a form is not found: {wrong:?}");
-    let (english, wrong) = right(ENGLISH_SAME, ENGLISH_OTHER);
-    assert_eq!((english, ENGLISH_SAME.len() + ENGLISH_OTHER.len()), (48, 56), "{wrong:?}");
+fn turkish_words_are_found_in_all_their_forms_and_other_languages_as_before() {
+    let turkish_rule = |wanted: &str, word: &str| finds(wanted, word, true);
+    let count = |rule: &dyn Fn(&str, &str) -> bool, (same, other): &(Pairs, Pairs)| {
+        let (found, apart, wrong) = right(rule, same, other);
+        println!("{wrong:?}");
+        ((found, same.len()), (apart, other.len()))
+    };
+    let own = (TURKISH_SAME.to_vec(), TURKISH_OTHER.to_vec());
+    assert_eq!(count(&found_by_five_letters, &own), ((31, 104), (76, 81)));
+    assert_eq!(count(&turkish_rule, &own), ((104, 104), (79, 81)));
+    assert_eq!(count(&found_by_five_letters, &reviewed("Turkish")), ((268, 585), (420, 449)));
+    assert_eq!(count(&turkish_rule, &reviewed("Turkish")), ((575, 585), (420, 449)));
+    assert_eq!(count(&found_by_five_letters, &reviewed("Turkish verbs")), ((23, 95), (3, 3)));
+    assert_eq!(count(&turkish_rule, &reviewed("Turkish verbs")), ((95, 95), (3, 3)));
+    assert_eq!(count(&found_by_five_letters, &(ENGLISH_SAME.to_vec(), ENGLISH_OTHER.to_vec())), ((18, 22), (33, 37)));
+    assert_eq!(count(&found_by_five_letters, &reviewed("English")), ((21, 57), (71, 74)));
+}
+
+/// The lines that a question finds, best first.
+fn lines<'a>(question: &str, lines: &[&'a str], turkish: bool) -> Vec<&'a str> {
+    let texts: Vec<Text> = lines.iter().map(|line| (*line, turkish)).collect();
+    rank(question, &texts).into_iter().map(|(i, _)| lines[i]).collect()
+}
+
+#[test]
+fn a_question_finds_its_lines_before_those_with_a_similar_word() {
+    let bugs = [
+        "Bugün gündemimizde üç konu var.", "Bugünkü demo iyi geçti.", "Teklifi bugün göndereceğiz.", "Ödeme ekranındaki bug'ı Mehmet çözecek.",
+        "Müşteri bugün geri dönüş yapacak.", "Bugün sunucuda yavaşlık vardı.", "Giriş sayfasındaki bug bu sürüme yetişmiyor.",
+    ];
+    assert_eq!(lines("Hangi bug'lar hâlâ açık?", &bugs, true), [bugs[3], bugs[6]]);
+    let can = ["Yeni sürüm salı günü canlıya çıkıyor.", "Canlı ortamda hata yok.", "Canlıda test ettik.", "Can cuma gününe kadar dökümanı yazacak."];
+    assert_eq!(lines("Can ne söz verdi?", &can, true), [can[3]]);
+    let zam = ["Personel zammı yüzde otuz olarak konuşuldu.", "Rapor yarına kalsın.", "Zaman kalmadı."];
+    assert_eq!(lines("Zam ne kadar?", &zam, true), [zam[0]]);
+    // An English meeting: "time" is not "Tim" with a Turkish ending.
+    let tim = ["We have time until Friday.", "It takes time to test.", "Tim will send the contract on Monday.", "The last time it failed."];
+    assert_eq!(lines("What did Tim promise?", &tim, false), [tim[2]]);
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -65,12 +125,14 @@ fn chinese_and_japanese_are_cut_into_pairs_and_korean_keeps_its_words() {
 
 #[test]
 fn little_words_are_not_taken_for_a_stem() {
-    for (wanted, word) in [("iş", "işte"), ("iş", "ise"), ("iç", "için"), ("il", "ile"), ("birim", "bir"), ("sanayi", "sana"), ("yan", "yani"), ("geç", "gece"), ("soru", "sorun"), ("kat", "kadın"), ("yok", "yoğun")] {
-        assert!(!finds(wanted, word) && !finds(word, wanted), "{wanted}/{word}");
+    for (wanted, word) in [("iş", "işte"), ("iş", "ise"), ("iç", "için"), ("il", "ile"), ("birim", "bir"), ("sanayi", "sana"), ("yan", "yani"), ("geç", "gece"), ("soru", "sorun"), ("kat", "kadın"), ("yok", "yoğun"),
+        ("hak", "hakkında"), ("his", "hisse"), ("su", "sunum"), ("kaza", "kazandık"), ("kent", "kendini"), ("oy", "öyle"), ("sat", "satın"), ("ver", "veri")] {
+        assert!(!finds(wanted, word, true) && !finds(word, wanted, true), "{wanted}/{word}");
     }
     // The letters that stand for others when typed without them do not get in the way.
-    for (wanted, word) in [("guc", "gücü"), ("suc", "suçu"), ("yil", "yılı"), ("plan", "plani"), ("urun", "urunler"), ("ürün", "urunleri")] {
-        assert!(finds(wanted, word), "{wanted}/{word}");
+    for (wanted, word) in [("guc", "gücü"), ("suc", "suçu"), ("yil", "yılı"), ("plan", "plani"), ("urun", "urunler"), ("ürün", "urunleri"),
+        ("hak", "hakkını"), ("sır", "sırrı"), ("ret", "reddi"), ("dün", "dünkü"), ("lead", "leadler"), ("etmek", "ediyoruz"), ("ödedi", "ödüyor"), ("kaz", "kazlar")] {
+        assert!(finds(wanted, word, true), "{wanted}/{word}");
     }
 }
 
@@ -78,7 +140,7 @@ fn fit_of(wanted: &str, word: &str) -> Option<Fit> {
     let mut query = Query::typed(wanted);
     let mut best = None;
     each_word(word, |folded, at| {
-        best = query.fits(folded, &word[at]).first().map(|(_, fit)| *fit);
+        best = query.fits(folded, &word[at], true).first().map(|(_, fit)| *fit);
         false
     });
     best
@@ -90,7 +152,9 @@ fn a_word_in_its_own_letters_fits_better_than_one_in_others() {
     for (wanted, word, fit) in [
         ("toplantı", "toplantıda", Some(Word)),
         ("toplanti", "toplantıda", Some(OtherLetters)),
-        ("toplantı", "toplam", Some(Beginning)),
+        ("kullanım", "kullanıcı", Some(Beginning)),
+        // They begin alike, but the one is a word that has nothing to do with the other.
+        ("toplantı", "toplam", None),
         ("açı", "açısı", Some(Word)),
         ("açı", "acı", Some(OtherLetters)),
         // It is the ending that changes the letter, not the one who typed it.
@@ -115,8 +179,8 @@ fn a_word_in_its_own_letters_fits_better_than_one_in_others() {
 
 #[test]
 fn ranks_by_shared_words_and_leaves_out_texts_without_any() {
-    assert_eq!(rank("fiyat teklifi", &["hava güzel", "yeni fiyatı teklif ettik"])[0].0, 1);
-    let texts = ["budget budget and the schedule", "the weather", "the budget, the price and the schedule", "the lunch"];
+    assert_eq!(rank("fiyat teklifi", &[("hava güzel", true), ("yeni fiyatı teklif ettik", true)])[0].0, 1);
+    let texts = ["budget budget and the schedule", "the weather", "the budget, the price and the schedule", "the lunch"].map(|text| (text, false));
     let ranked = rank("price budget", &texts);
     assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), [2, 0]); // the rare word counts for more
     assert!(ranked[0].1 > ranked[1].1 && ranked[1].1 > 0.0);
@@ -125,24 +189,24 @@ fn ranks_by_shared_words_and_leaves_out_texts_without_any() {
 
 #[test]
 fn the_same_letters_rank_first_and_other_letters_are_still_found() {
-    let order = |query: &str, texts: &[&str]| rank(query, texts).iter().map(|r| r.0).collect::<Vec<_>>();
+    let order = |query: &str, texts: &[&str]| rank(query, &texts.iter().map(|text| (*text, true)).collect::<Vec<_>>()).iter().map(|r| r.0).collect::<Vec<_>>();
     assert_eq!(order("açı", &["acı biber", "açı ölçer"]), [1, 0]);
     assert_eq!(order("aci", &["acı biber", "açı ölçer"]), [0, 1], "typed without Turkish letters it can be either");
     // Forms of one word in a question count once.
-    let score = |query: &str| rank(query, &["ürün hazır", "hava güzel"])[0].1;
+    let score = |query: &str| rank(query, &[("ürün hazır", true), ("hava güzel", true)])[0].1;
     assert_eq!(score("ürün ürünler ürünleri"), score("ürün"));
 }
 
 #[test]
 fn the_marks_are_on_the_typed_letters_or_on_the_whole_word() {
-    let marked = |query: &str, text: &str| Query::typed(query).marks(text).into_iter().map(|at| text[at].to_string()).collect::<Vec<_>>();
+    let marked = |query: &str, text: &str| Query::typed(query).marks(text, true).into_iter().map(|at| text[at].to_string()).collect::<Vec<_>>();
     assert_eq!(marked("the pric", "Pricing and repricing: the PRICE"), ["Pric", "the", "PRIC"]);
     assert_eq!(marked("ürün", "Ürünleri, ÜRÜN ve üretim"), ["Ürün", "ÜRÜN"]);
     assert_eq!(marked("kitap", "Kitabı ve kitapları"), ["Kitabı", "kitap"]);
     assert_eq!(marked("musteri", "yeni müşterimiz"), ["müşteri"]);
     // A word with the same beginning is marked only where there is no better one.
-    assert_eq!(marked("toplantı", "toplam toplantılar"), ["toplantı"]);
-    assert_eq!(marked("toplantı", "toplam kâr"), ["toplam"]);
+    assert_eq!(marked("kullanım", "kullanıcı kullanımları"), ["kullanım"]);
+    assert_eq!(marked("kullanım", "kullanıcı sayısı"), ["kullanıcı"]);
     assert_eq!(marked("価格交渉", "新価格交渉中"), ["価格交渉"]);
     assert_eq!(marked("mu\u{308}s\u{327}", "Müşteri"), ["Müş"]);
     assert_eq!(marked("(now) ?", "what (now)?"), ["now"]);
@@ -151,11 +215,11 @@ fn the_marks_are_on_the_typed_letters_or_on_the_whole_word() {
 
 #[test]
 fn an_ending_behind_an_apostrophe_is_not_a_word_of_the_query() {
-    let words = |query: &str| Query::typed(query).words.into_iter().map(|w| w.0).collect::<Vec<_>>();
+    let words = |query: &str| Query::typed(query).words.into_iter().map(|w| w.folded).collect::<Vec<_>>();
     assert_eq!(words("Ayşe'nin raporu, Şubat’ta"), ["ayse", "raporu", "subat"]);
     assert_eq!(words("SAP'ye geçiş"), ["sap", "gecis"]);
     // Other languages keep what stands there.
     assert_eq!(words("l'argent John's"), ["l", "argent", "john", "s"]);
     assert_eq!(words("'da' ve de"), ["da", "ve", "de"]);
-    assert_eq!(rank("Ayşe'nin raporu", &["Bora'nın notu", "Ayşe raporu bitirdi"]).iter().map(|r| r.0).collect::<Vec<_>>(), [1]);
+    assert_eq!(rank("Ayşe'nin raporu", &[("Bora'nın notu", true), ("Ayşe raporu bitirdi", true)]).iter().map(|r| r.0).collect::<Vec<_>>(), [1]);
 }

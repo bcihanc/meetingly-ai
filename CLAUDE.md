@@ -141,7 +141,7 @@ The interface is in `src/windows/panel/`, its helpers without React in `src/lib/
 | File in `src-tauri/src/` | For |
 |---|---|
 | `archive.rs`, `search.rs` | the Meetings tab: list, one meeting in numbered lines, word search. The list and the search never send a whole transcript to the interface |
-| `search/endings.rs` | which words are forms of one Turkish word (kitap, kitabı). `search/word_pairs.rs` has the pairs it is measured with, and `search/tests.rs` the count, so a change of the rule shows there. Other languages match by the first five letters. The search marks what it found, and the page only shows the marks. `cargo test --release --lib -- --ignored search_speed --nocapture` must stay under 150 ms |
+| `search/endings.rs` | which words are forms of one Turkish word (kitap, kitabı). It is used for Turkish text only: a transcript has the meeting's language, a title and a report the report's, a document the answer language. Any other text matches by the first five letters. `search/word_pairs.rs` and `search/reviewed_pairs.txt` have the pairs it is measured with, and `search/tests.rs` the counts, so a change of the rule shows there. A common word that only looks like the form of a shorter one (bugün, bug) goes into `WHOLE_WORDS`. The search marks what it found, and the page only shows the marks. `cargo test --release --lib -- --ignored search_speed --nocapture` must stay under 150 ms |
 | `private_model.rs` | the second endpoint, for meetings kept on this computer. A job takes its address and key once, with `pin()`, and never falls back to the main endpoint |
 | `fit.rs` | estimates tokens, and splits or shortens text for a small context |
 | `meeting_questions.rs` | questions about one or all stored meetings, answered with numbered sources |

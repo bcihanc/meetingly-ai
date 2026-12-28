@@ -702,7 +702,7 @@ impl PracticeService {
         let notes = self.deps.settings.active_prompt().notes.unwrap_or_default();
         // The background gets a third of the budget, at three characters for a token: so in a small one the best
         // passages go along, and not all of them cut short.
-        let documents = self.deps.documents.for_question(&format!("{} {}", about.who, about.topic), budget.min(ANSWER_CHARS));
+        let documents = self.deps.documents.for_question(&format!("{} {}", about.who, about.topic), budget.min(ANSWER_CHARS), &self.deps.settings.get().output_language);
         format!("{notes}\n{documents}")
     }
 

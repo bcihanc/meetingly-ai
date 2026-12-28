@@ -350,8 +350,9 @@ impl DocumentStore {
     }
 
     /// What the switched-on documents hold for this question, at most `max_chars` characters. All of their text
-    /// when it fits; otherwise the passages that share words with the question, in reading order.
-    pub fn for_question(&self, question: &str, max_chars: usize) -> String {
+    /// when it fits; otherwise the passages that share words with the question, in reading order. Nobody says what
+    /// language a document is in, so `language` is the one of the answer.
+    pub fn for_question(&self, question: &str, max_chars: usize, language: &str) -> String {
         let documents = self.documents.lock().unwrap();
         let on: Vec<&Loaded> = documents.iter().filter(|d| d.document.enabled).collect();
         // Each name brings ":\n", and each document after the first an empty line.
@@ -361,7 +362,7 @@ impl DocumentStore {
         }
 
         let all: Vec<(usize, &str)> = on.iter().enumerate().flat_map(|(i, d)| d.passages.iter().map(move |p| (i, p.as_str()))).collect();
-        let texts: Vec<&str> = all.iter().map(|p| p.1).collect();
+        let texts: Vec<(&str, bool)> = all.iter().map(|p| (p.1, language == "tr")).collect();
         let (mut chosen, mut named) = (BTreeSet::new(), BTreeSet::new());
         let mut used = 0;
         for (at, _) in search::rank(question, &texts) {
@@ -675,7 +676,7 @@ mod tests {
         std::fs::write(&file, "[{broken").unwrap();
         let store = DocumentStore::new(file.clone());
         assert!(store.list().is_empty());
-        assert_eq!(store.for_question("broken", 12_000), "");
+        assert_eq!(store.for_question("broken", 12_000, "tr"), "");
         store.set_enabled("nothing", true).unwrap();
         store.remove("nothing").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[{broken");
@@ -690,11 +691,11 @@ mod tests {
         store.add("notes.md", &"b".repeat(2_500)).unwrap();
         let whole = format!("cv.pdf:\n{}\n\nnotes.md:\n{}", "a".repeat(2_500), "b".repeat(2_500));
         for question in ["", "something else"] {
-            assert_eq!(store.for_question(question, 12_000), whole);
+            assert_eq!(store.for_question(question, 12_000, "tr"), whole);
         }
         // The names count too.
-        assert_eq!(store.for_question("", whole.chars().count()), whole);
-        assert_eq!(store.for_question("", whole.chars().count() - 1), "");
+        assert_eq!(store.for_question("", whole.chars().count(), "tr"), whole);
+        assert_eq!(store.for_question("", whole.chars().count() - 1, "tr"), "");
     }
 
     #[test]
@@ -710,7 +711,7 @@ mod tests {
         assert_eq!(store.set_enabled(&before[0].id, false), refused);
         assert_eq!(store.remove(&before[0].id), refused);
         assert_eq!(store.list(), before);
-        assert_eq!(store.for_question("", 12_000), "cv.pdf:\nAda");
+        assert_eq!(store.for_question("", 12_000, "tr"), "cv.pdf:\nAda");
     }
 
     /// 10,000 characters in lines of 50, with a marked line at the start, the middle and the end.
@@ -725,15 +726,15 @@ mod tests {
         store.add("off.md", &long_text("kubernetes")).unwrap();
         store.add("notes.md", &long_text("kubernetes")).unwrap();
         store.set_enabled(&store.list()[1].id, false).unwrap();
-        let out = store.for_question("Kubernetes deneyimin var mı?", 12_000);
+        let out = store.for_question("Kubernetes deneyimin var mı?", 12_000, "tr");
         assert!(out.chars().count() <= 12_000 && out.starts_with("cv.pdf:\n"), "{out}");
         assert!(!out.contains("off.md"), "a switched-off document never appears");
         assert_eq!(out.matches("kubernetes").count(), 6, "{out}");
         assert!(out.find("kubernetes 000").unwrap() < out.find("kubernetes 090").unwrap() && out.find("kubernetes 180").unwrap() < out.find("notes.md:\n").unwrap());
-        assert_eq!(store.for_question("tamamen alakasız", 12_000), "");
-        assert_eq!(store.for_question("", 12_000), "");
+        assert_eq!(store.for_question("tamamen alakasız", 12_000, "tr"), "");
+        assert_eq!(store.for_question("", 12_000, "tr"), "");
         // A smaller limit holds too, names included.
-        let small = store.for_question("kubernetes", 600);
+        let small = store.for_question("kubernetes", 600, "tr");
         assert!(!small.is_empty() && small.chars().count() <= 600, "{small}");
     }
 
@@ -743,7 +744,7 @@ mod tests {
         let weak = "Rust is one of many words in this sentence about other things entirely. ".repeat(420);
         store.add("weak.txt", &weak).unwrap();
         store.add("strong.txt", "Rust Rust Rust.").unwrap();
-        let out = store.for_question("rust", 3_000);
+        let out = store.for_question("rust", 3_000, "tr");
         assert!(out.chars().count() <= 3_000 && out.chars().count() > 2_000, "{}", out.chars().count());
         assert!(out.contains("strong.txt:\nRust Rust Rust."), "{out}");
     }

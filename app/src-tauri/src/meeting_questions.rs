@@ -224,7 +224,8 @@ fn gather(all: &[Meeting], ask: &Ask, thread: Option<&Thread>) -> Result<Found, 
     let query = format!("{}\n{before}", ask.question);
     let mut lines: Vec<Vec<Line>> = candidates.iter().map(|m| archive::lines(m)).collect();
     let places: Vec<(usize, usize)> = lines.iter().enumerate().flat_map(|(m, lines)| (0..lines.len()).map(move |line| (m, line))).collect();
-    let ranked = rank(&query, &lines.iter().flatten().map(|l| l.text.as_str()).collect::<Vec<_>>());
+    let said = places.iter().map(|&(m, line)| (lines[m][line].text.as_str(), archive::speaks_turkish(candidates[m])));
+    let ranked = rank(&query, &said.collect::<Vec<_>>());
 
     // A meeting counts as much as its best line, plus its title and its report.
     let mut scores = vec![0.0f32; candidates.len()];
@@ -233,7 +234,7 @@ fn gather(all: &[Meeting], ask: &Ask, thread: Option<&Thread>) -> Result<Found, 
         *best = best.max(*score);
     }
     let reports: Vec<String> = candidates.iter().map(|m| archive::report_texts(m).collect::<Vec<_>>().join("\n")).collect();
-    let about: Vec<&str> = candidates.iter().zip(&reports).flat_map(|(m, report)| [m.title.as_str(), report.as_str()]).collect();
+    let about: Vec<(&str, bool)> = candidates.iter().zip(&reports).flat_map(|(m, report)| [m.title.as_str(), report.as_str()].map(|text| (text, archive::reports_in_turkish(m)))).collect();
     for (i, score) in rank(&query, &about) {
         scores[i / 2] += score;
     }

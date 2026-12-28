@@ -1,5 +1,5 @@
 //! Pairs of a word that is searched for and a word in a text, and whether the search should find the one with the
-//! other. Written before the rule, from words of business meetings.
+//! other. Written before the rule, from words of business meetings; three pairs of each language came from the review.
 
 pub const TURKISH_SAME: &[(&str, &str)] = &[
     // Plain endings.
@@ -190,6 +190,9 @@ pub const TURKISH_OTHER: &[(&str, &str)] = &[
     ("kim", "kimya"),
     ("alt", "altın"),
     ("sen", "senet"),
+    ("bug", "bugün"),
+    ("can", "canlı"),
+    ("güven", "güvenlik"),
     // The first five letters are the same.
     ("toplantı", "toplam"),
     ("müşteri", "müşterek"),
@@ -253,6 +256,9 @@ pub const ENGLISH_OTHER: &[(&str, &str)] = &[
     ("tea", "team"),
     ("call", "calendar"),
     ("bar", "bargain"),
+    ("tim", "time"),
+    ("win", "wine"),
+    ("min", "mine"),
     // The first five letters are the same.
     ("contract", "contrast"),
     ("program", "progress"),

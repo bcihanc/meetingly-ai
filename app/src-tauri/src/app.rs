@@ -217,6 +217,7 @@ impl App {
             let w2 = windows.clone();
             let settings_ready = settings.clone();
             let documents = documents.clone();
+            let answers = settings.clone();
             ChatService::new(ChatDeps {
                 settings: settings.clone(),
                 llm: llm.clone(),
@@ -231,7 +232,7 @@ impl App {
                     Box::new(move || w.restore_after_capture(visible))
                 })),
                 can_auto_answer: Some(Arc::new(move || ai_ready(&settings_ready.get()))),
-                documents: Some(Arc::new(move |question| documents.for_question(question, documents::ANSWER_CHARS))),
+                documents: Some(Arc::new(move |question| documents.for_question(question, documents::ANSWER_CHARS, &answers.get().output_language))),
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());

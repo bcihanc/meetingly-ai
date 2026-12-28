@@ -1,13 +1,13 @@
 //! Word search: what counts as a word, which words of a text fit a searched one, and how texts rank against a query
 //! (BM25). It knows no app types.
 //!
-//! A word fits when it is the same word with other endings (Turkish, endings.rs) or starts with the same five letters
-//! (every language). ş and s, ı and i and so on are the same letter here, because many people type without them; a word
-//! in the letters of the query comes first.
+//! In a Turkish text a word fits when it is the same word with other endings (endings.rs) or starts with the same five
+//! letters. ş and s, ı and i and so on are the same letter there, because many people type without them; a word in the
+//! letters of the query comes first. In any other text the first five letters decide alone.
 
 mod endings;
 
-use endings::{is_ending, same_word, starts_with_vowel, Word};
+use endings::{apart, is_ending, same_word, starts_with_vowel, Word};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -24,19 +24,27 @@ fn unspaced(c: char) -> bool {
     matches!(c, '\u{3005}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' | '\u{20000}'..='\u{3ffff}')
 }
 
-/// Adds a letter as it is compared: lowercase, and the Turkish ones as they are typed on another keyboard.
-fn fold_onto(word: &mut String, c: char) {
+/// A Turkish letter as it is typed on another keyboard, in lowercase.
+fn fold(c: char) -> char {
     match c {
-        c if c.is_ascii() => word.push(c.to_ascii_lowercase()),
-        'ı' | 'İ' | 'î' | 'Î' => word.push('i'),
-        'ş' | 'Ş' => word.push('s'),
-        'ç' | 'Ç' => word.push('c'),
-        'ğ' | 'Ğ' => word.push('g'),
-        'ü' | 'Ü' | 'û' | 'Û' => word.push('u'),
-        'ö' | 'Ö' => word.push('o'),
-        'â' | 'Â' => word.push('a'),
-        c => word.extend(c.to_lowercase()),
+        'ı' | 'İ' | 'î' | 'Î' => 'i',
+        'ş' | 'Ş' => 's',
+        'ç' | 'Ç' => 'c',
+        'ğ' | 'Ğ' => 'g',
+        'ü' | 'Ü' | 'û' | 'Û' => 'u',
+        'ö' | 'Ö' => 'o',
+        'â' | 'Â' => 'a',
+        c => c.to_ascii_lowercase(),
     }
+}
+
+/// The first letters of a word as texts in other languages are compared: lowercase, and one i for I, İ and ı.
+fn beginning(written: &str) -> String {
+    let lower = |c: char| match c {
+        'ı' | 'İ' => 'i'.to_lowercase(),
+        c => c.to_lowercase(),
+    };
+    written.chars().filter(|c| *c != '\u{307}').take(BEGINNING).flat_map(lower).collect()
 }
 
 /// Calls `found` with every word of the text, folded, and its place in it (in bytes), until it returns false. A word
@@ -82,7 +90,11 @@ pub fn each_word(text: &str, mut found: impl FnMut(&str, Range<usize>) -> bool) 
             if word.is_empty() {
                 start = i;
             }
-            fold_onto(&mut word, c);
+            if c.is_ascii() {
+                word.push(c.to_ascii_lowercase());
+            } else {
+                word.extend(fold(c).to_lowercase());
+            }
         }
     }
 }
@@ -114,59 +126,74 @@ fn same_letters(a: Word, b: Word) -> bool {
     })
 }
 
-fn fit(wanted: Word, unfinished: bool, found: Word) -> Option<Fit> {
-    let good = if same_word(wanted, found) {
-        Fit::Word
-    } else if unfinished && found.folded.starts_with(wanted.folded) {
-        Fit::Unfinished
-    } else {
-        let beginning = |word: &str| word.char_indices().nth(BEGINNING - 1).map(|(at, c)| at + c.len_utf8());
-        let same = beginning(wanted.folded).is_some_and(|end| found.folded.starts_with(&wanted.folded[..end]));
-        return same.then_some(Fit::Beginning);
-    };
-    Some(if same_letters(wanted, found) { good } else { Fit::OtherLetters })
+/// A word that is searched for.
+struct Wanted {
+    folded: String,
+    written: String,
+    beginning: String,
+}
+
+impl Wanted {
+    /// `unfinished`: it may still be being typed.
+    fn fit(&self, unfinished: bool, found: Word, turkish: bool) -> Option<Fit> {
+        if !turkish {
+            let start = beginning(found.written);
+            return (start == self.beginning || (unfinished && start.starts_with(&self.beginning))).then_some(Fit::Word);
+        }
+        let wanted = Word { folded: &self.folded, written: &self.written };
+        let good = if same_word(wanted, found) {
+            Fit::Word
+        } else if unfinished && found.folded.starts_with(wanted.folded) {
+            Fit::Unfinished
+        } else {
+            let start = wanted.folded.char_indices().nth(BEGINNING - 1).map(|(at, c)| &wanted.folded[..at + c.len_utf8()]);
+            return start.is_some_and(|start| found.folded.starts_with(start) && !apart(wanted, found)).then_some(Fit::Beginning);
+        };
+        Some(if same_letters(wanted, found) { good } else { Fit::OtherLetters })
+    }
 }
 
 /// The words of a query, to be looked for in many texts. It remembers how each word fitted, because the same words
 /// come again and again.
 pub struct Query {
-    /// Folded, and as they were typed.
-    words: Vec<(String, String)>,
+    words: Vec<Wanted>,
     /// The last word may still be being typed.
     unfinished: bool,
     /// The folded beginnings that can fit at all: the first letter and the second, unless the word has only one.
     beginnings: Vec<(char, Option<char>)>,
-    seen: HashMap<String, usize>,
+    /// The words seen so far, in other texts and in Turkish ones.
+    seen: [HashMap<String, usize>; 2],
     /// What `seen` points to.
     fits: Vec<Vec<(usize, Fit)>>,
 }
 
+fn first_two(word: &str) -> (char, Option<char>) {
+    let mut letters = word.chars();
+    (letters.next().unwrap_or_default(), letters.next())
+}
+
 impl Query {
     fn new(text: &str, unfinished: bool) -> Query {
-        let mut words = vec![];
+        let mut words: Vec<Wanted> = vec![];
         let mut end = 0;
         each_word(text, |folded, at| {
             // "Ayşe'nin" is searched as "Ayşe".
             let ending = !words.is_empty() && matches!(text.get(end..at.start), Some("'" | "’")) && is_ending(folded);
             end = at.end;
             if !ending {
-                words.push((folded.to_string(), text[at].to_string()));
+                let written = &text[at];
+                words.push(Wanted { folded: folded.into(), written: written.into(), beginning: beginning(written) });
             }
             true
         });
-        let mut query = Query { words, unfinished, beginnings: vec![], seen: HashMap::new(), fits: vec![] };
-        query.index();
-        query
-    }
-
-    fn index(&mut self) {
-        let first_two = |word: &str| {
-            let mut letters = word.chars();
-            (letters.next().unwrap_or_default(), letters.next())
-        };
-        self.beginnings = self.words.iter().map(|(folded, _)| first_two(folded)).collect();
-        self.beginnings.sort_unstable();
-        self.beginnings.dedup();
+        let mut beginnings: Vec<_> = words.iter().map(|word| first_two(&word.folded)).collect();
+        // The one word whose second letter changes: etmek, ediyoruz.
+        if beginnings.iter().any(|two| matches!(two, ('e', Some('t' | 'd')))) {
+            beginnings.extend([('e', Some('t')), ('e', Some('d'))]);
+        }
+        beginnings.sort_unstable();
+        beginnings.dedup();
+        Query { words, unfinished, beginnings, seen: Default::default(), fits: vec![] }
     }
 
     /// What the user has typed so far.
@@ -174,56 +201,37 @@ impl Query {
         Query::new(text, true)
     }
 
-    /// A question or another whole text, with every word once, however many forms of it are there.
-    fn whole(text: &str) -> Query {
-        let mut query = Query::new(text, false);
-        let mut kept: Vec<(String, String)> = vec![];
-        for (folded, written) in std::mem::take(&mut query.words) {
-            let word = Word { folded: &folded, written: &written };
-            if !kept.iter().any(|(folded, written)| fit(Word { folded, written }, false, word).is_some()) {
-                kept.push((folded, written));
-            }
-        }
-        query.words = kept;
-        query.index();
-        query
-    }
-
     /// How many words it has.
     pub fn len(&self) -> usize {
         self.words.len()
     }
 
-    /// Which words of the query a word of a text fits, and how well.
-    pub fn fits(&mut self, folded: &str, written: &str) -> &[(usize, Fit)] {
-        let mut letters = folded.chars();
-        let (first, second) = (letters.next().unwrap_or_default(), letters.next());
+    /// Which words of the query a word fits, and how well. `turkish`: the text it stands in is.
+    pub fn fits(&mut self, folded: &str, written: &str, turkish: bool) -> &[(usize, Fit)] {
+        let (first, second) = first_two(folded);
         if !self.beginnings.iter().any(|(a, b)| *a == first && (b.is_none() || *b == second)) {
             return &[];
         }
-        if let Some(&at) = self.seen.get(written) {
+        let seen = &mut self.seen[usize::from(turkish)];
+        if let Some(&at) = seen.get(written) {
             return &self.fits[at];
         }
-        let found = Word { folded, written };
         let last = self.words.len() - 1;
-        let one = |(i, (folded, written)): (usize, &(String, String))| Some((i, fit(Word { folded, written }, self.unfinished && i == last, found)?));
-        let fits = self.words.iter().enumerate().filter_map(one).collect();
-        self.seen.insert(written.to_string(), self.fits.len());
-        self.fits.push(fits);
+        let fit = |(i, word): (usize, &Wanted)| Some((i, word.fit(self.unfinished && i == last, Word { folded, written }, turkish)?));
+        seen.insert(written.to_string(), self.fits.len());
+        self.fits.push(self.words.iter().enumerate().filter_map(fit).collect());
         &self.fits[self.fits.len() - 1]
     }
-}
 
-impl Query {
     /// The places in a text to mark: the typed letters where a word starts with them, else the whole word. A word that
     /// only starts like the searched one is left out where there is a better one.
-    pub fn marks(&mut self, text: &str) -> Vec<Range<usize>> {
+    pub fn marks(&mut self, text: &str, turkish: bool) -> Vec<Range<usize>> {
         let mut found: Vec<(usize, Fit, Range<usize>)> = vec![];
         each_word(text, |folded, at| {
-            for (i, fit) in self.fits(folded, &text[at.clone()]).to_vec() {
-                let typed = self.words[i].0.chars().count();
+            for (i, fit) in self.fits(folded, &text[at.clone()], turkish).to_vec() {
+                let typed = self.words[i].folded.chars().count();
                 let letters = text[at.clone()].char_indices().filter(|(_, c)| !is_mark(*c)).nth(typed);
-                let end = letters.filter(|_| folded.starts_with(&self.words[i].0)).map_or(at.end, |(next, _)| at.start + next);
+                let end = letters.filter(|_| folded.starts_with(&self.words[i].folded)).map_or(at.end, |(next, _)| at.start + next);
                 found.push((i, fit, at.start..end));
             }
             true
@@ -241,22 +249,30 @@ impl Query {
     }
 }
 
+/// A text to rank, and whether it is Turkish.
+pub type Text<'a> = (&'a str, bool);
+
 /// The texts that share a word with the query, as (index, score), best first (BM25).
-pub fn rank(query: &str, texts: &[&str]) -> Vec<(usize, f32)> {
+pub fn rank(query: &str, texts: &[Text]) -> Vec<(usize, f32)> {
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
-    let mut query = Query::whole(query);
+    // By Fit: the same beginning, other letters, unfinished (not here), the word.
+    const WEIGHTS: [f32; 4] = [0.5, 0.5, 1.0, 1.0];
+    let mut query = Query::new(query, false);
     // How often each word of the query occurs in each text (empty for never), and each text's length in words.
     let docs: Vec<(Vec<f32>, f32)> = texts
         .iter()
-        .map(|text| {
+        .map(|&(text, turkish)| {
             let (mut counts, mut length) = (vec![], 0.0);
             each_word(text, |folded, at| {
                 length += 1.0;
                 let words = query.len();
-                for (i, fit) in query.fits(folded, &text[at]) {
+                // A word counts for one word of the query, the first that it fits best, because a question can hold
+                // several forms of one word.
+                let fits = query.fits(folded, &text[at], turkish);
+                if let Some((i, fit)) = fits.iter().rev().max_by_key(|(_, fit)| *fit) {
                     counts.resize(words, 0.0);
-                    counts[*i] += if *fit == Fit::OtherLetters { 0.5 } else { 1.0 };
+                    counts[*i] += WEIGHTS[*fit as usize];
                 }
                 true
             });

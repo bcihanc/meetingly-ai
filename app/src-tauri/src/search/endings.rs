@@ -1,21 +1,40 @@
 //! Whether two words are forms of one Turkish word: what follows their common stem must be endings that Turkish puts
-//! there. A word comes folded (search.rs: ı is i, ş is s and so on) and as it was written.
-//! Measured with word_pairs.rs. The usual stemmer for Turkish (Snowball) got 143 of the 182 pairs, this gets 176: that one
-//! cuts "ürün" to "ür" and "hata" to "ha".
+//! there. A word comes folded (search.rs: ı is i, ş is s and so on) and as it was written. Only for Turkish texts.
+//! Measured with word_pairs.rs and reviewed_pairs.txt. The usual stemmer for Turkish (Snowball) cuts "ürün" to "ür" and
+//! "hata" to "ha".
 
 use regex::Regex;
 use std::sync::LazyLock;
 
-/// Little words that look like a stem with an ending, or like the stem of longer words, and are neither.
-const NO_STEMS: [&str; 12] = ["ana", "ben", "bir", "her", "icin", "ile", "ise", "iste", "on", "sana", "sen", "with"];
+/// Little words that look like the stem of longer words, or like a stem with an ending, and are neither.
+const NO_STEMS: [&str; 12] = ["ana", "ben", "bir", "her", "için", "ile", "ise", "işte", "on", "sana", "sen", "with"];
+/// Common words that look like a shorter word with an ending: "bugün" is not of "bug", "canlı" not of "can". They have
+/// endings of their own, but they are never the form of a shorter word.
+const WHOLE_WORDS: [&str; 62] = [
+    "alan", "altın", "bakan", "banka", "basın", "başlık", "belli", "bilgisayar", "boya", "böyle", "bugün", "canlı", "elli", "emin", "giderek",
+    "güçlük", "güvenli", "güvenlik", "hakkında", "hâlâ", "hasta", "hata", "hatta", "hisse", "ihracat", "izin", "kalın", "kanun", "kapı", "kendi",
+    "kesin", "kısa", "kimlik", "kişi", "koli", "kontrat", "kurulu", "lisans", "müşterek", "oyun", "öyle", "pazarlama", "pazartesi", "personel", "projeksiyon",
+    "salı", "sayın", "sevgili", "sıra", "sorun", "sözlük", "şöyle", "tahsis", "toplam", "toplum", "toptan", "üstün", "varlık", "yakın", "yasa",
+    "yeni", "yerli",
+];
+/// The same for verbs: "başla" is not of "baş".
+const WHOLE_VERBS: [&str; 9] = ["bağla", "başla", "dinle", "hazırla", "kazan", "sağla", "söyle", "topla", "yolla"];
 /// These take e and i although their vowel is a.
-const LIGHT_ENDINGS: [&str; 4] = ["hal", "harf", "kalb", "saat"];
+const LIGHT_ENDINGS: [&str; 10] = ["deal", "hal", "harf", "kalb", "lead", "leak", "lean", "saat", "stream", "team"];
 /// These lose the vowel before their last letter when an ending starts with one: şehir, şehri.
 const LOSE_A_VOWEL: [&str; 37] = [
     "agiz", "akil", "azim", "beyin", "boyun", "burun", "cisim", "devir", "emir", "fikir", "gogus", "gonul", "hacim", "hapis", "hukum", "ilim", "isim", "izin",
     "kayit", "kesir", "keyif", "kisim", "metin", "nakit", "nehir", "nesil", "ogul", "omur", "resim", "sabir", "sahis", "sehir", "sekil", "tavir", "vakit",
     "zehir", "zihin",
 ];
+/// These double their last letter when an ending starts with a vowel: zam, zammı.
+const DOUBLE_A_LETTER: [(&str, &str); 8] =
+    [("af", "aff"), ("hak", "hakk"), ("hat", "hatt"), ("his", "hiss"), ("ret", "redd"), ("sir", "sirr"), ("tip", "tibb"), ("zam", "zamm")];
+/// These take -ki: dün, dünkü.
+const TIMES: [&str; 12] = ["aksam", "ay", "bugun", "dun", "gun", "hafta", "once", "sabah", "simdi", "sonra", "yarin", "yil"];
+/// Short verbs. The first are no nouns too, so "veri" is not of "ver" and "satın" not of "sat".
+const VERBS: [&str; 17] = ["ac", "al", "bak", "bil", "bul", "cik", "et", "gel", "git", "gor", "kal", "koy", "ol", "sat", "sor", "ver", "yap"];
+const VERBS_AND_NOUNS: [&str; 11] = ["at", "bin", "cek", "coz", "gec", "ic", "in", "kes", "kur", "sec", "yaz"];
 
 /// The shortest noun that makes a verb with -la-: "onayladı" is of "onay", but "başladı" is not of "baş".
 const LA_VERB_LETTERS: usize = 4;
@@ -38,15 +57,18 @@ static ENDINGS: LazyLock<Endings> = LazyLock::new(|| {
     let some_v = format!("(?:yI|yA|nIn|nInkI|dA|dAn|dAkI|ylA|s{his}|(?:mIz|nIz){case}?)");
     let many = format!("lAr(?:{some}|dIr)?");
     // haftalı, hatasız, haftalık
-    let made = format!("(?:lI(?:{some_v}|{many}|dIr)?|sIz(?:{some}|{many}|dIr)?|lI[kg](?:{some}|{many}|tIr)?)");
-    // After the verb's own vowel, which it loses before -yor: bekledik, bekliyoruz.
+    let made = format!("(?:lI(?:{some_v}|{many}|dIr)?|sIz(?:{some}|{many}|dIr)?|(?:lI|sIz)?lI[kg](?:{some}|{many}|tIr)?)");
+    // yaptık, yapıyoruz, yapacak, yapmış, yapmak, yapma, yapan, yapıp, yapalım; yapıldı, yapmadık, yapmıyoruz
     let verb = |d: &str| {
-        format!("(?:{d}I(?:m|n|k|nIz|lAr)?|{d}I[kg][a-z]*|I?yor[a-z]*|y?AcA[kg][a-z]*|mIs[a-z]*|mAk|mA(?:{some_v}|{many})?|y?An(?:{many})?|y?Ip)")
+        let past = |d: &str| format!("{d}I(?:m|n|k|nIz|lAr)?|{d}I[kg][a-z]*");
+        let rest = format!("I?yor[a-z]*|y?AcA[kg][a-z]*|mIs[a-z]*|mAk|mA(?:{some_v}|{many})?|y?An(?:{many})?|y?Ip|y?AlIm");
+        format!("(?:{}|{rest}|(?:I?[ln]|mA|I?[ln]mA)(?:{}|{rest})|mIyor[a-z]*)", past(d), past("d"))
     };
     Endings {
-        after_consonant: regex(&format!("{some}|{many}|{made}|[dt]Ir|[dt]I")),
-        after_vowel: regex(&format!("{some_v}|{many}|{made}|dIr|ydI")),
+        after_consonant: regex(&format!("{some}|{many}|{made}|[dt]Ir|[dt]I|mIs")),
+        after_vowel: regex(&format!("{some_v}|{many}|{made}|dIr|ydI|ymIs")),
         la_verb: regex(&format!("lA(?:n|s|t|stIr|ndIr)?{}", verb("[dt]"))),
+        // With the verb's own vowel, which it loses before -yor: bekledik, bekliyoruz.
         of_verbs: regex(&format!("{}|A{}", verb("[dt]"), verb("d"))),
     }
 });
@@ -54,6 +76,16 @@ static ENDINGS: LazyLock<Endings> = LazyLock::new(|| {
 /// Whether this can be what stands behind the apostrophe of a name.
 pub fn is_ending(folded: &str) -> bool {
     ENDINGS.after_consonant.is_match(folded) || ENDINGS.after_vowel.is_match(folded)
+}
+
+/// Whether the noun `stem` can have this ending, by its last letter alone.
+fn fits_noun(stem: &str, ending: &str) -> bool {
+    let endings = if stem.bytes().last().is_some_and(vowel) { &ENDINGS.after_vowel } else { &ENDINGS.after_consonant };
+    ending.is_empty() || takes_ki(stem, ending) || endings.is_match(ending)
+}
+
+fn takes_ki(stem: &str, ending: &str) -> bool {
+    matches!(ending, "ki" | "ku") && TIMES.contains(&stem)
 }
 
 /// A word of the query or of a text.
@@ -73,6 +105,49 @@ impl Word<'_> {
         };
         self.written.chars().filter(|c| !super::is_mark(*c)).map(lower)
     }
+
+    /// Whether it can start with a word of the lists. "başın" does not with "basın", but "basin" may, typed without marks.
+    fn starts_with(&self, listed: &str) -> bool {
+        let same = |(wanted, letter): (char, char)| wanted == letter || (letter.is_ascii() && super::fold(wanted) == super::fold(letter));
+        self.folded.len() >= listed.chars().count() && listed.chars().zip(self.letters()).all(same)
+    }
+
+    /// The one of WHOLE_WORDS that it is, or is a form of.
+    fn whole_word(&self) -> Option<&'static str> {
+        WHOLE_WORDS.iter().copied().find(|whole| {
+            self.starts_with(whole) && {
+                let (stem, ending) = self.folded.split_at(whole.chars().count());
+                // "kendini" and "pazartesinden" have endings that others do not have. Nothing else starts like the long ones.
+                stem == "kendi" || stem.len() > 7 || fits_noun(stem, ending)
+            }
+        })
+    }
+
+    fn whole_verb(&self) -> Option<&'static str> {
+        WHOLE_VERBS.iter().copied().find(|whole| {
+            let length = whole.chars().count();
+            if self.starts_with(whole) {
+                let (stem, ending) = self.folded.split_at(length);
+                return fits_noun(stem, ending) || ENDINGS.of_verbs.is_match(ending);
+            }
+            // başlıyoruz
+            whole.strip_suffix(vowel_letter).is_some_and(|start| self.starts_with(start)) && loses_its_vowel(&self.folded[length - 1..])
+        })
+    }
+
+    /// With its marks, because "iste" (ask for) is not "işte".
+    fn is_little(&self) -> bool {
+        NO_STEMS.iter().any(|little| self.letters().eq(little.chars()))
+    }
+}
+
+/// Whether this follows a verb without its last vowel: "başl" and "ıyoruz".
+fn loses_its_vowel(ending: &str) -> bool {
+    ending.starts_with(['i', 'u']) && ending[1..].starts_with("yor")
+}
+
+fn vowel_letter(c: char) -> bool {
+    c.is_ascii() && vowel(c as u8)
 }
 
 fn vowel(c: u8) -> bool {
@@ -151,7 +226,7 @@ impl Pair<'_> {
 
     fn of_a_noun(&self, i: usize) -> bool {
         let (stem, ending) = self.parts(i);
-        if ending.is_empty() {
+        if ending.is_empty() || takes_ki(stem, ending) {
             return true;
         }
         // "birim", "dilim" and "sürüm" are words of their own; "işimiz" is not.
@@ -159,8 +234,7 @@ impl Pair<'_> {
         if (mine && self.length < 4) || !self.voiced_alike(i) || !self.in_harmony(i) {
             return false;
         }
-        let endings = if stem.bytes().last().is_some_and(vowel) { &ENDINGS.after_vowel } else { &ENDINGS.after_consonant };
-        endings.is_match(ending) || (self.length >= LA_VERB_LETTERS && ENDINGS.la_verb.is_match(ending))
+        fits_noun(stem, ending) || (self.length >= LA_VERB_LETTERS && ENDINGS.la_verb.is_match(ending))
     }
 
     fn of_a_verb(&self, i: usize) -> bool {
@@ -177,19 +251,42 @@ impl Pair<'_> {
 
     fn same_word(&self) -> bool {
         let ((stem, end_a), (_, end_b)) = (self.parts(0), self.parts(1));
-        if NO_STEMS.contains(&stem) {
+        if self.words.iter().any(|word| NO_STEMS.iter().any(|little| little.chars().count() == self.length && word.starts_with(little))) {
             return false;
         }
         let both = |fits: &dyn Fn(usize) -> bool| fits(0) && fits(1);
         let bare = end_a.is_empty() || end_b.is_empty();
+        // Of the last letters of verbs only t changes: gitti, gidiyor.
+        let changes = !self.changed || stem.ends_with(['t', 'd']);
+        let root = match stem {
+            "ed" => "et",
+            "gid" => "git",
+            stem => stem,
+        };
+        let only_verb = VERBS.contains(&root);
+        if (only_verb || VERBS_AND_NOUNS.contains(&root)) && changes && both(&|i| self.parts(i).1.is_empty() || self.of_a_verb(i)) {
+            return true;
+        }
+        if only_verb {
+            return false;
+        }
         let letters = stem.as_bytes();
         if self.length == 2 {
-            // iş, ev, ay
-            return bare && vowel(letters[0]) && !vowel(letters[1]) && both(&|i| self.of_a_noun(i));
+            if self.changed {
+                return false;
+            }
+            // ödedi, ödüyor: the verb has lost its vowel in the one, so its two letters are not the whole of it.
+            let lost = |i: usize, j: usize| self.parts(i).1.starts_with(['a', 'e']) && loses_its_vowel(self.parts(j).1);
+            if vowel(letters[0]) && !vowel(letters[1]) && (lost(0, 1) || lost(1, 0)) && both(&|i| self.of_a_verb(i)) {
+                return true;
+            }
+            // iş, ev, ay; su, suyu, suyun
+            let short = stem == "su" || (vowel(letters[0]) && !vowel(letters[1]));
+            return bare && short && both(&|i| self.of_a_noun(i) || (stem == "su" && self.parts(i).1 == "yun"));
         }
         if !bare {
-            // yaptık, yapacağız; of the last letters only t changes: gitti, gidiyor
-            if (!self.changed || stem.ends_with(['t', 'd'])) && both(&|i| self.of_a_verb(i)) {
+            // yaptık, yapacağız
+            if changes && both(&|i| self.of_a_verb(i)) {
                 return true;
             }
             // No word stands alone here, so the stem may be none: "soru" and "sorun" have no "sor" in common, and
@@ -216,25 +313,73 @@ fn with_lost_vowel(word: &str) -> Option<String> {
     })
 }
 
+/// "zammı" as "zamı", so that it starts like "zam".
+fn with_single_letter(word: &str) -> Option<String> {
+    DOUBLE_A_LETTER.iter().find_map(|(single, double)| {
+        let rest = word.strip_prefix(double).filter(|rest| starts_with_vowel(rest))?;
+        Some(format!("{single}{rest}"))
+    })
+}
+
+/// "başla" and "başlıyoruz", "öde" and "ödedik", "gönder" and "gönderdik": a verb without any ending and one with an
+/// ending that no noun has.
+fn of_a_bare_verb(verb: &str, form: &str) -> bool {
+    if verb.len() > 4 && !verb.ends_with(vowel_letter) {
+        return form.strip_prefix(verb).is_some_and(|ending| ENDINGS.of_verbs.is_match(ending));
+    }
+    let Some(stem) = verb.strip_suffix(['a', 'e']).filter(|stem| stem.len() >= 2) else { return false };
+    if let Some(ending) = form.strip_prefix(verb) {
+        let like_a_noun = ending.starts_with('m') && !matches!(ending, "mak" | "mek");
+        return !like_a_noun && !ending.starts_with('t') && ENDINGS.of_verbs.is_match(ending);
+    }
+    form.strip_prefix(stem).is_some_and(loses_its_vowel)
+}
+
+/// Whether one of them is a form of a whole word and the other is not: "toplantı" and "toplam" only begin alike.
+pub fn apart(a: Word, b: Word) -> bool {
+    a.whole_word() != b.whole_word()
+}
+
 /// Whether two words are forms of the same Turkish word.
 pub fn same_word(a: Word, b: Word) -> bool {
     if a.folded == b.folded {
         return true;
     }
-    let unlike = |word: &str| !word.is_ascii() || word.len() < 2 || NO_STEMS.contains(&word);
-    if unlike(a.folded) || unlike(b.folded) || a.folded[..2] != b.folded[..2] {
+    let unlike = |word: Word| !word.folded.is_ascii() || word.folded.len() < 2 || word.is_little();
+    if unlike(a) || unlike(b) || a.folded.as_bytes()[0] != b.folded.as_bytes()[0] {
         return false;
     }
-    let (full_a, full_b) = (with_lost_vowel(a.folded), with_lost_vowel(b.folded));
-    // The letters of a word that got its vowel back no longer stand where they were written.
-    let a = full_a.as_deref().map_or(a, |full| Word { folded: full, written: full });
-    let b = full_b.as_deref().map_or(b, |full| Word { folded: full, written: full });
+    // The stem of a whole word is not shorter than the word.
+    let whole = |word: Word| word.whole_word().or_else(|| word.whole_verb());
+    let least = match (whole(a), whole(b)) {
+        (Some(x), Some(y)) => return x == y,
+        (x, y) => x.or(y).map_or(2, |whole| whole.chars().count()),
+    };
+    if related(a, b, least) {
+        return true;
+    }
+    let restored = |word: Word| with_lost_vowel(word.folded).or_else(|| with_single_letter(word.folded));
+    let (full_a, full_b) = (restored(a), restored(b));
+    if full_a.is_none() && full_b.is_none() {
+        return false;
+    }
+    // The letters of a restored word no longer stand where they were written. As a capital, I says nothing about ı and i.
+    let (written_a, written_b) = (full_a.as_deref().map(|full| full.replace('i', "I")), full_b.as_deref().map(|full| full.replace('i', "I")));
+    let a = full_a.as_deref().zip(written_a.as_deref()).map_or(a, |(folded, written)| Word { folded, written });
+    let b = full_b.as_deref().zip(written_b.as_deref()).map_or(b, |(folded, written)| Word { folded, written });
+    a.folded == b.folded || related(a, b, least)
+}
+
+/// Whether they have a stem of at least `least` letters in common.
+fn related(a: Word, b: Word, least: usize) -> bool {
     let common = a.folded.bytes().zip(b.folded.bytes()).take_while(|(x, y)| x == y).count();
     // kitap and kitabı: the hard letter ends the word or stands before a consonant, the soft one before a vowel.
     let turns = |hard: &str, into: &str| {
         let letter = |word: &str| word.as_bytes().get(common).copied();
         letter(hard).and_then(soft).is_some_and(|c| letter(into) == Some(c)) && !starts_with_vowel(&hard[common + 1..]) && starts_with_vowel(&into[common + 1..])
     };
-    let pair = |length, changed| Pair { words: [a, b], length, changed }.same_word();
-    ((turns(a.folded, b.folded) || turns(b.folded, a.folded)) && pair(common + 1, true)) || (2..=common).rev().any(|length| pair(length, false))
+    let pair = |length, changed| length >= least && Pair { words: [a, b], length, changed }.same_word();
+    ((turns(a.folded, b.folded) || turns(b.folded, a.folded)) && pair(common + 1, true))
+        || (2..=common).rev().any(|length| pair(length, false))
+        || [(a.folded, b.folded), (b.folded, a.folded)].iter().any(|(verb, form)| verb.len() >= least && of_a_bare_verb(verb, form))
 }

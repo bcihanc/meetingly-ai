@@ -1,0 +1,387 @@
+# Pairs from the review of the first version, word for word. The Turkish ones were written without looking at the rule,
+# the English ones to find where it fails.
+# A line is a word that is searched for, the words it should find, and behind | the ones it should not.
+
+[Turkish]
+fatura: faturayı faturalandırma faturalarımızı | fatih
+sipariş: siparişlerin siparişi | sipahi
+stok: stoğu stokta stokları | stokholm
+teklif: teklifimiz tekliflerini | teknik tekstil
+bütçe: bütçemizi bütçesinden | bütün
+ödeme: ödemeler ödemesini | ödenek
+borç: borcu borçlarımız | borsa
+kâr: kârı kârımız karlılık | kararı karşı karışık kart kargo
+kar: karı | karar kart karışık karşı kargo kariyer
+ihraç: ihracı | ihracat ihale
+hedef: hedeflerimiz hedefimize | hediye
+proje: projeyi projelerde | projeksiyon
+ekip: ekibi ekibimiz ekipler | ekipman
+grup: grubu gruplar | gurur
+talep: talebi taleplerini | talimat
+hesap: hesabı hesaplar hesabımıza | hesaplı
+rapor: raporu raporlama | raptiye
+sonuç: sonucu sonuçlar | sonuncu
+süreç: süreci süreçte | sürekli
+destek: desteği desteklemek | destan
+kayıt: kaydı kayıtlar | kayıp kaydırma
+onay: onayı onayladık | onarım
+izin: izni izinler | izlenim izmir
+şehir: şehri şehirde | şehit
+ağ: ağı ağa | ağaç ağır ağustos ağrı
+iş: işi işler işimiz işleri işten | işte işaret istek isim işitme
+su: suyu suları | sunum suç sunucu susmak
+fiyat: fiyatlar fiyatlandırma fiyatını | fiyasko
+müşteri: müşterinin müşterilerimizden | müşterek
+satış: satışlar satıştan satışın | satır
+toplantı: toplantıda toplantılarımız | toplam toplum
+sözleşme: sözleşmeyi sözleşmesinde | sözlü
+gün: günü günler günlük | güncel güncelleme güney gündem günaydın günah
+hafta: haftaya haftalık haftanın | hafif
+ay: ayda aylık ayı aylar | aynı ayrı ayar ayırdık ayşe aydın ayna
+yıl: yılı yıllık yıllar | yılmaz yıldız yılbaşı
+sürüm: sürümü sürümde | sürücü sürü
+hata: hatayı hatalar hataları | hatırlatma hat
+kod: kodu kodlar | kodak
+sunucu: sunucular sunucuyu | sunum
+Can: Can'ın Can'a Canın | canlı canlıya canım
+Deniz: Deniz'in Denizin | denizli denizcilik
+Ahmet: Ahmet'e Ahmetin | ahşap
+Ayşe: Ayşe'nin Ayşenin | ayşegül
+Mehmet: Mehmet'le Mehmete | mehtap
+Ali: Ali'nin Aliye | alış alım alınan alüminyum aliminyum
+Ege: Ege'nin | eğer eğitim egemen
+Eda: Eda'ya | edat edebiyat
+Emin: Emin'e | emine eminim
+Onur: Onur'un | onun onura
+Özge: Özge'nin | özgeçmiş özgün
+Kaan: Kaan'ın | kanal
+Ece: Ece'ye | ecel
+Sevgi: Sevgi'nin | sevgili
+Barış: Barış'a | barışçıl
+Umut: Umut'un | umutsuz
+Derya: Derya'nın | deri
+Koç: Koç'un | koca kocaman koçan
+Mert: Mert'in | mertebe
+sprint: sprint'i sprintte sprintin | spring
+deploy: deploy'u deployu deploymentı | deposu
+release: release'i release'ler | relax
+backend: backend'de backendi | backlog
+API: API'yi API'ler apinin | apartman
+KDV: KDV'yi KDV'si |
+demo: demoyu demolar | demokrasi demir
+feedback: feedbackleri | federal
+task: taskları task'ı | taşkın taslak
+bug: bugları bug'ı | bugün
+server: server'ı serverlar | servet service
+data: datalar datayı | database date
+link: linkler linki | linkedin
+mail: mailler maili | maliye
+log: logu logları | logo lojistik
+form: formu formlar | format formül formalite
+pro: | proje problem program
+team: | teams
+lead: leadler lead'leri | leader
+ürün: ürünü ürüne urunler | üretim ürkek
+karar: kararı kararlar | karargah kara
+hak: hakkı haklar | hakan hakem
+rol: rolü roller | rota
+kontrol: kontrolü kontrolleri | kontrat
+al: aldık alacağız alalım alıyoruz | altı alt ali altyapı alman alarm
+aç: açtık açıyoruz açalım | acil acı açı acele
+yap: yapıyoruz yaptık yapacağız yapalım | yapay yaprak
+ver: verdik veriyoruz verelim | veri vergi versiyon verim
+kur: kurduk kurulum kuruyoruz | kurum kurs kural kurumsal
+gel: geldi geliyor gelecek | gelir gelişme gelenek gelin
+gör: gördük görüyoruz | görev görüş görsel
+sat: sattık satıyoruz | satır saat satın sathi
+sor: sorduk soruyoruz | soru sorun sorumlu
+al: | alan
+gönder: gönderdik gönderiyoruz gönderelim | gondol
+göndermek: gönderdik gönderiyoruz |
+gelmek: geldi geliyor |
+gitmek: gidiyor gitti |
+almak: aldık alıyoruz |
+vermek: verdik veriyoruz |
+yapmak: yaptık yapıyoruz |
+ertelemek: erteledik erteliyoruz ertelendi |
+ertele: erteliyoruz erteledik |
+başla: başlıyoruz başladık başlayalım | başlık
+onayla: onaylıyoruz onayladı |
+bekle: bekliyoruz bekledik |
+planla: planlıyoruz planladık |
+hazırla: hazırlıyoruz hazırladık | hazır
+öde: ödüyoruz ödedik | ödül
+iste: istiyoruz istedi | istanbul istatistik
+çalış: çalışıyoruz çalıştık | çalı
+zam: zammı zamlar zamlı | zaman
+hat: hattı hatlar | hata hatırlatma
+ad: adı adını | adam adet aday adres
+not: notu notlar | noter notebook
+mal: malı mallar | mali maliyet maliye
+kira: kirayı kiralar | kiraz
+personel: personeli personelin | person
+bayi: bayiler bayii bayilerimiz | bayındır bay
+depo: depoya depoda deposunda | deprem
+araç: aracı araçlar araçlarımızı | ara arazi
+üretim: üretimde üretimi | üretken
+faiz: faizi faizler | faik
+vergi: vergiler vergiyi | veri
+banka: bankalar bankaya | bankacılık bank
+çek: çeki çekler | çekirdek ceket
+pay: payı paylar | paylaş paylaşım paydaş
+pazar: pazarı pazarda | pazartesi pazarlama
+oran: oranı oranlar | orantı
+plan: planı planlar planladık | planet
+soru: sorular soruyu | sorun sorumlu sorumluluk
+sorun: sorunu sorunlar | soru
+kişi: kişiler kişiyle | kısım
+gelir: gelirleri gelirimiz | gelişim
+gider: giderleri giderler | giderek
+tarih: tarihi tarihte | tarif
+saat: saatte saati saatlik | sat
+on: ondan | ön önce onay online onur onlar
+ön: önü önde | on öneri önce önemli onu
+oldu: | öldü
+bu: | buton bugün bütçe bura
+bir: | birim birlik birikim biriktir
+para: parayı paralar | parti parça paralel parametre
+test: testi testler | testere
+bilgi: bilgiler bilgiyi | bilgisayar
+son: | sonuç sonra soner sone
+ek: eki ekler ekte | ekip ekran ekim ekonomi eksik
+el: eli elde | elif eleman elektrik elbise
+et: ettik ediyoruz | etki etkinlik etiket
+üç: üçü | ucuz uçak uçuş ücret
+üst: üstü | usta üstün
+yer: yeri yerler | yerel yerli
+kal: kaldı kalıyor | kalite kalem kalın
+kat: katı katlar | katman katkı katalog kategori katılım
+bak: baktık bakıyoruz | bakan bakım bakiye bakır
+sıra: sırası sırayla | şirket sır
+yan: yanı | yani yanlış yanıt yangın
+yarı: yarısı | yarın yarış yardım
+yarın: yarına yarınki | yarı
+tek: | teklif teknik tekrar tekstil teker
+kim: kimin kime | kimya kimse
+tam: | tamam tamir tamamen tamamlandı
+çok: | coğrafya çöküş
+var: vardı varmış | varlık vardiya varsayım
+yok: yoktu | yokuş yokla
+yol: yolu yollar | yolcu
+dış: dışı | diş disk dış'ı
+kış: kışı kışın | kısa kisi
+kısa: | kısım kasa
+kasa: kasaya kasada | kasap kasaba
+masa: masada masalar | masaj masaüstü
+marka: markalar markamız | market
+firma: firmalar firmayı | firmware
+fikir: fikrimiz fikri fikirler | fikret
+süre: süresi sürede | süreç sürekli
+yazı: yazılar yazıyı | yazılım yazıcı yazık
+yaz: yazdık yazıyoruz | yazılım yazıcı yazık
+görev: görevi görevler | görevli
+taraf: tarafı taraflar | taraftar
+baş: başı | basın basit basamak başarı başka başkan başvuru
+boş: boşu | bosna boşan
+kan: kanı | kanal kanun kanıt
+kol: kolu kollar | kolay koli kolon koltuk
+top: topu toplar | toplam toplantı toptan
+mod: modu modlar | model modern modül modem
+kap: kabı kaplar | kapı kapat kapasite kapsam kabul
+sen: senin | sene sensör senet
+biz: bize bizim | bizzat
+senet: senedi senetler | senaryo
+vade: vadeli vadesi | vadi vaat
+kent: kenti kentte | kendi
+geç: geçtik geçiyoruz | gece geçici geçerli
+suç: suçu | sucuk
+güç: gücü | güçlük
+inanç: inancı | inan
+ilaç: ilacı ilaçlar | ilan
+amaç: amacı amaçlar | amca
+kitap: kitabı kitaplar | kitle
+renk: rengi renkler | renault
+model: modeli modeller | modem
+sistem: sistemi sistemler | sisli
+lisans: lisansı lisanslar | lisan
+kargo: kargoyu kargolar | karga
+acente: acenteler acenteye | ace
+ithalat: ithalatı ithalatta | itiraz
+mutabakat: mutabakatı mutabakata | mutabık
+tahsilat: tahsilatı tahsilatlar | tahsis
+şube: şubeler şubeye subede | şubat
+ocak: ocakta | ocağı
+mart: martta | martı
+ekim: ekimde | ekip
+kasım: kasımda | kasa
+nisan: nisanda | nişan
+hukuk: hukuki hukuka | huzur
+cevap: cevabı cevaplar | ceviz
+sebep: sebebi sebepler | sebze
+kalıp: kalıbı kalıplar | kalın
+dosya: dosyayı dosyalar | dost
+arıza: arızayı arızalar | arazi
+aciliyet: aciliyeti | acil
+bayi: bayiyi bayinin bayimiz bayilere bayilerin bayiden |
+zam: zamma zammın zamlar zamdan | zamanı zaman
+hak: hakkımız hakkını haklar | hakikaten
+istasyon: istasyonu istasyonlar istasyona |
+bug: bug'lar buglar bugın | bugün bugünkü bugüne
+veri: verileri veriler veriyi verinin | verim verdik verildi verir
+web: webde websitesi |
+app: app'i applar | aptal
+update: updatei updateler update'i |
+deal: deal'ı dealler deallar |
+lead: lead'ler leadleri leadin |
+team: teamler teamin |
+sale: saleler |
+file: filelar fileı |
+bütçe: bütçemiz bütçeye bütçede |
+kâr: kârımız kârlı kârlılık kâra | karar kara
+kâr: | karı
+satın: satınalma | satır
+alacak: alacaklar alacağı alacağımız | alan
+verecek: vereceği |
+izin: iznin izinli izne |
+oy: oyu oylar oylama | oyun
+üye: üyeler üyesi üyelik |
+ürün: ürüncü ürünsüz | ürün
+şirket: şirketi şirketimiz şirketler şirketin | şiir
+yönetici: yöneticiler yöneticisi | yön
+yönetim: yönetimi yönetime |
+ihale: ihaleyi ihaleler ihalede | ihtiyaç
+sözleşme: sözleşmenin sözleşmeler |
+başlamak: başlıyoruz başladık başlayacağız başlayalım |
+bitirmek: bitirdik bitiriyoruz bitirelim |
+görüşmek: görüştük görüşüyoruz görüşelim |
+karar: kararımız kararlaştırdık karara |
+bilgi: bilgilendirme bilgisi bilgiyi |
+maliyet: maliyeti maliyetler |
+masraf: masrafı masraflar |
+iade: iadeyi iadeler iadesi |
+indirim: indirimi indirimler |
+iskonto: iskontoyu iskontolar |
+yorum: yorumu yorumlar |
+durum: durumu durumlar durumda |
+bölge: bölgesi bölgeler bölgeye |
+bölüm: bölümü bölümler |
+saha: sahada sahaya sahası |
+ay: ayın aydan aylar ayki | ayak
+hafta: haftanın haftada haftaki haftası |
+dün: dünkü | dünya
+yarın: yarınki yarına |
+bugün: bugünkü bugüne |
+pazartesi: pazartesiye pazartesinden |
+şubat: şubatta şubata |
+mart: martta marta martın | market
+mayıs: mayısta |
+eylül: eylülde eylüle |
+Ayşe: Ayşe Ayşeyle | ayşen
+Fatma: Fatmanın | fatura
+Mustafa: Mustafanın |
+Zeynep: Zeynebin Zeynepin Zeynep'in |
+Burak: Burakın Burağın |
+Serdar: Serdarın Serdara | serbest
+Selim: Selimin | selin
+Nur: Nur'un Nurun |
+Efe: Efenin |
+Alp: Alpin |
+Tuna: Tunanın |
+Ata: Atanın | atadık ataması
+Su: Su'nun | sunum
+İnci: İncinin | inceleme
+Güven: Güvenin | güvenlik güvenli
+Bilge: Bilgenin | bilgi
+Yağmur: Yağmurun |
+Ersin: Ersinin |
+
+[Turkish verbs]
+almak: aldık alıyoruz alacağız alınacak |
+vermek: verdik veriyoruz verilecek |
+başlamak: başlıyoruz başladık başlayacağız başlanacak | başlık
+etmek: ettik ediyoruz edecek |
+olmak: oldu olacak oluyor |
+açmak: açtık açıyoruz |
+satmak: sattık satıyoruz satıldı |
+geçmek: geçtik geçiyoruz geçecek |
+çıkmak: çıktı çıkıyor çıkacak |
+kurmak: kurduk kuruyoruz kurulacak |
+yapmak: yaptık yapıyoruz yapılacak yapıldı |
+gitmek: gittik gidiyoruz gidecek |
+ödemek: ödedik ödüyoruz ödenecek |
+beklemek: bekledik bekliyoruz beklenen |
+istemek: istedik istiyoruz istenen |
+çözmek: çözdük çözüyoruz çözüldü |
+yazmak: yazdık yazıyoruz yazıldı |
+bakmak: baktık bakıyoruz |
+aldık: alıyoruz alacağız |
+verdi: veriyor verecek vermiş |
+çıktı: çıkıyor çıkacak |
+ödedi: ödüyor ödeyecek ödenmiş |
+bekliyoruz: bekledik bekleyecek |
+yapıldı: yapılacak yapıyoruz |
+söz: sözü sözler sözleri | sözleşme sözlük
+fiyat: fiyatlandırma |
+müdür: müdürü müdürler müdüre |
+liste: listeyi listeler |
+açılış: açılışı açılışta |
+gecikme: gecikmeyi gecikmeler |
+kapanış: kapanışı |
+taşeron: taşeronlar |
+tedarikçi: tedarikçiler tedarikçinin tedarikçiyle |
+bütçe: bütçelerimiz |
+şikayet: şikayetler şikâyeti şikâyetler |
+kâğıt: kağıdı kağıtlar kağıt |
+hâlâ: hala |
+
+[English]
+invoice: invoicing invoiced | invest involve
+estimate: estimates estimated | establish
+deadline: deadlines | deal dead
+payment: payments | paying
+discount: discounts discounted | discuss
+engineer: engineers engineering | engine
+approve: approved approval | approach appropriate
+launch: launched launching | lunch
+integrate: integration integrated | interest
+document: documents documentation | docker
+manage: manager management | manual
+hire: hired hiring | her
+task: tasks | taste
+sale: sales | salt
+user: users | use
+bug: bugs | budget begun
+date: dates | data
+fix: fixed fixes | fixture
+Tim: | time timing times
+Sid: | side sidebar
+sit: | site
+win: wins | wine window
+min: mins | mine mini
+bit: bits | bite
+rid: | ride
+men: | menu mene
+car: cars | care card
+pen: pens | penalty
+an: | ana and any
+as: | ask asap asia
+in: | ini into
+at: | ata attack
+let: lets | letter lets
+end: ends ended | endure endpoint
+all: | alley ally
+add: adds added | address
+set: sets setting | setup settle
+get: gets getting | together
+lin: | line lines
+old: older | olden
+bar: bars | bare
+part: parts | party partner
+ship: ships shipped | shirt
+note: notes noted | nothing
+code: codes coded | codec
+model: models | modem modern
+port: ports | portal
+role: roles | roll
+rate: rates | rather
+cart: carts | carton
