@@ -9,7 +9,7 @@
 //! there is no error either: every sample is zero.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::AnyObject;
 use objc2::AnyThread;
 use objc2_core_audio::{
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
@@ -21,7 +21,7 @@ use objc2_core_audio::{
 };
 use objc2_core_audio_types::{kAudioFormatFlagIsFloat, kAudioFormatLinearPCM, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
 use objc2_core_foundation::CFDictionary;
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString};
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,7 +82,8 @@ unsafe impl Send for Parts {}
 
 impl SystemTap {
     pub fn make() -> Result<SystemTap, String> {
-        if AnyClass::get(c"CATapDescription").is_none() {
+        // The class is older than the functions, and a call of a function that is not there ends the app.
+        if !NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 14, minorVersion: 2, patchVersion: 0 }) {
             return Err("this version of macOS has no taps".into());
         }
         OPEN.fetch_add(1, Ordering::SeqCst);
