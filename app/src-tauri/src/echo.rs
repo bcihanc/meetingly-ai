@@ -3,7 +3,7 @@
 //!
 //! The work is done by the echo canceller of WebRTC (sonora). It learns the way from the loudspeaker to the microphone by
 //! itself, up to half a second, and needs a few seconds of the other side for that. Nothing else of WebRTC is used: no
-//! noise suppression and no gain.
+//! noise suppression and no gain. The app asks for it on a Mac with an Apple chip only (`features` in app.rs).
 
 use crate::asr_spike::{read_wav16, write_wav_mono16};
 use sonora::config::EchoCanceller;
@@ -12,12 +12,17 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// 10 ms at 16 kHz, the piece that the canceller works on.
 const FRAME: usize = 160;
-/// It has failed so often that the reason will not pass. The sound goes on as it comes then.
+/// The canceller hands the sound on 8 ms later.
+pub const HELD_BACK: usize = 128;
+/// After so many failures in a row the reason will not pass. The sound goes on as it comes then.
 const GIVE_UP: u32 = 10;
 
 pub struct EchoRemover {
     canceller: AudioProcessing,
+    /// In a row.
     failures: u32,
+    /// Whether the log knows that it fails.
+    told: bool,
 }
 
 fn canceller() -> AudioProcessing {
@@ -30,7 +35,7 @@ fn canceller() -> AudioProcessing {
 
 impl EchoRemover {
     pub fn new() -> EchoRemover {
-        EchoRemover { canceller: canceller(), failures: 0 }
+        EchoRemover { canceller: canceller(), failures: 0, told: false }
     }
 
     /// Takes `other` out of `microphone`. Both are of the same time and equally long, a multiple of 10 ms.
@@ -41,12 +46,18 @@ impl EchoRemover {
             }
             // A lost sentence is worse than an echo, so nothing that goes wrong in there may stop the sound.
             match catch_unwind(AssertUnwindSafe(|| self.frame(microphone, other))).unwrap_or(Err("it broke off".into())) {
-                Ok(clean) => microphone.copy_from_slice(&clean),
+                Ok(clean) => {
+                    microphone.copy_from_slice(&clean);
+                    self.failures = 0;
+                }
                 Err(why) => {
-                    if self.failures == 0 {
+                    if !std::mem::replace(&mut self.told, true) {
                         crate::warn!("echo", "not removed: {why}");
                     }
                     self.failures += 1;
+                    if self.failures == GIVE_UP {
+                        crate::warn!("echo", "given up until a side is opened again");
+                    }
                     // What the old one has learnt can be broken too.
                     self.canceller = canceller();
                 }
@@ -84,11 +95,18 @@ pub(crate) mod tests {
 
     const SECOND: usize = 16_000;
 
+    impl EchoRemover {
+        /// Hands on the microphone as it comes.
+        pub(crate) fn that_gave_up() -> EchoRemover {
+            EchoRemover { failures: GIVE_UP, ..EchoRemover::new() }
+        }
+    }
+
     /// Always the same numbers, from 0 to 1.
-    struct Dice(u32);
+    pub(crate) struct Dice(pub(crate) u32);
 
     impl Dice {
-        fn roll(&mut self) -> f32 {
+        pub(crate) fn roll(&mut self) -> f32 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 17;
             self.0 ^= self.0 << 5;
@@ -148,7 +166,8 @@ pub(crate) mod tests {
     #[test]
     fn the_other_side_alone_is_gone() {
         let other = speech(15, 1);
-        for delay in [30, 120, 250] {
+        // The last one is as late as an echo can come when the mixer lets the microphone wait and the room is slow.
+        for delay in [30, 120, 250, 450] {
             let microphone = through_a_room(&other, delay);
             let left = decibels(&cleaned(&microphone, &other, 1600)[5 * SECOND..], &microphone[5 * SECOND..]);
             assert!(left < -25.0, "{delay} ms behind: {left} dB");
@@ -188,20 +207,22 @@ pub(crate) mod tests {
 
     #[test]
     fn what_cannot_be_cleaned_goes_on_as_it_came_and_is_logged_once() {
-        let told = || crate::logger::lines().iter().filter(|line| line.contains("[echo] not removed")).count();
+        let says = |what: &str| crate::logger::lines().iter().filter(|line| line.contains(&format!("[echo] {what}"))).count();
         let other = speech(12, 1);
         let mut microphone = through_a_room(&other, 30);
         microphone[2 * SECOND..2 * SECOND + FRAME].fill(f32::NAN);
+        // And one bad block now and then, which is no reason to give up.
+        (0..GIVE_UP as usize * 2).for_each(|n| microphone[2 * SECOND + (n + 2) * 4 * FRAME] = f32::NAN);
         let out = cleaned(&microphone, &other, 1600);
         assert!(out[2 * SECOND..2 * SECOND + FRAME].iter().all(|x| x.is_nan()), "that block");
-        assert!(out[2 * SECOND + FRAME..].iter().all(|x| x.is_finite()), "and no other");
+        assert_eq!(out.iter().filter(|x| x.is_nan()).count(), microphone.iter().filter(|x| x.is_nan()).count(), "and no other");
         assert!(decibels(&out[7 * SECOND..], &microphone[7 * SECOND..]) < -25.0, "the next ones are cleaned again");
-        assert_eq!(told(), 1);
+        assert_eq!((says("not removed"), says("given up")), (1, 0));
         // A whole second of it: it is given up, and the user is still heard.
         microphone[..SECOND].fill(f32::NAN);
         let out = cleaned(&microphone, &other, 1600);
         assert!(out[SECOND..2 * SECOND] == microphone[SECOND..2 * SECOND]);
-        assert_eq!(told(), 2, "once for each remover");
+        assert_eq!((says("not removed"), says("given up")), (2, 1), "once for each remover");
     }
 
     #[test]

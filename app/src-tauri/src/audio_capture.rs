@@ -4,8 +4,8 @@
 //! "microphone": the default or chosen input device. "system": what the user hears (WASAPI loopback on Windows,
 //! a CoreAudio tap on macOS 14.6+, see system_tap.rs, nothing on Linux). "both": one per channel. On Linux the other side
 //! is heard through a "Monitor of …" device that is chosen as the microphone.
-//! What the microphone hears of the other side is taken out while both are captured (echo.rs). Not carried over from the
-//! browser: noise suppression and automatic gain on the microphone.
+//! On a Mac with an Apple chip, what the microphone hears of the other side is taken out while both are captured (echo.rs).
+//! Not carried over from the browser: noise suppression and automatic gain on the microphone, and elsewhere the echo too.
 //!
 //! Devices come and go in the middle of a meeting. One thread owns the streams: it opens a side again when its device
 //! is gone or another one is the right one now, and says so while a side is missing. Another thread mixes what comes
@@ -15,7 +15,7 @@
 //! devices are looked at every second. The tap of a Mac hears every output, but a new output can bring another rate. On
 //! Linux "default" is a device of the sound server, which follows by itself.
 
-use crate::echo::EchoRemover;
+use crate::echo::{EchoRemover, HELD_BACK};
 use crate::i18n::t;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
@@ -32,8 +32,8 @@ const CHUNK_FRAMES: usize = 1600;
 const LEVEL_EVERY: Duration = Duration::from_millis(120);
 /// A captured side that falls this far behind the other is padded with silence instead of holding the chunk.
 const MAX_LAG_FRAMES: usize = 4 * CHUNK_FRAMES;
-/// A microphone that would run ahead of the other side is held back by this much more than it has to be.
-const HOLD_FRAMES: usize = CHUNK_FRAMES;
+/// Where the microphone is put behind the other side when the two have come apart: 100 ms.
+const APART_FRAMES: usize = CHUNK_FRAMES;
 /// When neither side delivers anything for this long, silence takes its place.
 const MAX_LAG: Duration = Duration::from_millis(400);
 /// The mixing thread looks for new sound this often, so it needs little longer to hand on its last.
@@ -719,16 +719,15 @@ impl Mixer {
 
     fn collect(&mut self) {
         let mut came = false;
-        let before = self.waiting[Side::Microphone as usize].len();
-        // The microphone last: what it hears of the other side must not be here before the other side itself.
-        for (track, waiting) in self.tracks.iter_mut().zip(&mut self.waiting).rev() {
+        let before = [0, 1].map(|side| self.waiting[side].len());
+        for (track, waiting) in self.tracks.iter_mut().zip(&mut self.waiting) {
             let Some(track) = track else { continue };
             let raw = std::mem::take(&mut track.inbox.lock().unwrap().samples);
             came |= !raw.is_empty();
             track.resampler.process(&raw, waiting);
         }
         if self.echo.is_some() {
-            self.hold_microphone_back(before);
+            self.keep_in_step(before);
         }
         // Time goes on when no device delivers anything: the sentence before ends then, and the next one comes later.
         let still = self.fed.elapsed();
@@ -743,15 +742,26 @@ impl Mixer {
         }
     }
 
-    /// An echo is found only behind its sound, and up to half a second behind it. A microphone that begins later than the
-    /// other side, or loses some sound on the way, brings the echo too early from then on. So silence takes the place of
-    /// what is missing, in front of what has just come, and of a little more, because each device brings its sound in
-    /// pieces and has a clock of its own.
-    fn hold_microphone_back(&mut self, before: usize) {
+    /// An echo is found only behind its sound, and up to half a second behind it. A side that opens later than the other, or
+    /// loses sound on the way, comes too early from then on, and the echo is out of reach for the rest of the capture. So
+    /// silence takes the place of what is missing, in front of what that side has just brought. The microphone stays up to
+    /// 200 ms behind the other side: each device brings its sound in pieces and has a clock of its own, and the echo still
+    /// has 300 ms for its way.
+    fn keep_in_step(&mut self, before: [usize; 2]) {
         let [mic, sys] = &mut self.waiting;
-        if mic.len() > before && mic.len() < sys.len() {
-            let missing = sys.len() - mic.len() + HOLD_FRAMES;
-            mic.splice(before..before, std::iter::repeat_n(0.0, missing));
+        let silence_at = |side: &mut Vec<f32>, at: usize, frames: usize| drop(side.splice(at..at, std::iter::repeat_n(0.0, frames)));
+        if mic.len() > before[0] && mic.len() < sys.len() {
+            silence_at(mic, before[0], sys.len() + APART_FRAMES - mic.len());
+        } else if sys.len() > before[1] && mic.len() > sys.len() + 2 * APART_FRAMES {
+            silence_at(sys, before[1], mic.len() - APART_FRAMES - sys.len());
+        }
+    }
+
+    /// Before all that waits goes out. What the remover still holds of the microphone comes out behind it.
+    fn collect_the_rest(&mut self) {
+        self.collect();
+        if self.echo.is_some() {
+            self.waiting[Side::Microphone as usize].extend([0.0; HELD_BACK]);
         }
     }
 
@@ -993,7 +1003,7 @@ fn mix(mut mixer: Mixer, stop: &AtomicBool, hand_on: &mpsc::Receiver<oneshot::Se
     let hand_on_rest = |mixer: &mut Mixer| {
         let asked: Vec<_> = hand_on.try_iter().collect();
         if !asked.is_empty() {
-            mixer.collect();
+            mixer.collect_the_rest();
             while let Some(chunk) = mixer.last_chunk() {
                 send(chunk);
             }
@@ -1111,7 +1121,7 @@ fn start_on<D: Devices>(source: &str, heard: Heard, listeners: Listeners, pace: 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::echo::tests::{decibels, speech, through_a_room};
+    use crate::echo::tests::{decibels, speech, through_a_room, Dice};
     use crate::session::tests::until;
     use std::collections::HashMap;
 
@@ -2013,30 +2023,109 @@ pub(crate) mod tests {
         }
     }
 
+    /// How much of an echo is left, in dB, when one side brings nothing in this time and what it would have brought is lost.
+    fn echo_left(loses: Side, lost: std::ops::Range<usize>, delay_ms: usize) -> f32 {
+        let other = speech(25, 1);
+        let echo = through_a_room(&other, delay_ms);
+        let mut m = Mixer::new([Some(track()), Some(track())]);
+        m.remove_echo(true);
+        let mut out = vec![];
+        for at in (0..other.len()).step_by(160) {
+            for (side, sound) in [(Side::Microphone, &echo), (Side::System, &other)] {
+                if side != loses || !lost.contains(&at) {
+                    m.tracks[side as usize].as_ref().unwrap().inbox.lock().unwrap().samples.extend(&sound[at..at + 160]);
+                }
+            }
+            if at % 640 == 0 {
+                m.collect();
+                out.extend(std::iter::from_fn(|| m.next_chunk()).flat_map(|(you, _)| you));
+            }
+        }
+        decibels(&out[15 * 16_000..], &echo[15 * 16_000..])
+    }
+
     #[test]
     fn an_echo_that_comes_before_its_sound_is_found_all_the_same() {
-        let other = speech(20, 1);
-        let echo = through_a_room(&other, 30);
         // The microphone was opened after the other side, or it stopped for a moment and lost what was said then. All that
         // it brings stands 60 ms and more before the same moment of the other side.
         for (lost, name) in [(0..1440, "opened late"), (80_000..96_000, "stalled")] {
-            let mut m = Mixer::new([Some(track()), Some(track())]);
-            m.remove_echo(true);
-            let mut out = vec![];
-            for at in (0..other.len()).step_by(160) {
-                let [you, them] = [0, 1].map(|side| m.tracks[side].as_ref().unwrap().inbox.clone());
-                if !lost.contains(&at) {
-                    you.lock().unwrap().samples.extend(&echo[at..at + 160]);
-                }
-                them.lock().unwrap().samples.extend(&other[at..at + 160]);
-                if at % 640 == 0 {
-                    m.collect();
-                    out.extend(std::iter::from_fn(|| m.next_chunk()).flat_map(|(you, _)| you));
-                }
-            }
-            let left = decibels(&out[12 * 16_000..], &echo[12 * 16_000..]);
+            let left = echo_left(Side::Microphone, lost, 30);
             assert!(left < -25.0, "{name}: {left} dB");
         }
+    }
+
+    #[test]
+    fn a_late_echo_is_found_also_when_the_other_side_opens_late_or_stalls() {
+        // The microphone is opened first, and a tap takes its time. Without help it would stay behind by that.
+        for (lost, name) in [(0..2400, "opened 150 ms late"), (0..5600, "opened 350 ms late"), (0..32_000, "opened 2 s late"), (80_000..96_000, "stalled")] {
+            let left = echo_left(Side::System, lost, 250);
+            assert!(left < -25.0, "{name}: {left} dB");
+        }
+    }
+
+    #[test]
+    fn however_the_devices_stutter_the_sides_stay_in_step_and_no_sound_is_lost() {
+        let mut dice = Dice(7);
+        let mut m = Mixer::new([Some(track()), Some(track())]);
+        m.echo = Some(EchoRemover::that_gave_up()); // hands on what it gets
+        // Every sample is the number of its moment. For 5 minutes a side now and then brings nothing for up to 1.5 s, and
+        // what it heard then comes late or never.
+        let (mut quiet, mut late) = ([0; 2], [vec![], vec![]]);
+        let (mut brought, mut out): ([Vec<f32>; 2], [Vec<f32>; 2]) = Default::default();
+        let mut take_out = |m: &mut Mixer, all: bool| {
+            while let Some(chunk) = if all { m.last_chunk() } else { m.next_chunk() } {
+                for (out, part) in out.iter_mut().zip([chunk.0, chunk.1]) {
+                    out.extend(part.into_iter().filter(|sample| *sample != 0.0));
+                }
+            }
+        };
+        for step in 0..30_000 {
+            for side in [0, 1] {
+                if quiet[side] == 0 && dice.roll() < 0.004 {
+                    quiet[side] = (dice.roll() * 150.0) as usize;
+                }
+                late[side].extend((step * 160 + 1..=(step + 1) * 160).map(|moment| moment as f32));
+                if quiet[side] > 0 {
+                    quiet[side] -= 1;
+                    if quiet[side] == 0 && dice.roll() < 0.5 {
+                        late[side].clear(); // never
+                    }
+                    continue;
+                }
+                brought[side].extend(&late[side]);
+                m.tracks[side].as_ref().unwrap().inbox.lock().unwrap().samples.append(&mut late[side]);
+            }
+            if step % 4 == 0 {
+                let before = [0, 1].map(|side| m.waiting[side].len());
+                m.collect();
+                if m.waiting.iter().zip(before).all(|(now, before)| now.len() > before) {
+                    let behind = m.waiting[0].len() as i64 - m.waiting[1].len() as i64;
+                    assert!((0..=2 * APART_FRAMES as i64).contains(&behind), "step {step}: the microphone is {behind} samples behind");
+                }
+                take_out(&mut m, false);
+                assert!(m.waiting.iter().all(|side| side.len() < MAX_LAG_FRAMES), "step {step}: nothing piles up");
+            }
+        }
+        m.collect();
+        take_out(&mut m, true);
+        for side in [0, 1] {
+            // The resampler waits for the sample behind the last one.
+            assert!(out[side][..] == brought[side][..brought[side].len() - 1], "side {side}: all of it, in its order");
+        }
+    }
+
+    #[test]
+    fn at_the_end_the_remover_keeps_nothing_of_the_microphone() {
+        let mut m = Mixer::new([Some(track()), Some(track())]);
+        m.remove_echo(true);
+        let you: Vec<f32> = (0..2 * CHUNK_FRAMES).map(|i| 0.3 * (i as f32 * 0.2).sin()).collect();
+        for (track, sound) in m.tracks.iter().zip([you.clone(), vec![0.0; you.len()]]) {
+            track.as_ref().unwrap().inbox.lock().unwrap().samples = [sound, vec![0.0]].concat();
+        }
+        m.collect_the_rest();
+        let out: Vec<f32> = std::iter::from_fn(|| m.last_chunk()).flat_map(|(you, _)| you).collect();
+        let last = you.len() - HELD_BACK..you.len();
+        assert!(decibels(&out[you.len()..you.len() + HELD_BACK], &you[last]).abs() < 0.5);
     }
 
     /// A capture whose devices do not change: the test puts the microphone's sound into the inbox. The other side stays
