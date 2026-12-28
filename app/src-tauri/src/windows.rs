@@ -109,8 +109,8 @@ impl WindowManager {
         json!({ "chat": self.is_visible("chat"), "panelTab": self.state.lock().unwrap().panel_tab })
     }
 
-    pub fn set_quitting(&self) {
-        self.state.lock().unwrap().quitting = true;
+    pub fn set_quitting(&self, quitting: bool) {
+        self.state.lock().unwrap().quitting = quitting;
     }
 
     pub fn is_quitting(&self) -> bool {

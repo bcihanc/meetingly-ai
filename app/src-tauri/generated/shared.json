@@ -361,6 +361,7 @@
     "transcripts:reveal",
     "app:quit",
     "app:notices",
+    "app:notice-seen",
     "app:open-logs",
     "app:log",
     "session:state",

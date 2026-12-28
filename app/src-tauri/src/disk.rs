@@ -4,6 +4,7 @@
 
 use crate::i18n::t;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,62 @@ fn sync(file: &File) -> std::io::Result<()> {
     match file.sync_all() {
         Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) || e.raw_os_error() == Some(ENOTTY) => Ok(()),
         result => result,
+    }
+}
+
+/// One JSON file of the app's own folder, and what the disk does not have of it. Its store holds it under a lock.
+pub struct JsonFile {
+    file: PathBuf,
+    /// Why the last write failed: the memory is ahead of the disk.
+    unsaved: Option<String>,
+    /// The file could not be read and is still in its place, so nothing may be written there.
+    in_the_way: bool,
+    set_aside: Option<PathBuf>,
+}
+
+impl JsonFile {
+    pub fn new(file: PathBuf) -> JsonFile {
+        JsonFile { file, unsaved: None, in_the_way: false, set_aside: None }
+    }
+
+    /// None when there is no file. One that cannot be read is set aside, and there is none then.
+    pub fn read<T: DeserializeOwned>(&mut self) -> Option<T> {
+        read_json(&self.file).unwrap_or_else(|e| {
+            crate::error!("disk", "{} cannot be read: {e}", self.file.display());
+            self.in_the_way = true;
+            if let Err(e) = self.clear_the_way() {
+                crate::error!("disk", "and it could not be set aside: {e}");
+            }
+            None
+        })
+    }
+
+    fn clear_the_way(&mut self) -> std::io::Result<()> {
+        if self.in_the_way {
+            self.set_aside = Some(set_aside(&self.file)?);
+            self.in_the_way = false;
+        }
+        Ok(())
+    }
+
+    /// An error is in words for the user, and `unsaved` has it until a write works.
+    pub fn write(&mut self, content: &impl Serialize) -> Result<(), String> {
+        let written = self.clear_the_way().and_then(|_| replace(&self.file, &serde_json::to_vec_pretty(content)?, Access::Private));
+        self.unsaved = written.as_ref().err().map(why);
+        written.map_err(|e| {
+            crate::error!("disk", "{} cannot be written: {e}", self.file.display());
+            why(&e)
+        })
+    }
+
+    /// Why the disk does not have the newest state. None when it has.
+    pub fn unsaved(&self) -> Option<String> {
+        self.unsaved.clone()
+    }
+
+    /// Where the file went when it could not be read, for the one time that the user is told.
+    pub fn take_set_aside(&mut self) -> Option<PathBuf> {
+        self.set_aside.take()
     }
 }
 

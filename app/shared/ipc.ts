@@ -55,6 +55,8 @@ export interface InvokeMap {
   "app:quit": () => void
   /** Rust app only. */
   "app:notices": () => Notices
+  /** The user has read the line about a damaged file. */
+  "app:notice-seen": () => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
@@ -212,6 +214,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "transcripts:reveal",
   "app:quit",
   "app:notices",
+  "app:notice-seen",
   "app:open-logs",
   "app:log",
   "session:state",

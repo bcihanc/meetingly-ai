@@ -1,7 +1,7 @@
 //! Meetings persisted as one JSON array, newest first (port of electron/services/meetings.ts; same file,
 //! <userData>/meetings.json). Records are typed where the app reads them and keep any other field as it was.
 
-use crate::disk::{self, Access};
+use crate::disk::JsonFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -96,17 +96,12 @@ pub fn new_meeting_id(start: f64) -> String {
 
 type Listener = Arc<dyn Fn(bool) + Send + Sync>;
 
-/// The archive in memory, and what the disk does not have of it.
-#[derive(Default)]
+/// The archive in memory.
 struct Archive {
     meetings: Vec<Meeting>,
     /// Records of the file that this version cannot read. They are written back as they were.
     unreadable: Vec<Value>,
-    /// Why the last write failed: the memory is ahead of the disk.
-    unsaved: Option<String>,
-    /// The file could not be read and is still in its place, so nothing may be written there.
-    in_the_way: bool,
-    set_aside: Option<PathBuf>,
+    file: JsonFile,
 }
 
 #[derive(Serialize)]
@@ -137,55 +132,37 @@ impl MeetingStore {
     }
 
     fn load(&self) -> Archive {
-        let mut archive = Archive::default();
-        match disk::read_json::<Vec<Value>>(&self.file) {
-            Ok(records) => {
-                for record in records.unwrap_or_default() {
-                    match Meeting::deserialize(&record) {
-                        Ok(m) => archive.meetings.push(m),
-                        // One unreadable record must not cost the rest, nor itself.
-                        Err(e) => {
-                            crate::error!("meetings", "a record cannot be read, and stays as it is: {e}");
-                            archive.unreadable.push(record);
-                        }
-                    }
+        let mut archive = Archive { meetings: vec![], unreadable: vec![], file: JsonFile::new(self.file.clone()) };
+        for record in archive.file.read::<Vec<Value>>().unwrap_or_default() {
+            match Meeting::deserialize(&record) {
+                Ok(m) => archive.meetings.push(m),
+                // One unreadable record must not cost the rest, nor itself.
+                Err(e) => {
+                    crate::error!("meetings", "a record cannot be read, and stays as it is: {e}");
+                    archive.unreadable.push(record);
                 }
-            }
-            Err(e) => {
-                crate::error!("meetings", "failed to read store: {e}");
-                archive.in_the_way = true;
-                let _ = self.clear_the_way(&mut archive);
             }
         }
         archive
     }
 
-    fn clear_the_way(&self, archive: &mut Archive) -> std::io::Result<()> {
-        if archive.in_the_way {
-            archive.set_aside = Some(disk::set_aside(&self.file)?);
-            archive.in_the_way = false;
-        }
-        Ok(())
-    }
-
     /// Where the file went when it could not be read, for the one time that the user is told.
     pub fn take_set_aside(&self) -> Option<PathBuf> {
-        self.with_all(|archive| archive.set_aside.take())
+        self.with_all(|archive| archive.file.take_set_aside())
     }
 
     /// Why the disk does not have the newest state. None when it has.
     pub fn unsaved(&self) -> Option<String> {
-        self.with_all(|archive| archive.unsaved.clone())
+        self.with_all(|archive| archive.file.unsaved())
     }
 
     /// Writes again what could not be written.
-    pub fn retry(&self) -> Result<(), String> {
+    pub fn retry(&self) {
         self.with_all(|archive| {
-            if archive.unsaved.is_some() {
+            if archive.file.unsaved().is_some() {
                 self.persist(archive);
             }
-            archive.unsaved.clone().map_or(Ok(()), Err)
-        })
+        });
     }
 
     /// Looks at the stored meetings without copying them. The store stays locked, so `f` must not call it.
@@ -250,16 +227,11 @@ impl MeetingStore {
         removed
     }
 
+    /// What the disk does not take stays in memory, and `unsaved` says why.
     fn persist(&self, archive: &mut Archive) {
         archive.meetings.sort_by(|a, b| b.start_time.partial_cmp(&a.start_time).unwrap_or(std::cmp::Ordering::Equal));
-        let written = self.clear_the_way(archive).and_then(|_| {
-            let records: Vec<Record> = archive.meetings.iter().map(Record::Meeting).chain(archive.unreadable.iter().map(Record::Unreadable)).collect();
-            disk::replace(&self.file, &serde_json::to_vec_pretty(&records)?, Access::Private)
-        });
-        archive.unsaved = written.as_ref().err().map(disk::why);
-        if let Err(e) = written {
-            crate::error!("meetings", "failed to write store: {e}");
-        }
+        let records: Vec<Record> = archive.meetings.iter().map(Record::Meeting).chain(archive.unreadable.iter().map(Record::Unreadable)).collect();
+        let _ = archive.file.write(&records);
     }
 
     fn emit(&self, quiet: bool) {
@@ -313,6 +285,110 @@ mod tests {
         let written = serde_json::to_value(&failed).unwrap();
         assert_eq!(written["reportError"], "why");
         assert_eq!(serde_json::from_value::<Meeting>(written).unwrap(), failed);
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("meetingly-archive-{name}-{}-{}", std::process::id(), crate::chat::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn records(file: &std::path::Path) -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_damaged_archive_is_set_aside_and_never_written_over() {
+        let whole = serde_json::to_vec(&(0..200).map(|i| Meeting { id: format!("m{i}"), title: "Ünlü".into(), start_time: i as f64, ..Default::default() }).collect::<Vec<_>>()).unwrap();
+        let mut no_text = whole.clone();
+        no_text[5000] = 0xff;
+        for damaged in [whole[..whole.len() - 2].to_vec(), no_text, vec![]] {
+            let dir = folder("damaged");
+            let file = dir.join("meetings.json");
+            std::fs::write(&file, &damaged).unwrap();
+            let store = MeetingStore::new(file.clone());
+            assert!(store.list().is_empty());
+            store.save(Meeting { id: "new".into(), ..Default::default() }, false);
+            let aside = store.take_set_aside().unwrap();
+            assert_eq!(std::fs::read(&aside).unwrap(), damaged);
+            assert_eq!((records(&file).len(), store.take_set_aside(), store.unsaved()), (1, None, None), "told once");
+            assert_eq!(MeetingStore::new(file).take_set_aside(), None, "nor at the next start");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn records_that_this_version_cannot_read_stay_as_they_are() {
+        let dir = folder("records");
+        let file = dir.join("meetings.json");
+        let odd = [serde_json::json!({ "id": "x", "transcript": [{ "text": "hi", "speaker": "Ann" }], "later": [1, 2.5] }), serde_json::json!({ "id": "y", "duration": null }), serde_json::json!(7)];
+        std::fs::write(&file, serde_json::to_vec(&[&[serde_json::json!({ "id": "a", "startTime": 1 })][..], &odd].concat()).unwrap()).unwrap();
+        for id in ["b", "c"] {
+            let store = MeetingStore::new(file.clone());
+            store.save(Meeting { id: id.into(), ..Default::default() }, false);
+            store.delete(id);
+        }
+        let kept = records(&file);
+        assert_eq!((kept.len(), &kept[1..]), (4, &odd[..]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_archive_that_cannot_be_moved_is_not_written_over_either() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("stuck");
+        let file = dir.join("meetings.json");
+        std::fs::write(&file, "[{").unwrap();
+        let rights = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        rights(0o500);
+        let store = MeetingStore::new(file.clone());
+        store.save(Meeting { id: "new".into(), ..Default::default() }, false);
+        let (unsaved, still) = (store.unsaved(), std::fs::read(&file).unwrap());
+        rights(0o700);
+        assert_eq!((unsaved.as_deref(), still.as_slice()), (Some("The system refused access."), &b"[{"[..]));
+        store.retry();
+        assert_eq!((store.unsaved(), records(&file).len()), (None, 1));
+        assert_eq!(std::fs::read(store.take_set_aside().unwrap()).unwrap(), b"[{");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_the_disk_does_not_take_stays_in_memory_until_it_does() {
+        let dir = folder("full");
+        let file = dir.join("meetings.json");
+        let store = MeetingStore::new(file.clone());
+        store.save(Meeting { id: "a".into(), ..Default::default() }, false);
+        // As on a full disk, the new copy cannot be made.
+        let in_the_way = dir.join("meetings.json.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        store.save(Meeting { id: "b".into(), ..Default::default() }, false);
+        store.update("a", false, |m| m.title = "changed".into());
+        assert!(store.unsaved().is_some());
+        assert_eq!((store.list().len(), records(&file).len()), (2, 1), "the good copy is untouched");
+        store.retry();
+        assert!(store.unsaved().is_some());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        store.retry();
+        assert_eq!((store.unsaved(), MeetingStore::new(file).list()), (None, store.list()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_changes_at_once_both_count() {
+        let dir = folder("both");
+        let store = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        store.save(Meeting { id: "a".into(), ..Default::default() }, false);
+        let add = |field: fn(&mut Meeting) -> &mut f64| {
+            let store = store.clone();
+            std::thread::spawn(move || (0..60).for_each(|_| drop(store.update("a", true, |m| *field(m) += 1.0))))
+        };
+        let (reports, sync) = (add(|m| &mut m.duration), add(|m| &mut m.end_time));
+        reports.join().unwrap();
+        sync.join().unwrap();
+        let m = store.get("a").unwrap();
+        assert_eq!((m.duration, m.end_time), (60.0, 60.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

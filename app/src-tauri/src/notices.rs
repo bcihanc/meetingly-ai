@@ -8,6 +8,10 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cause {
+    /// Something is not on the disk yet.
+    Storage,
+    /// A file could not be read and was set aside. Until the user has seen it.
+    Damaged,
     /// A side of the conversation is not heard.
     Sound,
 }
@@ -15,6 +19,8 @@ pub enum Cause {
 impl Cause {
     fn name(self) -> &'static str {
         match self {
+            Cause::Storage => "storage",
+            Cause::Damaged => "damaged",
             Cause::Sound => "sound",
         }
     }

@@ -387,6 +387,10 @@ export interface SessionState {
 
 /** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
 export interface Notices {
+  /** Something could not be saved. Tried again every minute. */
+  storage?: string
+  /** A damaged file was set aside. Stays until app:notice-seen. */
+  damaged?: string
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. */
   sound?: string
 }

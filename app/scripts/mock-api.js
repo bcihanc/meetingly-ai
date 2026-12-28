@@ -226,6 +226,7 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   "app:notices": {},
+  "app:notice-seen": () => emit("app:notices", {}),
   // Commands with no answer: listed so that only a channel nobody thought of is warned about.
   "app:quit": null,
   "audio:stop": null,

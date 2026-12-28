@@ -2054,13 +2054,13 @@ pub(crate) mod tests {
 
         session.start().await.unwrap();
         said(&socket.lock().unwrap().clone().unwrap(), "The salary is confidential", "them", true);
-        autosave.save().unwrap();
+        autosave.save();
         assert_eq!(names(&documents).len(), 1);
         assert!(!private.exists(), "the private folder appears only when a private transcript is written");
 
         keep_local(&session, true);
         keep_local(&session, false);
-        autosave.save().unwrap(); // no new words
+        autosave.save(); // no new words
         assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
 
         let meeting = session.finish().await.unwrap();
@@ -2087,7 +2087,7 @@ pub(crate) mod tests {
 
         session.start().await.unwrap();
         said(&current(), "The salary is confidential", "them", true);
-        autosave.save().unwrap();
+        autosave.save();
         switch(true);
         assert_eq!((files(&documents).len(), files(&private).len()), (0, 1), "moved without waiting for the next minute");
 
@@ -2116,7 +2116,7 @@ pub(crate) mod tests {
 
         session.start().await.unwrap();
         said(&current(), "Session A words", "them", true);
-        autosave.save().unwrap();
+        autosave.save();
         session.state.lock().unwrap().status = "idle".into(); // the engine gave up: no Finish, no Discard
 
         // Session B is discarded before its first save: A's file is not B's to remove.
@@ -2129,7 +2129,7 @@ pub(crate) mod tests {
         session.start().await.unwrap();
         said(&current(), "Session B words", "them", true);
         said(&current(), "and more of them", "them", true);
-        autosave.save().unwrap();
+        autosave.save();
         let all = texts();
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|t| t.contains("Session A words")) && all.iter().any(|t| t.contains("Session B words")));
@@ -2216,9 +2216,9 @@ pub(crate) mod tests {
             said(&current(), "I led the migration", "you", true);
             said(&current(), "and it took a year", "you", true);
             assert!(session.draft().is_none());
-            autosave.save().unwrap();
+            autosave.save();
             assert!(session.finish().await.is_none());
-            autosave.save().unwrap();
+            autosave.save();
             assert!(meetings.list().is_empty() && !root.exists(), "no meeting and no text file");
             assert!(!discarded.load(Ordering::SeqCst));
             assert_eq!((session.status().as_str(), current().is_open()), ("idle", false));

@@ -5,6 +5,7 @@ use crate::archive;
 use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
 use crate::audio_capture::{self, AudioCapture, Listeners};
 use crate::chat::{ChatDeps, ChatService};
+use crate::disk;
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
@@ -58,6 +59,10 @@ pub struct App {
     pub refine: Arc<RefineModels>,
     pub autosave: Arc<TranscriptAutosave>,
     unfinished: Arc<Unfinished>,
+    /// Why the last copy of it could not be written.
+    unfinished_failed: Mutex<Option<String>>,
+    /// Quit has said that a meeting is not on the disk. The next one goes through.
+    asked_to_quit: AtomicBool,
     notices: Arc<Notices>,
     audio: Arc<Mutex<Option<AudioCapture>>>,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
@@ -163,7 +168,7 @@ impl App {
     /// Builds every service and wires them together. Runs inside Tauri's setup.
     pub fn start(handle: &AppHandle, bridge: String) -> Result<Arc<App>, String> {
         let user_data = user_data_dir();
-        let closed = crate::disk::close_dir(&user_data);
+        let closed = disk::close_dir(&user_data);
         Logger::new(user_data.join("logs").join("meetingly.log"), Level::parse(&std::env::var("IGPT_LOG_LEVEL").unwrap_or_default())).install();
         let version = handle.package_info().version.to_string();
         crate::info!("app", "starting {version} {} (Rust)", platform());
@@ -308,6 +313,8 @@ impl App {
             refine,
             autosave,
             unfinished,
+            unfinished_failed: Default::default(),
+            asked_to_quit: AtomicBool::new(false),
             notices: Default::default(),
             audio,
             last_transcript: last_transcript.clone(),
@@ -324,6 +331,7 @@ impl App {
                     a.autosave.follow_privacy(&a.session);
                     // The copy for the next start must know at once that it is private.
                     a.save_unfinished();
+                    a.check_storage();
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();
@@ -331,6 +339,7 @@ impl App {
                 }
             });
         }
+        app.tell_damaged();
         app.background_start();
         Ok(app)
     }
@@ -353,10 +362,7 @@ impl App {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                me.save_unfinished();
-                if let Err(e) = me.autosave.save() {
-                    crate::warn!("session", "could not save the transcript so far: {e}");
-                }
+                me.save_all();
             }
         });
         // Fetch the on-device speech model in the background so the first Listen does not wait for it.
@@ -388,9 +394,45 @@ impl App {
 
     /// What is going on, for the next start in case this run does not get to the end of it.
     fn save_unfinished(&self) {
-        if let Err(e) = self.unfinished.save() {
+        let failed = self.unfinished.save().err();
+        if let Some(e) = &failed {
             crate::warn!("session", "could not save the unfinished meeting: {e}");
         }
+        *self.unfinished_failed.lock().unwrap() = failed.map(|e| disk::why(&e));
+    }
+
+    /// Every minute: what is going on, and everything that the disk did not take before.
+    fn save_all(&self) {
+        self.meetings.retry();
+        self.unfinished.tidy(&self.meetings);
+        self.settings.retry();
+        self.save_unfinished();
+        self.autosave.save();
+        self.check_storage();
+    }
+
+    /// Tells the user what is not on the disk, until it is.
+    fn check_storage(&self) {
+        let meetings = || self.meetings.unsaved().map(|why| format!("{} {why}", t("Your meetings could not be saved.")));
+        let so_far = || self.unfinished_failed.lock().unwrap().clone().map(|why| format!("{} {why}", t("The meeting so far could not be saved.")));
+        let settings = || self.settings.unsaved().map(|why| format!("{} {why}", t("Your settings could not be saved.")));
+        let line = meetings().or_else(so_far).or_else(settings).or_else(|| self.autosave.problem());
+        if line.is_none() {
+            self.asked_to_quit.store(false, Ordering::SeqCst);
+        }
+        self.notices.set(Cause::Storage, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
+    }
+
+    /// Damaged files are told once: the next start does not find them any more.
+    fn tell_damaged(&self) {
+        let name = |file: PathBuf| [("file", file.file_name().unwrap_or_default().to_string_lossy().into_owned())];
+        let lines = [
+            self.settings.take_set_aside().map(|file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
+        ];
+        let lines: Vec<String> = lines.into_iter().flatten().collect();
+        self.notices.set(Cause::Damaged, (!lines.is_empty()).then(|| lines.join(" ")));
     }
 
     /// The meeting language's second-pass model comes after the live one, and again when the language changes.
@@ -583,12 +625,22 @@ impl App {
             }
         };
         let after = tidy.clone();
-        self.meetings.on_changed(move |_| after());
+        let me = Arc::downgrade(self);
+        self.meetings.on_changed(move |_| {
+            after();
+            if let Some(a) = me.upgrade() {
+                a.check_storage();
+            }
+        });
         let after = tidy.clone();
         self.practice.events.on("settled", move |_| after());
+        let me = Arc::downgrade(self);
         self.session.events.on("state", move |state| {
             if state["status"] == "idle" {
                 tidy();
+                if let Some(a) = me.upgrade() {
+                    a.check_storage();
+                }
             }
         });
         let w8 = w.clone();
@@ -722,15 +774,29 @@ impl App {
     /// stored.
     pub fn quit(self: &Arc<Self>) {
         crate::info!("app", "quitting");
-        self.windows.set_quitting();
+        self.windows.set_quitting(true);
         let _ = self.handle.global_shortcut().unregister_all();
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             me.end_session().await;
+            me.meetings.retry();
+            if me.meetings.unsaved().is_some() && !me.asked_to_quit.swap(true, Ordering::SeqCst) {
+                return me.stay();
+            }
             // A downloaded update goes in now; its installer restarts the app.
             crate::updater::install_pending();
             me.handle.exit(0);
         });
+    }
+
+    /// Quit would lose a meeting that the disk did not take.
+    fn stay(self: &Arc<Self>) {
+        crate::warn!("app", "not quitting: the archive is not on the disk");
+        self.windows.set_quitting(false);
+        self.register_shortcuts();
+        let why = self.meetings.unsaved().unwrap_or_default();
+        self.notices.set(Cause::Storage, Some(format!("{} {why} {}", t("Your meetings could not be saved."), t("Free some space and quit again. If you quit now, the last meeting is lost."))));
+        self.windows.center_main();
     }
 
     /// Like Finish, within the same 3 seconds: the meeting and its .txt now, the report on the next start. A practice
@@ -749,7 +815,7 @@ impl App {
     /// the computer comes without a word, and gives a few seconds. What is not done by then waits for the next start.
     /// Runs on the thread of the windows, so nothing in here may wait for a window.
     pub fn save_at_exit(&self) {
-        self.windows.set_quitting();
+        self.windows.set_quitting(true);
         self.save_unfinished();
         let ended = tauri::async_runtime::block_on(async { tokio::time::timeout(EXIT_LIMIT, self.end_session()).await });
         crate::info!("app", "{}", if ended.is_ok() { "ended" } else { "ended before everything was saved" });
@@ -785,7 +851,10 @@ impl App {
             "settings:update" => {
                 let patch = renderer_settings_patch(&arg(0))?;
                 self.settings.update(&patch, Origin::Local);
-                Ok(self.settings.view())
+                match self.settings.unsaved() {
+                    Some(why) => Err(format!("{} {why}", t("Your settings could not be saved."))),
+                    None => Ok(self.settings.view()),
+                }
             }
             "windows:state" => Ok(self.windows.state()),
             "windows:show" => {
@@ -843,6 +912,10 @@ impl App {
                 ok
             }
             "app:notices" => Ok(self.notices.state()),
+            "app:notice-seen" => {
+                self.notices.set(Cause::Damaged, None);
+                ok
+            }
             "app:quit" => {
                 self.quit();
                 ok
@@ -865,7 +938,9 @@ impl App {
             "session:resume" => Ok(self.session.resume()),
             "session:finish" => {
                 self.finish_audio().await;
-                Ok(serde_json::to_value(self.session.finish().await).unwrap_or(Value::Null))
+                let meeting = self.session.finish().await;
+                self.check_storage();
+                Ok(serde_json::to_value(meeting).unwrap_or(Value::Null))
             }
             "session:cancel" => Ok(self.session.cancel()),
             "session:audio" => ok, // the Rust app captures audio itself (audio:start)

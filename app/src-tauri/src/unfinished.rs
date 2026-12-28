@@ -165,7 +165,7 @@ mod tests {
         assert!(d.is_there(), "it is all that the disk has");
 
         std::fs::remove_dir_all(dir.join("meetings.json.tmp")).unwrap();
-        d.meetings.retry().unwrap();
+        d.meetings.retry();
         d.unfinished.tidy(&d.meetings);
         assert!(!d.is_there());
         d.unfinished.save().unwrap();

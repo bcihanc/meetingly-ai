@@ -99,7 +99,7 @@ export function MainWindow() {
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
 
-  const line = error ?? session.notice ?? notices.sound ?? updateNotice
+  const line = error ?? notices.storage ?? session.notice ?? notices.sound ?? notices.damaged ?? updateNotice
 
   return (
     <div ref={ref} className="inline-block p-1">
@@ -186,7 +186,14 @@ export function MainWindow() {
         <Grip />
       </div>
       {line && (
-        <div className="mt-1 line-clamp-3 max-w-[520px] rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200" title={line}>{line}</div>
+        <div className="mt-1 flex max-w-[520px] items-start gap-1 rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200">
+          <p className="line-clamp-3 min-w-0 flex-1" title={line}>{line}</p>
+          {line === notices.damaged && (
+            <button type="button" className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white" title={t("Close")} onClick={() => void api.invoke("app:notice-seen")}>
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       )}
     </div>
   )

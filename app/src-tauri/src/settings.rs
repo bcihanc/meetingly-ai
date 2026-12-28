@@ -1,6 +1,7 @@
 //! Persistent JSON settings (port of electron/services/settings.ts). The same file the Electron app writes
 //! (<userData>/settings.json, "__v": 3), read and normalised the same way, so an install keeps everything.
 
+use crate::disk::JsonFile;
 use crate::shared::{self, SHARED};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -242,16 +243,17 @@ pub struct Meta {
 type Listener = Arc<dyn Fn(&Settings, Origin) + Send + Sync>;
 
 pub struct SettingsStore {
-    file: PathBuf,
     meta: Meta,
     data: Mutex<Settings>,
+    /// Locked before the settings are read for a write, so that the last write has the newest ones.
+    file: Mutex<JsonFile>,
     conflicts: Mutex<Vec<String>>,
     listeners: Mutex<Vec<Listener>>,
 }
 
 impl SettingsStore {
     pub fn new(file: PathBuf, meta: Meta) -> SettingsStore {
-        let store = SettingsStore { file, meta, data: Mutex::new(normalize(&SHARED.default_settings)), conflicts: Default::default(), listeners: Default::default() };
+        let store = SettingsStore { meta, data: Mutex::new(normalize(&SHARED.default_settings)), file: Mutex::new(JsonFile::new(file)), conflicts: Default::default(), listeners: Default::default() };
         let mut data = store.load();
         let fresh = data.device_id.is_empty();
         if fresh {
@@ -269,7 +271,7 @@ impl SettingsStore {
     }
 
     /// Applies a partial update (the renderer's JSON patch, or one built here). `origin` tells listeners where a
-    /// change came from so sync never echoes its own writes.
+    /// change came from so sync never echoes its own writes. It counts even when the disk does not take it (`unsaved`).
     pub fn update(&self, patch: &Value, origin: Origin) -> Settings {
         let next = {
             let mut data = self.data.lock().unwrap();
@@ -339,55 +341,46 @@ impl SettingsStore {
     }
 
     fn load(&self) -> Settings {
-        if self.file.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o600));
-                if let Some(dir) = self.file.parent() {
-                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-                }
+        // Damaged ones are set aside, and the app starts like a new one.
+        if let Some(raw) = self.file.lock().unwrap().read::<Map<String, Value>>() {
+            let mut raw = Value::Object(raw);
+            let v = raw.get("__v").and_then(Value::as_i64).unwrap_or(1);
+            // v2: "microphone" used to be the silent default; nobody chose it. Move to mic + system.
+            if v < 2 && raw.get("audioSource").and_then(Value::as_str) == Some("microphone") {
+                raw["audioSource"] = json!("both");
             }
-            match std::fs::read_to_string(&self.file).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string())) {
-                Ok(mut raw) if raw.is_object() => {
-                    let v = raw.get("__v").and_then(Value::as_i64).unwrap_or(1);
-                    // v2: "microphone" used to be the silent default; nobody chose it. Move to mic + system.
-                    if v < 2 && raw.get("audioSource").and_then(Value::as_str) == Some("microphone") {
-                        raw["audioSource"] = json!("both");
-                    }
-                    // v3 (1.2.5): auto-answer became a paid feature, off until turned on.
-                    if v < 3 {
-                        raw["autoAnswer"] = json!("off");
-                    }
-                    return normalize(&merge(&SHARED.default_settings, &raw));
-                }
-                Ok(_) => crate::error!("settings", "settings file is not an object, using defaults"),
-                Err(e) => crate::error!("settings", "failed to read settings, using defaults: {e}"),
+            // v3 (1.2.5): auto-answer became a paid feature, off until turned on.
+            if v < 3 {
+                raw["autoAnswer"] = json!("off");
             }
+            return normalize(&merge(&SHARED.default_settings, &raw));
         }
         // A new install hears and answers in the system language, like the interface.
         normalize(&merge(&SHARED.default_settings, &json!({ "audioLanguage": self.ui_locale(), "outputLanguage": self.ui_locale() })))
     }
 
     fn persist(&self) {
+        let mut file = self.file.lock().unwrap();
         let mut v = serde_json::to_value(&*self.data.lock().unwrap()).unwrap_or_default();
         v["__v"] = json!(SETTINGS_VERSION);
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = self.file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = self.file.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-            }
-            std::fs::rename(&tmp, &self.file)
-        })();
-        if let Err(e) = result {
-            crate::error!("settings", "failed to write settings: {e}");
+        let _ = file.write(&v);
+    }
+
+    /// Why the disk does not have the newest settings. None when it has.
+    pub fn unsaved(&self) -> Option<String> {
+        self.file.lock().unwrap().unsaved()
+    }
+
+    /// Writes again what could not be written.
+    pub fn retry(&self) {
+        if self.unsaved().is_some() {
+            self.persist();
         }
+    }
+
+    /// Where the file went when it could not be read, for the one time that the user is told.
+    pub fn take_set_aside(&self) -> Option<PathBuf> {
+        self.file.lock().unwrap().take_set_aside()
     }
 }
 
@@ -440,6 +433,52 @@ mod tests {
             std::fs::write(&file, saved).unwrap();
             assert_eq!(languages(&file, "tr-TR"), kept);
         }
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_with_the_users_texts_and_keys() {
+        let whole = r#"{"__v":3,"keepMeetingsLocal":true,"prompts":[{"id":"a","title":"A","content":"Answer like Ada."}]}"#;
+        for damaged in [&whole[..whole.len() - 2], "[1]", ""] {
+            let file = tmp("damaged");
+            std::fs::write(&file, damaged).unwrap();
+            let store = SettingsStore::new(file.clone(), meta());
+            assert!(!store.get().keep_meetings_local, "what it was is not known any more, so the user must be told");
+            let aside = store.take_set_aside().unwrap();
+            assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged);
+            store.update(&json!({ "answerLength": "short" }), Origin::Local);
+            let again = SettingsStore::new(file, meta());
+            assert_eq!((again.get().answer_length.as_str(), again.take_set_aside()), ("short", None));
+        }
+    }
+
+    #[test]
+    fn of_two_changes_at_once_the_file_has_both() {
+        let file = tmp("both");
+        let store = Arc::new(SettingsStore::new(file.clone(), meta()));
+        let change = |patch: fn(usize) -> Value| {
+            let store = store.clone();
+            std::thread::spawn(move || (0..60).for_each(|i| drop(store.update(&patch(i), Origin::Local))))
+        };
+        for _ in 0..3 {
+            let (a, b) = (change(|i| json!({ "audioDeviceId": format!("mic {i}") })), change(|i| json!({ "answerLength": if i % 2 == 0 { "short" } else { "long" } })));
+            a.join().unwrap();
+            b.join().unwrap();
+            assert_eq!(SettingsStore::new(file.clone(), meta()).view(), store.view());
+        }
+    }
+
+    #[test]
+    fn a_change_that_the_disk_does_not_take_is_known_and_tried_again() {
+        let file = tmp("full");
+        let store = SettingsStore::new(file.clone(), meta());
+        let in_the_way = file.with_extension("json.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        store.update(&json!({ "answerLength": "short" }), Origin::Local);
+        assert!(store.unsaved().is_some());
+        assert_eq!((store.get().answer_length.as_str(), SettingsStore::new(file.clone(), meta()).get().answer_length.as_str()), ("short", "auto"));
+        std::fs::remove_dir(&in_the_way).unwrap();
+        store.retry();
+        assert_eq!((store.unsaved(), SettingsStore::new(file, meta()).get().answer_length.as_str()), (None, "short"));
     }
 
     #[test]
