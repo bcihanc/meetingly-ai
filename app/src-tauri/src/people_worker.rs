@@ -1,6 +1,7 @@
 //! Who speaks when in a sound, and what each voice is like. The model (pyannote community-1 through the speakrs crate,
 //! on Core ML) runs in a child process, this same executable started with `--people-worker`: a crash in it must not take
-//! the app along. The process is started when something is to be heard and killed after a minute without work.
+//! the app along. The process is started when something is to be heard and killed after a minute without work. When the
+//! app is gone it ends by itself, whatever it is doing.
 //!
 //! Parent → worker, framed as for the speech worker (asr/mod.rs):
 //!   7 start   JSON { model }   the folder of PEOPLE_MODEL
@@ -16,14 +17,17 @@ use crate::asr_model::{Download, SetModel};
 use crate::local_asr::Worker;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+/// Its kind and what it holds.
+type Frame = (u8, Vec<u8>);
 const FRAME_START: u8 = 7;
 const FRAME_LISTEN: u8 = 8;
 
@@ -301,18 +305,36 @@ trait Hearing {
 
 /// The `--people-worker` process.
 pub fn worker_main() {
-    serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock(), speakrs_model::load);
+    serve(frames_of_the_app(), &mut std::io::stdout().lock(), speakrs_model::load);
 }
 
-/// The worker's main loop, until the parent goes away or something fails.
-fn serve<H: Hearing>(input: &mut impl Read, out: &mut impl Write, load: impl Fn(&Path) -> Result<H, String>) {
+/// What the app sends. A thread of its own reads it and ends the process when the app is gone, also while the model
+/// computes or hangs.
+fn frames_of_the_app() -> Receiver<Frame> {
+    extern "C" {
+        fn _exit(code: std::ffi::c_int) -> !;
+    }
+    let (tx, frames) = channel();
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        while let Ok(Some(frame)) = read_frame(&mut input) {
+            let _ = tx.send(frame);
+        }
+        // `exit` would first take down what the model still works with: that crashed once in five tries.
+        unsafe { _exit(0) }
+    });
+    frames
+}
+
+/// The worker's main loop, until there are no more frames or something fails.
+fn serve<H: Hearing>(frames: impl IntoIterator<Item = Frame>, out: &mut impl Write, load: impl Fn(&Path) -> Result<H, String>) {
     let mut post = |line: Line| {
         let _ = serde_json::to_writer(&mut *out, &line);
         let _ = writeln!(out);
         let _ = out.flush();
     };
     let mut model = None;
-    while let Ok(Some((kind, payload))) = read_frame(input) {
+    for (kind, payload) in frames {
         let started = Instant::now();
         let result = match (kind, model.as_mut()) {
             (FRAME_START, _) => {
@@ -399,6 +421,7 @@ mod tests {
     use crate::asr::write_frame;
     use crate::asr_model::ModelSet;
     use crate::test_dir::test_dir;
+    use std::io::{BufRead, BufReader};
     use std::path::PathBuf;
 
     const WORKER: &str = "MEETINGLY_TEST_PEOPLE";
@@ -407,14 +430,21 @@ mod tests {
 
     /// Hears one voice all the time. Its print tells how long the sound was, how many samples of it were exactly zero,
     /// after how many it came back, in which process it was heard, and its loudest sample. A sound that begins at -1 ends
-    /// the process, one at -0.75 hangs, one at -0.5 is an error, and one at -0.25 gets an answer without numbers.
+    /// the process, one at -0.75 hangs and says so, one at -0.5 is an error, and one at -0.25 gets an answer without
+    /// numbers.
     struct MadeUp;
+
+    const HANGS: &str = "it hangs";
 
     impl Hearing for MadeUp {
         fn hear(&mut self, sound: &[f32]) -> Result<Voices, String> {
             match (sound[0] * 4.0).round() {
                 -4.0 => std::process::exit(101),
-                -3.0 => std::thread::sleep(Duration::from_secs(30)),
+                -3.0 => {
+                    // Not println!, which the test harness keeps to itself.
+                    writeln!(std::io::stdout(), "{}", json!({ "type": "log", "message": HANGS })).unwrap();
+                    std::thread::sleep(PATIENCE * 10)
+                }
                 -2.0 => return Err("too strange".into()),
                 -1.0 => return Ok(Voices { turns: vec![], prints: vec![vec![f32::NAN]] }),
                 _ => {}
@@ -436,21 +466,22 @@ mod tests {
         if std::env::var(WORKER).is_err() {
             return;
         }
-        serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock(), |_| Ok(MadeUp));
+        serve(frames_of_the_app(), &mut std::io::stdout().lock(), |_| Ok(MadeUp));
         std::process::exit(0)
     }
 
     const NO_FILES: ModelSet = ModelSet { folder: "people", repo: "", revision: "", files: &[], empty: &[] };
 
+    fn command_in(home: &Path, exe: &Path) -> Command {
+        let mut command = Command::new(exe);
+        command.args(["people_worker::tests::worker_entry", "--exact", "--ignored"]).env(WORKER, "1").env("TMPDIR", home).env("HOME", home);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command
+    }
+
     fn ear_in(dir: PathBuf, rest_after: Duration) -> PeopleWorker {
         let home = dir.clone();
-        let command = move |exe: &Path| {
-            let mut command = Command::new(exe);
-            command.args(["people_worker::tests::worker_entry", "--exact", "--ignored"]).env(WORKER, "1").env("TMPDIR", &home).env("HOME", &home);
-            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-            command
-        };
-        PeopleWorker::with(Arc::new(SetModel::new(&dir, &NO_FILES)), Box::new(command), rest_after)
+        PeopleWorker::with(Arc::new(SetModel::new(&dir, &NO_FILES)), Box::new(move |exe| command_in(&home, exe)), rest_after)
     }
 
     fn ear() -> PeopleWorker {
@@ -538,6 +569,27 @@ mod tests {
         let ear = ear_in(test_dir("people"), Duration::from_millis(50));
         ear.print(sound(1000)).await.unwrap();
         until("it ends", async || ear.running.lock().await.is_none()).await;
+    }
+
+    /// The app is gone when its end of the pipe is closed, whether it quit, crashed or was killed.
+    #[test]
+    fn a_worker_ends_with_the_app_even_while_the_model_hangs() {
+        let mut worker = command_in(&test_dir("people"), &std::env::current_exe().unwrap()).spawn().unwrap();
+        let mut app = worker.stdin.take().unwrap();
+        write_frame(&mut app, FRAME_START, b"{}").unwrap();
+        write_frame(&mut app, FRAME_LISTEN, &(-24_576i16).to_le_bytes()).unwrap();
+        let mut lines = BufReader::new(worker.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains(HANGS)));
+        assert_eq!(worker.try_wait().unwrap(), None, "it works as long as the app is there");
+
+        drop(app);
+        let (gone, mut ended) = (Instant::now(), None);
+        while ended.is_none() && gone.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(20));
+            ended = worker.try_wait().unwrap();
+        }
+        let _ = worker.kill();
+        assert!(ended.expect("it still runs").success());
     }
 
     #[tokio::test]
@@ -639,12 +691,10 @@ mod tests {
 
     #[test]
     fn the_worker_answers_line_by_line_and_says_why_it_ends() {
-        let mut input = vec![];
-        write_frame(&mut input, FRAME_START, b"{\"model\":\"/models/people\"}").unwrap();
-        write_frame(&mut input, FRAME_LISTEN, &[0, 64, 0, 192]).unwrap();
+        let frames = [(FRAME_START, b"{\"model\":\"/models/people\"}".to_vec()), (FRAME_LISTEN, vec![0, 64, 0, 192])];
         let mut out = vec![];
         let folder = std::cell::RefCell::new(PathBuf::new());
-        serve(&mut &input[..], &mut out, |model| {
+        serve(frames.clone(), &mut out, |model| {
             *folder.borrow_mut() = model.into();
             Ok(MadeUp)
         });
@@ -655,7 +705,7 @@ mod tests {
         assert_eq!((lines.len(), &lines[1]["turns"]), (2, &json!([[0.0, 10_000.0, 0]])));
 
         let mut out = vec![];
-        serve(&mut &input[..], &mut out, |_| Err::<MadeUp, _>("the model is broken".into()));
+        serve(frames, &mut out, |_| Err::<MadeUp, _>("the model is broken".into()));
         assert_eq!(String::from_utf8(out).unwrap(), "{\"type\":\"error\",\"message\":\"the model is broken\"}\n");
     }
 
