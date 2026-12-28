@@ -247,7 +247,7 @@ Two minutes of each of two calls, both voices in one channel. Share of words wro
 **What remains:**
 
 - Voices that are at most 10 dB softer than the speaker can still delay the end by seconds. The longest delay here was 11 s. If they are louder still, only the limit of 28 s ends the sentence, and auto-answer waits for a later one.
-- The better text suffers, too. In rec05 with the six voices Whisper wrote nothing for one sentence of 20 s, and the poor live text stayed.
+- The better text suffers, too. In rec05 with the six voices Whisper was guessing in one sentence of 20 s, so its text was refused and the poor live text stayed. A question in it was lost.
 - A knock or a cough that is 12 dB louder than the voice ends the sentence 2 s later, although the speaker goes on.
 
 ### A starting prompt with English work words
