@@ -24,6 +24,7 @@ use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +33,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt as _;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct App {
@@ -106,6 +107,29 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
         out.insert(k.clone(), v.clone());
     }
     Ok(Value::Object(out))
+}
+
+fn refuse_hosted(channel: &str, hosted: bool) -> Result<(), String> {
+    if HOSTED_CHANNELS.contains(&channel) && !hosted {
+        return Err(format!("{channel}: the hosted service is off"));
+    }
+    Ok(())
+}
+
+/// The shortcuts to register, as (action, keys). Empty keys are off. When two actions have the same keys only the first
+/// gets them, and the settings name both: it is no other app that owns them.
+fn active_shortcuts(saved: &BTreeMap<String, String>, hosted: bool) -> Vec<(String, String)> {
+    let mut taken = HashSet::new();
+    let given = saved.iter().map(|(action, keys)| (action.clone(), keys.trim().to_string()));
+    given
+        .filter(|(action, keys)| !keys.is_empty() && (action != "dashboard" || hosted))
+        .filter(|(_, keys)| keys.parse::<Shortcut>().map_or(true, |shortcut| taken.insert(shortcut.id())))
+        .collect()
+}
+
+fn tray_tooltip(shortcuts: &BTreeMap<String, String>) -> String {
+    let key = shortcuts.get("showToolbar").map_or("", |keys| keys.trim()).replace("CommandOrControl", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
+    if key.is_empty() { "Meetingly".into() } else { tv("Meetingly ({key} shows the toolbar)", &[("key", key)]) }
 }
 
 /// SavedEndpoint in shared/types.ts.
@@ -437,11 +461,11 @@ impl App {
         let gs = self.handle.global_shortcut();
         let _ = gs.unregister_all();
         let mut failed = vec![];
-        for (action, accelerator) in self.settings.get().shortcuts {
-            let accelerator = accelerator.trim().to_string();
-            if accelerator.is_empty() || (action == "dashboard" && !hosted_enabled()) {
-                continue;
-            }
+        let shortcuts = self.settings.get().shortcuts;
+        if let Some(tray) = self.handle.tray_by_id("main") {
+            let _ = tray.set_tooltip(Some(tray_tooltip(&shortcuts)));
+        }
+        for (action, accelerator) in active_shortcuts(&shortcuts, hosted_enabled()) {
             let me = Arc::downgrade(self);
             let act = action.clone();
             let ok = gs.on_shortcut(accelerator.as_str(), move |_app, _sc, event| {
@@ -622,10 +646,9 @@ impl App {
             // After the separator that follows "Open saved transcripts".
             menu.insert_items(&[&item("web", "Open web dashboard")?, &item("guide", "Guide")?], 5)?;
         }
-        let key = self.settings.get().shortcuts.get("showToolbar").cloned().unwrap_or_default().replace("CommandOrControl", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
         let me = Arc::downgrade(self);
         let icon = h.default_window_icon().cloned();
-        let mut builder = TrayIconBuilder::with_id("main").menu(&menu).tooltip(tv("Meetingly ({key} shows the toolbar)", &[("key", key)])).on_menu_event(move |app, event| {
+        let mut builder = TrayIconBuilder::with_id("main").menu(&menu).tooltip(tray_tooltip(&self.settings.get().shortcuts)).on_menu_event(move |app, event| {
             let Some(a) = me.upgrade() else { return };
             match event.id().as_ref() {
                 "show" => a.windows.center_main(),
@@ -715,15 +738,21 @@ impl App {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         let s = |i: usize| arg(i).as_str().unwrap_or("").to_string();
         let ok = Ok(Value::Null);
-        if HOSTED_CHANNELS.contains(&channel) && !hosted_enabled() {
-            return Err(format!("{channel}: the hosted service is off"));
-        }
+        refuse_hosted(channel, hosted_enabled())?;
         match channel {
             "settings:get" => Ok(self.settings.view()),
             "settings:update" => {
                 let patch = renderer_settings_patch(&arg(0))?;
                 self.settings.update(&patch, Origin::Local);
                 Ok(self.settings.view())
+            }
+            "shortcuts:pause" => {
+                if arg(0) == true {
+                    let _ = self.handle.global_shortcut().unregister_all();
+                } else {
+                    self.register_shortcuts();
+                }
+                ok
             }
             "windows:state" => Ok(self.windows.state()),
             "windows:show" => {
@@ -990,6 +1019,42 @@ mod tests {
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
         assert!(renderer_settings_patch(&json!([1])).is_err());
+    }
+
+    #[test]
+    fn the_hosted_account_and_plan_are_refused_unless_a_relay_is_set() {
+        let channels = &crate::shared::SHARED.invoke_channels;
+        let of_the_service = |c: &&String| (c.starts_with("cloud:") || c.starts_with("plan:")) && !c.ends_with(":state");
+        let hosted: Vec<&String> = channels.iter().filter(of_the_service).collect();
+        assert!(hosted.len() >= 7);
+        for channel in channels {
+            assert_eq!(refuse_hosted(channel, false).is_err(), hosted.contains(&channel), "{channel}");
+            assert!(refuse_hosted(channel, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_shortcut_is_registered_when_it_has_keys_of_its_own_and_its_action_exists() {
+        let given = |list: &[(&str, &str)]| list.iter().map(|(a, k)| (a.to_string(), k.to_string())).collect::<BTreeMap<_, _>>();
+        let saved = given(&[("chat", "Alt+CommandOrControl+J"), ("dashboard", "CommandOrControl+D"), ("listen", " CommandOrControl+Alt+J "), ("moveUp", ""), ("showToolbar", "F9"), ("toggleAll", "no such key")]);
+        let names = |hosted| active_shortcuts(&saved, hosted).into_iter().map(|(action, _)| action).collect::<Vec<_>>();
+        // Keys that cannot be read are tried, so that the settings hear of them.
+        assert_eq!(names(false), ["chat", "showToolbar", "toggleAll"]);
+        assert_eq!(names(true), ["chat", "dashboard", "showToolbar", "toggleAll"]);
+        let defaults = &crate::shared::SHARED.default_shortcuts;
+        let on = |hosted| defaults.iter().filter(|(action, keys)| !keys.is_empty() && (*action != "dashboard" || hosted)).count();
+        for hosted in [false, true] {
+            let active = active_shortcuts(defaults, hosted);
+            assert_eq!(active.len(), on(hosted), "no two defaults have the same keys");
+            assert!(active.iter().all(|(_, keys)| keys.parse::<Shortcut>().is_ok()));
+        }
+    }
+
+    #[test]
+    fn the_tray_names_the_toolbar_s_keys_when_it_has_some() {
+        let tooltip = |keys: &str| tray_tooltip(&BTreeMap::from([("showToolbar".to_string(), keys.to_string())]));
+        assert!(tooltip("CommandOrControl+Space").contains("+Space shows the toolbar"));
+        assert_eq!((tooltip(""), tray_tooltip(&BTreeMap::new())), ("Meetingly".into(), "Meetingly".into()));
     }
 
     #[test]

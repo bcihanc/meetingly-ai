@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vitest"
+import { keysLabel, readKeys, sameKeysAs, SHORTCUT_ACTIONS } from "../src/lib/shortcuts"
+import { DEFAULT_SHORTCUTS, type Shortcuts } from "../shared/types"
+
+const press = (code: string, held = "") => ({
+  code,
+  metaKey: held.includes("⌘"),
+  ctrlKey: held.includes("⌃"),
+  altKey: held.includes("⌥"),
+  shiftKey: held.includes("⇧")
+})
+
+describe("readKeys", () => {
+  it("writes the keys the way the defaults are written, on a Mac and elsewhere", () => {
+    expect(readKeys(press("KeyC", "⌘⇧"), true)).toEqual({ keys: "CommandOrControl+Shift+C" })
+    expect(readKeys(press("KeyC", "⌃⇧"), false)).toEqual({ keys: "CommandOrControl+Shift+C" })
+    expect(readKeys(press("ArrowLeft", "⌃⌥"), true)).toEqual({ keys: "Control+Alt+Left" })
+    expect(readKeys(press("Digit4", "⌘"), false)).toEqual({ keys: "Super+4" })
+    expect(readKeys(press("Space", "⌥"), true)).toEqual({ keys: "Alt+Space" })
+    // What every default is made of can be recorded too.
+    const keys = (code: string, held: string) => (readKeys(press(code, held), true) as { keys: string }).keys
+    const all = [keys("Space", "⌘"), keys("KeyB", "⌘"), keys("KeyL", "⌘"), keys("KeyC", "⌘⇧"), keys("Enter", "⌘"), keys("ArrowLeft", "⌘"), keys("ArrowRight", "⌘"), keys("ArrowUp", "⌘"), keys("ArrowDown", "⌘")]
+    expect(SHORTCUT_ACTIONS.map((action) => DEFAULT_SHORTCUTS[action]).filter((k) => k && !/Alt|Shift|Control\+/.test(k) && !all.includes(k))).toEqual([])
+  })
+
+  it("waits while only ⌘, ⌃, ⌥ or ⇧ is held", () => {
+    for (const code of ["MetaLeft", "ControlRight", "AltLeft", "ShiftRight", "CapsLock"]) expect(readKeys(press(code, "⌘"), true)).toBeNull()
+  })
+
+  it("refuses keys that would stop normal typing, except a function key", () => {
+    expect(readKeys(press("KeyL"), true)).toEqual({ refused: "Hold one of these keys as well: ⌘ ⌃ ⌥." })
+    expect(readKeys(press("KeyL", "⇧"), false)).toEqual({ refused: "Hold one of these keys as well: Ctrl, Alt, Win." })
+    expect(readKeys(press("F9"), true)).toEqual({ keys: "F9" })
+  })
+
+  it("refuses keys whose sign depends on the keyboard: this one is ş in Turkish", () => {
+    expect(readKeys(press("Semicolon", "⌘"), true)).toEqual({ refused: "Use a letter from A to Z, a digit, an arrow, Space, Enter or a function key." })
+  })
+})
+
+describe("keysLabel", () => {
+  it("shows the keys as they are printed, and says when there are none", () => {
+    expect(["CommandOrControl+Shift+C", "Control+Alt+Left", "CommandOrControl+Space", "CommandOrControl+Enter", "Alt+PageUp"].map((k) => keysLabel(k, true))).toEqual(["⌘⇧C", "⌃⌥←", "⌘Space", "⌘↵", "⌥PageUp"])
+    expect(["CommandOrControl+Shift+C", "Super+Down", ""].map((k) => keysLabel(k, false))).toEqual(["Ctrl+Shift+C", "Win+↓", "no shortcut"])
+  })
+})
+
+describe("sameKeysAs", () => {
+  const given = (changes: Partial<Shortcuts>): Shortcuts => ({ ...DEFAULT_SHORTCUTS, ...changes })
+  it("finds the other action whatever the order of the keys, and never two that are off", () => {
+    const shortcuts = given({ listen: "CommandOrControl+Alt+J", chat: "Alt+CommandOrControl+J", moveUp: "", moveDown: "" })
+    expect([sameKeysAs("listen", shortcuts), sameKeysAs("chat", shortcuts), sameKeysAs("moveUp", shortcuts), sameKeysAs("screenshot", shortcuts)]).toEqual(["chat", "listen", undefined, undefined])
+  })
+  it("the web dashboard is no action here, so its keys are free", () => {
+    expect(SHORTCUT_ACTIONS).not.toContain("dashboard")
+    expect(sameKeysAs("listen", given({ listen: DEFAULT_SHORTCUTS.dashboard }))).toBeUndefined()
+  })
+})

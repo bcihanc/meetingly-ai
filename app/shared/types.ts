@@ -1,6 +1,6 @@
 // Types shared by the Electron main process and the renderer.
 
-/** The toolbar and the attached panel (answers, live transcript, settings). The rest is on the web dashboard. */
+/** The toolbar and the attached panel (answers, live transcript, meetings, settings). */
 export type WindowKind = "main" | "chat"
 
 /** Tabs of the attached panel (window kind "chat"). */
@@ -134,7 +134,9 @@ export type Shortcuts = Record<ShortcutAction, string>
 /**
  * Plain Ctrl/Cmd chords where they're free (owner's decision). Global shortcuts take the key from every
  * other app while Meetingly runs, so Toggle chat is Ctrl+Shift+C rather than Ctrl+C (which must keep
- * copying everywhere); Ctrl+arrows no longer jump by word elsewhere. Users rebind them on the web dashboard.
+ * copying everywhere); Ctrl+arrows no longer jump by word elsewhere. Users change them in Settings, under
+ * Shortcuts, and an empty value is off. This is the only place to change a default: a profile saves only the
+ * shortcuts that the user has changed.
  */
 export const DEFAULT_SHORTCUTS: Shortcuts = {
   showToolbar: "CommandOrControl+Space",
@@ -161,6 +163,20 @@ export const LEGACY_DEFAULT_SHORTCUTS: Shortcuts = {
   moveRight: "CommandOrControl+Alt+Right",
   moveUp: "CommandOrControl+Alt+Up",
   moveDown: "CommandOrControl+Alt+Down"
+}
+
+/** The defaults as profiles up to settings version 3 saved them, changed or not. Not for new defaults. Rust app only. */
+export const SAVED_DEFAULT_SHORTCUTS: Shortcuts = {
+  showToolbar: "CommandOrControl+Space",
+  toggleAll: "CommandOrControl+B",
+  listen: "CommandOrControl+L",
+  chat: "CommandOrControl+Shift+C",
+  screenshot: "CommandOrControl+Enter",
+  dashboard: "CommandOrControl+D",
+  moveLeft: "CommandOrControl+Left",
+  moveRight: "CommandOrControl+Right",
+  moveUp: "CommandOrControl+Up",
+  moveDown: "CommandOrControl+Down"
 }
 
 /** Later defaults that were replaced; a saved value still equal to one of these follows the current default. */

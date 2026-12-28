@@ -47,6 +47,7 @@ pub struct Shared {
     pub default_shortcuts: BTreeMap<String, String>,
     pub legacy_default_shortcuts: BTreeMap<String, String>,
     pub retired_default_shortcuts: BTreeMap<String, String>,
+    pub saved_default_shortcuts: BTreeMap<String, String>,
     pub default_system_prompt: String,
     pub legacy_default_system_prompts: Vec<String>,
     pub default_prompt: Value,

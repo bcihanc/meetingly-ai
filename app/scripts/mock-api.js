@@ -191,6 +191,7 @@ const answers = {
     emit("settings:changed", settings)
     return settings
   },
+  "shortcuts:pause": null,
   "windows:state": { chat: true, panelTab: "answers" },
   "session:state": { status: "idle", startedAt: null, notice: null, connected: false, audioSource: "both", audioDeviceId: "" },
   "session:last-utterance": null,

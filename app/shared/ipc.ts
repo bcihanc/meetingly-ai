@@ -35,6 +35,8 @@ import type {
 export interface InvokeMap {
   "settings:get": () => SettingsView
   "settings:update": (patch: Partial<Settings>) => SettingsView
+  /** While the user records new keys, the global shortcuts must not fire; false brings them back. Rust app only. */
+  "shortcuts:pause": (on: boolean) => void
 
   "windows:state": () => WindowsState
   "windows:show": (kind: WindowKind) => void
@@ -194,6 +196,7 @@ export type EventChannel = keyof EventMap
 export const INVOKE_CHANNELS: InvokeChannel[] = [
   "settings:get",
   "settings:update",
+  "shortcuts:pause",
   "windows:state",
   "windows:show",
   "windows:hide",

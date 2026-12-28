@@ -38,6 +38,7 @@ import { AboutMe, useAboutPage } from "./panel/AboutMe"
 import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
+import { ShortcutList } from "./panel/Shortcuts"
 
 /**
  * The panel attached under the toolbar: answers, the live transcript, meetings and settings as tabs, with
@@ -83,6 +84,14 @@ export function PanelWindow() {
   const handsFree = aiReady && settings?.autoAnswer !== "off"
   const rail = suggestionsVisible(settings, session.status, session.practice)
   const dragToolbar = useDragToolbar()
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const editShortcuts = () => {
+    choose("settings")
+    about.leave(() => {
+      about.close()
+      setShortcutsOpen(true)
+    })
+  }
   // What changes the width of the header's content; the header's own width is watched inside.
   const header = useCompactHeader([settings?.uiLocale, tab, session.status, handsFree])
 
@@ -135,8 +144,9 @@ export function PanelWindow() {
           </div>
         </header>
         {settings && settings.shortcutConflicts.length > 0 && (
-          <div className="truncate border-b border-amber-400/20 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">
-            {t("Another app already uses {keys}.", { keys: settings.shortcutConflicts.map((a) => shortcutLabel(settings.shortcuts[a])).join(", ") })}
+          <div className="flex items-baseline gap-2 border-b border-amber-400/20 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">
+            <span className="min-w-0 flex-1">{t("Another app already uses {keys}.", { keys: settings.shortcutConflicts.map((a) => shortcutLabel(settings.shortcuts[a])).join(", ") })}</span>
+            <button type="button" className="shrink-0 font-medium text-amber-100 underline-offset-2 hover:underline" onClick={editShortcuts}>{t("Change")}</button>
           </div>
         )}
         <div className="flex min-h-0 flex-1">
@@ -166,7 +176,7 @@ export function PanelWindow() {
             </div>
             {settings && (tab === "settings" || about.open) && (
               <div className={cn("min-h-0 flex-1 flex-col", tab === "settings" ? "flex" : "hidden")}>
-                {about.open ? <AboutMe page={about} settings={settings} update={update} /> : <SettingsTab settings={settings} update={update} onAbout={about.show} />}
+                {about.open ? <AboutMe page={about} settings={settings} update={update} /> : <SettingsTab settings={settings} update={update} onAbout={about.show} shortcutsOpen={shortcutsOpen} onShortcuts={setShortcutsOpen} />}
               </div>
             )}
           </div>
@@ -581,12 +591,18 @@ function Transcript(props: {
 const PICK = "h-7 w-[190px] shrink-0 bg-black/30 px-2 py-0 text-[11.5px]"
 
 /** What changes from one meeting to the next. */
-function SettingsTab({ settings, update, onAbout }: {
+function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: {
   settings: SettingsView
   update: (patch: Partial<SettingsView>) => Promise<void>
   onAbout: () => void
+  shortcutsOpen: boolean
+  onShortcuts: (open: boolean) => void
 }) {
   const languages = useMemo(() => languageNames(settings.uiLocale), [settings.uiLocale])
+  const shortcuts = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (shortcutsOpen) shortcuts.current?.scrollIntoView({ block: "start" })
+  }, [shortcutsOpen])
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="scroll min-h-0 flex-1 divide-y divide-white/[0.06] px-2.5">
@@ -643,6 +659,14 @@ function SettingsTab({ settings, update, onAbout }: {
         <SettingRow label={t("Stealth mode")} hint={t("Hidden from screen sharing, recordings and screenshots.")}>
           <Toggle checked={settings.stealth} onChange={(on) => void update({ stealth: on })} label={t("Stealth mode")} />
         </SettingRow>
+        <div ref={shortcuts}>
+          <SettingRow label={t("Shortcuts")} hint={t("Keys for the toolbar, listening and answers.")}>
+            <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" aria-expanded={shortcutsOpen} onClick={() => onShortcuts(!shortcutsOpen)}>
+              {shortcutsOpen ? t("Close") : t("Edit")}
+            </Button>
+          </SettingRow>
+          {shortcutsOpen && <ShortcutList settings={settings} update={update} />}
+        </div>
       </div>
       <div className="flex items-center gap-1 border-t border-white/10 p-1.5">
         <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void api.invoke("transcripts:reveal")} title={t("Every session is saved as a text file in Documents/Meetingly. Meetings kept on this computer are saved in the app's own folder.")}>

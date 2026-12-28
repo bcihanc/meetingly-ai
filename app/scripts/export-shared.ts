@@ -15,6 +15,7 @@ const out = {
   defaultShortcuts: types.DEFAULT_SHORTCUTS,
   legacyDefaultShortcuts: types.LEGACY_DEFAULT_SHORTCUTS,
   retiredDefaultShortcuts: types.RETIRED_DEFAULT_SHORTCUTS,
+  savedDefaultShortcuts: types.SAVED_DEFAULT_SHORTCUTS,
   defaultSystemPrompt: types.DEFAULT_SYSTEM_PROMPT,
   legacyDefaultSystemPrompts: types.LEGACY_DEFAULT_SYSTEM_PROMPTS,
   defaultPrompt: types.DEFAULT_PROMPT,

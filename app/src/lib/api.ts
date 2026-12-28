@@ -1,4 +1,5 @@
 import type { RendererApi } from "@shared/ipc"
+import { keysLabel } from "./shortcuts"
 
 declare global {
   interface Window {
@@ -15,18 +16,6 @@ export function log(level: "debug" | "info" | "warn" | "error", scope: string, m
 }
 
 export const isMac = api.platform === "darwin"
-export const modKey = isMac ? "⌘" : "Ctrl"
 
 /** Human label for an Electron accelerator. */
-export function shortcutLabel(accelerator: string): string {
-  return accelerator
-    .replace("CommandOrControl", modKey)
-    .replace("Alt", isMac ? "⌥" : "Alt")
-    .replace("Shift", isMac ? "⇧" : "Shift")
-    .replace("Enter", "↵")
-    .replace("Left", "←")
-    .replace("Right", "→")
-    .replace("Up", "↑")
-    .replace("Down", "↓")
-    .replace(/\+/g, isMac ? "" : "+")
-}
+export const shortcutLabel = (accelerator: string): string => keysLabel(accelerator, isMac)
