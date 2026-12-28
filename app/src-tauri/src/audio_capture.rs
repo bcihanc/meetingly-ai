@@ -32,8 +32,12 @@ const CHUNK_FRAMES: usize = 1600;
 const LEVEL_EVERY: Duration = Duration::from_millis(120);
 /// A captured side that falls this far behind the other is padded with silence instead of holding the chunk.
 const MAX_LAG_FRAMES: usize = 4 * CHUNK_FRAMES;
-/// Where the microphone is put behind the other side when the two have come apart: 100 ms.
+/// Where the microphone belongs, behind the other side: 100 ms.
 const APART_FRAMES: usize = CHUNK_FRAMES;
+/// A side is out of its place when it has brought so much sound without being in it once. Less is only late.
+const OUT_OF_PLACE_FRAMES: usize = RATE;
+/// Nobody speaks on a side while no sample is louder.
+const QUIET: f32 = 0.01;
 /// When neither side delivers anything for this long, silence takes its place.
 const MAX_LAG: Duration = Duration::from_millis(400);
 /// The mixing thread looks for new sound this often, so it needs little longer to hand on its last.
@@ -700,6 +704,14 @@ struct Track {
     resampler: Resampler,
 }
 
+/// A side that is more than 50 ms from its place.
+struct Lack {
+    side: Side,
+    /// The least that it has lacked, and how much sound it has brought since it does.
+    frames: usize,
+    brought: usize,
+}
+
 /// The two sides at 16 kHz, on their way into chunks. A captured side that lags far behind the other is padded with
 /// silence, so that it never holds the other back.
 struct Mixer {
@@ -710,11 +722,13 @@ struct Mixer {
     fed: Instant,
     /// Takes the other side out of the microphone, while both are captured and the user wants it.
     echo: Option<EchoRemover>,
+    /// The side that will get silence when this goes on.
+    lack: Option<Lack>,
 }
 
 impl Mixer {
     fn new(tracks: [Option<Track>; 2]) -> Mixer {
-        Mixer { tracks, waiting: Default::default(), fed: Instant::now(), echo: None }
+        Mixer { tracks, waiting: Default::default(), fed: Instant::now(), echo: None, lack: None }
     }
 
     fn collect(&mut self) {
@@ -744,17 +758,32 @@ impl Mixer {
 
     /// An echo is found only behind its sound, and up to half a second behind it. A side that opens later than the other, or
     /// loses sound on the way, comes too early from then on, and the echo is out of reach for the rest of the capture. So
-    /// silence takes the place of what is missing, in front of what that side has just brought. The microphone stays up to
-    /// 200 ms behind the other side: each device brings its sound in pieces and has a clock of its own, and the echo still
-    /// has 300 ms for its way.
+    /// silence takes the place of what is missing, in front of what that side has just brought. The microphone belongs 100 ms
+    /// behind the other side and is moved when it is about 200 ms behind: that leaves an echo 300 ms for its way.
+    ///
+    /// Sound that is only late looks the same at first, and would get silence again and again. So it has to be missing
+    /// for a second on end, and the least that was missing counts. Two clocks that drift apart need some silence too, every
+    /// few minutes. That waits for a moment in which the side is quiet, while it is at most 100 ms from its place.
     fn keep_in_step(&mut self, before: [usize; 2]) {
-        let [mic, sys] = &mut self.waiting;
-        let silence_at = |side: &mut Vec<f32>, at: usize, frames: usize| drop(side.splice(at..at, std::iter::repeat_n(0.0, frames)));
-        if mic.len() > before[0] && mic.len() < sys.len() {
-            silence_at(mic, before[0], sys.len() + APART_FRAMES - mic.len());
-        } else if sys.len() > before[1] && mic.len() > sys.len() + 2 * APART_FRAMES {
-            silence_at(sys, before[1], mic.len() - APART_FRAMES - sys.len());
+        let [mic, sys] = [0, 1].map(|side| self.waiting[side].len());
+        if mic == before[0] || sys == before[1] {
+            return; // where a side stands shows only when it has just brought something
         }
+        let place = sys + APART_FRAMES;
+        let (side, frames) = if mic < place { (Side::Microphone, place - mic) } else { (Side::System, mic - place) };
+        let (waiting, new) = (&mut self.waiting[side as usize], before[side as usize]);
+        let mut lack = self.lack.take().filter(|lack| lack.side == side).unwrap_or(Lack { side, frames, brought: 0 });
+        lack.frames = lack.frames.min(frames);
+        lack.brought += waiting.len() - new;
+        if lack.frames <= APART_FRAMES / 2 {
+            return;
+        }
+        let quiet = || waiting[new..].iter().all(|sample| sample.abs() < QUIET);
+        if lack.brought >= OUT_OF_PLACE_FRAMES && (lack.frames > APART_FRAMES || quiet()) {
+            waiting.splice(new..new, std::iter::repeat_n(0.0, lack.frames));
+        } else if lack.brought < 2 * OUT_OF_PLACE_FRAMES {
+            self.lack = Some(lack);
+        } // or it starts again, because meanwhile the side can lack more
     }
 
     /// Before all that waits goes out. What the remover still holds of the microphone comes out behind it.
@@ -778,6 +807,7 @@ impl Mixer {
             self.echo = None;
         } else if self.echo.is_none() {
             self.echo = Some(EchoRemover::new());
+            self.lack = None;
         }
     }
 
@@ -2024,16 +2054,22 @@ pub(crate) mod tests {
     }
 
     /// How much of an echo is left, in dB, when one side brings nothing in this time and what it would have brought is lost.
-    fn echo_left(loses: Side, lost: std::ops::Range<usize>, delay_ms: usize) -> f32 {
+    /// A side that is `uneven` brings its sound in pieces of 60 ms up to as much more, at random.
+    fn echo_left(loses: Side, lost: std::ops::Range<usize>, delay_ms: usize, uneven: [usize; 2]) -> f32 {
         let other = speech(25, 1);
         let echo = through_a_room(&other, delay_ms);
         let mut m = Mixer::new([Some(track()), Some(track())]);
         m.remove_echo(true);
-        let mut out = vec![];
+        let (mut dice, mut out, mut waits, mut next) = (Dice(5), vec![], [vec![], vec![]], [0; 2]);
         for at in (0..other.len()).step_by(160) {
             for (side, sound) in [(Side::Microphone, &echo), (Side::System, &other)] {
                 if side != loses || !lost.contains(&at) {
-                    m.tracks[side as usize].as_ref().unwrap().inbox.lock().unwrap().samples.extend(&sound[at..at + 160]);
+                    waits[side as usize].extend(&sound[at..at + 160]);
+                }
+                let side = side as usize;
+                if at >= next[side] {
+                    m.tracks[side].as_ref().unwrap().inbox.lock().unwrap().samples.append(&mut waits[side]);
+                    next[side] = if uneven[side] > 0 { at + 960 + (dice.roll() * uneven[side] as f32) as usize } else { 0 };
                 }
             }
             if at % 640 == 0 {
@@ -2049,7 +2085,7 @@ pub(crate) mod tests {
         // The microphone was opened after the other side, or it stopped for a moment and lost what was said then. All that
         // it brings stands 60 ms and more before the same moment of the other side.
         for (lost, name) in [(0..1440, "opened late"), (80_000..96_000, "stalled")] {
-            let left = echo_left(Side::Microphone, lost, 30);
+            let left = echo_left(Side::Microphone, lost, 30, [0, 0]);
             assert!(left < -25.0, "{name}: {left} dB");
         }
     }
@@ -2058,8 +2094,18 @@ pub(crate) mod tests {
     fn a_late_echo_is_found_also_when_the_other_side_opens_late_or_stalls() {
         // The microphone is opened first, and a tap takes its time. Without help it would stay behind by that.
         for (lost, name) in [(0..2400, "opened 150 ms late"), (0..5600, "opened 350 ms late"), (0..32_000, "opened 2 s late"), (80_000..96_000, "stalled")] {
-            let left = echo_left(Side::System, lost, 250);
+            let left = echo_left(Side::System, lost, 250, [0, 0]);
             assert!(left < -25.0, "{name}: {left} dB");
+        }
+    }
+
+    #[test]
+    fn an_echo_is_found_also_when_the_sound_comes_unevenly() {
+        for uneven in [[1920, 0], [0, 1920], [1920, 1920]] {
+            for (loses, lost) in [(Side::System, 0..5600), (Side::Microphone, 80_000..96_000)] {
+                let left = echo_left(loses, lost.clone(), 200, uneven);
+                assert!(left < -25.0, "{uneven:?}, {loses:?} lost {lost:?}: {left} dB");
+            }
         }
     }
 
@@ -2068,20 +2114,23 @@ pub(crate) mod tests {
         let mut dice = Dice(7);
         let mut m = Mixer::new([Some(track()), Some(track())]);
         m.echo = Some(EchoRemover::that_gave_up()); // hands on what it gets
-        // Every sample is the number of its moment. For 5 minutes a side now and then brings nothing for up to 1.5 s, and
-        // what it heard then comes late or never.
-        let (mut quiet, mut late) = ([0; 2], [vec![], vec![]]);
+        // Every sample is the number of its moment. For 5 minutes a side now and then, first very often, brings nothing for
+        // up to 1.5 s, and what it heard then comes late or never.
+        let (mut quiet, mut late, mut calm) = ([0; 2], [vec![], vec![]], 0);
         let (mut brought, mut out): ([Vec<f32>; 2], [Vec<f32>; 2]) = Default::default();
+        let mut chunks = 0;
         let mut take_out = |m: &mut Mixer, all: bool| {
             while let Some(chunk) = if all { m.last_chunk() } else { m.next_chunk() } {
+                chunks += CHUNK_FRAMES;
                 for (out, part) in out.iter_mut().zip([chunk.0, chunk.1]) {
                     out.extend(part.into_iter().filter(|sample| *sample != 0.0));
                 }
             }
         };
         for step in 0..30_000 {
+            let often = if step < 20_000 { 0.008 } else { 0.001 };
             for side in [0, 1] {
-                if quiet[side] == 0 && dice.roll() < 0.004 {
+                if quiet[side] == 0 && dice.roll() < often {
                     quiet[side] = (dice.roll() * 150.0) as usize;
                 }
                 late[side].extend((step * 160 + 1..=(step + 1) * 160).map(|moment| moment as f32));
@@ -2095,22 +2144,118 @@ pub(crate) mod tests {
                 brought[side].extend(&late[side]);
                 m.tracks[side].as_ref().unwrap().inbox.lock().unwrap().samples.append(&mut late[side]);
             }
+            calm = if quiet == [0; 2] { calm + 1 } else { 0 };
             if step % 4 == 0 {
-                let before = [0, 1].map(|side| m.waiting[side].len());
                 m.collect();
-                if m.waiting.iter().zip(before).all(|(now, before)| now.len() > before) {
-                    let behind = m.waiting[0].len() as i64 - m.waiting[1].len() as i64;
-                    assert!((0..=2 * APART_FRAMES as i64).contains(&behind), "step {step}: the microphone is {behind} samples behind");
-                }
+                let behind = m.waiting[0].len() as i64 - m.waiting[1].len() as i64;
+                assert!(calm < 310 || (0..=2 * APART_FRAMES as i64).contains(&behind), "step {step}: the microphone is {behind} samples behind, 3 s after the last stop");
                 take_out(&mut m, false);
                 assert!(m.waiting.iter().all(|side| side.len() < MAX_LAG_FRAMES), "step {step}: nothing piles up");
             }
         }
         m.collect();
         take_out(&mut m, true);
+        // Sound that comes later than 400 ms finds its place filled, so the chunks get longer than the time. Without a
+        // remover they make 310 s here.
+        let seconds = chunks as f64 / RATE as f64;
+        assert!((299.0..320.0).contains(&seconds), "{seconds} s of chunks for 300 s");
         for side in [0, 1] {
             // The resampler waits for the sample behind the last one.
             assert!(out[side][..] == brought[side][..brought[side].len() - 1], "side {side}: all of it, in its order");
+        }
+    }
+
+    /// What comes out of an hour of both sides.
+    struct Hour {
+        /// By how many seconds the chunks are longer than the hour.
+        longer: f64,
+        /// The silences that each side got: how long, and whether nobody spoke at that place.
+        silences: [Vec<(usize, bool)>; 2],
+        /// How far the microphone was behind the other side, from the tenth second on.
+        behind: std::ops::RangeInclusive<i64>,
+    }
+
+    /// Everybody speaks for 3 s and then pauses for so long. Each side brings its sound in pieces of so many samples, each
+    /// piece at random up to `late` samples too late, and `clock` samples in a million more than it should. Nothing is lost.
+    fn an_hour(pause: usize, pieces: [usize; 2], late: [usize; 2], clock: [i64; 2]) -> Hour {
+        let mut dice = Dice(11);
+        let mut m = Mixer::new([Some(track()), Some(track())]);
+        m.echo = Some(EchoRemover::that_gave_up());
+        let sounds = [vec![0.1; 3 * RATE], vec![0.001; pause]].concat();
+        let (mut brought, mut next, mut chunks) = ([0; 2], [0; 2], 0);
+        let (mut silences, mut most, mut least) = ([vec![], vec![]], i64::MIN, i64::MAX);
+        for now in (0..3600 * RATE).step_by(640) {
+            let before = [0, 1].map(|side| m.waiting[side].len());
+            for side in [0, 1] {
+                while next[side] <= now {
+                    if next[side] > 0 {
+                        let from = brought[side] % (sounds.len() - pieces[side]);
+                        m.waiting[side].extend_from_slice(&sounds[from..from + pieces[side]]);
+                        brought[side] += pieces[side];
+                    }
+                    // When the piece after that is whole, and when it comes.
+                    let whole = (brought[side] + pieces[side]) as i64 * 1_000_000 / (1_000_000 + clock[side]);
+                    next[side] = next[side].max(whole as usize + (dice.roll() * late[side] as f32) as usize).max(1);
+                }
+            }
+            let came = [0, 1].map(|side| m.waiting[side].len());
+            m.keep_in_step(before);
+            for side in [0, 1] {
+                let long = m.waiting[side].len() - came[side];
+                if long > 0 {
+                    silences[side].push((long, m.waiting[side][before[side] + long] < QUIET));
+                }
+            }
+            if now > 10 * RATE {
+                let behind = m.waiting[0].len() as i64 - m.waiting[1].len() as i64;
+                (most, least) = (most.max(behind), least.min(behind));
+            }
+            while m.next_chunk().is_some() {
+                chunks += CHUNK_FRAMES;
+            }
+        }
+        Hour { longer: chunks as f64 / RATE as f64 - 3600.0, silences, behind: least..=most }
+    }
+
+    #[test]
+    fn sound_that_only_comes_unevenly_gets_no_silence_again_and_again() {
+        let ms = |ms: usize| ms * 16;
+        let cases = [
+            // The pieces of the microphone and of the other side, and how late each can come.
+            ([ms(11), ms(11)], [0, 0]),
+            ([ms(11), ms(11)], [ms(160), 0]),
+            ([ms(11), ms(11)], [0, ms(160)]),
+            ([ms(60), ms(11)], [ms(120), 0]),
+            ([ms(60), ms(11)], [ms(200), 0]),
+            ([ms(11), ms(60)], [0, ms(120)]),
+            ([ms(11), ms(60)], [0, ms(200)]),
+            ([ms(60), ms(60)], [ms(120), ms(120)]),
+            ([ms(60), ms(60)], [ms(200), ms(200)]),
+        ];
+        std::thread::scope(|threads| {
+            for (pieces, late) in cases {
+                threads.spawn(move || {
+                    let hour = an_hour(RATE / 2, pieces, late, [0, 0]);
+                    let counts = hour.silences.map(|side| side.len());
+                    // A few until the microphone has found its place.
+                    assert!(hour.longer.abs() < 0.5 && counts[0] <= 5 && counts[1] == 0, "pieces of {pieces:?}, up to {late:?} late: {} s longer, silences {counts:?}", hour.longer);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn clocks_that_drift_apart_get_silence_where_nobody_speaks() {
+        for clock in [[-100, 0], [100, 0]] {
+            for pause in [RATE / 2, 0] {
+                let hour = an_hour(pause, [176, 176], [0, 0], clock);
+                assert!(hour.longer.abs() < 0.5 && hour.silences.iter().flatten().count() <= 8, "{clock:?}: {} s longer, {:?}", hour.longer, hour.silences);
+                if pause > 0 {
+                    assert!(hour.silences.iter().flatten().all(|(_, quiet)| *quiet), "{clock:?}: {:?}", hour.silences);
+                }
+                // Also when somebody never pauses, the echo stays within reach.
+                assert!(*hour.behind.start() > -400 && *hour.behind.end() < 3600, "{clock:?}: {:?} samples behind", hour.behind);
+            }
         }
     }
 

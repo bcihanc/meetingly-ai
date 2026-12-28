@@ -54,30 +54,50 @@ What the remover changes, clip by clip in points:
 - **While both speak**, the user's words suffer: 31 in 100 are wrong with a loud echo, 20 without any echo. Without the remover it is 85.
 - **Short inventions.** Of the other side only sounds are left, and Whisper likes to write "Evet." or "Teşekkürler." over them: in 3 of 60 clips with a loud echo, in 4 with a soft one, in 24 with the hard one.
 - **The first seconds.** The remover has to learn the room. In half of the 12 microphones the echo was at least 4 dB softer in the first second of speech, 28 dB in the second and 36 dB in the fourth. In the slowest one it took five seconds until 20 dB were gone. That happens again after Resume and after a change of the device.
-- **A late echo.** The canceller finds an echo up to 500 ms behind its sound and nothing at 520 ms. In the app up to 200 ms of that are used by the microphone's place behind the other side (next section), so an echo may be 300 ms late at least and 500 ms at most. Loudspeakers over AirPlay or Bluetooth can be later than that.
+- **A late echo.** The canceller finds an echo up to 500 ms behind its sound and nothing at 520 ms. In the app 100 to 200 ms of that are used by the microphone's place behind the other side (next section), so an echo may be about 300 ms late. Sound of the microphone that comes late itself takes some more: 230 ms in all when it is up to 200 ms late. Loudspeakers over AirPlay or Bluetooth can be later than that.
 - **Several rooms.** An echo that is 10 dB louder than the user in a room with long reverberation is reduced by 10 to 21 dB only.
 
 ## How both sides stay in step
 
 An echo is found only behind its sound, and not too far behind it. When the microphone runs 60 ms ahead of the other side, next to nothing is taken out (0 to 2 dB after the first seconds). A side that opens later than the other, or loses sound on the way, comes too early from then on.
 
-So the mixer (`keep_in_step` in `audio_capture.rs`) keeps the microphone between 0 and 200 ms behind the other side. When it is outside of that, silence takes the place of what is missing, in front of what that side has just brought, and the microphone is 100 ms behind again:
+So the mixer (`keep_in_step` in `audio_capture.rs`) holds the microphone 100 ms behind the other side. A side that lacks sound gets silence in its place, in front of what it has just brought:
 
-- The microphone is ahead: the silence goes in front of its new sound, and the user's words come later by that much.
+- The microphone is too early: the silence goes in front of its new sound, and the user's words come later by that much.
 - The microphone is too far behind, as when system audio opens late: the silence goes in front of the other side's new sound, and the user's words do not have to wait for it.
 - No sound of either side is thrown away.
-- Two devices with clocks of their own drift apart too. When one is 100 millionths slower, 100 ms of silence are put in about every 17 minutes, wherever somebody speaks at that moment.
+- **Sound that is only late gets no silence.** A side has to lack something for a second of its sound on end, and it gets the least that it lacked in that time.
+- **More than 100 ms are put in at once, 50 to 100 ms only while that side is quiet.** So the silence for two clocks that drift apart does not fall into a word. When one clock is 100 millionths slower, that is 55 ms about every nine minutes. When somebody never pauses, it is 110 ms about every 18 minutes, wherever they are.
+
+One made-up hour, with the mixer alone. "Late" means that each piece of sound comes at random up to that much too late:
+
+| | Chunks longer than the hour | Silences for the user, for the other side |
+|---|---|---|
+| Both even, or both late together | less than 0.5 s | 1, 0 |
+| The microphone in pieces of 60 ms, up to 120 or 200 ms late | less than 0.5 s | 2 to 3, 0 |
+| Both in pieces of 60 ms, up to 200 ms late | less than 0.5 s | 1, 0 |
+| One clock 100 millionths slower or faster | less than 0.5 s | 7, 0 or 1, 6 |
+| The microphone loses 0.3 s every minute | less than 0.5 s | 61, 0 |
+| The microphone brings nothing for 1 s every minute, and then all of it | 33 s (21 s without the rule) | 1, 60 |
+| The same with the other side | 45 s (21 s) | 61, 0 |
+
+In the last two rows the place of the late sound was filled after 400 ms already, because the other side does not wait longer. So the chunks get longer than the time.
 
 How much is left of an echo after 15 s, with the mixer and the remover of the app and made-up noise instead of speech, in dB:
 
 | | Echo after 120 ms | 200 ms | 250 ms | 300 ms |
 |---|---|---|---|---|
-| Both sides open together | -38 | -38 | -31 | -38 |
+| Both sides open together | -39 | -38 | -28 | -38 |
 | System audio opens 150 ms late | -31 | -31 | -38 | -31 |
-| System audio opens 350 ms late | -38 | -38 | -28 | -38 |
+| System audio opens 350 ms late | -38 | -38 | -33 | -38 |
 | The same without that silence | -30 | 0 | 0 | 0 |
-| System audio stalls for 1 s | -38 | -38 | -29 | -38 |
-| The microphone stalls for 1 s | -46 | -46 | -35 | -46 |
+| System audio stalls for 1 s | -39 | -38 | -32 | -38 |
+| The microphone stalls for 1 s | -46 | -46 | -33 | -46 |
+
+**After a stall the echo is back for a while, and for longer when the sound comes unevenly.** One side lost 1 s, with echoes of 30 to 300 ms:
+
+- Even sound: 2 s after the stall the echo was at -32 dB or less again.
+- Both sides in pieces of 60 to 180 ms at random: that took 6 to 12 s, with next to nothing taken out in the first seconds. Where a side stands shows only when both have just brought something, and with such pieces that is seldom.
 
 What makes an echo hard, on 5 minutes of two calls, in dB while only the other side speaks:
 
