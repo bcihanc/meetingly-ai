@@ -17,7 +17,7 @@ use crate::suggestions::TranscriptSource;
 use crate::title::title_from_transcript;
 use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ const UTTERANCE_MAX_MS: f64 = 20_000.0;
 const SETTLE_CHECK: Duration = Duration::from_millis(50);
 /// Finish, and Quit with it, waits this long at most for the last sentence.
 const FINISH_LIMIT: Duration = Duration::from_secs(3);
+/// How much sound waits for an engine that is not ready, as 16 kHz stereo PCM16. The oldest goes first.
+const MAX_EARLY_BYTES: usize = 60 * 16_000 * 4;
 
 pub type CreateSocket = Arc<dyn Fn(String, String, SocketSink) -> Arc<dyn TranscriptionSocket> + Send + Sync>;
 
@@ -86,7 +88,10 @@ struct State {
     /// Finish or Discard has begun; the status is not "idle" yet.
     ending: bool,
     engine_key: String,
+    /// The engine is not ready yet, or has not got all of `early`.
     opening: bool,
+    /// The sound that came while there was no engine to hear it, in the pieces in which it came.
+    early: VecDeque<Vec<u8>>,
 }
 
 impl State {
@@ -113,6 +118,14 @@ impl State {
     /// No request may carry the words of this session.
     fn withheld(&self) -> bool {
         self.practice || (self.over() && self.private)
+    }
+
+    /// Keeps sound for the next engine.
+    fn keep_early(&mut self, pcm16: Vec<u8>) {
+        self.early.push_back(pcm16);
+        while self.early.iter().map(Vec::len).sum::<usize>() > MAX_EARLY_BYTES {
+            self.early.pop_front();
+        }
     }
 
     /// `practice` alone also holds after the practice has ended.
@@ -200,6 +213,15 @@ pub fn recent_segments(segments: &[Segment], minutes: u32, min_chars: usize) -> 
         chars += segments[start].text.chars().count();
     }
     &segments[start..]
+}
+
+/// Sound for an engine, in the form that it takes.
+fn hear(engine: &dyn TranscriptionSocket, pcm16: &[u8]) {
+    if engine.stereo() {
+        engine.send_audio(pcm16);
+    } else {
+        engine.send_audio(&downmix(pcm16));
+    }
 }
 
 /// Stereo PCM16 (interleaved) to mono by averaging, for engines that take one stream (Deepgram).
@@ -336,6 +358,7 @@ impl RecordingSession {
             st.pending.clear();
             st.last_utterance = None;
             st.last_other = None;
+            st.early.clear();
             st.hears_other_side = true;
             st.private = false;
             st.ending = false;
@@ -404,23 +427,40 @@ impl RecordingSession {
         }
     }
 
-    /// Capture delivers 16 kHz stereo PCM16: left = microphone (you), right = system audio (them).
+    /// Capture delivers 16 kHz stereo PCM16: left = microphone (you), right = system audio (them). While an engine
+    /// starts, the sound waits for it. Nothing said before the first question of a practice counts.
     pub fn send_audio(&self, pcm16: &[u8]) {
         let (socket, muted) = {
-            let st = self.state.lock().unwrap();
-            if st.status != "recording" || st.ending {
+            let mut st = self.state.lock().unwrap();
+            let listens = st.status == "recording" || (st.status == "connecting" && !st.practice);
+            if !listens || st.ending {
                 return;
             }
-            (st.socket.clone(), st.muted)
+            let ready = st.socket.clone().filter(|s| s.is_open() && !st.opening);
+            let Some(ready) = ready else {
+                let sound = if st.muted { vec![0; pcm16.len()] } else { pcm16.to_vec() };
+                return st.keep_early(sound);
+            };
+            (ready, st.muted)
         };
-        let silence = vec![0; if muted { pcm16.len() } else { 0 }];
-        let pcm16 = if muted { &silence } else { pcm16 };
-        if let Some(s) = socket {
-            if s.stereo() {
-                s.send_audio(pcm16);
-            } else {
-                s.send_audio(&downmix(pcm16));
-            }
+        if muted { hear(&*socket, &vec![0; pcm16.len()]) } else { hear(&*socket, pcm16) }
+    }
+
+    /// Gives a new engine the sound that has waited for it. What comes in meanwhile waits behind it, until nothing is left.
+    fn hear_early(&self, session: u64, socket: &Arc<dyn TranscriptionSocket>) {
+        loop {
+            let early = {
+                let mut st = self.state.lock().unwrap();
+                if !st.runs(session) || !st.socket.as_ref().is_some_and(|s| Arc::ptr_eq(s, socket)) {
+                    return;
+                }
+                if st.early.is_empty() {
+                    st.opening = false;
+                    return;
+                }
+                std::mem::take(&mut st.early)
+            };
+            early.iter().for_each(|pcm16| hear(&**socket, pcm16));
         }
     }
 
@@ -464,6 +504,7 @@ impl RecordingSession {
             st.ending = false;
             st.started_at = None;
             st.notice = None;
+            st.early.clear();
             st.generation += 1;
             st.reconnect_pending = false;
             st.storing = storing;
@@ -649,8 +690,6 @@ impl RecordingSession {
             }
             st.session
         };
-        // Words heard in the old language don't start an utterance together with the new ones.
-        self.state.lock().unwrap().pending.clear();
         let Some(me) = self.arc() else { return };
         tauri::async_runtime::spawn(async move { me.open_socket(session, OnFailure::Reconnect).await });
     }
@@ -697,6 +736,8 @@ impl RecordingSession {
         let Some(me) = self.arc() else { return Opened::Superseded };
         let (language, local, key) = self.engine_choice();
         let code = crate::shared::language(&self.deps.settings.get().audio_language).code.clone();
+        // The engine before this one may be in the middle of a sentence. Nobody else takes its words.
+        self.take_last_words(session);
         let generation = {
             let mut st = self.state.lock().unwrap();
             if !st.runs(session) {
@@ -710,6 +751,11 @@ impl RecordingSession {
             st.reconnect_pending = false;
             // That engine can no longer finish them.
             st.open_sentences.clear();
+            // Words heard in one language don't start an utterance together with those in another.
+            let spoken = |key: &str| key.split(':').next().map(String::from);
+            if spoken(&st.engine_key) != spoken(&key) {
+                st.pending.clear();
+            }
             st.generation
         };
         let weak = Arc::downgrade(&me);
@@ -738,7 +784,6 @@ impl RecordingSession {
             if st.generation != generation || !st.runs(session) {
                 (Opened::Superseded, generation)
             } else {
-                st.opening = false;
                 match result {
                     Ok(()) => {
                         st.reconnects = 0;
@@ -749,6 +794,7 @@ impl RecordingSession {
                         (Opened::Ready, generation)
                     }
                     Err(e) => {
+                        st.opening = false;
                         st.socket = None;
                         // What this engine still reports, such as its end, counts no more.
                         st.generation += 1;
@@ -767,6 +813,7 @@ impl RecordingSession {
         };
         match &opened {
             Opened::Ready => {
+                self.hear_early(session, &socket);
                 self.emit_state();
                 // The meeting language may have changed while the engine started (the model downloads on first use).
                 self.sync_engine();
@@ -2162,6 +2209,109 @@ pub(crate) mod tests {
         until("the new engine", || session.state()["notice"].is_null()).await;
         let second = socket.lock().unwrap().clone().unwrap();
         assert!(!Arc::ptr_eq(&first, &second) && second.is_open());
+    }
+
+    #[tokio::test]
+    async fn a_new_engine_in_the_middle_of_a_meeting_costs_no_word() {
+        for way in ["another language", "reconnected", "resumed"] {
+            let (session, socket, _m) = setup();
+            let heard = Arc::new(Mutex::new(vec![]));
+            let log = heard.clone();
+            session.events.on("utterance", move |u| log.lock().unwrap().push(u["text"].as_str().unwrap().to_string()));
+            session.start().await.unwrap();
+            let first = socket.lock().unwrap().clone().unwrap();
+            said(&first, "The offer is ready.", "you", true);
+            live_from(&first, "And the price is forty two thousand", "them");
+            // A finished sentence still waits for its second pass. Closed, the engine forgets it.
+            let (s, me, waits) = (Arc::downgrade(&first), Arc::downgrade(&session), AtomicBool::new(true));
+            *first.at_the_end.lock().unwrap() = Some(Arc::new(move || {
+                let closing = me.upgrade().unwrap().state.try_lock().is_err();
+                if waits.swap(false, Ordering::SeqCst) && !closing {
+                    said(&s.upgrade().unwrap(), "I can send it today.", "you", true);
+                }
+            }));
+            match way {
+                "another language" => {
+                    session.deps.settings.update(&json!({ "audioLanguage": "tr" }), Origin::Local);
+                    session.sync_engine();
+                }
+                "reconnected" => {
+                    first.open.store(false, Ordering::SeqCst);
+                    (first.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false });
+                }
+                _ => {
+                    lose_for_good(&session, &first);
+                    session.resume();
+                }
+            }
+            until("the new engine", || !Arc::ptr_eq(socket.lock().unwrap().as_ref().unwrap(), &first) && session.state()["connected"] == true).await;
+            said(&socket.lock().unwrap().clone().unwrap(), "Is that too much?", "them", true);
+            let all = ["The offer is ready.", "I can send it today.", "And the price is forty two thousand", "Is that too much?"];
+            assert_eq!(*heard.lock().unwrap(), all, "{way}: the answers hear it too");
+            let meeting = session.finish().await.unwrap();
+            assert_eq!(meeting.transcript.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), all, "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sound_waits_for_an_engine_that_is_not_ready() {
+        let (session, engines, _m) = SlowEngines::setup();
+        let sound = |n: u8| session.send_audio(&[n; 4]);
+        let got = |engine: usize| engines.get(engine).audio.lock().unwrap().chunks(4).map(|c| c[0]).collect::<Vec<_>>();
+        sound(9); // nobody listens yet
+
+        // The first engine starts.
+        let start = engines.connecting(&session, false).await;
+        (1..=2).for_each(sound);
+        assert!(got(0).is_empty());
+        engines.report(0, Ok(())).await;
+        start.await.unwrap().unwrap();
+        sound(3);
+        assert_eq!(got(0), [1, 2, 3]);
+
+        // It is lost, and another one takes its place.
+        engines.lose();
+        (4..=5).for_each(sound);
+        until("the next engine", || engines.count() == 2).await;
+        sound(6);
+        engines.report(1, Ok(())).await;
+        until("the sound", || got(1) == [4, 5, 6]).await;
+        sound(7);
+        assert_eq!((got(0), got(1)), (vec![1, 2, 3], vec![4, 5, 6, 7]));
+
+        // Paused, nothing is kept. The next meeting gets nothing of this one either.
+        session.pause();
+        sound(8);
+        session.resume();
+        engines.lose();
+        sound(9);
+        session.cancel();
+        let start = engines.connecting(&session, false).await;
+        engines.report(engines.count() - 1, Ok(())).await;
+        start.await.unwrap().unwrap();
+        assert_eq!((got(1), got(engines.count() - 1)), (vec![4, 5, 6, 7], vec![]));
+        session.cancel();
+
+        // What is said before a practice begins is no answer.
+        let start = engines.connecting(&session, true).await;
+        sound(1);
+        engines.report(engines.count() - 1, Ok(())).await;
+        start.await.unwrap().unwrap();
+        assert!(got(engines.count() - 1).is_empty());
+        session.end_practice();
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_never_comes_does_not_fill_the_memory() {
+        let (session, engines, _m) = SlowEngines::setup();
+        let start = engines.connecting(&session, false).await;
+        let second = 16_000 * 4;
+        (0..70u8).for_each(|n| session.send_audio(&vec![n; second]));
+        engines.report(0, Ok(())).await;
+        start.await.unwrap().unwrap();
+        let audio = engines.get(0).audio.lock().unwrap().clone();
+        assert_eq!((audio.len(), audio[0], audio[audio.len() - 1]), (60 * second, 10, 69), "the newest minute");
+        session.cancel();
     }
 
     #[tokio::test]
