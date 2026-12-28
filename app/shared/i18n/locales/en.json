@@ -294,7 +294,7 @@
  "Throw this practice away?",
  "Today",
  "Today's usage limit is reached. It resets at midnight UTC.",
- "Together these are longer than 12,000 characters, so each answer gets only the parts that match the question.",
+ "Together these are longer than 12,000 characters, so each answer gets the parts that match the question, and the beginning of each document as far as there is room.",
  "Toggle chat",
  "Too many free answers from this network today. It resets at midnight UTC.",
  "Too many requests at once. Slow down a little.",

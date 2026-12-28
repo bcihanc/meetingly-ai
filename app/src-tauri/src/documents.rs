@@ -6,7 +6,7 @@ use crate::search;
 use base64::Engine;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -296,6 +296,30 @@ impl Loaded {
     }
 }
 
+/// The passages that go along with a question, by their place among all of them.
+struct Choice {
+    /// Characters that are still free.
+    room: usize,
+    passages: BTreeSet<usize>,
+    /// Characters of each document; 0 when nothing of it goes along yet.
+    taken: Vec<usize>,
+}
+
+impl Choice {
+    /// False when the passage does not fit any more.
+    fn take(&mut self, at: usize, passage: &str, document: usize, name: &str) -> bool {
+        // A new document brings its name, a further passage of one only a line break.
+        let around = if self.taken[document] > 0 { 1 } else { name.chars().count() + 2 + if self.passages.is_empty() { 0 } else { 2 } };
+        let cost = around + passage.chars().count();
+        if cost > self.room {
+            return false;
+        }
+        self.room -= cost;
+        self.taken[document] += cost;
+        self.passages.insert(at)
+    }
+}
+
 pub struct DocumentStore {
     file: PathBuf,
     documents: Mutex<Vec<Loaded>>,
@@ -356,9 +380,10 @@ impl DocumentStore {
         self.persist(&documents).inspect_err(|_| documents.insert(at, removed))
     }
 
-    /// What the switched-on documents hold for this question, at most `max_chars` characters. All of their text
-    /// when it fits; otherwise the passages that share words with the question, in reading order. Nobody says what
-    /// language a document is in, so `language` is the one of the answer.
+    /// What the switched-on documents hold for this question, at most `max_chars` characters, in reading order. All of
+    /// their text when it fits. Otherwise the passages that share words with the question, and in the room that these
+    /// leave the beginning of each document: "Tell me about yourself" shares no word with a CV. Nobody says what language
+    /// a document is in, so `language` is the one of the answer.
     pub fn for_question(&self, question: &str, max_chars: usize, language: &str) -> String {
         let documents = self.documents.lock().unwrap();
         let on: Vec<&Loaded> = documents.iter().filter(|d| d.document.enabled).collect();
@@ -370,24 +395,31 @@ impl DocumentStore {
 
         let all: Vec<(usize, &str)> = on.iter().enumerate().flat_map(|(i, d)| d.passages.iter().map(move |p| (i, p.as_str()))).collect();
         let texts: Vec<(&str, bool)> = all.iter().map(|p| (p.1, language == "tr")).collect();
-        let (mut chosen, mut named) = (BTreeSet::new(), BTreeSet::new());
-        let mut used = 0;
-        for (at, _) in search::rank(question, &texts) {
+        let mut choice = Choice { room: max_chars, passages: BTreeSet::new(), taken: vec![0; on.len()] };
+        let take = |choice: &mut Choice, at: usize| {
             let (document, passage) = all[at];
-            // A new document brings its name, a further passage of one only a line break.
-            let around = if named.contains(&document) { 1 } else { on[document].document.name.chars().count() + 2 + if named.is_empty() { 0 } else { 2 } };
-            let cost = around + passage.chars().count();
-            if used + cost > max_chars {
+            choice.take(at, passage, document, &on[document].document.name)
+        };
+        for (at, _) in search::rank(question, &texts) {
+            if !take(&mut choice, at) {
                 break;
             }
-            used += cost;
-            named.insert(document);
-            chosen.insert(at);
+        }
+        let mut rest: Vec<VecDeque<usize>> = vec![VecDeque::new(); on.len()];
+        for at in (0..all.len()).filter(|at| !choice.passages.contains(at)) {
+            rest[all[at].0].push_back(at);
+        }
+        // The next passage is for the document that has the least so far.
+        while let Some(document) = (0..on.len()).filter(|d| !rest[*d].is_empty()).min_by_key(|d| choice.taken[*d]) {
+            let next = rest[document].pop_front();
+            if !next.is_some_and(|at| take(&mut choice, at)) {
+                rest[document].clear();
+            }
         }
 
         let mut out = String::new();
         let mut last = None;
-        for at in chosen {
+        for at in choice.passages {
             let (document, passage) = all[at];
             if last == Some(document) {
                 out.push('\n');
@@ -703,9 +735,47 @@ mod tests {
         for question in ["", "something else"] {
             assert_eq!(store.for_question(question, 12_000, "tr"), whole);
         }
-        // The names count too.
+        // The names count too: one character less, and the last passage of a document stays out.
         assert_eq!(store.for_question("", whole.chars().count(), "tr"), whole);
-        assert_eq!(store.for_question("", whole.chars().count() - 1, "tr"), "");
+        let cut = store.for_question("", whole.chars().count() - 1, "tr");
+        assert_eq!((cut.matches('a').count(), cut.matches('b').count()), (2_500, 2_000), "{cut}");
+    }
+
+    /// Lines of 60 characters, each with its number.
+    fn numbered(word: &str, chars: usize) -> String {
+        (0..chars / 61).map(|i| format!("{:.<60}\n", format!("{word} {i:03} "))).collect()
+    }
+
+    #[test]
+    fn a_question_that_shares_no_word_gets_the_beginning_of_every_document() {
+        // A CV and a job advertisement, together just over the limit, and the most usual questions of an interview.
+        let store = DocumentStore::new(tmp("beginnings"));
+        store.add("cv.pdf", &numbered("deneyim", 3_900)).unwrap();
+        store.add("off.md", &numbered("kapalı", 3_900)).unwrap();
+        store.set_enabled(&store.list()[1].id, false).unwrap();
+        store.add("ilan.docx", &numbered("aranan", 9_300)).unwrap();
+        for question in ["Kendinizden bahseder misiniz?", "Güçlü yönleriniz neler?", "Tell me about yourself.", ""] {
+            let out = store.for_question(question, 12_000, "tr");
+            assert!(out.starts_with("cv.pdf:\ndeneyim 000") && out.contains("\n\nilan.docx:\naranan 000"), "{question}: {out}");
+            assert!((11_400..=12_000).contains(&out.chars().count()) && !out.contains("kapalı"), "{question}: {}", out.chars().count());
+            assert!(out.contains("deneyim 062"), "the shorter one goes whole: {out}");
+        }
+        // In a small room both get the same share, and none is a piece of the middle.
+        let small = store.for_question("Neden ayrılmak istiyorsunuz?", 2_600, "tr");
+        let lines = |word: &str| small.matches(word).count();
+        assert!(small.chars().count() <= 2_600 && lines("deneyim").abs_diff(lines("aranan")) <= 8 && lines("aranan") >= 14, "{small}");
+        assert!(small.contains(&format!("deneyim {:03}", lines("deneyim") - 1)), "{small}");
+    }
+
+    #[test]
+    fn what_matches_goes_first_and_the_document_with_less_gets_the_rest() {
+        let store = DocumentStore::new(tmp("rest"));
+        store.add("cv.pdf", &numbered("deneyim", 6_000)).unwrap();
+        store.add("ilan.docx", &(numbered("aranan", 9_000) + "Maaş 90.000 lira.\n" + &numbered("sonra", 3_000))).unwrap();
+        let out = store.for_question("Maaş ne kadar?", 3_000, "tr");
+        assert!(out.contains("Maaş 90.000 lira.") && out.chars().count() <= 3_000, "{out}");
+        assert!(out.matches("deneyim").count() > 15 && out.contains("deneyim 000"), "{out}");
+        assert!(out.find("deneyim 000") < out.find("ilan.docx") && out.find("ilan.docx") < out.find("Maaş"), "in reading order: {out}");
     }
 
     #[test]
@@ -741,8 +811,7 @@ mod tests {
         assert!(!out.contains("off.md"), "a switched-off document never appears");
         assert_eq!(out.matches("kubernetes").count(), 6, "{out}");
         assert!(out.find("kubernetes 000").unwrap() < out.find("kubernetes 090").unwrap() && out.find("kubernetes 180").unwrap() < out.find("notes.md:\n").unwrap());
-        assert_eq!(store.for_question("tamamen alakasız", 12_000, "tr"), "");
-        assert_eq!(store.for_question("", 12_000, "tr"), "");
+
         // A smaller limit holds too, names included.
         let small = store.for_question("kubernetes", 600, "tr");
         assert!(!small.is_empty() && small.chars().count() <= 600, "{small}");

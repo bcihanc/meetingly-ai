@@ -408,7 +408,7 @@ impl ChatService {
             }
             let shot = shot?;
             let p = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| SCREENSHOT_PROMPT.to_string());
-            // No question yet: the documents go along only when all of them fit.
+            // No question yet: of long documents only the beginnings go along.
             let system = self.system_prompt("");
             let res = self.deps.llm.vision(&shot.base64, &p, Some(&system)).await.map_err(|e| error_text(&e))?;
             let text = if res.text.is_empty() { t("(no description)") } else { res.text.clone() };

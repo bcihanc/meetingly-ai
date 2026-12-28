@@ -7,7 +7,7 @@ import { DOCUMENT_ENDINGS, fileRefusal } from "@/lib/meetings"
 import { Button } from "@/components/ui/button"
 import { Textarea, Toggle } from "@/components/ui/fields"
 
-/** What an answer gets of the documents at most; over it, only the matching parts go along (documents.rs). */
+/** What an answer gets of the documents at most; over it, only parts of them go along (documents.rs). */
 const ANSWER_CHARS = 12_000
 const MAX_TEXT_CHARS = 1_000_000
 
@@ -159,7 +159,7 @@ export function DocumentList({ documents }: { documents: Documents }) {
         </ul>
       )}
       {on > ANSWER_CHARS && (
-        <p className="text-[10.5px] leading-snug text-amber-200/80">{t("Together these are longer than 12,000 characters, so each answer gets only the parts that match the question.")}</p>
+        <p className="text-[10.5px] leading-snug text-amber-200/80">{t("Together these are longer than 12,000 characters, so each answer gets the parts that match the question, and the beginning of each document as far as there is room.")}</p>
       )}
     </section>
   )
