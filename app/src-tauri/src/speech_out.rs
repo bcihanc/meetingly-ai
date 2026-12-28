@@ -17,6 +17,12 @@ const NOVELTY: [&str; 19] = [
 ];
 /// English has many voices, and the first ones in the list are old.
 const ENGLISH: [&str; 2] = ["Samantha", "Daniel"];
+/// What macOS writes in brackets behind the name of a downloaded voice of the best quality, in each of its languages
+/// (SpeechVoiceNames.loctable of macOS 26). Any other word there means the second best, "Enhanced".
+const PREMIUM: [&str; 25] = [
+    "premium", "yüksek kaliteli", "de qualité", "haute qualité", "superior", "prémium", "prèmium", "prémiový", "prvovrsten", "vrhunski", "korkealaatuinen",
+    "høj kvalitet", "cao cấp", "высшее качество", "високої якості", "υψηλής ποιότητας", "פרימיום", "استثنائي", "प्रीमियम", "คุณภาพสูง", "프리미엄", "プレミアム", "高音质", "高音質", "優質",
+];
 /// Reading the list of voices takes well under a second.
 const LIST_LIMIT: Duration = Duration::from_secs(5);
 
@@ -131,6 +137,30 @@ async fn output_of(mut command: Command, limit: Duration, cancel: &CancellationT
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Quality {
+    Premium,
+    Enhanced,
+    Plain,
+    /// "Eddy (Turkish (Türkiye))" and the like: one voice that speaks many languages, and none of them well.
+    Character,
+}
+
+/// The name without what stands in brackets behind it, and what that says.
+fn quality(name: &str) -> (&str, Quality) {
+    const OPEN: [char; 2] = ['(', '（'];
+    let Some((plain, inside)) = name.split_once(OPEN) else { return (name, Quality::Plain) };
+    let word = inside.trim_end_matches([')', '）']).to_lowercase();
+    let quality = if inside.contains(OPEN) {
+        Quality::Character
+    } else if PREMIUM.contains(&word.as_str()) {
+        Quality::Premium
+    } else {
+        Quality::Enhanced
+    };
+    (plain.trim(), quality)
+}
+
 /// The best voice for a language in the output of `say -v ?`, whose lines are `<name>  <locale>  # <sample>`.
 pub fn pick_voice(listing: &str, language: &str) -> Option<String> {
     // "tr-TR", and "nb-NO" for the code "no".
@@ -141,10 +171,12 @@ pub fn pick_voice(listing: &str, language: &str) -> Option<String> {
         .filter_map(|line| line.split_once('#')?.0.trim_end().rsplit_once(char::is_whitespace))
         .map(|(name, locale)| (name.trim(), locale))
         .filter(|(name, locale)| !name.is_empty() && spoken(locale) == spoken(&wanted))
-        // The first of the best ones. Names with brackets, such as "Eddy (…)", are characters that speak many languages.
+        // The first of the best ones. A better quality counts in the region of the language only.
         .min_by_key(|(name, locale)| {
-            let known = ENGLISH.iter().position(|v| v == name).unwrap_or(ENGLISH.len());
-            (NOVELTY.contains(name), name.contains('('), known, *locale != wanted)
+            let (plain, quality) = quality(name);
+            let known = ENGLISH.iter().position(|v| *v == plain).unwrap_or(ENGLISH.len());
+            let here = *locale == wanted;
+            (NOVELTY.contains(&plain), quality == Quality::Character, if here { quality.min(Quality::Plain) } else { Quality::Plain }, known, !here)
         })
         .map(|(name, _)| name.to_string())
 }
@@ -168,7 +200,7 @@ fn powershell(locale: &str) -> Command {
         $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
         $voice = $synth.GetInstalledVoices() | \
         Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq '{language}' }} | \
-        Sort-Object {{ $_.VoiceInfo.Culture.Name -ne '{locale}' }} | Select-Object -First 1; \
+        Sort-Object {{ $_.VoiceInfo.Culture.Name -ne '{locale}' }}, {{ $_.VoiceInfo.Name -notmatch 'Natural' }} | Select-Object -First 1; \
         if (-not $voice) {{ exit 2 }}; \
         $synth.SelectVoice($voice.VoiceInfo.Name); \
         $synth.Speak($text)"
@@ -302,6 +334,34 @@ Zarvox              en_US    # Hello! My name is Zarvox.
         assert_eq!(pick_voice(&without(&["Samantha", "Daniel", "Fred", "Karen"]), "en").as_deref(), Some("Eddy (İngilizce (ABD))"));
     }
 
+    /// As `say -v ?` prints a downloaded voice: the word in the brackets is of the system's language.
+    fn with(names: &[&str], locale: &str) -> String {
+        names.iter().map(|name| format!("{name} {locale}    # Merhaba\n")).collect::<String>() + LISTING
+    }
+
+    #[test]
+    fn a_downloaded_voice_comes_before_the_plain_one() {
+        let eddy = "Eddy (Türkçe (Türkiye))";
+        for (installed, picked) in [
+            (vec![eddy], "Yelda"),
+            (vec![eddy, "Yelda (Enhanced)"], "Yelda (Enhanced)"),
+            (vec!["Yelda (Enhanced)", "Yelda (Premium)"], "Yelda (Premium)"),
+            // On a Turkish Mac.
+            (vec!["Cem (Geliştirilmiş)", eddy], "Cem (Geliştirilmiş)"),
+            (vec!["Yelda (Geliştirilmiş)", "Yelda (Yüksek Kaliteli)"], "Yelda (Yüksek Kaliteli)"),
+            // A Japanese one has its own brackets.
+            (vec!["Eddy（トルコ語（トルコ））", "Yelda（拡張）", "Yelda（プレミアム）"], "Yelda（プレミアム）"),
+        ] {
+            assert_eq!(pick_voice(&with(&installed, "tr_TR"), "tr").as_deref(), Some(picked), "{installed:?}");
+        }
+        assert_eq!(pick_voice(&format!("{eddy} tr_TR    # Merhaba\n"), "tr").as_deref(), Some(eddy), "better than none");
+        // English: a better voice of the region, else the ordinary ones as before.
+        assert_eq!(pick_voice(&with(&["Zoe (Premium)"], "en_US"), "en").as_deref(), Some("Zoe (Premium)"));
+        assert_eq!(pick_voice(&with(&["Samantha (Enhanced)", "Fred (Enhanced)"], "en_US"), "en").as_deref(), Some("Samantha (Enhanced)"));
+        assert_eq!(pick_voice(&with(&["Daniel (Enhanced)"], "en_GB"), "en").as_deref(), Some("Samantha"));
+        assert_eq!(pick_voice(&with(&["Joana (Enhanced)"], "pt_PT"), "pt").as_deref(), Some("Luciana"), "Brazilian Portuguese is read by a Brazilian");
+    }
+
     fn arguments(command: &Command) -> Vec<String> {
         command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
     }
@@ -318,6 +378,8 @@ Zarvox              en_US    # Hello! My name is Zarvox.
         let script = &args[3];
         assert!(script.contains("-eq 'tr'") && script.contains("'tr-TR'"), "{script}");
         assert!(script.contains("$input") && script.contains("[Text.Encoding]::UTF8"), "{script}");
+        // A natural voice first, where there is one; the region counts more.
+        assert!(script.contains("Culture.Name -ne 'tr-TR' }, { $_.VoiceInfo.Name -notmatch 'Natural' }"), "{script}");
         assert!(!script.contains('"'), "quotes would have to be escaped once more: {script}");
     }
 

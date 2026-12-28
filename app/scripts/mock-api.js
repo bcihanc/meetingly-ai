@@ -57,7 +57,7 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     localOnly: i === 1,
     kind: null,
     summary: hasReport ? REPORT : null,
-    reportError: i === 5 ? "Cannot reach localhost:11434: Connection error: error sending request for url (http://localhost:11434/v1/chat/completions)" : null,
+    reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
     lines
   }
 })
@@ -74,7 +74,7 @@ const FEEDBACK = {
 }
 for (const [i, more] of [
   { feedback: FEEDBACK, hasReport: true },
-  { status: "failed", reportError: "Cannot reach localhost:11434: Connection error." },
+  { status: "failed", reportError: "localhost:11434 is not answering. Is the server running?" },
   { status: "failed", localOnly: true }
 ].entries()) {
   meetings.splice(i, 0, {
@@ -160,7 +160,7 @@ const answers = {
       cancelAsk = () => reject(new Error("Cancelled."))
       const fail = ask.question.includes("fail")
       setTimeout(
-        () => (fail ? reject(new Error("Cannot reach localhost:11434: Connection error: error sending request for url (http://localhost:11434/v1/chat/completions)")) : resolve(answerFor(ask))),
+        () => (fail ? reject(new Error("localhost:11434 is not answering. Is the server running?")) : resolve(answerFor(ask))),
         ask.question.includes("slow") ? 8000 : 600
       )
     }),

@@ -3,7 +3,7 @@
 //! server-sent events.
 
 use crate::i18n::{t, tv};
-use crate::own_key::{describe_own_key_error, reasoning_for};
+use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, no_answer, reasoning_for};
 use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
 use futures_util::StreamExt;
@@ -121,8 +121,10 @@ pub struct LlmError {
     pub own_key: bool,
     /// Cancelled by the app (a superseded check).
     pub aborted: bool,
-    /// Could not connect, or timed out.
+    /// Could not connect, timed out, or broke off.
     pub network: bool,
+    /// Of these: nobody took the connection, or no answer came in time.
+    pub no_answer: bool,
     /// What the server wrote, as `message` repeats it.
     pub server_text: String,
 }
@@ -346,10 +348,15 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
                     tokio::time::sleep(Duration::from_millis(600)).await;
                     continue;
                 }
-                return Err(LlmError { network: true, message: format!("Connection error: {e}"), ..Default::default() });
+                return Err(broken(&e));
             }
         }
     }
+}
+
+/// A request that got no answer, or not a whole one.
+fn broken(e: &reqwest::Error) -> LlmError {
+    LlmError { network: true, no_answer: no_answer(e), message: format!("Connection error: {}", failure_detail(e)), ..Default::default() }
 }
 
 /// Puts a streamed reply together line by line. A piece can end in the middle of a letter such as ş, so its bytes wait
@@ -369,7 +376,10 @@ impl StreamLines {
 
 fn own_error(route: &Route, err: LlmError) -> LlmError {
     match (&route.own, err.aborted) {
-        (Some(own), false) => describe_own_key_error(err.status, &err.message, &own.base_url, &own.model),
+        (Some(own), false) => match err.status {
+            Some(status) => describe_own_key_error(status, &err.message, &own.base_url, &own.model),
+            None => describe_connection_error(&err.message, err.no_answer, &own.base_url),
+        },
         _ => err,
     }
 }
@@ -394,7 +404,7 @@ pub(crate) async fn chat_over(
     }
     let res = send(http, route, &body, policy, cancel.as_ref()).await.map_err(|e| own_error(route, e))?;
     let Some(on_chunk) = on_chunk.as_mut() else {
-        let v: Value = res.json().await.map_err(|e| own_error(route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
+        let v: Value = res.json().await.map_err(|e| own_error(route, broken(&e)))?;
         return Ok(LlmResult {
             text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(),
             tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0),
@@ -412,7 +422,7 @@ pub(crate) async fn chat_over(
             None => stream.next().await,
         };
         let Some(chunk) = next else { break };
-        let chunk = chunk.map_err(|e| own_error(route, LlmError { network: true, message: e.to_string(), ..Default::default() }))?;
+        let chunk = chunk.map_err(|e| own_error(route, broken(&e)))?;
         for line in lines.add(&chunk) {
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
@@ -456,7 +466,7 @@ pub(crate) async fn vision_over(
         }
     }
     let res = send(http, route, &body, policy, None).await.map_err(|e| own_error(route, e))?;
-    let v: Value = res.json().await.map_err(|e| LlmError { network: true, message: e.to_string(), ..Default::default() })?;
+    let v: Value = res.json().await.map_err(|e| own_error(route, broken(&e)))?;
     Ok(LlmResult { text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(), tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0) })
 }
 

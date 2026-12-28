@@ -3,9 +3,11 @@
 //! data folder instead, because Documents may be cloud-synced.
 //! Saved every minute while listening; a crash loses at most a minute.
 
-use crate::i18n::tv;
+use crate::archive::labelled;
+use crate::i18n::{locale, t, tv};
 use crate::meetings::Meeting;
 use crate::session::{format_transcript, RecordingSession};
+use chrono::Datelike;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -25,12 +27,36 @@ pub fn transcript_file_name(start_time: f64, title: &str) -> String {
     }
 }
 
-/// Title, date and length, then the transcript with You / Them on each turn. Windows line endings open everywhere.
+/// "December 28, 2026 at 2:05 PM", "28 Aralık 2026, 14:05"
+fn date(ms: f64) -> String {
+    let Some(at) = chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
+    let months = [
+        t("January"), t("February"), t("March"), t("April"), t("May"), t("June"), t("July"), t("August"), t("September"), t("October"), t("November"), t("December"),
+    ];
+    let time = at.format(if locale() == "en" { "%-I:%M %p" } else { "%H:%M" }).to_string();
+    let month = months[at.month0() as usize].clone();
+    tv("{month} {day}, {year} at {time}", &[("month", month), ("day", at.day().to_string()), ("year", at.year().to_string()), ("time", time)])
+}
+
+/// "You", "Them", "Speaker 2" and "Unknown" are data words; the page has their translations too (speakerText).
+fn speaker(label: &str) -> String {
+    match label.strip_prefix("Speaker ") {
+        Some(n) => tv("Speaker {n}", &[("n", n.into())]),
+        None => t(label),
+    }
+}
+
+/// Title, date and length, then the transcript with the speaker on each turn, in the interface language of now. The app
+/// never reads the file back. Windows line endings open everywhere.
 pub fn transcript_text(m: &Meeting) -> String {
     let minutes = ((m.duration / 60_000.0).round() as i64).max(1);
-    let when = chrono::DateTime::from_timestamp_millis(m.start_time as i64).map(|d| d.with_timezone(&chrono::Local).format("%B %-d, %Y at %-I:%M %p").to_string()).unwrap_or_default();
     let body = if m.transcript.is_empty() { m.full_transcript_text.clone() } else { format_transcript(&m.transcript) };
-    let text = [m.title.clone(), format!("{when} · {}", tv("{minutes} min", &[("minutes", minutes.to_string())])), String::new(), body, String::new()].join("\n");
+    let turn = |line: &str| match labelled(line) {
+        ("", text) => text.to_string(),
+        (label, text) => format!("{}:{text}", speaker(label)),
+    };
+    let body = body.lines().map(turn).collect::<Vec<_>>().join("\n");
+    let text = [m.title.clone(), format!("{} · {}", date(m.start_time), tv("{minutes} min", &[("minutes", minutes.to_string())])), String::new(), body, String::new()].join("\n");
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
@@ -157,6 +183,26 @@ mod tests {
         let name = transcript_file_name(1_796_390_220_000.0, "Q3: plan / budget?  ...");
         assert!(name.ends_with(" Q3 plan budget.txt"), "{name}");
         assert!(name.starts_with("2026-12-"));
+    }
+
+    #[test]
+    fn the_file_is_in_the_language_of_the_interface_and_the_meeting_stays_as_it_is() {
+        let said = |channel: Option<&str>, speaker, text: &str| crate::meetings::Segment { text: text.into(), channel: channel.map(String::from), speaker, ..Default::default() };
+        let at = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 12, 28, 14, 5, 0).unwrap().timestamp_millis() as f64;
+        let mut m = Meeting { title: "Haftalık toplantı".into(), start_time: at, duration: 42.0 * 60_000.0, ..Default::default() };
+        m.transcript = vec![said(Some("them"), None, "Başlayalım mı?"), said(Some("you"), None, "Evet."), said(None, Some(1), "Them: böyle dedi"), said(None, None, "Hm")];
+        m.full_transcript_text = format_transcript(&m.transcript);
+        let turkish = "Haftalık toplantı\r\n28 Aralık 2026, 14:05 · 42 dk\r\n\r\nKarşı taraf: Başlayalım mı?\r\nSiz: Evet.\r\nKonuşmacı 2: Them: böyle dedi\r\nBilinmeyen konuşmacı: Hm\r\n";
+        let english = "Haftalık toplantı\r\nDecember 28, 2026 at 2:05 PM · 42 min\r\n\r\nThem: Başlayalım mı?\r\nYou: Evet.\r\nSpeaker 2: Them: böyle dedi\r\nUnknown: Hm\r\n";
+        let in_both = |m: &Meeting| (crate::i18n::in_language("tr", || transcript_text(m)), transcript_text(m));
+        assert_eq!(in_both(&m), (turkish.into(), english.into()));
+        assert!(m.full_transcript_text.starts_with("Them: Başlayalım mı?\nYou: Evet."), "the stored meeting keeps the data words");
+        // A meeting without segments.
+        m.transcript.clear();
+        assert_eq!(in_both(&m), (turkish.into(), english.into()));
+        // Nobody is named where the engine told nobody apart.
+        m.transcript = vec![said(None, None, "Bir"), said(None, None, "iki")];
+        assert!(in_both(&m).0.ends_with("\r\n\r\nBir iki\r\n"));
     }
 
     #[test]

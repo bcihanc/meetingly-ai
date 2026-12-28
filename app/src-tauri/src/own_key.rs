@@ -3,6 +3,7 @@
 
 use crate::i18n::{t, tv};
 use crate::llm::LlmError;
+use crate::private_model::is_local_address;
 use crate::secret_box::Slot;
 use crate::settings::{Origin, SettingsStore};
 use regex::Regex;
@@ -28,18 +29,40 @@ pub fn reasoning_for(model: &str) -> Option<&'static str> {
     RE.is_match(name).then_some("low")
 }
 
+/// Everything a failed request says, with the reasons behind it. The error itself says only where it was sent.
+pub(crate) fn failure_detail(error: &reqwest::Error) -> String {
+    let causes = std::iter::successors(std::error::Error::source(error), |cause| cause.source());
+    causes.fold(error.to_string(), |text, cause| format!("{text}: {cause}"))
+}
+
+/// Nobody took the connection, or no answer came in time.
+pub(crate) fn no_answer(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_timeout()
+}
+
+/// A server that did not answer, or not to the end, in plain words. `detail`, the library's own words, goes to the log.
+pub(crate) fn describe_connection_error(detail: &str, no_answer: bool, base_url: &str) -> LlmError {
+    let host = host_of(base_url);
+    crate::warn!("ai", "no answer from {host}: {detail}");
+    let message = if no_answer && is_local_address(base_url) {
+        tv("{host} is not answering. Is the server running?", &[("host", host)])
+    } else {
+        tv("Cannot reach {host}. Check the address and your internet connection.", &[("host", host)])
+    };
+    LlmError { message, own_key: true, network: true, no_answer, ..Default::default() }
+}
+
 /// A provider error in words a person can act on; marked so the relay's wording is never applied to it.
-pub fn describe_own_key_error(status: Option<u16>, raw: &str, base_url: &str, model: &str) -> LlmError {
+pub fn describe_own_key_error(status: u16, raw: &str, base_url: &str, model: &str) -> LlmError {
     let host = host_of(base_url);
     let detail: String = raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
     let message = match status {
-        Some(401) | Some(403) => tv("{host} rejected the API key. Check the key and try again.", &[("host", host)]),
-        Some(404) => tv("{host} answered 404: check the API address and the model name ({model}).", &[("host", host), ("model", model.into())]),
-        Some(429) => tv("{host} says you are over your rate limit or out of credits.", &[("host", host)]),
-        Some(s) => tv("{host} answered with an error ({status}): {detail}", &[("host", host), ("status", s.to_string()), ("detail", detail.clone())]),
-        None => tv("Cannot reach {host}: {detail}", &[("host", host), ("detail", detail.clone())]),
+        401 | 403 => tv("{host} rejected the API key. Check the key and try again.", &[("host", host)]),
+        404 => tv("{host} answered 404: check the API address and the model name ({model}).", &[("host", host), ("model", model.into())]),
+        429 => tv("{host} says you are over your rate limit or out of credits.", &[("host", host)]),
+        s => tv("{host} answered with an error ({status}): {detail}", &[("host", host), ("status", s.to_string()), ("detail", detail.clone())]),
     };
-    LlmError { status, message, own_key: true, server_text: detail, ..Default::default() }
+    LlmError { status: Some(status), message, own_key: true, server_text: detail, ..Default::default() }
 }
 
 #[derive(Deserialize)]
@@ -70,13 +93,13 @@ pub(crate) async fn list_models(http: &reqwest::Client, base: &str, key: &str) -
     if !key.is_empty() {
         req = req.bearer_auth(key);
     }
-    let res = req.send().await.map_err(|e| describe_own_key_error(None, &e.to_string(), base, "").message)?;
+    let res = req.send().await.map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base).message)?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        return Err(describe_own_key_error(Some(status), &text, base, "").message);
+        return Err(describe_own_key_error(status, &text, base, "").message);
     }
-    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+    let body: Value = res.json().await.map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base).message)?;
     let mut ids: Vec<String> = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
     ids.sort();
     Ok(ids)
@@ -111,12 +134,12 @@ pub(crate) async fn check(http: &reqwest::Client, base_url: &str, model: &str, k
         .json(&body)
         .send()
         .await
-        .map_err(|e| describe_own_key_error(None, &e.to_string(), base_url, model).message)?;
+        .map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base_url).message)?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
         let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
-        return Err(describe_own_key_error(Some(status), &detail, base_url, model).message);
+        return Err(describe_own_key_error(status, &detail, base_url, model).message);
     }
     Ok(stored)
 }
@@ -170,9 +193,44 @@ mod tests {
         assert_eq!(reasoning_for("llama3.1"), None);
     }
 
+    /// The address of a server that has just been stopped.
+    fn stopped() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v1", listener.local_addr().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_does_not_answer_is_named_without_the_library_s_words() {
+        let http = reqwest::Client::new();
+        let base = stopped();
+        let (host, limit) = (host_of(&base), Duration::from_secs(5));
+        let not_answering = format!("{host} is not answering. Is the server running?");
+        assert_eq!(list_models(&http, &base, "").await.unwrap_err(), not_answering);
+        assert_eq!(check(&http, &base, "m", "", limit).await.unwrap_err(), not_answering);
+        // It takes the request and says nothing.
+        let silent = crate::test_server::TestServer::start(vec![crate::test_server::Reply::Never]);
+        assert_eq!(check(&http, &silent.url, "m", "", Duration::from_millis(200)).await.unwrap_err(), format!("{} is not answering. Is the server running?", host_of(&silent.url)));
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_reached_is_named_in_the_language_of_the_interface() {
+        let (near, far) = ("http://192.168.1.5:8000/v1", "https://api.openai.com/v1");
+        let text = |base: &str, no_answer: bool| describe_connection_error("error sending request for url", no_answer, base).message;
+        assert_eq!(text(near, true), "192.168.1.5:8000 is not answering. Is the server running?");
+        for (base, no_answer) in [(far, true), (far, false), (near, false)] {
+            assert_eq!(text(base, no_answer), format!("Cannot reach {}. Check the address and your internet connection.", host_of(base)));
+        }
+        crate::i18n::in_language("tr", || {
+            assert_eq!(text("http://localhost:11434/v1", true), "localhost:11434 yanıt vermiyor. Sunucu çalışıyor mu?");
+            assert_eq!(text(far, true), "api.openai.com adresine ulaşılamıyor. Adresi ve internet bağlantınızı kontrol edin.");
+        });
+        let e = describe_connection_error("dns error", true, far);
+        assert!(e.own_key && e.network && e.server_text.is_empty());
+    }
+
     #[test]
     fn provider_errors_in_plain_words() {
-        let e = describe_own_key_error(Some(404), "nope", "https://openrouter.ai/api/v1", "x/y");
+        let e = describe_own_key_error(404, "nope", "https://openrouter.ai/api/v1", "x/y");
         assert_eq!(e.message, "openrouter.ai answered 404: check the API address and the model name (x/y).");
         assert!(e.own_key);
     }

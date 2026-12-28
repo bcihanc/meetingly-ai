@@ -35,7 +35,7 @@ pub fn destination(base_url: &str, model: &str) -> String {
     }
 }
 
-fn is_local_address(base_url: &str) -> bool {
+pub(crate) fn is_local_address(base_url: &str) -> bool {
     let Some(url) = Url::parse(base_url).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else { return false };
     match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),

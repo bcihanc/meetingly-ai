@@ -699,7 +699,7 @@ mod tests {
         // Nobody listens there.
         let p = private("unreachable", "Them: hello", 4096, vec![Reply::Status(500)]);
         p.settings.update(&json!({ "privateModel": { "baseUrl": "http://127.0.0.1:1/v1", "model": "m", "key": "" } }), Origin::Local);
-        assert!(p.report().await.report_error.unwrap().starts_with("Cannot reach 127.0.0.1:1: "));
+        assert_eq!(p.report().await.report_error.unwrap(), "127.0.0.1:1 is not answering. Is the server running?");
     }
 
     #[tokio::test]

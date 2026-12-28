@@ -45,7 +45,23 @@ pub fn set_locale(code: &str) {
     *LOCALE.write().unwrap() = code.to_string();
 }
 
+#[cfg(test)]
+thread_local!(static HERE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) });
+
+/// Runs a part of a test in another interface language, on this thread only.
+#[cfg(test)]
+pub fn in_language<T>(code: &str, run: impl FnOnce() -> T) -> T {
+    HERE.set(Some(code.into()));
+    let out = run();
+    HERE.set(None);
+    out
+}
+
 pub fn locale() -> String {
+    #[cfg(test)]
+    if let Some(code) = HERE.with_borrow(Clone::clone) {
+        return code;
+    }
     let l = LOCALE.read().unwrap();
     if l.is_empty() {
         "en".into()
