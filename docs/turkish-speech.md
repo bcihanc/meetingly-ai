@@ -320,7 +320,6 @@ Limits:
 - The conversation transcripts are not checked by hand, and only six people speak. Compare the models with these numbers, but do not read them as the share of wrong words in a real meeting.
 - One computer. Windows, Linux and Macs without an Apple chip were not measured.
 - Loud voices behind the speaker make a sentence end late, see [Voices in the background](#voices-in-the-background).
-- Speech that only the live model hears ends by its words, but not while the detector flickers between voice and no voice. In 413 minutes of recordings that lasted 0.8 s at most. A sound that flickers on and on would hold such a sentence without a limit.
 - A soft word right before or behind a sentence, which the gate misses and only the live model hears, is in the live text but not in the sound of the sentence. The better text then drops it.
 - Without headphones the other side comes out of the loudspeakers and into the microphone, and is written a second time as "you". That was so before, but the gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. It was not measured with real loudspeakers.
 

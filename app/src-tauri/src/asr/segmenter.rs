@@ -147,15 +147,18 @@ impl<E: Engine> Segmenter<E> {
             GateEvent::Started => out.push(Event::Speaking { channel: self.channel }),
             GateEvent::Ended { audio } => self.end_by_sound(audio, out)?,
         }
-        // While somebody speaks, or is just beginning to, the gate decides.
-        if self.text.is_empty() || self.gate.as_ref().is_some_and(|gate| !gate.is_quiet()) {
+        // While somebody speaks the gate decides.
+        if self.text.is_empty() || self.gate.as_ref().is_some_and(SpeechGate::is_open) {
             return Ok(());
         }
         let quiet_for = self.audio_ms - self.last_change_ms;
-        if quiet_for >= END_SILENCE_MS || (sentence_done(&self.text) && quiet_for >= END_AFTER_SENTENCE_MS) {
+        // When somebody is just beginning to speak, the gate decides soon. A sound that flickers looks like that all the
+        // time, so the limit counts all the same.
+        let beginning = self.gate.as_ref().is_some_and(|gate| !gate.is_quiet());
+        if !beginning && (quiet_for >= END_SILENCE_MS || (sentence_done(&self.text) && quiet_for >= END_AFTER_SENTENCE_MS)) {
             self.end_utterance(true, out)?;
         } else if self.audio_ms - self.utterance_start_ms >= MAX_UTTERANCE_MS {
-            self.end_utterance(false, out)?;
+            self.end_utterance(quiet_for >= END_SILENCE_MS, out)?;
         }
         Ok(())
     }
@@ -664,6 +667,29 @@ mod gate_tests {
         let out = hear(&mut s, &[(480, LOUD + 2), (1600, ROOM)]);
         assert_eq!(finals(&out).iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["w2"]);
         assert!(!holds(out.last().unwrap(), SOFT + 1));
+    }
+
+    #[test]
+    fn a_sound_that_flickers_does_not_hold_soft_words_for_ever() {
+        // 1, 3 and 5 of 10 frames sound like a voice: too few for a sentence of the gate, and it is never quiet.
+        for on in [16, 48, 80] {
+            let flicker = [(on, MUMBLED), (160 - on, ROOM)];
+            let mut s = segmenter();
+            let mut out = hear(&mut s, &[(3200, ROOM), (480, SOFT + 1)]);
+            out.extend(hear(&mut s, &flicker.repeat(175))); // 28 s
+            assert!(finals(&out).is_empty() && !out.contains(&Event::Speaking { channel: 1 }), "{on} ms: {out:?}");
+            // The limit for a long sentence counts all the same. Its words have ended long ago, so auto-answer hears it.
+            out.extend(hear(&mut s, &flicker.repeat(25)));
+            let done: Vec<_> = finals(&out).into_iter().map(|(text, _, speech_final, _)| (text, speech_final)).collect();
+            assert_eq!(done, [("s1".to_string(), true)], "{on} ms");
+            // Words that come all the time are cut there, and the sentence goes on.
+            let mut s = segmenter();
+            let talk: Vec<(usize, i16)> = (1..=40).flat_map(|word| [vec![(320, SOFT + word)], flicker.repeat(4)].concat()).collect();
+            let out = hear(&mut s, &[vec![(3200, ROOM)], talk].concat());
+            let done = finals(&out);
+            assert_eq!((done.len(), done[0].2), (1, false), "{on} ms: {done:?}");
+            assert!(done[0].0.starts_with("s1 s2 "), "{done:?}");
+        }
     }
 
     #[test]
