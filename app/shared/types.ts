@@ -222,14 +222,11 @@ export interface PrivateModel extends OwnKey {
 
 export interface PrivateModelView extends OwnKeyView {
   contextTokens: number
-  /** Where the text ends up: the host, or Ollama's cloud for a cloud model on this network. */
   destination: string
 }
 
 export interface PrivateModelInput extends OwnKeyInput {
   contextTokens?: number
-  /** The user agreed that text goes to an address outside this computer and the local network. */
-  confirmed?: boolean
 }
 
 export interface OwnKey {
@@ -245,6 +242,8 @@ export interface OwnKeyView {
   baseUrl: string
   model: string
   hasKey: boolean
+  /** Where the text ends up: the host, or Ollama's cloud for a cloud model on this network. Rust app only. */
+  destination?: string
 }
 
 /** What the own-key form sends. An empty key keeps the saved one (editing only the model), or means none (Ollama). */
@@ -252,6 +251,16 @@ export interface OwnKeyInput {
   baseUrl: string
   key: string
   model?: string
+  /** The user agreed to what a `confirmHost` asked. */
+  confirmed?: boolean
+}
+
+/** How saving an endpoint ended. A `confirmHost` means that nothing was sent or saved. */
+export interface SavedEndpoint {
+  /** Ask the user first: the text would leave this network for that host, or go to it unencrypted. */
+  confirmHost: string | null
+  unencrypted: boolean
+  settings: SettingsView
 }
 
 /** One-click endpoints in the own-key form. Ollama runs models on this computer and needs no key. */

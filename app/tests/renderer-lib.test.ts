@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { onThisNetwork } from "../src/lib/address"
 import { formatDuration, formatWhen, languageNames, percent, truncate } from "../src/lib/format"
 import { renderMarkdown } from "../src/lib/markdown"
 import { setLocale } from "../shared/i18n"
@@ -18,6 +19,15 @@ describe("formatWhen", () => {
     const now = new Date(2026, 8, 17, 15, 0).getTime()
     expect(formatWhen(now - 60_000, now)).toMatch(/\d{1,2}:\d{2}/)
     expect(formatWhen(now - 3 * 86_400_000, now)).toMatch(/Sep/)
+  })
+})
+
+describe("onThisNetwork", () => {
+  it("knows the usual local addresses, so that their hint shows for them only", () => {
+    const local = ["http://localhost:11434/v1", "http://127.0.0.1:8080/v1", "http://[::1]:1/v1", "http://192.168.1.20/v1", "http://172.31.0.1/v1", "http://10.1.2.3/v1", "http://mac.local/v1", "http://homeserver:8080/v1"]
+    const outside = ["https://api.openai.com/v1", "http://10.example.com/v1", "http://172.32.0.1/v1", "http://[2001:db8::1]/v1", "localhost", ""]
+    expect(local.filter((url) => !onThisNetwork(url))).toEqual([])
+    expect(outside.filter(onThisNetwork)).toEqual([])
   })
 })
 

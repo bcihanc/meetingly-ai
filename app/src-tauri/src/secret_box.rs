@@ -27,7 +27,7 @@ pub enum Slot {
 
 fn reenter(slot: Slot) -> String {
     match slot {
-        Slot::OwnKey => crate::i18n::t("The saved API key cannot be opened on this computer. Re-enter it in Use your own API key."),
+        Slot::OwnKey => crate::i18n::t("The saved API key cannot be opened on this computer. Re-enter it at the bottom of the Answers tab."),
         Slot::PrivateModel => crate::i18n::t("The saved API key cannot be opened on this computer. Re-enter it in Settings, under Private model."),
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::i18n::t;
 use crate::llm::{chat_over, policy, spoken_language, vision_over, Chat, LlmError, LlmResult, Message, OnChunk, Route, Task};
-use crate::own_key::{self, host_of, normalize_base_url, OwnKeyInput};
+use crate::own_key::{self, host_of, normalize_base_url, OwnKeyInput, Saved};
 use crate::secret_box::{self, Slot};
 use crate::settings::{Origin, OwnKey, SettingsStore};
 use serde::Deserialize;
@@ -74,13 +74,6 @@ pub struct PrivateModelInput {
     pub confirmed: bool,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Saved {
-    Done,
-    /// Nothing was sent or saved: ask the user first. `host` is the destination; `unencrypted` says the text would
-    /// cross other networks as plain HTTP.
-    Confirm { host: String, unencrypted: bool },
-}
 
 pub struct PrivateModelService {
     settings: Arc<SettingsStore>,
@@ -99,14 +92,14 @@ impl PrivateModelService {
 
     pub async fn models(&self, input: OwnKeyInput) -> Result<Vec<String>, String> {
         let base = normalize_base_url(&input.base_url);
+        own_key::not_in_clear_text(&input.key, &base)?;
         own_key::list_models(&client_for(&base)?, &base, &self.key_for(&input.key, &base)?).await
     }
 
     pub async fn save(&self, input: PrivateModelInput) -> Result<Saved, String> {
         let (base_url, model) = own_key::address_and_model(&input.base_url, input.model.as_deref())?;
         if !input.confirmed && leaves_this_network(&base_url, &model) {
-            let plain = base_url.to_lowercase().starts_with("http://");
-            return Ok(Saved::Confirm { host: destination(&base_url, &model), unencrypted: plain && !is_local_address(&base_url) });
+            return Ok(Saved::Confirm { host: destination(&base_url, &model), unencrypted: own_key::unencrypted(&base_url) });
         }
         let key = self.key_for(&input.key, &base_url)?;
         // A local model may have to load before its first answer.
@@ -265,7 +258,7 @@ mod tests {
         assert_eq!(service.save(input(&server.url, "m", false)).await.unwrap_err(), REENTER);
 
         // The main key's own messages still name its form.
-        let main = "The saved API key cannot be opened on this computer. Re-enter it in Use your own API key.";
+        let main = "The saved API key cannot be opened on this computer. Re-enter it at the bottom of the Answers tab.";
         assert_eq!(crate::own_key::OwnKeyService::new(settings.clone()).models(list_input(&server.url)).await.unwrap_err(), main);
         let err = crate::llm::Llm::new(settings).chat(vec![Message::new("user", "hi")], None, Task::Answer, None).await.unwrap_err();
         assert_eq!(err.message, main);

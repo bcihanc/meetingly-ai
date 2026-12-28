@@ -2,8 +2,8 @@ import { useEffect, useState } from "react"
 import { KeyRound } from "lucide-react"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
+import { hostOf } from "@/lib/address"
 import { useEvent, useSettings } from "@/lib/hooks"
-import { hostOf } from "@/lib/utils"
 import { EndpointForm } from "./EndpointForm"
 
 /**
@@ -28,13 +28,16 @@ export function KeyBar() {
   if (open || !ownKey) {
     return (
       <EndpointForm
-        title={t("Use your own API key")}
+        title={t("Main model (your own API key)")}
         note={t("Answers go straight to this provider. The key stays on this computer.")}
         current={ownKey}
+        localHint={t("For long meetings, give the model a larger context size. Ollama often uses 4096.")}
+        question={({ host }) => t("The connection to {host} is not encrypted. On the way, others can read your key and your conversations. Use it anyway?", { host })}
         onModels={(input) => api.invoke("ownkey:models", input)}
         onSave={async (input) => {
-          await api.invoke("ownkey:save", input)
-          setOpen(false)
+          const answer = await api.invoke("ownkey:save", input)
+          if (!answer.confirmHost) setOpen(false)
+          return answer
         }}
         onClose={ownKey ? () => setOpen(false) : undefined}
       />
@@ -44,7 +47,7 @@ export function KeyBar() {
     <div className="flex items-center gap-1.5 border-t border-white/10 px-2.5 py-1 text-[11px] text-white/45">
       <KeyRound className="h-3 w-3 shrink-0" />
       <span className="min-w-0 flex-1 truncate" title={ownKey.baseUrl}>
-        {t("Your own key: {model} at {host}", { model: ownKey.model, host: hostOf(ownKey.baseUrl) })}
+        {t("Your own key: {model} at {host}", { model: ownKey.model, host: ownKey.destination ?? hostOf(ownKey.baseUrl) })}
       </span>
       <button type="button" className="font-medium text-sky-300 hover:text-sky-200" onClick={() => setOpen(true)}>
         {t("Change")}

@@ -3,7 +3,7 @@
 
 use crate::i18n::{t, tv};
 use crate::llm::LlmError;
-use crate::private_model::is_local_address;
+use crate::private_model::{destination, is_local_address};
 use crate::secret_box::Slot;
 use crate::settings::{Origin, SettingsStore};
 use regex::Regex;
@@ -109,6 +109,30 @@ pub struct OwnKeyInput {
     pub key: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// The user has agreed to what Saved::Confirm asks.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Saved {
+    Done,
+    /// Nothing was sent or saved: ask the user first. `host` is the destination; `unencrypted` says that key and text
+    /// would cross other networks as plain HTTP.
+    Confirm { host: String, unencrypted: bool },
+}
+
+/// Whether what goes to this address crosses other networks as plain HTTP.
+pub(crate) fn unencrypted(base_url: &str) -> bool {
+    base_url.trim().to_lowercase().starts_with("http://") && !is_local_address(base_url)
+}
+
+/// A key that was typed just now is sent in clear text only once the user has agreed to that, so not for a list of models.
+pub(crate) fn not_in_clear_text(typed: &str, base_url: &str) -> Result<(), String> {
+    if !typed.trim().is_empty() && unencrypted(base_url) {
+        return Err(t("The connection is not encrypted, so the key is not sent before you save."));
+    }
+    Ok(())
 }
 
 /// The key for a request to `url`: the one typed now, else the one saved in `slot` (address, sealed key) when the
@@ -214,15 +238,20 @@ impl OwnKeyService {
     }
 
     pub async fn models(&self, input: OwnKeyInput) -> Result<Vec<String>, String> {
-        list_models(&self.http, &normalize_base_url(&input.base_url), &self.key_for(&input)?).await
+        let base = normalize_base_url(&input.base_url);
+        not_in_clear_text(&input.key, &base)?;
+        list_models(&self.http, &base, &self.key_for(&input)?).await
     }
 
     /// Checks the address, key and model, then saves them.
-    pub async fn save(&self, input: OwnKeyInput) -> Result<(), String> {
+    pub async fn save(&self, input: OwnKeyInput) -> Result<Saved, String> {
         let (base_url, model) = address_and_model(&input.base_url, input.model.as_deref())?;
+        if !input.confirmed && unencrypted(&base_url) {
+            return Ok(Saved::Confirm { host: destination(&base_url, &model), unencrypted: true });
+        }
         let stored = check(&self.http, &base_url, &model, &self.key_for(&input)?, Duration::from_secs(30)).await?;
         self.settings.update(&json!({ "ownKey": { "baseUrl": base_url, "model": model, "key": stored } }), Origin::Local);
-        Ok(())
+        Ok(Saved::Done)
     }
 
     pub fn clear(&self) {
@@ -362,12 +391,29 @@ mod tests {
         let err = llm.chat(vec![Message::new("user", "what was said")], None, Task::Answer, None).await.unwrap_err();
         assert_eq!(err.status, Some(307), "{err:?}");
         assert!(llm.vision("aGk=", "what is this", None).await.is_err());
-        let input = |model: &str| OwnKeyInput { base_url: server.url.clone(), key: String::new(), model: Some(model.into()) };
+        let input = |model: &str| OwnKeyInput { base_url: server.url.clone(), key: String::new(), model: Some(model.into()), confirmed: false };
         assert!(service.save(input("m")).await.is_err() && service.models(input("")).await.is_err());
         assert!(other.requests().is_empty());
 
         set(&moved);
         assert_eq!(llm.chat(vec![Message::new("user", "what was said")], None, Task::Answer, None).await.unwrap().text, "moved");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_not_encrypted_is_said_before_the_key_goes_out() {
+        let file = std::env::temp_dir().join(format!("meetingly-clear-{}", std::process::id())).join("settings.json");
+        let settings = Arc::new(SettingsStore::new(file, crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
+        let service = OwnKeyService::new(settings.clone());
+        // Names under .invalid lead nowhere, and a request to one would say "Cannot reach".
+        let input = |url: &str, key: &str| OwnKeyInput { base_url: url.into(), key: key.into(), model: Some("m".into()), confirmed: false };
+        let (clear, sealed) = ("HTTP://llm.invalid:8080/v1", "https://llm.invalid/v1");
+        assert_eq!(service.models(input(clear, "typed-key")).await.unwrap_err(), "The connection is not encrypted, so the key is not sent before you save.");
+        assert_eq!(service.save(input(clear, "")).await.unwrap(), Saved::Confirm { host: "llm.invalid:8080".into(), unencrypted: true });
+        assert!(settings.get().own_key.is_none());
+        for (url, confirmed) in [(clear, true), (sealed, false)] {
+            assert!(service.save(OwnKeyInput { confirmed, ..input(url, "") }).await.unwrap_err().contains("Cannot reach llm.invalid"), "{url} is asked");
+        }
+        assert!(!unencrypted("http://192.168.1.20:8080/v1") && !unencrypted("http://localhost:11434/v1"), "this network");
     }
 
     #[test]

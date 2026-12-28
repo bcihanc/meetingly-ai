@@ -114,6 +114,7 @@ const extract = (name, base64) =>
       name.includes("slow") ? 3000 : 400
     )
   })
+const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
@@ -197,10 +198,15 @@ const answers = {
   "chat:history": [],
   "suggestions:state": { topic: "", items: [], updating: false },
   "ownkey:models": ["demo", "demo-mini"],
-  "ownkey:save": ({ baseUrl, key, model }) => {
+  // A plain http address outside this network asks first.
+  "ownkey:save": ({ baseUrl, key, model, confirmed }) => {
     const url = baseUrl.trim().replace(/\/+$/, "")
+    const { protocol, host, hostname } = new URL(url)
+    const local = LOCAL.test(hostname)
+    if (!confirmed && protocol === "http:" && !local) return { confirmHost: host, unencrypted: true, settings }
     const hasKey = Boolean(key) || Boolean(settings.ownKey?.hasKey && settings.ownKey.baseUrl === url)
-    return answers["settings:update"]({ ownKey: { baseUrl: url, model, hasKey } })
+    const destination = model.toLowerCase().endsWith("cloud") && local ? "Ollama's cloud" : host
+    return { confirmHost: null, unencrypted: false, settings: answers["settings:update"]({ ownKey: { baseUrl: url, model, hasKey, destination } }) }
   },
   "ownkey:clear": () => answers["settings:update"]({ ownKey: null }),
   "ownkey:pending": false,
@@ -209,7 +215,7 @@ const answers = {
   "private:save": ({ baseUrl, key, model, contextTokens, confirmed }) => {
     const url = baseUrl.trim().replace(/\/+$/, "")
     const { protocol, host, hostname } = new URL(url)
-    const local = /^(localhost|127\.0\.0\.1|192\.168\..*)$/.test(hostname)
+    const local = LOCAL.test(hostname)
     const cloud = model.toLowerCase().endsWith("cloud")
     const destination = cloud && local ? "Ollama's cloud" : host
     if (!confirmed && (!local || cloud)) return { confirmHost: destination, unencrypted: !local && protocol === "http:", settings }

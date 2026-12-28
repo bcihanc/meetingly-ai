@@ -323,7 +323,7 @@ impl SettingsStore {
             cloud["token"] = json!("");
         }
         v["ownKey"] = match &s.own_key {
-            Some(k) => json!({ "baseUrl": k.base_url, "model": k.model, "hasKey": !k.key.is_empty() }),
+            Some(k) => json!({ "baseUrl": k.base_url, "model": k.model, "hasKey": !k.key.is_empty(), "destination": crate::private_model::destination(&k.base_url, &k.model) }),
             None => Value::Null,
         };
         v["privateModel"] = match &s.private_model {
@@ -497,7 +497,7 @@ mod tests {
         s.update(&json!({ "cloud": { "url": "u", "token": "secret", "userId": "1", "email": "a@b", "linkedAt": 1 }, "ownKey": { "baseUrl": "https://x/v1", "model": "m", "key": "enc:abc" } }), Origin::Local);
         let v = s.view();
         assert_eq!(v["cloud"]["token"], "");
-        assert_eq!(v["ownKey"], json!({ "baseUrl": "https://x/v1", "model": "m", "hasKey": true }));
+        assert_eq!(v["ownKey"], json!({ "baseUrl": "https://x/v1", "model": "m", "hasKey": true, "destination": "x" }));
         assert_eq!(v["uiLocale"], "ru");
         assert!(!v.to_string().contains("secret") && !v.to_string().contains("enc:abc"));
     }

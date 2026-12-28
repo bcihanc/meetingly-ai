@@ -12,8 +12,8 @@ use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{self, Level, Logger};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
-use crate::own_key::{OwnKeyInput, OwnKeyService};
-use crate::private_model::{PrivateModelInput, PrivateModelService, Saved};
+use crate::own_key::{OwnKeyInput, OwnKeyService, Saved};
+use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::reports::ReportGenerator;
@@ -106,6 +106,15 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
         out.insert(k.clone(), v.clone());
     }
     Ok(Value::Object(out))
+}
+
+/// SavedEndpoint in shared/types.ts.
+fn saved_endpoint(saved: Saved, settings: Value) -> Value {
+    let (confirm_host, unencrypted) = match saved {
+        Saved::Done => (None, false),
+        Saved::Confirm { host, unencrypted } => (Some(host), unencrypted),
+    };
+    json!({ "confirmHost": confirm_host, "unencrypted": unencrypted, "settings": settings })
 }
 
 /// suggestionsVisible in shared/types.ts.
@@ -874,8 +883,7 @@ impl App {
             }
             "ownkey:save" => {
                 let input: OwnKeyInput = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
-                self.own_key.save(input).await?;
-                Ok(self.settings.view())
+                Ok(saved_endpoint(self.own_key.save(input).await?, self.settings.view()))
             }
             "ownkey:clear" => {
                 self.own_key.clear();
@@ -887,11 +895,7 @@ impl App {
             }
             "private:save" => {
                 let input: PrivateModelInput = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
-                let (confirm_host, unencrypted) = match self.private_model.save(input).await? {
-                    Saved::Done => (None, false),
-                    Saved::Confirm { host, unencrypted } => (Some(host), unencrypted),
-                };
-                Ok(json!({ "confirmHost": confirm_host, "unencrypted": unencrypted, "settings": self.settings.view() }))
+                Ok(saved_endpoint(self.private_model.save(input).await?, self.settings.view()))
             }
             "private:clear" => {
                 self.private_model.clear();

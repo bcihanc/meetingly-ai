@@ -147,7 +147,7 @@ export function registerIpc(deps: IpcDeps): void {
   handle("ownkey:models", (_e, input) => ownKey.models(input))
   handle("ownkey:save", async (_e, input) => {
     await ownKey.save(input)
-    return settings.view()
+    return { confirmHost: null, unencrypted: false, settings: settings.view() }
   })
   handle("ownkey:pending", () => {
     const pending = ownKeyFormPending

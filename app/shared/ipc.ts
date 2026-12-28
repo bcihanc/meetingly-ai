@@ -16,6 +16,7 @@ import type {
   SessionState,
   OwnKeyInput,
   PrivateModelInput,
+  SavedEndpoint,
   Settings,
   SettingsView,
   PlanState,
@@ -100,11 +101,10 @@ export interface InvokeMap {
   /** The models an OpenAI-compatible endpoint offers (empty key: the saved one, or none). */
   "ownkey:models": (input: OwnKeyInput) => string[]
   /** Check the endpoint, key and model with one tiny request, then use them for every AI request. */
-  "ownkey:save": (input: OwnKeyInput) => SettingsView
+  "ownkey:save": (input: OwnKeyInput) => SavedEndpoint
   "ownkey:clear": () => SettingsView
   "private:models": (input: OwnKeyInput) => string[]
-  /** A confirmHost means nothing was sent or saved: the text would leave this network for that destination. */
-  "private:save": (input: PrivateModelInput) => { confirmHost: string | null; unencrypted: boolean; settings: SettingsView }
+  "private:save": (input: PrivateModelInput) => SavedEndpoint
   "private:clear": () => SettingsView
   /** True once after the tray asked for the own-key form (the panel takes it when it loads). */
   "ownkey:pending": () => boolean

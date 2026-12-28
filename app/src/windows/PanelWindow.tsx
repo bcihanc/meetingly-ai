@@ -662,7 +662,7 @@ function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
     setSize(String(current?.contextTokens ?? 4096))
     setOpen(true)
   }
-  const save = async (input: OwnKeyInput & { confirmed?: boolean }) => {
+  const save = async (input: OwnKeyInput) => {
     const contextTokens = Number(size)
     if (!Number.isInteger(contextTokens) || contextTokens < 2048 || contextTokens > 1_000_000) throw new Error(t("Use a number from 2048 to 1000000."))
     return api.invoke("private:save", { ...input, contextTokens })
@@ -694,6 +694,7 @@ function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
             note={t("The key stays on this computer.")}
             current={current}
             defaultBaseUrl={OLLAMA_URL}
+            question={({ host, unencrypted }) => [t("Text from private meetings will leave this computer and go to {host}. Use it anyway?", { host }), unencrypted && t("The connection is not encrypted.")].filter(Boolean).join(" ")}
             onModels={(input) => api.invoke("private:models", input)}
             onSave={save}
             onClose={() => setOpen(false)}
