@@ -371,7 +371,7 @@ fn open_tap() -> Result<Opened, String> {
             inbox.take_in(mono(samples, channels));
         }
     }))?;
-    crate::info!("audio", "System: a tap at {rate} Hz");
+    crate::info!("audio", "System: a tap at {rate} Hz, default output: {}", crate::system_tap::output_connection().unwrap_or("unknown"));
     Ok(Opened { id, inbox, rate, named: rate, steady: true, suspected: None, stream: Box::new(tap) })
 }
 
@@ -433,6 +433,8 @@ struct Input {
     again: Option<(Instant, Duration)>,
     /// After a loss: how many looks the new stream has lasted. None once it has proved itself.
     after_loss: Option<u32>,
+    /// What the log says is the matter with it.
+    logged: Option<Trouble>,
 }
 
 /// What the user should know, with the most urgent first. The toolbar has room for one.
@@ -452,7 +454,7 @@ type Change = (Side, Option<Track>);
 impl Input {
     /// Opens the side for the first time.
     fn new(side: Side, devices: &dyn Devices, pace: &Pace, heard: Heard) -> Input {
-        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard, again: None, after_loss: None };
+        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard, again: None, after_loss: None, logged: None };
         input.look(devices, pace);
         if input.open.is_none() {
             // It is missing for sure, and not only while a device changes.
@@ -602,6 +604,20 @@ impl Input {
             return Some(if microphone { (Trouble::MicrophoneSilent, silent_mic_hint()) } else { (Trouble::OtherSideSilent, silent_hint()) });
         }
         self.stands_in.then(|| (Trouble::StandsIn, t("The selected microphone was not found. Pick another one in Settings.")))
+    }
+
+    /// What the log has to say when something else is the matter with this side now than at the last look. The notice on
+    /// the screen has no trace there otherwise, and a permission that is missing has no error.
+    fn news(&mut self, now: Option<Trouble>) -> Option<&'static str> {
+        if std::mem::replace(&mut self.logged, now) == now {
+            return None;
+        }
+        Some(match now {
+            Some(Trouble::MicrophoneMissing | Trouble::OtherSideMissing) => "is not heard",
+            Some(Trouble::MicrophoneSilent | Trouble::OtherSideSilent) => "nothing but digital silence so far, as without the permission",
+            Some(Trouble::StandsIn) => "the chosen device is not there",
+            None => "all is well again",
+        })
     }
 
     fn note_heard(&self) {
@@ -988,7 +1004,15 @@ fn open_all(source: &str, devices: &dyn Devices, pace: &Pace, heard: &Heard) -> 
 fn watch(mut inputs: Vec<Input>, devices: &dyn Devices, pace: &Pace, goes_on: &mpsc::Receiver<()>, changes: &mpsc::Sender<Change>, reports: &Reports) {
     loop {
         let hears = inputs.iter().any(|input| input.side == Side::System && !input.is_missing(pace));
-        let trouble = inputs.iter().filter_map(|input| input.trouble(pace)).min_by_key(|(trouble, _)| *trouble);
+        let mut troubles = vec![];
+        for input in &mut inputs {
+            let trouble = input.trouble(pace);
+            if let Some(news) = input.news(trouble.as_ref().map(|(trouble, _)| *trouble)) {
+                crate::info!("audio", "{:?}: {news}", input.side);
+            }
+            troubles.extend(trouble);
+        }
+        let trouble = troubles.into_iter().min_by_key(|(trouble, _)| *trouble);
         reports.say(hears, trouble.map(|(_, line)| line));
         if goes_on.recv_timeout(pace.look) != Err(mpsc::RecvTimeoutError::Timeout) {
             return;
@@ -1724,6 +1748,37 @@ pub(crate) mod tests {
         }
         let tries = devices.desk.lock().unwrap().tries["speakers"];
         assert_eq!((tries, changes, input.open.as_ref().unwrap().rate), (1, 1, 24_000));
+    }
+
+    #[test]
+    fn the_log_hears_of_every_change_and_only_once() {
+        let pace = Pace { silence: Duration::from_millis(50), ..QUICK };
+        let devices = FakeDevices::default();
+        let mut input = system_input(&devices);
+        // The looks of a while, each after a piece of this sound, and what the log gets from them.
+        let looks = |input: &mut Input, sound: f32| -> Vec<&'static str> {
+            let one = |input: &mut Input| {
+                if let Some(open) = &input.open {
+                    open.inbox.lock().unwrap().take_in([sound].into_iter());
+                }
+                input.look(&devices, &pace);
+                input.note_heard();
+                std::thread::sleep(pace.silence / 10);
+                let now = input.trouble(&pace).map(|(trouble, _)| trouble);
+                input.news(now)
+            };
+            (0..40).filter_map(|_| one(input)).collect()
+        };
+        // Without the permission everything looks right, and every sample is zero.
+        assert_eq!(looks(&mut input, 0.0), ["nothing but digital silence so far, as without the permission"]);
+        assert_eq!(looks(&mut input, 0.0), [""; 0]);
+        assert_eq!(looks(&mut input, 0.1), ["all is well again"]);
+        devices.desk.lock().unwrap().devices.insert("speakers", false);
+        input.open.as_ref().unwrap().inbox.lock().unwrap().report(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert_eq!(looks(&mut input, 0.1), ["is not heard"]);
+        devices.desk.lock().unwrap().devices.insert("speakers", true);
+        assert_eq!(looks(&mut input, 0.1), ["all is well again"]);
+        assert_eq!(looks(&mut input, 0.1), [""; 0]);
     }
 
     #[test]

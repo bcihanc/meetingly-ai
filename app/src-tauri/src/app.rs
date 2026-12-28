@@ -146,6 +146,12 @@ fn active_shortcuts(saved: &BTreeMap<String, String>, hosted: bool) -> Vec<(Stri
         .collect()
 }
 
+/// What is registered now in the place of all shortcuts. None: nothing, while new keys are recorded and while the app
+/// quits. The press on Quit can end a recording, and then this is asked again. `stay` asks once more.
+fn shortcuts_now(saved: &BTreeMap<String, String>, hosted: bool, paused: bool, quitting: bool) -> Option<Vec<(String, String)>> {
+    (!paused && !quitting).then(|| active_shortcuts(saved, hosted))
+}
+
 /// The keys as people know them (keysLabel in src/lib/shortcuts.ts): "⌃⌥Space" on a Mac, "Alt+Shift+Space" elsewhere.
 fn keys_label(keys: &str, mac: bool) -> String {
     let name = |key: &str| match key {
@@ -588,10 +594,10 @@ impl App {
     fn tell_damaged(&self) {
         let name = |file: PathBuf| [("file", file.file_name().unwrap_or_default().to_string_lossy().into_owned())];
         let lines = [
-            self.settings.take_set_aside().map(|file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's data folder: {file}", &name(file))),
-            self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's data folder: {file}", &name(file))),
-            self.unfinished.damaged().map(|file| tv("A meeting that was cut short could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
-            self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.settings.take_set_aside().map(|file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's own folder: {file}", &name(file))),
+            self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's own folder: {file}", &name(file))),
+            self.unfinished.damaged().map(|file| tv("A meeting that was cut short could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
+            self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
         ];
         let lines: Vec<String> = lines.into_iter().flatten().collect();
         self.notices.set(Cause::Damaged, (!lines.is_empty()).then(|| lines.join(" ")));
@@ -642,16 +648,13 @@ impl App {
         *paused = pause.unwrap_or(*paused);
         let gs = self.handle.global_shortcut();
         let _ = gs.unregister_all();
-        // Quit has taken them away for good, also when the press on it ended a recording of new keys. `stay` asks again.
-        if *paused || self.windows.is_quitting() {
-            return;
-        }
-        let mut failed = vec![];
         let shortcuts = self.settings.get().shortcuts;
+        let Some(active) = shortcuts_now(&shortcuts, hosted_enabled(), *paused, self.windows.is_quitting()) else { return };
+        let mut failed = vec![];
         if let Some(tray) = self.handle.tray_by_id("main") {
             let _ = tray.set_tooltip(Some(tray_tooltip(&shortcuts, cfg!(target_os = "macos"))));
         }
-        for (action, accelerator) in active_shortcuts(&shortcuts, hosted_enabled()) {
+        for (action, accelerator) in active {
             let me = Arc::downgrade(self);
             let act = action.clone();
             let ok = gs.on_shortcut(accelerator.as_str(), move |_app, _sc, event| {
@@ -1305,6 +1308,15 @@ mod tests {
         // Keys that cannot be read are tried, so that the settings hear of them.
         assert_eq!(names(false), ["chat", "showToolbar", "toggleAll"]);
         assert_eq!(names(true), ["chat", "dashboard", "showToolbar", "toggleAll"]);
+    }
+
+    #[test]
+    fn no_shortcut_works_while_keys_are_recorded_or_the_app_quits() {
+        let saved = BTreeMap::from([("listen".to_string(), "Control+Alt+L".to_string())]);
+        for (paused, quitting) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(shortcuts_now(&saved, false, paused, quitting), None, "paused {paused}, quitting {quitting}");
+        }
+        assert_eq!(shortcuts_now(&saved, false, false, false), Some(active_shortcuts(&saved, false)));
     }
 
     #[test]

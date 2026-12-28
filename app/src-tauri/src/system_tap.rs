@@ -53,36 +53,55 @@ pub fn is_unanswered() -> bool {
 /// The taps that are not completely gone yet.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
-/// `about`: what the question is about, where the object alone does not say it.
-fn property<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, about: Option<(*const c_void, usize)>, empty: T) -> Option<T> {
+/// A property of an object of Core Audio. None when there is none, or none of this size.
+///
+/// # Safety
+/// `T` is the type that this property has. `about`, which says what the question is about where the object alone does not,
+/// is the address and the size of what the property asks for there.
+unsafe fn property<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, about: Option<(*const c_void, usize)>, empty: T) -> Option<T> {
     // The format of a device is that of what it hands out, and here that is its input.
     let scope = if selector == kAudioDevicePropertyStreamFormat { kAudioObjectPropertyScopeInput } else { kAudioObjectPropertyScopeGlobal };
     let address = AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain };
     let (mut value, mut size) = (empty, size_of::<T>() as u32);
     let (about, about_size) = about.unwrap_or((std::ptr::null(), 0));
-    // Safety: every caller names the type that this property has, and `size` keeps Core Audio within it. `about` lives until
-    // the callers have their answer.
+    // Safety: the caller vouches for the types, and `size` keeps Core Audio within the value.
     let status = unsafe { AudioObjectGetPropertyData(object, NonNull::from(&address), about_size as u32, about, NonNull::from(&mut size), NonNull::from(&mut value).cast()) };
     (status == 0 && size as usize == size_of::<T>()).then_some(value)
 }
 
+fn default_output() -> Option<AudioObjectID> {
+    // Safety: it is an AudioObjectID.
+    let device = unsafe { property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyDefaultOutputDevice, None, kAudioObjectUnknown) };
+    device.filter(|id| *id != kAudioObjectUnknown)
+}
+
 /// The output that plays now, with its rate: a headset that changes one of them needs a new tap.
 pub fn output() -> Option<String> {
-    let device = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyDefaultOutputDevice, None, kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown)?;
-    let uid = property(device, kAudioDevicePropertyDeviceUID, None, std::ptr::null_mut::<NSString>())?;
-    // Safety: Core Audio hands out a CFString, which is an NSString, and leaves it to us to let go of it.
-    let uid = unsafe { Retained::from_raw(uid) }?;
+    let device = default_output()?;
+    // Safety: it is a CFString, which is an NSString, and Core Audio leaves it to us to let go of it.
+    let uid = unsafe { Retained::from_raw(property(device, kAudioDevicePropertyDeviceUID, None, std::ptr::null_mut::<NSString>())?) }?;
     Some(format!("{uid} at {}", rate(device)?))
 }
 
 /// How the device with this UID is connected, when macOS says it. Asks the user nothing.
-#[allow(non_upper_case_globals)]
 pub fn connection(uid: &str) -> Option<&'static str> {
     let uid = NSString::from_str(uid);
     let pointer: *const NSString = Retained::as_ptr(&uid);
     let about = (std::ptr::from_ref(&pointer).cast(), size_of_val(&pointer));
-    let device = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslateUIDToDevice, Some(about), kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown)?;
-    match property(device, kAudioDevicePropertyTransportType, None, 0u32)? {
+    // Safety: it is an AudioObjectID, asked for with the address of a CFString, which is an NSString. That one is still here.
+    let device = unsafe { property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslateUIDToDevice, Some(about), kAudioObjectUnknown) };
+    wire(device.filter(|id| *id != kAudioObjectUnknown)?)
+}
+
+/// The same for the output that plays now.
+pub fn output_connection() -> Option<&'static str> {
+    wire(default_output()?)
+}
+
+#[allow(non_upper_case_globals)]
+fn wire(device: AudioObjectID) -> Option<&'static str> {
+    // Safety: it is an UInt32.
+    match unsafe { property(device, kAudioDevicePropertyTransportType, None, 0u32) }? {
         kAudioDeviceTransportTypeBuiltIn => Some("built-in"),
         kAudioDeviceTransportTypeUSB => Some("USB"),
         kAudioDeviceTransportTypeBluetooth | kAudioDeviceTransportTypeBluetoothLE => Some("Bluetooth"),
@@ -96,7 +115,8 @@ pub fn connection(uid: &str) -> Option<&'static str> {
 }
 
 fn rate(device: AudioObjectID) -> Option<u32> {
-    property(device, kAudioDevicePropertyNominalSampleRate, None, 0f64).map(|rate| rate.round() as u32).filter(|rate| *rate > 0)
+    // Safety: it is a Float64.
+    unsafe { property(device, kAudioDevicePropertyNominalSampleRate, None, 0f64) }.map(|rate| rate.round() as u32).filter(|rate| *rate > 0)
 }
 
 fn check(what: &str, status: i32) -> Result<(), String> {
@@ -135,7 +155,9 @@ impl SystemTap {
         // From here on every way out takes back what was made.
         let mut made = SystemTap(Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, outlet: std::ptr::null_mut() });
         let pid = std::process::id() as i32;
-        let own = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslatePIDToProcessObject, Some((std::ptr::from_ref(&pid).cast(), size_of_val(&pid))), kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown);
+        // Safety: it is an AudioObjectID, asked for with a pid_t, which is an i32.
+        let own = unsafe { property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslatePIDToProcessObject, Some((std::ptr::from_ref(&pid).cast(), size_of_val(&pid))), kAudioObjectUnknown) }
+            .filter(|id| *id != kAudioObjectUnknown);
         let own: Vec<_> = own.into_iter().map(NSNumber::new_u32).collect();
         // Safety: these take plain values, and the numbers are process objects, as this initializer wants them.
         let description = unsafe {
@@ -166,8 +188,8 @@ impl SystemTap {
     }
 
     fn format(&self) -> Option<AudioStreamBasicDescription> {
-        // Safety: a struct of plain numbers.
-        property(self.0.device, kAudioDevicePropertyStreamFormat, None, unsafe { std::mem::zeroed() })
+        // Safety: it is this struct of plain numbers, which can all be zero.
+        unsafe { property(self.0.device, kAudioDevicePropertyStreamFormat, None, std::mem::zeroed()) }
     }
 
     /// The rate at which the samples come, as the device names it now. That can change once sound runs. The tap's own
@@ -177,7 +199,8 @@ impl SystemTap {
     }
 
     pub fn is_alive(&self) -> bool {
-        property(self.0.device, kAudioDevicePropertyDeviceIsAlive, None, 0u32) == Some(1)
+        // Safety: it is an UInt32.
+        unsafe { property(self.0.device, kAudioDevicePropertyDeviceIsAlive, None, 0u32) == Some(1) }
     }
 
     pub fn listen(&mut self, take: Take) -> Result<(), String> {

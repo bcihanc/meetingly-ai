@@ -236,12 +236,14 @@ pub fn describe_without_quotes(err: &LlmError) -> String {
     let own_words = err.relay.as_ref().is_some_and(|r| !r.message.is_empty() && relay_message(r).is_some());
     let quotes = !err.server_text.is_empty() && text.contains(&err.server_text);
     let status = match err.status {
-        Some(status) if !own_words && (quotes || err.why == Why::TooLong) => [("status", status.to_string())],
+        Some(status) if !own_words && (quotes || matches!(err.why, Why::TooLong | Why::MinuteLimit | Why::OverLimit)) => [("status", status.to_string())],
         _ => return text,
     };
     let reason = match err.why {
         Why::TooLong => tv("The text does not fit the model's context size ({status}). Give the model a larger context size.", &status),
         Why::NoModel => tv("The model was not found on the AI server ({status}). Check its name, and whether it is loaded.", &status),
+        Why::MinuteLimit => tv("The provider's limit for one minute is used up ({status}). Wait a minute, or use a model with a higher limit.", &status),
+        Why::OverLimit => tv("The text is longer than the provider allows in one minute ({status}). Use a model with a higher limit.", &status),
         Why::Unknown => tv("The AI server answered with an error ({status}).", &status),
     };
     if err.logged { format!("{reason} {}", t("The log file has the details.")) } else { reason }

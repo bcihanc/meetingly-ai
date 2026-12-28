@@ -63,6 +63,10 @@ pub enum Why {
     TooLong,
     /// There is no such model, or it is not loaded.
     NoModel,
+    /// The provider's limit for a minute is used up, and the next minute brings it back.
+    MinuteLimit,
+    /// This request alone is more than the provider allows in a minute, so waiting does not help.
+    OverLimit,
 }
 
 /// A server's refusal, after `log_refusal`.
@@ -106,7 +110,18 @@ pub(crate) fn log_refusal(url: &str, status: u16, body: &str, request: &Value) -
 fn why(status: u16, said: &str) -> Why {
     static TOO_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)context[ _-]?(?:length|size|window)|too many tokens|(?:prompt|input|request)(?: is)? too (?:long|large)").unwrap());
     static NO_MODEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)no models? loaded|\bmodel(?:_|\b).{0,80}(?:not[ _]found|not exist|not loaded|is not available)").unwrap());
-    if status == 413 || TOO_LONG.is_match(said) {
+    // OpenAI with 429 and Groq with 413: "Request too large for … on tokens per min (TPM): Limit 30000, Requested 45210".
+    // That is the provider's limit and not the model's context size. When the text only came at a bad time it says "Rate
+    // limit reached …" and how much is used. A limit for a day is not over in a minute, and any other 429 has a text of its
+    // own (describe_own_key_error).
+    static LIMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)rate_limit|per[ -]min").unwrap());
+    static LONGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)per[ -](?:hour|day|month)").unwrap());
+    let (too_long, limit) = (status == 413 || TOO_LONG.is_match(said), LIMIT.is_match(said));
+    if limit && !LONGER.is_match(said) {
+        if too_long { Why::OverLimit } else { Why::MinuteLimit }
+    } else if limit || status == 429 {
+        Why::Unknown
+    } else if too_long {
         Why::TooLong
     } else if NO_MODEL.is_match(said) {
         Why::NoModel
@@ -499,6 +514,16 @@ mod tests {
     fn the_reason_comes_from_the_server_and_not_from_the_meeting() {
         for said in ["context_length_exceeded", "exceed_context_size_error the request exceeds the available context size", "The input is too long.", "too many tokens"] {
             assert_eq!(why(400, said), Why::TooLong, "{said}");
+        }
+        for (status, said, reason) in [
+            (429, "rate_limit_exceeded tokens Request too large for gpt-4o on tokens per min (TPM): Limit 30000, Requested 45210.", Why::OverLimit),
+            (413, "rate_limit_exceeded", Why::OverLimit),
+            (429, "rate_limit_exceeded Rate limit reached for gpt-4o on requests per min (RPM): Limit 500, Used 500, Requested 1.", Why::MinuteLimit),
+            (429, "rate_limit_exceeded Rate limit reached for model `m` on tokens per day (TPD): Limit 100000, Used 99000, Requested 2000.", Why::Unknown),
+            (429, "insufficient_quota You exceeded your current quota, please check your plan and billing details.", Why::Unknown),
+            (429, "", Why::Unknown),
+        ] {
+            assert_eq!(why(status, said), reason, "{status} {said}");
         }
         for said in ["model_not_found", "The model `gpt-9` does not exist or you do not have access to it.", "model 'llama9' not found", "Model not loaded"] {
             assert_eq!(why(400, said), Why::NoModel, "{said}");

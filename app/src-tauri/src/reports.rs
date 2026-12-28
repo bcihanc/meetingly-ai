@@ -751,6 +751,14 @@ mod tests {
         const OLLAMA_NATIVE: &str = r#"{"error":"model 'llama9' not found"}"#;
         const VLLM: &str = r#"{"object":"error","message":"This model's maximum context length is 4096 tokens. However, you requested 9021 tokens.","type":"BadRequestError","param":null,"code":400}"#;
         const FASTAPI: &str = r#"{"detail":"The backend is starting"}"#;
+        // OpenAI's and Groq's forms, from their users' bug reports. The third one only came at a bad time.
+        const OPENAI_LARGE: &str = r#"{"error":{"message":"Request too large for gpt-4o in organization org-x on tokens per min (TPM): Limit 30000, Requested 45210. The input or output tokens must be reduced in order to run successfully. Visit https://platform.openai.com/account/rate-limits to learn more.","type":"tokens","param":null,"code":"rate_limit_exceeded"}}"#;
+        const GROQ_LARGE: &str = r#"{"error":{"message":"Request too large for model `openai/gpt-oss-120b` in organization `org_x` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested 21039, please reduce your message size and try again.","type":"tokens","code":"rate_limit_exceeded"}}"#;
+        const OPENAI_BUSY: &str = r#"{"error":{"message":"Rate limit reached for gpt-4o in organization org-x on tokens per min (TPM): Limit 30000, Used 25000, Requested 9000. Please try again in 8s.","type":"tokens","param":null,"code":"rate_limit_exceeded"}}"#;
+        const NO_CREDIT: &str = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#;
+        let over_limit = "The text is longer than the provider allows in one minute ({status}). Use a model with a higher limit.";
+        let busy = "The provider's limit for one minute is used up ({status}). Wait a minute, or use a model with a higher limit.";
+        let no_credit = "{host} says you are over your rate limit or out of credits.";
         let too_long = "The text does not fit the model's context size ({status}). Give the model a larger context size.";
         let no_model = "The model was not found on the AI server ({status}). Check its name, and whether it is loaded.";
         let refused = "The AI server answered with an error ({status}).";
@@ -766,6 +774,10 @@ mod tests {
             (500, OLLAMA_LOAD, refused, "500 (api_error): model requires more system memory (9.4 GiB)"),
             (400, VLLM, too_long, "400 (BadRequestError): This model's maximum context length is 4096 tokens."),
             (503, FASTAPI, refused, "503: The backend is starting"),
+            (429, OPENAI_LARGE, over_limit, "429 (rate_limit_exceeded, tokens): Request too large for gpt-4o"),
+            (413, GROQ_LARGE, over_limit, "413 (rate_limit_exceeded, tokens): Request too large for model"),
+            (429, OPENAI_BUSY, busy, "429 (rate_limit_exceeded, tokens): Rate limit reached for gpt-4o"),
+            (429, NO_CREDIT, no_credit, "429 (insufficient_quota, insufficient_quota): You exceeded"),
             // Nothing for the log: so nobody is sent there.
             (500, "<html><h1>Internal Server Error</h1></html>", refused, ""),
             (413, "Request Entity Too Large", too_long, ""),
