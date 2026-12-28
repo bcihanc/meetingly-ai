@@ -8,8 +8,10 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cause {
-    /// Something is not on the disk yet.
+    /// Meetings or settings are not on the disk yet.
     Storage,
+    /// Only a meeting's text file is not.
+    TextFile,
     /// A file could not be read and was set aside. Until the user has seen it.
     Damaged,
     /// Why a shortcut did nothing. For a moment only.
@@ -24,6 +26,7 @@ impl Cause {
     fn name(self) -> &'static str {
         match self {
             Cause::Storage => "storage",
+            Cause::TextFile => "textFile",
             Cause::Damaged => "damaged",
             Cause::Shortcut => "shortcut",
             Cause::Sound => "sound",

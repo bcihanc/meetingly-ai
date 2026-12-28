@@ -17,6 +17,7 @@ use crate::i18n::t;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::any::Any;
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -320,10 +321,15 @@ struct Failed {
     wait: Duration,
 }
 
+/// What has been heard in a session: "" for the other side, and each microphone by its id. It outlasts a pause and a
+/// change of the device, because nobody needs a hint about a side that was heard before.
+pub type Heard = Arc<Mutex<HashSet<String>>>;
+
 /// One side of the conversation, and the device on which it is heard.
 struct Input {
     side: Side,
     open: Option<Opened>,
+    /// Since when nothing works here. An open stream that has never delivered does not count as working.
     missing_since: Option<Instant>,
     /// Why the last try failed.
     refused: Option<String>,
@@ -331,8 +337,20 @@ struct Input {
     stands_in: bool,
     /// The right device at the last look. A headset that connects can jump there and back.
     seen: String,
-    /// The device that has brought nothing but digital silence, and since when.
-    silent: Option<(String, Instant)>,
+    /// Since when this one has been listened to, as `Heard` names it. Opening it again does not start that anew.
+    listening: Option<(String, Instant)>,
+    heard: Heard,
+}
+
+/// What the user should know, with the most urgent first. The toolbar has room for one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Trouble {
+    MicrophoneMissing,
+    OtherSideMissing,
+    MicrophoneSilent,
+    OtherSideSilent,
+    // From the first moment on, so it has been read when another line comes.
+    StandsIn,
 }
 
 /// Where the mixing thread hears this side from now on. None: nowhere for now.
@@ -340,14 +358,26 @@ type Change = (Side, Option<Track>);
 
 impl Input {
     /// Opens the side for the first time.
-    fn new(side: Side, devices: &dyn Devices, pace: &Pace) -> Input {
-        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), silent: None };
+    fn new(side: Side, devices: &dyn Devices, pace: &Pace, heard: Heard) -> Input {
+        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard };
         input.look(devices, pace);
         if input.open.is_none() {
             // It is missing for sure, and not only while a device changes.
             input.missing_since = Instant::now().checked_sub(pace.grace);
         }
         input
+    }
+
+    /// Whether this stream hands out something all the time. The loopback of Windows does while something plays.
+    fn always_delivers(&self, open: &Opened) -> bool {
+        self.side == Side::Microphone || open.steady
+    }
+
+    /// Whether the open stream has shown that it works.
+    fn works(&self, pace: &Pace) -> bool {
+        let Some(open) = &self.open else { return false };
+        let inbox = open.inbox.lock().unwrap();
+        inbox.counted.is_some() || (!self.always_delivers(open) && inbox.lost.is_none() && inbox.at.elapsed() >= pace.grace)
     }
 
     /// Whether the open stream brings nothing more.
@@ -358,8 +388,7 @@ impl Input {
             crate::warn!("audio", "{:?} lost: {why}", self.side);
             return true;
         }
-        // A loopback may bring something only while something plays (Windows).
-        let stalled = (self.side == Side::Microphone || open.steady) && inbox.at.elapsed() >= pace.stall;
+        let stalled = self.always_delivers(open) && inbox.at.elapsed() >= pace.stall;
         if stalled {
             crate::warn!("audio", "{:?} delivers nothing", self.side);
         }
@@ -368,6 +397,7 @@ impl Input {
 
     /// Looks whether the side is still on the right device, and puts it there. What the mixer has to change, if anything.
     fn look(&mut self, devices: &dyn Devices, pace: &Pace) -> Option<Change> {
+        self.note_heard();
         let mut changed = self.is_lost(pace);
         if changed {
             self.open = None;
@@ -382,8 +412,9 @@ impl Input {
         if !right && !unsettled && !too_soon {
             match devices.open(self.side) {
                 Ok(open) => {
-                    if self.silent.as_ref().is_none_or(|(before, _)| *before != open.id) {
-                        self.silent = Some((open.id.clone(), Instant::now()));
+                    let name = if self.side == Side::System { String::new() } else { open.id.clone() };
+                    if self.listening.as_ref().is_none_or(|(before, _)| *before != name) {
+                        self.listening = Some((name, Instant::now()));
                     }
                     self.open = Some(open);
                     self.failed = None;
@@ -405,7 +436,7 @@ impl Input {
             }
         }
         changed |= self.has_another_rate(pace);
-        self.missing_since = if self.open.is_some() { None } else { self.missing_since.or_else(|| Some(Instant::now())) };
+        self.missing_since = if self.works(pace) { None } else { self.missing_since.or_else(|| Some(Instant::now())) };
         changed.then(|| (self.side, self.track()))
     }
 
@@ -428,23 +459,32 @@ impl Input {
     }
 
     fn is_missing(&self, pace: &Pace) -> bool {
-        self.missing_since.is_some_and(|since| since.elapsed() >= pace.grace)
+        self.missing_since.is_some_and(|since| since.elapsed() >= pace.grace) && !self.works(pace)
     }
 
     /// What the user should know about this side, and can do.
-    fn notice(&mut self, pace: &Pace) -> Option<String> {
+    fn trouble(&self, pace: &Pace) -> Option<(Trouble, String)> {
+        let microphone = self.side == Side::Microphone;
         if self.is_missing(pace) {
-            return Some(self.missing_text());
+            return Some((if microphone { Trouble::MicrophoneMissing } else { Trouble::OtherSideMissing }, self.missing_text()));
         }
-        if self.stands_in {
-            return Some(t("The selected microphone was not found. Pick another one in Settings."));
+        if self.is_silent(pace) {
+            return Some(if microphone { (Trouble::MicrophoneSilent, silent_mic_hint()) } else { (Trouble::OtherSideSilent, silent_hint()) });
         }
-        let sounds = self.side == Side::Microphone || self.open.as_ref().is_some_and(|open| open.inbox.lock().unwrap().sounded);
-        if let Some((_, since)) = self.silent.as_mut().filter(|_| sounds) {
-            // It is all right. Should it be opened again, it has as much time as before.
-            *since = Instant::now();
+        self.stands_in.then(|| (Trouble::StandsIn, t("The selected microphone was not found. Pick another one in Settings.")))
+    }
+
+    fn note_heard(&self) {
+        if let (Some((name, _)), Some(open)) = (&self.listening, &self.open) {
+            if open.inbox.lock().unwrap().sounded {
+                self.heard.lock().unwrap().insert(name.clone());
+            }
         }
-        self.silent.as_ref().filter(|(_, since)| since.elapsed() >= pace.silence).map(|_| silent_hint())
+    }
+
+    /// Whether nothing but digital silence has come for a while, and nothing before that in this session.
+    fn is_silent(&self, pace: &Pace) -> bool {
+        self.listening.as_ref().is_some_and(|(name, since)| since.elapsed() >= pace.silence && !self.heard.lock().unwrap().contains(name))
     }
 
     fn missing_text(&self) -> String {
@@ -468,6 +508,11 @@ fn mic_error(why: &str) -> String {
 }
 
 fn system_hint() -> String {
+    // A missing permission is silence and never an error, so with an error or without any sound it is something else.
+    #[cfg(target_os = "macos")]
+    if crate::system_tap::is_possible() {
+        return t("Press Pause and then Resume. If that does not help, restart Meetingly.");
+    }
     if cfg!(target_os = "macos") {
         t("System audio needs macOS 14.6 or newer and Screen & System Audio Recording permission for Meetingly (System Settings → Privacy & Security).")
     } else if cfg!(target_os = "linux") {
@@ -477,11 +522,20 @@ fn system_hint() -> String {
     }
 }
 
+/// Every microphone has a little noise of its own. Digital silence is a mute switch, or a Mac without the permission.
+fn silent_mic_hint() -> String {
+    if cfg!(target_os = "macos") {
+        t("Nothing has come from your microphone yet. Unmute it, pick another one in Settings, or allow Meetingly in System Settings → Privacy & Security → Microphone.")
+    } else {
+        t("Nothing has come from your microphone yet. Unmute it, or pick another one in Settings.")
+    }
+}
+
 /// Nobody may have spoken yet, so this only says what to look at if somebody has. Without the permission macOS hands out
 /// silence, and no error. Elsewhere a call can play on another device than the default one.
 fn silent_hint() -> String {
     if cfg!(target_os = "macos") {
-        t("No sound has come from the other side yet. If somebody is speaking, allow Meetingly in System Settings → Privacy & Security → Screen & System Audio Recording.")
+        t("No sound has come from the other side yet. If somebody is speaking, allow Meetingly in System Settings → Privacy & Security → Screen & System Audio Recording, then press Pause and Resume.")
     } else {
         t("No sound has come from the other side yet. If somebody is speaking, let the call play on the computer's default output.")
     }
@@ -662,6 +716,7 @@ struct Running {
     newest: f64,
     /// With the number of its session.
     capture: Option<(u64, AudioCapture)>,
+    heard: (u64, Heard),
 }
 
 impl CurrentCapture {
@@ -674,6 +729,15 @@ impl CurrentCapture {
             running.capture = None;
         }
         newer
+    }
+
+    /// What this session has heard, for all its captures.
+    pub fn heard(&self, session: u64) -> Heard {
+        let mut running = self.running.lock().unwrap();
+        if running.heard.0 != session {
+            running.heard = (session, Heard::default());
+        }
+        running.heard.1.clone()
     }
 
     /// The devices of this one are open now.
@@ -774,13 +838,13 @@ fn mix(mut mixer: Mixer, stop: &AtomicBool, hand_on: &mpsc::Receiver<oneshot::Se
 }
 
 /// Opens the sides. An error when none of them can be heard; one that is missing is tried again.
-fn open_all(source: &str, devices: &dyn Devices, pace: &Pace) -> Result<Vec<Input>, String> {
+fn open_all(source: &str, devices: &dyn Devices, pace: &Pace, heard: &Heard) -> Result<Vec<Input>, String> {
     let sides = match source {
         "microphone" => vec![Side::Microphone],
         "system" => vec![Side::System],
         _ => vec![Side::Microphone, Side::System],
     };
-    let inputs: Vec<Input> = sides.into_iter().map(|side| Input::new(side, devices, pace)).collect();
+    let inputs: Vec<Input> = sides.into_iter().map(|side| Input::new(side, devices, pace, heard.clone())).collect();
     if inputs.iter().any(|input| input.open.is_some()) {
         return Ok(inputs);
     }
@@ -791,8 +855,8 @@ fn open_all(source: &str, devices: &dyn Devices, pace: &Pace) -> Result<Vec<Inpu
 fn watch(mut inputs: Vec<Input>, devices: &dyn Devices, pace: &Pace, goes_on: &mpsc::Receiver<()>, changes: &mpsc::Sender<Change>, reports: &Reports) {
     loop {
         let hears = inputs.iter().any(|input| input.side == Side::System && !input.is_missing(pace));
-        let notices: Vec<String> = inputs.iter_mut().filter_map(|input| input.notice(pace)).collect();
-        reports.say(hears, (!notices.is_empty()).then(|| notices.join(" ")));
+        let trouble = inputs.iter().filter_map(|input| input.trouble(pace)).min_by_key(|(trouble, _)| *trouble);
+        reports.say(hears, trouble.map(|(_, line)| line));
         if goes_on.recv_timeout(pace.look) != Err(mpsc::RecvTimeoutError::Timeout) {
             return;
         }
@@ -805,12 +869,12 @@ fn watch(mut inputs: Vec<Input>, devices: &dyn Devices, pace: &Pace, goes_on: &m
 }
 
 /// Starts capturing. The streams live on a thread of their own (they can't move between threads everywhere).
-pub fn start(source: &str, device_id: &str, listeners: Listeners) -> Result<AudioCapture, String> {
+pub fn start(source: &str, device_id: &str, heard: Heard, listeners: Listeners) -> Result<AudioCapture, String> {
     let microphone = device_id.to_string();
-    start_on(source, listeners, PACE, move || Computer { host: cpal::default_host(), microphone })
+    start_on(source, heard, listeners, PACE, move || Computer { host: cpal::default_host(), microphone })
 }
 
-fn start_on<D: Devices>(source: &str, listeners: Listeners, pace: Pace, devices: impl FnOnce() -> D + Send + 'static) -> Result<AudioCapture, String> {
+fn start_on<D: Devices>(source: &str, heard: Heard, listeners: Listeners, pace: Pace, devices: impl FnOnce() -> D + Send + 'static) -> Result<AudioCapture, String> {
     let (ready, is_ready) = mpsc::channel();
     let (changes, changed) = mpsc::channel();
     let (goes_on, ended) = mpsc::channel();
@@ -821,7 +885,7 @@ fn start_on<D: Devices>(source: &str, listeners: Listeners, pace: Pace, devices:
         .spawn(move || {
             let _watched = Watched(told.clone());
             let devices = devices();
-            let inputs = match open_all(&source, &devices, &pace) {
+            let inputs = match open_all(&source, &devices, &pace, &heard) {
                 Ok(inputs) => inputs,
                 Err(e) => return ready.send(Err(e)).unwrap_or(()),
             };
@@ -933,6 +997,11 @@ pub(crate) mod tests {
         input: &'static str,
         output: &'static str,
         streams: Vec<(&'static str, Arc<Mutex<Inbox>>)>,
+        /// Those that open and deliver nothing, and those that are lost right after that.
+        dead: Vec<&'static str>,
+        /// Microphones that give digital silence.
+        muted: Vec<&'static str>,
+        breaking: Vec<&'static str>,
         /// How often each was tried.
         tries: HashMap<&'static str, usize>,
     }
@@ -972,6 +1041,13 @@ pub(crate) mod tests {
                 return Err("it does not work".into());
             }
             let inbox = Arc::new(Mutex::new(Inbox::default()));
+            if !desk.dead.contains(&id) {
+                // The first moment of a quiet room, or of a call in which nobody speaks.
+                inbox.lock().unwrap().take_in([if side == Side::System || desk.muted.contains(&id) { 0.0 } else { 0.0001 }].into_iter());
+            }
+            if desk.breaking.contains(&id) {
+                inbox.lock().unwrap().report(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+            }
             desk.streams.push((id, inbox.clone()));
             Ok(Opened { id: id.into(), inbox: inbox.clone(), rate: 16_000, steady: false, suspected: None, _stream: Box::new(FakeStream(self.desk.clone(), inbox)) })
         }
@@ -1008,6 +1084,11 @@ pub(crate) mod tests {
     }
 
     fn try_on<D: Devices>(source: &str, pace: Pace, devices: FakeDevices, on: impl FnOnce() -> D + Send + 'static) -> Result<Try, String> {
+        try_again(source, pace, devices, on, Heard::default())
+    }
+
+    /// A capture of a session that has heard this much before.
+    fn try_again<D: Devices>(source: &str, pace: Pace, devices: FakeDevices, on: impl FnOnce() -> D + Send + 'static, heard_before: Heard) -> Result<Try, String> {
         let (heard, hears, notices) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (h, e, n) = (heard.clone(), hears.clone(), notices.clone());
         let listeners = Listeners {
@@ -1016,7 +1097,7 @@ pub(crate) mod tests {
             on_hears: Arc::new(move |hears| e.lock().unwrap().push(hears)),
             on_notice: Arc::new(move |notice| n.lock().unwrap().push(notice)),
         };
-        let capture = start_on(source, listeners, pace, on)?;
+        let capture = start_on(source, heard_before, listeners, pace, on)?;
         Ok(Try { devices, capture: Some(capture), heard, hears, notices })
     }
 
@@ -1030,6 +1111,15 @@ pub(crate) mod tests {
             for (id, inbox) in &self.devices.desk.lock().unwrap().streams {
                 if *id == at {
                     inbox.lock().unwrap().take_in(std::iter::repeat_n(loudness, CHUNK_FRAMES));
+                }
+            }
+        }
+
+        /// The stream of a device ends, as cpal reports it. The device stays.
+        fn breaks(&self, id: &'static str) {
+            for (at, inbox) in &self.devices.desk.lock().unwrap().streams {
+                if *at == id {
+                    inbox.lock().unwrap().report(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
                 }
             }
         }
@@ -1161,7 +1251,7 @@ pub(crate) mod tests {
     /// The other side on this desk, looked at by hand.
     fn system_input(devices: &FakeDevices) -> Input {
         *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", ..Default::default() };
-        Input::new(Side::System, devices, &QUICK)
+        Input::new(Side::System, devices, &QUICK, Heard::default())
     }
 
     #[test]
@@ -1258,6 +1348,114 @@ pub(crate) mod tests {
                 assert_eq!(t.notice(), None);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_microphone_that_opens_and_gives_nothing_is_named() {
+        // Without a look at what it delivers, it is opened again and again and all seems well.
+        for why in ["dead", "breaking"] {
+            let devices = FakeDevices::default();
+            *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", ..Default::default() };
+            {
+                let mut desk = devices.desk.lock().unwrap();
+                desk.dead = vec!["built-in"];
+                desk.breaking = if why == "breaking" { vec!["built-in"] } else { vec![] };
+            }
+            let t = listen_on("both", Pace { stall: Duration::from_millis(50), ..QUICK }, devices).unwrap();
+            t.says("Your microphone is not heard").await;
+            assert!(t.hears.lock().unwrap().iter().all(|hears| *hears), "{why}: the other side is there");
+            t.desk(|desk| (desk.dead, desk.breaking) = (vec![], vec![]));
+            until("all well", || t.notice().is_none()).await;
+        }
+        // The loopback of Windows delivers nothing while nothing plays. One that is lost again and again is another thing.
+        let devices = FakeDevices::default();
+        *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", dead: vec!["speakers"], ..Default::default() };
+        let t = listen_on("both", QUICK, devices).unwrap();
+        tokio::time::sleep(QUICK.grace * 3).await;
+        assert_eq!((t.notice(), t.devices.desk.lock().unwrap().tries["speakers"]), (None, 1));
+        t.desk(|desk| desk.breaking = vec!["speakers"]);
+        t.breaks("speakers");
+        t.says("The other side is not heard").await;
+    }
+
+    #[tokio::test]
+    async fn digital_silence_from_the_microphone_gets_a_hint_of_its_own() {
+        // A mute switch, or a Mac without the permission. A quiet room is never that quiet.
+        let t = listen("both", "", Pace { silence: Duration::from_millis(150), ..QUICK }, &ALL).unwrap();
+        t.sound("speakers", 0.2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(t.notice(), None, "it has a little noise");
+        t.desk(|desk| desk.muted = vec!["airpods-mic"]);
+        t.desk(|desk| desk.input = "airpods-mic");
+        t.says("Nothing has come from your microphone yet").await;
+        t.sound("airpods-mic", 0.1);
+        until("no more hint", || t.notice().is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn a_side_that_was_heard_gets_no_hint_after_a_pause_or_on_another_device() {
+        let pace = Pace { silence: Duration::from_millis(100), ..QUICK };
+        let heard = Heard::default();
+        let devices = FakeDevices::default();
+        *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", ..Default::default() };
+        let again = || {
+            let on = devices.clone();
+            try_again("both", pace, devices.clone(), move || on, heard.clone()).unwrap()
+        };
+        let t = again();
+        t.sound("speakers", 0.2);
+        until("the other side", || heard.lock().unwrap().contains("")).await;
+        t.desk(|desk| desk.output = "airpods");
+        t.is_on(&["airpods", "built-in"]).await;
+        tokio::time::sleep(pace.silence * 3).await;
+        assert_eq!(t.notice(), None, "nobody says anything right now");
+        drop(t); // Pause and Resume
+        let t = again();
+        tokio::time::sleep(pace.silence * 3).await;
+        assert_eq!(t.notice(), None);
+        // The next meeting may have lost the permission.
+        heard.lock().unwrap().clear();
+        t.says("No sound has come from the other side yet").await;
+    }
+
+    #[tokio::test]
+    async fn the_toolbar_has_one_line_and_the_worst_comes_first() {
+        let t = listen("both", "headset", Pace { silence: Duration::from_millis(150), ..QUICK }, &["built-in", "speakers"]).unwrap();
+        t.says("The selected microphone was not found").await;
+        t.says("No sound has come from the other side yet").await;
+        t.unplug("built-in");
+        t.says("Your microphone is not heard").await;
+        t.unplug("speakers");
+        tokio::time::sleep(QUICK.grace * 2).await;
+        let lines = ["The selected microphone was not found", "No sound has come", "Your microphone is not heard", "The other side is not heard"];
+        for said in t.notices.lock().unwrap().iter().flatten() {
+            assert_eq!(lines.iter().filter(|line| said.contains(**line)).count(), 1, "{said}");
+        }
+        t.says("Your microphone is not heard").await;
+    }
+
+    #[tokio::test]
+    async fn an_output_that_does_not_open_takes_the_old_one_away_and_the_user_is_told() {
+        // A headset is plugged in during the meeting: the call plays there from now on. The old stream would go on in
+        // silence, and all would look well.
+        let t = listen("both", "", QUICK, &ALL).unwrap();
+        t.is_on(&["built-in", "speakers"]).await;
+        t.desk(|desk| {
+            desk.devices.insert("headset", false); // cannot be opened
+            desk.output = "headset";
+        });
+        t.is_on(&["built-in"]).await;
+        t.says("The other side is not heard").await;
+        t.desk(|desk| { desk.devices.insert("headset", true); });
+        t.is_on(&["built-in", "headset"]).await;
+        until("all well", || t.notice().is_none()).await;
+    }
+
+    #[test]
+    fn what_a_session_has_heard_goes_with_it() {
+        let current = CurrentCapture::default();
+        current.heard(1).lock().unwrap().insert(String::new());
+        assert_eq!((current.heard(1).lock().unwrap().len(), current.heard(2).lock().unwrap().len()), (1, 0));
     }
 
     #[tokio::test]

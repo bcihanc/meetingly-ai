@@ -226,7 +226,10 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   "app:notices": {},
-  "app:notice-seen": () => emit("app:notices", {}),
+  "app:notice-seen": (cause) => {
+    const { [cause]: seen, ...others } = answers["app:notices"]
+    emit("app:notices", (answers["app:notices"] = others))
+  },
   // Commands with no answer: listed so that only a channel nobody thought of is warned about.
   "app:quit": null,
   "audio:stop": null,

@@ -387,13 +387,16 @@ export interface SessionState {
 
 /** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
 export interface Notices {
-  /** Something could not be saved. Tried again every minute. */
+  /** Meetings or settings could not be saved. Tried again every minute. */
   storage?: string
-  /** A damaged file was set aside. Stays until app:notice-seen. */
+  /** The same for a meeting's text file: the meeting itself is saved. */
+  textFile?: string
+  /** A damaged file was set aside. Stays until app:notice-seen, also over a restart. */
   damaged?: string
   /** Why a shortcut did nothing, for a moment. */
   shortcut?: string
-  /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. */
+  /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. After
+   * app:notice-seen the next one shows when something else is the matter. */
   sound?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
   model?: string

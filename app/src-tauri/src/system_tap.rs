@@ -80,10 +80,15 @@ struct Parts {
 // Safety: the pointer is owned here, and Core Audio calls the function behind it on a thread of its own anyway.
 unsafe impl Send for Parts {}
 
+/// Whether this macOS has taps. The class is older than the functions, and a call of a function that is not there ends
+/// the app.
+pub fn is_possible() -> bool {
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 14, minorVersion: 2, patchVersion: 0 })
+}
+
 impl SystemTap {
     pub fn make() -> Result<SystemTap, String> {
-        // The class is older than the functions, and a call of a function that is not there ends the app.
-        if !NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 14, minorVersion: 2, patchVersion: 0 }) {
+        if !is_possible() {
             return Err("this version of macOS has no taps".into());
         }
         OPEN.fetch_add(1, Ordering::SeqCst);

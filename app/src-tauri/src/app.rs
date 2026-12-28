@@ -487,11 +487,13 @@ impl App {
         let meetings = || self.meetings.unsaved().map(|why| format!("{} {why}", t("Your meetings could not be saved.")));
         let so_far = || self.unfinished_failed.lock().unwrap().clone().map(|why| format!("{} {why}", t("The meeting so far could not be saved.")));
         let settings = || self.settings.unsaved().map(|why| format!("{} {why}", t("Your settings could not be saved.")));
-        let line = meetings().or_else(so_far).or_else(settings).or_else(|| self.autosave.problem());
+        let line = meetings().or_else(so_far).or_else(settings);
         if line.is_none() {
             self.asked_to_quit.store(false, Ordering::SeqCst);
         }
-        self.notices.set(Cause::Storage, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
+        for (cause, line) in [(Cause::Storage, line), (Cause::TextFile, self.autosave.problem())] {
+            self.notices.set(cause, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
+        }
     }
 
     /// Damaged files are told once: the next start does not find them any more.
@@ -965,7 +967,11 @@ impl App {
             }
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
-                self.notices.set(Cause::Damaged, None);
+                if s(0) == "sound" {
+                    self.notices.set(Cause::Sound, None);
+                } else {
+                    self.notices.set(Cause::Damaged, None);
+                }
                 ok
             }
             "app:quit" => {
@@ -1020,7 +1026,7 @@ impl App {
                     on_hears: Arc::new(move |other_side| hears.set_hears_other_side(other_side)),
                     on_notice: Arc::new(move |line| notices.set(Cause::Sound, line)),
                 };
-                let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), listeners)
+                let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), self.audio.heard(of), listeners)
                     .inspect_err(|why| self.practice.microphone_failed(why))?;
                 self.audio.set(number, of, capture);
                 // It may have ended while the devices opened.

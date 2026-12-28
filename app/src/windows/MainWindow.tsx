@@ -101,7 +101,9 @@ export function MainWindow() {
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
 
-  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.damaged ?? updateNotice
+  // A meeting that nobody hears is worse than a text file that is missing.
+  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.textFile ?? notices.damaged ?? updateNotice
+  const closes = line === notices.sound ? "sound" : line === notices.damaged ? "damaged" : null
 
   return (
     <div ref={ref} className="inline-block p-1">
@@ -190,8 +192,8 @@ export function MainWindow() {
       {line && (
         <div className="mt-1 flex max-w-[520px] items-start gap-1 rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200">
           <p className="line-clamp-3 min-w-0 flex-1" title={line}>{line}</p>
-          {line === notices.damaged && (
-            <button type="button" className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white" title={t("Close")} onClick={() => void api.invoke("app:notice-seen")}>
+          {closes && (
+            <button type="button" className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white" title={t("Close")} onClick={() => void api.invoke("app:notice-seen", closes)}>
               <X className="h-3 w-3" />
             </button>
           )}

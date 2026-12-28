@@ -56,7 +56,7 @@ export interface InvokeMap {
   /** Rust app only. */
   "app:notices": () => Notices
   /** The user has read the line about a damaged file. */
-  "app:notice-seen": () => void
+  "app:notice-seen": (cause: "damaged" | "sound") => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
