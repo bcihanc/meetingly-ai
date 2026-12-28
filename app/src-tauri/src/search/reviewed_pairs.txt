@@ -1,5 +1,6 @@
 # Pairs from the review of the first version, word for word. The Turkish ones were written without looking at the rule,
-# the English ones to find where it fails.
+# the English ones to find where it fails. The second review took words of other topics, after the lists in endings.rs
+# were made and without looking at them.
 # A line is a word that is searched for, the words it should find, and behind | the ones it should not.
 
 [Turkish]
@@ -294,6 +295,83 @@ Güven: Güvenin | güvenlik güvenli
 Bilge: Bilgenin | bilgi
 Yağmur: Yağmurun |
 Ersin: Ersinin |
+
+[Turkish, second review]
+işe: işe | işçi
+kıdem: kıdemi kıdemli | kıdık
+tazminat: tazminatı tazminatın | tazelik
+bordro: bordroyu bordrolar | bordo
+aday: adaylar adayı adayla | adalet ada
+mülakat: mülakatta mülakatlar | mülk
+izin: izinli izninden | izole
+maaş: maaşı maaşlar | masa
+prim: primi primler primleri | prizma
+mesai: mesaiye mesaisi | mesaj
+dava: davayı davalar davası | davet davul
+avukat: avukatı avukatlar avukata | avuç
+madde: maddeyi maddeler maddesi | madem maden
+vekil: vekili vekiller | veli
+ceza: cezası cezayı cezalar | cezve
+imza: imzayı imzalar imzası | imaj imalat
+hukuk: hukuku hukuken | hukm
+delil: delili deliller | deli
+ihtar: ihtarı ihtarlar | ihracat
+kefil: kefili kefiller | kefen
+tüzük: tüzüğü tüzükler | tüzel
+kanıt: kanıtı kanıtlar | kanıksa
+noter: noteri noterde | nota
+cari: cariyi | carşı
+kota: kotayı kotalar | kotan
+navlun: navlunu | navigasyon
+gümrük: gümrüğü gümrükte | gümüş
+parti: partiyi partiler | partner parça
+palet: paleti paletler | palto
+koli: kolileri koliler | kolon
+fire: fireyi fireler | firma
+kalıp: kalıbı kalıplar kalıba | kalite
+vardiya: vardiyayı vardiyalar | varis
+hammadde: hammaddeyi | hamle
+bant: bantta bandı | banka
+arıza: arızası arızalı | ariza
+bakım: bakımı bakımda bakımlar | bakış bakkal
+montaj: montajı montajda | montör
+kablo: kabloyu kablolar | kabul
+vida: vidalar vidayı | video
+çelik: çeliği çelikler | çelişki
+boya: boyayı boyası | boyut boykot
+kod: kodda kodları | kodlama
+hız: hızı hızlı | hızar hizmet
+kart: kartı kartta | karton
+sayfa: sayfayı sayfada sayfalar | sayı
+menü: menüyü menüler | mental
+form: formda formları | forma
+kuyruk: kuyruğu kuyrukta | kuyu
+log: loglar logda | loca
+yama: yamayı yamalar | yamuk
+ağ: ağda ağlar | ağrı
+disk: diskte diski | disiplin
+uç: uçlar | uçak
+hatır: hatırı | hatırlatma
+af: affı affa | afet
+sır: sırrı sırlar | sırt
+tıp: tıbbı | tıpa
+ret: reddi | retro
+zam: zammı zammın zamları | zambak
+hak: hakkı hakları hakkımız | hakaret
+his: hissi hisler | hisse
+soru: sorusu soruları sorular sorunun | sorumlu sorgu
+sorun: sorunu sorunlar sorunun sorunları | soruşturma
+veri: veriyi verisi veriler | verilecek
+canlı: canlıda canlıya canlılar | can
+Can: Can'ın Can'la | cansız canavar
+Ece: Ece'yle | ecza
+Kaya: Kaya'nın | kayak kayıp
+Yaz: yazın | yazılım
+kendi: kendisi kendimiz | kent
+oyun: oyunu oyunlar | oy
+kanun: kanunu kanunlar | kan
+sipariş: siparişte | siper
+bug: bugı bugda | bugün bugünkü bugünlük
 
 [Turkish verbs]
 almak: aldık alıyoruz alacağız alınacak |

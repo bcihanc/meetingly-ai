@@ -10,13 +10,17 @@ use std::sync::LazyLock;
 const NO_STEMS: [&str; 12] = ["ana", "ben", "bir", "her", "için", "ile", "ise", "işte", "on", "sana", "sen", "with"];
 /// Common words that look like a shorter word with an ending: "bugün" is not of "bug", "canlı" not of "can". They have
 /// endings of their own, but they are never the form of a shorter word.
-const WHOLE_WORDS: [&str; 62] = [
-    "alan", "altın", "bakan", "banka", "basın", "başlık", "belli", "bilgisayar", "boya", "böyle", "bugün", "canlı", "elli", "emin", "giderek",
-    "güçlük", "güvenli", "güvenlik", "hakkında", "hâlâ", "hasta", "hata", "hatta", "hisse", "ihracat", "izin", "kalın", "kanun", "kapı", "kendi",
-    "kesin", "kısa", "kimlik", "kişi", "koli", "kontrat", "kurulu", "lisans", "müşterek", "oyun", "öyle", "pazarlama", "pazartesi", "personel", "projeksiyon",
-    "salı", "sayın", "sevgili", "sıra", "sorun", "sözlük", "şöyle", "tahsis", "toplam", "toplum", "toptan", "üstün", "varlık", "yakın", "yasa",
-    "yeni", "yerli",
+const WHOLE_WORDS: [&str; 64] = [
+    "alan", "altın", "bakan", "banka", "basın", "başlık", "belli", "bilgisayar", "boya", "böyle", "bugün", "canlı", "elli", "emin", "gelir", "gider",
+    "giderek", "güçlük", "güvenli", "güvenlik", "hakkında", "hâlâ", "hasta", "hata", "hatta", "hisse", "ihracat", "izin", "kalın", "kanun", "kapı",
+    "kendi", "kesin", "kısa", "kimlik", "kişi", "koli", "kontrat", "kurulu", "lisans", "müşterek", "oyun", "öyle", "pazarlama", "pazartesi",
+    "personel", "projeksiyon", "salı", "sayın", "sevgili", "sıra", "sorun", "sözlük", "şöyle", "tahsis", "toplam", "toplum", "toptan", "üstün",
+    "varlık", "yakın", "yasa", "yeni", "yerli",
 ];
+/// Forms of these that are also a form of a shorter word: "sorunun" is of the problem and of the question, "altında" in
+/// the gold and under.
+const TWO_READINGS: [(&str, &[&str]); 4] =
+    [("altın", &["a", "i", "in", "da", "dan", "daki"]), ("sayın", &["in"]), ("sorun", &["un"]), ("üstün", &["e", "u", "un", "de", "den", "deki"])];
 /// The same for verbs: "başla" is not of "baş".
 const WHOLE_VERBS: [&str; 9] = ["bağla", "başla", "dinle", "hazırla", "kazan", "sağla", "söyle", "topla", "yolla"];
 /// These take e and i although their vowel is a.
@@ -34,7 +38,12 @@ const DOUBLE_A_LETTER: [(&str, &str); 8] =
 const TIMES: [&str; 12] = ["aksam", "ay", "bugun", "dun", "gun", "hafta", "once", "sabah", "simdi", "sonra", "yarin", "yil"];
 /// Short verbs. The first are no nouns too, so "veri" is not of "ver" and "satın" not of "sat".
 const VERBS: [&str; 17] = ["ac", "al", "bak", "bil", "bul", "cik", "et", "gel", "git", "gor", "kal", "koy", "ol", "sat", "sor", "ver", "yap"];
+/// Of the first, the ones with alır, gelir; the others have yapar.
+const WITH_IR: [&str; 8] = ["al", "bil", "bul", "gel", "gor", "kal", "ol", "ver"];
 const VERBS_AND_NOUNS: [&str; 11] = ["at", "bin", "cek", "coz", "gec", "ic", "in", "kes", "kur", "sec", "yaz"];
+
+/// Verbs that end in a or e, unlike nouns such as "kira" and "süre". Longer ones with -la and -le need no entry.
+const VERBS_IN_A: [&str; 16] = ["anla", "ara", "boya", "dene", "ekle", "iste", "işle", "izle", "kapa", "oyna", "öde", "önle", "sına", "tara", "uğra", "yaşa"];
 
 /// The shortest noun that makes a verb with -la-: "onayladı" is of "onay", but "başladı" is not of "baş".
 const LA_VERB_LETTERS: usize = 4;
@@ -44,6 +53,8 @@ struct Endings {
     after_vowel: Regex,
     la_verb: Regex,
     of_verbs: Regex,
+    with_ar: Regex,
+    with_ir: Regex,
 }
 
 static ENDINGS: LazyLock<Endings> = LazyLock::new(|| {
@@ -64,7 +75,11 @@ static ENDINGS: LazyLock<Endings> = LazyLock::new(|| {
         let rest = format!("I?yor[a-z]*|y?AcA[kg][a-z]*|mIs[a-z]*|mAk|mA(?:{some_v}|{many})?|y?An(?:{many})?|y?Ip|y?AlIm");
         format!("(?:{}|{rest}|(?:I?[ln]|mA|I?[ln]mA)(?:{}|{rest})|mIyor[a-z]*)", past(d), past("d"))
     };
+    // yapar, yaparız, yapardı, yaparsa; yapmaz; yapsın
+    let habit = |vowel: &str| regex(&format!("(?:{vowel}r|mAz)(?:Iz|Im|lAr|sIn[a-z]*|dI[a-z]*|sA[a-z]*)?|sIn(?:lAr)?"));
     Endings {
+        with_ar: habit("A"),
+        with_ir: habit("I"),
         after_consonant: regex(&format!("{some}|{many}|{made}|[dt]Ir|[dt]I|mIs")),
         after_vowel: regex(&format!("{some_v}|{many}|{made}|dIr|ydI|ymIs")),
         la_verb: regex(&format!("lA(?:n|s|t|stIr|ndIr)?{}", verb("[dt]"))),
@@ -117,8 +132,9 @@ impl Word<'_> {
         WHOLE_WORDS.iter().copied().find(|whole| {
             self.starts_with(whole) && {
                 let (stem, ending) = self.folded.split_at(whole.chars().count());
+                let two_readings = TWO_READINGS.iter().any(|(word, endings)| word == whole && endings.contains(&ending));
                 // "kendini" and "pazartesinden" have endings that others do not have. Nothing else starts like the long ones.
-                stem == "kendi" || stem.len() > 7 || fits_noun(stem, ending)
+                !two_readings && (stem == "kendi" || stem.len() > 7 || fits_noun(stem, ending))
             }
         })
     }
@@ -133,6 +149,13 @@ impl Word<'_> {
             // başlıyoruz
             whole.strip_suffix(vowel_letter).is_some_and(|start| self.starts_with(start)) && loses_its_vowel(&self.folded[length - 1..])
         })
+    }
+
+    /// Whether it is a verb as it stands before -mek, one that ends in a or e. "yasa" (law) is rather not "yaşa" without
+    /// its mark.
+    fn is_verb_in_a(&self) -> bool {
+        let listed = |verb: &str| self.letters().eq(verb.chars()) || (verb.chars().count() == self.folded.len() && self.starts_with(verb) && self.whole_word().is_none());
+        (self.folded.len() > 4 && (self.folded.ends_with("la") || self.folded.ends_with("le"))) || VERBS_IN_A.iter().any(|verb| listed(verb))
     }
 
     /// With its marks, because "iste" (ask for) is not "işte".
@@ -264,7 +287,9 @@ impl Pair<'_> {
             stem => stem,
         };
         let only_verb = VERBS.contains(&root);
-        if (only_verb || VERBS_AND_NOUNS.contains(&root)) && changes && both(&|i| self.parts(i).1.is_empty() || self.of_a_verb(i)) {
+        let habit = if WITH_IR.contains(&root) { &ENDINGS.with_ir } else { &ENDINGS.with_ar };
+        let of_the_verb = |i: usize| self.parts(i).1.is_empty() || self.of_a_verb(i) || (only_verb && habit.is_match(self.parts(i).1));
+        if (only_verb || VERBS_AND_NOUNS.contains(&root)) && changes && both(&of_the_verb) {
             return true;
         }
         if only_verb {
@@ -323,11 +348,12 @@ fn with_single_letter(word: &str) -> Option<String> {
 
 /// "başla" and "başlıyoruz", "öde" and "ödedik", "gönder" and "gönderdik": a verb without any ending and one with an
 /// ending that no noun has.
-fn of_a_bare_verb(verb: &str, form: &str) -> bool {
+fn of_a_bare_verb(word: Word, form: &str) -> bool {
+    let verb = word.folded;
     if verb.len() > 4 && !verb.ends_with(vowel_letter) {
         return form.strip_prefix(verb).is_some_and(|ending| ENDINGS.of_verbs.is_match(ending));
     }
-    let Some(stem) = verb.strip_suffix(['a', 'e']).filter(|stem| stem.len() >= 2) else { return false };
+    let Some(stem) = verb.strip_suffix(['a', 'e']).filter(|_| word.is_verb_in_a()) else { return false };
     if let Some(ending) = form.strip_prefix(verb) {
         let like_a_noun = ending.starts_with('m') && !matches!(ending, "mak" | "mek");
         return !like_a_noun && !ending.starts_with('t') && ENDINGS.of_verbs.is_match(ending);
@@ -335,9 +361,14 @@ fn of_a_bare_verb(verb: &str, form: &str) -> bool {
     form.strip_prefix(stem).is_some_and(loses_its_vowel)
 }
 
-/// Whether one of them is a form of a whole word and the other is not: "toplantı" and "toplam" only begin alike.
-pub fn apart(a: Word, b: Word) -> bool {
-    a.whole_word() != b.whole_word()
+/// Whether two words that are no forms of one word may still have to do with each other. `alike`: their first letters
+/// are the same. "toplam" has nothing to do with "toplantı", but "toplumsal" has with "toplum".
+pub fn may_belong(a: Word, b: Word, alike: bool) -> bool {
+    match (a.whole_word(), b.whole_word()) {
+        (Some(whole), None) => b.starts_with(whole),
+        (None, Some(whole)) => a.starts_with(whole),
+        (x, y) => alike && x == y,
+    }
 }
 
 /// Whether two words are forms of the same Turkish word.
@@ -381,5 +412,5 @@ fn related(a: Word, b: Word, least: usize) -> bool {
     let pair = |length, changed| length >= least && Pair { words: [a, b], length, changed }.same_word();
     ((turns(a.folded, b.folded) || turns(b.folded, a.folded)) && pair(common + 1, true))
         || (2..=common).rev().any(|length| pair(length, false))
-        || [(a.folded, b.folded), (b.folded, a.folded)].iter().any(|(verb, form)| verb.len() >= least && of_a_bare_verb(verb, form))
+        || [(a, b.folded), (b, a.folded)].into_iter().any(|(verb, form)| verb.folded.len() >= least && of_a_bare_verb(verb, form))
 }

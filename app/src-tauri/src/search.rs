@@ -7,7 +7,7 @@
 
 mod endings;
 
-use endings::{apart, is_ending, same_word, starts_with_vowel, Word};
+use endings::{is_ending, may_belong, same_word, starts_with_vowel, Word};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -147,7 +147,8 @@ impl Wanted {
             Fit::Unfinished
         } else {
             let start = wanted.folded.char_indices().nth(BEGINNING - 1).map(|(at, c)| &wanted.folded[..at + c.len_utf8()]);
-            return start.is_some_and(|start| found.folded.starts_with(start) && !apart(wanted, found)).then_some(Fit::Beginning);
+            let alike = start.is_some_and(|start| found.folded.starts_with(start));
+            return may_belong(wanted, found, alike).then_some(Fit::Beginning);
         };
         Some(if same_letters(wanted, found) { good } else { Fit::OtherLetters })
     }

@@ -38,6 +38,7 @@ fn reviewed(part: &str) -> (Pairs, Pairs) {
 /// |---|---|---|---|
 /// | word_pairs.rs, Turkish | 104 + 81 | 31 + 76 | 104 + 79 |
 /// | reviewed_pairs.txt, Turkish | 585 + 449 | 268 + 420 | 575 + 420 |
+/// | reviewed_pairs.txt, second review | 156 + 88 | 75 + 86 | 156 + 83 |
 /// | reviewed_pairs.txt, verbs | 95 + 3 | 23 + 3 | 95 + 3 |
 /// | word_pairs.rs, English | 22 + 37 | 18 + 33 | not used |
 /// | reviewed_pairs.txt, English | 57 + 74 | 21 + 71 | not used |
@@ -57,6 +58,8 @@ fn turkish_words_are_found_in_all_their_forms_and_other_languages_as_before() {
     assert_eq!(count(&turkish_rule, &own), ((104, 104), (79, 81)));
     assert_eq!(count(&found_by_five_letters, &reviewed("Turkish")), ((268, 585), (420, 449)));
     assert_eq!(count(&turkish_rule, &reviewed("Turkish")), ((575, 585), (420, 449)));
+    assert_eq!(count(&found_by_five_letters, &reviewed("Turkish, second review")), ((75, 156), (86, 88)));
+    assert_eq!(count(&turkish_rule, &reviewed("Turkish, second review")), ((156, 156), (83, 88)));
     assert_eq!(count(&found_by_five_letters, &reviewed("Turkish verbs")), ((23, 95), (3, 3)));
     assert_eq!(count(&turkish_rule, &reviewed("Turkish verbs")), ((95, 95), (3, 3)));
     assert_eq!(count(&found_by_five_letters, &(ENGLISH_SAME.to_vec(), ENGLISH_OTHER.to_vec())), ((18, 22), (33, 37)));
@@ -133,6 +136,43 @@ fn little_words_are_not_taken_for_a_stem() {
     for (wanted, word) in [("guc", "gücü"), ("suc", "suçu"), ("yil", "yılı"), ("plan", "plani"), ("urun", "urunler"), ("ürün", "urunleri"),
         ("hak", "hakkını"), ("sır", "sırrı"), ("ret", "reddi"), ("dün", "dünkü"), ("lead", "leadler"), ("etmek", "ediyoruz"), ("ödedi", "ödüyor"), ("kaz", "kazlar")] {
         assert!(finds(wanted, word, true), "{wanted}/{word}");
+    }
+}
+
+#[test]
+fn words_with_two_readings_belong_to_both() {
+    for (one, other, word) in [("soru", "sorun", "sorunun"), ("sayı", "sayın", "sayının"), ("alt", "altın", "altında"), ("üst", "üstün", "üstünde")] {
+        assert!(finds(one, word, true) && finds(other, word, true), "{word}");
+        assert!(!finds(one, other, true) && !finds(other, one, true), "{one}/{other}");
+    }
+}
+
+#[test]
+fn a_noun_that_ends_like_a_verb_is_none() {
+    for (noun, verb) in [
+        ("kira", "kırıyor"), ("yasa", "yaşıyoruz"), ("yasa", "yaşadık"), ("göre", "görüyoruz"), ("bile", "biliyoruz"), ("bina", "biniyor"), ("süre", "sürüyor"),
+        ("yaka", "yakıyor"), ("para", "parıyor"), ("kasa", "kasıyor"),
+    ] {
+        assert!(!finds(noun, verb, true) && !finds(verb, noun, true), "{noun}/{verb}");
+    }
+    for (verb, form) in [
+        ("ara", "arıyoruz"), ("öde", "ödedik"), ("iste", "istiyoruz"), ("bekle", "bekliyoruz"), ("onayla", "onayladık"), ("dene", "deniyoruz"), ("yaşa", "yaşıyoruz"),
+        ("almak", "alır"), ("vermek", "versin"), ("olmak", "olmaz"), ("yapmak", "yapar"), ("etmek", "eder"), ("bakmak", "bakarız"),
+    ] {
+        assert!(finds(verb, form, true) && finds(form, verb, true), "{verb}/{form}");
+    }
+    // These look like forms of short verbs and are nouns.
+    for (verb, noun) in [("gel", "gelir"), ("git", "gider"), ("sat", "satır"), ("bak", "bakır"), ("ver", "versiyon")] {
+        assert!(!finds(verb, noun, true), "{verb}/{noun}");
+    }
+}
+
+#[test]
+fn words_made_of_a_word_that_is_never_cut_shorter_are_found_last() {
+    let texts = [("Kişisel veriler", true), ("Kişiler geldi", true), ("Kış geldi", true)];
+    assert_eq!(rank("kişi", &texts).iter().map(|r| r.0).collect::<Vec<_>>(), [1, 0]);
+    for (word, made) in [("ihracat", "ihracatçılar"), ("banka", "bankacılık"), ("toplum", "toplumsal"), ("yasa", "yasal"), ("oyun", "oyuncu"), ("kısa", "kısaltma")] {
+        assert!(finds(word, made, true) && finds(made, word, true), "{word}/{made}");
     }
 }
 

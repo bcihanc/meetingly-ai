@@ -233,7 +233,8 @@ fn parts(snippet: &str, turkish: bool, query: &mut Query) -> Vec<Value> {
     out
 }
 
-/// The hit of one meeting, and how well its worst word was found.
+/// The hit of one meeting, and how well its worst word was found. A word that is still being typed counts like a whole
+/// one, or every key would put the meetings in another order.
 fn hit(m: &Meeting, query: &mut Query) -> Option<(Fit, Value)> {
     let (said_in_turkish, reported_in_turkish) = (speaks_turkish(m), reports_in_turkish(m));
     let mut matches = Matches { best: vec![None; query.len()], query };
@@ -258,7 +259,8 @@ fn hit(m: &Meeting, query: &mut Query) -> Option<(Fit, Value)> {
             }
         }
     }
-    let worst = matches.best.iter().copied().collect::<Option<Vec<Fit>>>()?.into_iter().min()?;
+    let whole = |fit: Fit| if fit == Fit::Unfinished { Fit::Word } else { fit };
+    let worst = matches.best.iter().map(|fit| fit.map(whole)).collect::<Option<Vec<Fit>>>()?.into_iter().min()?;
     let better_outside = matches!((&outside, &said), (Some((fit, _)), Some((line, ..))) if fit > line);
     let (line, snippet, turkish) = match said {
         Some((_, n, text)) if !better_outside => (json!(n), text, said_in_turkish),
@@ -438,6 +440,14 @@ mod tests {
         // In other languages words with the same beginning are equal and stay from the newest on.
         let english = [meeting("schedule", 1.0, vec![said("them", "The schedule", 1.0)]), meeting("scheduling", 2.0, vec![said("them", "The scheduling", 1.0)])];
         assert_eq!(order(&english, "schedule"), ["scheduling", "schedule"]);
+    }
+
+    #[test]
+    fn while_a_word_is_typed_the_newest_meeting_comes_first() {
+        let order = |meetings: &[Meeting], query: &str| find(meetings, query).iter().map(|h| h["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let all = [meeting("old, English", 1.0, vec![said("them", "The product is ready", 1.0)]), turkish("new, Turkish", 2.0, &["Proje bitti"])];
+        assert_eq!(order(&all, "pro"), ["new, Turkish", "old, English"]);
+        assert_eq!(order(&all, "product"), ["old, English"]);
     }
 
     #[test]

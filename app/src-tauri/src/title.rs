@@ -29,6 +29,8 @@ const OPENING: &str = "
     başlıyorum başlayabiliriz hazır hazırız hazırsanız hazırsak isterseniz zaman
     kayıt kaydı alıyorum alıyoruz alabilir başlattım başlatıyorum kaydediyorum kaydediyoruz toplantıyı sorun sakıncası olur değil uygun uygunsa
 ";
+/// A name can follow these.
+const GREETINGS: [&str; 10] = ["merhaba", "merhabalar", "selam", "selamlar", "günaydın", "tünaydın", "günler", "akşamlar", "sabahlar", "geldiniz"];
 /// These follow a name.
 const TITLES: [&str; 2] = ["hanım", "bey"];
 
@@ -84,29 +86,25 @@ fn is_end(before: &str, after: &str) -> bool {
     !(goes_on && (ordinal || initials || OFTEN_LAST.contains(&word.as_str())))
 }
 
-/// Whether a sentence is only what a Turkish call begins with. Behind the first word it can also hold names: the ones
-/// before "Hanım" and "Bey", and one other word with a capital.
+/// Whether a sentence is only what a Turkish call begins with. It can hold names too: up to two in front of "Hanım" and
+/// "Bey", one behind a greeting, and up to two behind "ben" when somebody was greeted before.
 fn is_opening(sentence: &str) -> bool {
     static WORDS: LazyLock<HashSet<&str>> = LazyLock::new(|| OPENING.split_whitespace().collect());
-    let words: Vec<&str> = sentence.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let written: Vec<&str> = sentence.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
     // A capital I is ı in Turkish.
-    let small = |word: &str| lower(&word.replace('I', "ı"));
-    let known: Vec<bool> = words.iter().map(|word| WORDS.contains(small(word).as_str())).collect();
-    if !known.first().is_some_and(|first| *first) {
+    let words: Vec<String> = written.iter().map(|word| lower(&word.replace('I', "ı"))).collect();
+    let known = |i: usize| WORDS.contains(words[i].as_str());
+    if words.is_empty() || !known(0) {
         return false;
     }
-    let mut others: Vec<usize> = (1..words.len()).filter(|i| !known[*i]).collect();
-    if let Some(title) = others.iter().position(|i| TITLES.contains(&small(words[*i]).as_str())) {
-        // "Mehmet Ali Bey": up to two names, right before it.
-        let at = others[title];
-        others.retain(|i| *i > at || *i + 2 < at);
-        return others.is_empty();
-    }
-    match others[..] {
-        [] => true,
-        [name] => words[name].starts_with(char::is_uppercase),
-        _ => false,
-    }
+    let is = |i: usize, list: &[&str]| words.get(i).is_some_and(|word| list.contains(&word.as_str()));
+    let capital = |i: usize| written[i].starts_with(char::is_uppercase);
+    let greeted = |i: usize| (0..i).any(|at| is(at, &GREETINGS));
+    let after_ben = |i: usize| i > 0 && is(i - 1, &["ben"]) && greeted(i);
+    (1..words.len()).all(|i| {
+        let titled = is(i, &TITLES) || is(i + 1, &TITLES) || is(i + 2, &TITLES);
+        known(i) || titled || (capital(i) && (is(i - 1, &GREETINGS) || after_ben(i) || (after_ben(i - 1) && !known(i - 1))))
+    })
 }
 
 /// The beginning of the text up to the last whole word, unless that would leave little of it, as in a text without
@@ -224,8 +222,21 @@ mod tests {
     }
 
     #[test]
+    fn names_belong_to_the_greeting() {
+        for opening in ["Merhabalar, ben Ayşe Yılmaz.", "Arkadaşlar merhaba, ben Selin.", "Merhaba Ayşe, merhaba Mehmet.", "Günaydın Mehmet, nasılsın?", "Herkese merhaba, ben Ahmet Kaya."] {
+            assert_eq!(title_from_transcript(&format!("{opening} Bütçe taslağını konuşalım.")), "Bütçe taslağını konuşalım", "{opening}");
+        }
+    }
+
+    #[test]
     fn a_sentence_with_a_subject_stays_a_title() {
         for title in [
+            "Tamam, SAP hazır mı",
+            "Peki SAP kapalı mı",
+            "Şimdi Migros sizin mi",
+            "Merhaba Mehmet Bey, SAP hazır mı",
+            "Selam, SAP geçişi hakkında konuşalım",
+            "Ben Smith",
             "Merhaba, bütçe için toplandık",
             "Merhaba Ayşe Hanım, sözleşme taslağı hazır",
             "Sesli yanıt sistemini konuşalım",
