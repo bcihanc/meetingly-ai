@@ -596,6 +596,16 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 - On Linux there is no system audio: the sound library knows one default device for both directions, and it hands out the microphone. The other side is heard only through a "Monitor of …" device chosen as the microphone, and the app says so. Whether the sound library lists such a device was not tried.
 - On Windows system audio is the sound of the default output. A call that plays on another device is not heard; after 30 seconds without any sound the app says what to look at. A Mac hears every output.
 - A crash loses what was said since the last minute, and a sentence that was not finished then.
+- Quit and a log out do not ask about unsaved text in "About me and instructions". It is lost.
+- When the permission for system audio is missing, the app says so only after 30 seconds of silence. The check that would know it at once can bring up the question itself, and then no program on the Mac has any sound until it is answered.
+- A side whose device is lost every third second is opened again each time without a notice. About a fifth of its sound can be missing. The log has every loss.
+- The tap hands its sound on under a lock and allocates while it does. One project reports that macOS replaces the sound with silence for good after many late callbacks. No line would come then, because something was heard before.
+- A private model at a home address such as `192.168.1.20` is trusted in every network. On a laptop in another network a report could go to whatever answers at that address.
+- On Linux the picture of a screen analysis can show the app's own panel, also with a private meeting in it, and goes to the main model.
+- On Windows a voice named "Natural" is preferred, also when it is one that speaks over the internet. The question of a private practice would then leave the computer.
+- With `IGPT_RELAY_URL` set, the account sync uploads practices like meetings.
+- An old profile keeps its account token in `settings.json`. It is never sent, and the app has no way to remove it.
+- The log leaves out a server's words when they repeat the request. A few rare spellings still pass: octal codes, or a number before each word.
 - Other voices behind the speaker, less than 18 dB below, make a Turkish sentence end late, by up to 28 seconds. Its text is complete, but an automatic answer to it is late too.
 - macOS sometimes compiles the graphics library again, which takes 16 seconds. Until the second pass is ready, sentences stay as the live model wrote them, and in Turkish those that the live model did not hear are lost. The app warms the pass up at start, which covers a new copy of the app but not every later time.
 - "Evet" and "Hıhı" that one person says while another speaks are lost when both are in the same channel.
