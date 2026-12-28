@@ -288,7 +288,7 @@ impl Pair<'_> {
         };
         let only_verb = VERBS.contains(&root);
         let habit = if WITH_IR.contains(&root) { &ENDINGS.with_ir } else { &ENDINGS.with_ar };
-        let of_the_verb = |i: usize| self.parts(i).1.is_empty() || self.of_a_verb(i) || (only_verb && habit.is_match(self.parts(i).1));
+        let of_the_verb = |i: usize| self.parts(i).1.is_empty() || self.of_a_verb(i) || (only_verb && self.in_harmony(i) && habit.is_match(self.parts(i).1));
         if (only_verb || VERBS_AND_NOUNS.contains(&root)) && changes && both(&of_the_verb) {
             return true;
         }

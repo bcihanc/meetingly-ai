@@ -162,7 +162,7 @@ fn a_noun_that_ends_like_a_verb_is_none() {
         assert!(finds(verb, form, true) && finds(form, verb, true), "{verb}/{form}");
     }
     // These look like forms of short verbs and are nouns.
-    for (verb, noun) in [("gel", "gelir"), ("git", "gider"), ("sat", "satır"), ("bak", "bakır"), ("ver", "versiyon")] {
+    for (verb, noun) in [("gel", "gelir"), ("git", "gider"), ("sat", "satır"), ("bak", "bakır"), ("ver", "versiyon"), ("git", "gitar")] {
         assert!(!finds(verb, noun, true), "{verb}/{noun}");
     }
 }
