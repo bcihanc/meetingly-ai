@@ -312,10 +312,10 @@ impl PracticeService {
         self.close(&run, View::default());
     }
 
-    /// Copies what the session has heard, before a new one clears it.
+    /// Copies what the session has heard, before the X clears it. The first copy counts: a later look can find nothing.
     fn keep_words(&self, run: &Run) {
-        let heard = self.deps.session.segments_from(0);
-        run.facts().heard = Some(heard);
+        let heard = self.deps.session.practised_from(0);
+        run.facts().heard.get_or_insert(heard);
     }
 
     /// `cancel`, and waits until the voice is silent, the session has ended and a finished practice is stored.
@@ -400,8 +400,8 @@ impl PracticeService {
     /// when the speech engine is lost for good.
     fn session_changed(&self) {
         let session = &self.deps.session;
-        let (status, practice) = (session.status(), session.is_practice());
-        let live = status != "idle" && practice;
+        let status = session.status();
+        let live = status != "idle" && session.is_practice();
         let (run, gone) = {
             let mut st = self.state.lock().unwrap();
             let Some(current) = st.current.as_mut().filter(|c| c.holds_session()) else { return };
@@ -409,9 +409,7 @@ impl PracticeService {
             (current.run.clone(), current.begun && !live)
         };
         if gone {
-            if practice {
-                self.keep_words(&run);
-            }
+            self.keep_words(&run);
             self.close(&run, View::default());
         } else if live && status == "paused" {
             self.end(&run, session.state()["notice"].as_str().map(String::from));
@@ -469,7 +467,18 @@ impl PracticeService {
         }
         let _ = begun.send(result);
         let turns = if records { self.converse(&run).await } else { vec![] };
-        let keep = self.with(&run, |current, _| current.stage = Stage::Recorded).is_some() || run.facts().keep;
+        let ends_here = self.with(&run, |current, _| {
+            let runs = self.deps.session.running_practice().is_some();
+            if runs {
+                current.stage = Stage::Recorded;
+            }
+            runs
+        });
+        if ends_here == Some(false) {
+            // The X or Finish has ended the session, and this service is told in a moment.
+            self.close(&run, View::default());
+        }
+        let keep = ends_here == Some(true) || run.facts().keep;
         // Only this task ends the session, and the next practice waits for it, so this cannot end another one.
         self.deps.session.end_practice();
         if keep {
@@ -528,10 +537,9 @@ impl PracticeService {
 
     /// What the user has said from there on. Sound from the computer itself is not theirs.
     fn heard(&self, run: &Run, from: usize) -> Vec<Segment> {
-        let session = &self.deps.session;
         // Read before the look at the copy, because the copy is there before the session forgets.
-        let kept = if session.is_practice() { session.segments_from(from) } else { vec![] };
-        let all = run.facts().heard.as_ref().map(|heard| heard.get(from..).unwrap_or_default().to_vec()).unwrap_or(kept);
+        let heard = self.deps.session.practised_from(from);
+        let all = run.facts().heard.as_ref().map(|heard| heard.get(from..).unwrap_or_default().to_vec()).unwrap_or(heard);
         let said = all.into_iter().filter(|s| s.channel.as_deref() != Some("them") && !s.text.trim().is_empty());
         said.map(|s| Segment { channel: Some("you".into()), speaker: None, ..s }).collect()
     }
@@ -863,6 +871,8 @@ pub(crate) mod tests {
         states: Arc<Mutex<Vec<Value>>>,
         /// Sound that the capture has not handed on yet.
         in_mixer: Arc<Mutex<Vec<u8>>>,
+        /// While a test holds this, the capture still works on the sound it was asked for.
+        mixer_works: Arc<tokio::sync::Mutex<()>>,
     }
 
     const FEEDBACK: &str = "**WORKED:**\n- Clear\n\n**IMPROVE:**\n- Add numbers\n\n**ANSWER 1:**\nThe first one, better\n\n**ANSWER 2:**\nThe second one, better";
@@ -895,12 +905,15 @@ pub(crate) mod tests {
             create_socket: Some(create_socket.unwrap_or_else(|| fake_sockets(socket.clone()))),
         });
         let voice = FakeVoice::new();
-        let in_mixer = Arc::new(Mutex::new(vec![]));
-        let (mixer, listener) = (in_mixer.clone(), session.clone());
+        let (in_mixer, mixer_works) = (Arc::new(Mutex::new(vec![])), Arc::new(tokio::sync::Mutex::new(())));
+        let (mixer, works, listener) = (in_mixer.clone(), mixer_works.clone(), session.clone());
         let deps = PracticeDeps {
             hand_on_sound: Arc::new(move || {
-                let (sound, session) = (std::mem::take(&mut *mixer.lock().unwrap()), listener.clone());
-                Box::pin(async move { session.send_audio(&sound) })
+                let (sound, works, session) = (std::mem::take(&mut *mixer.lock().unwrap()), works.clone(), listener.clone());
+                Box::pin(async move {
+                    session.send_audio(&sound);
+                    drop(works.lock().await);
+                })
             }),
             session: session.clone(),
             llm: Arc::new(Llm::new(settings.clone())),
@@ -914,7 +927,7 @@ pub(crate) mod tests {
         let states = Arc::new(Mutex::new(vec![]));
         let log = states.clone();
         practice.events.on("state", move |s| log.lock().unwrap().push(s.clone()));
-        Rehearsal { settings, meetings, documents, session, socket, voice, practice, main, private, states, in_mixer }
+        Rehearsal { settings, meetings, documents, session, socket, voice, practice, main, private, states, in_mixer, mixer_works }
     }
 
     fn input(topic: &str, questions: u8) -> PracticeInput {
@@ -1528,6 +1541,85 @@ pub(crate) mod tests {
                 assert_eq!(r.session.finish().await.unwrap().full_transcript_text, "You: The launch is in May");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_practice_that_is_left_at_next_does_not_touch_the_meeting_after_it() {
+        // Next waits for the sound that is still on its way. Meanwhile the X is pressed, and a meeting begins. More than
+        // once, because what the practice then looks at first is left to chance.
+        let r = rehearsal(vec![Reply::Text("Why us?")]);
+        for _ in 0..12 {
+            r.start(1).await.unwrap();
+            r.at("answering", 1).await;
+            *r.in_mixer.lock().unwrap() = vec![7; 8];
+            let works = r.mixer_works.lock().await;
+            r.practice.next();
+            until("the wait for the sound", || r.in_mixer.lock().unwrap().is_empty()).await;
+            r.session.cancel();
+            r.session.start().await.unwrap();
+            let (engine, asked) = (r.engine(), Arc::new(Mutex::new(0)));
+            let count = asked.clone();
+            *engine.at_the_end.lock().unwrap() = Some(Arc::new(move || *count.lock().unwrap() += 1));
+            live_from(&engine, "The launch", "you");
+            drop(works);
+            let task = r.practice.state.lock().unwrap().task.take().unwrap();
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("the end of the practice").unwrap();
+
+            // An engine that was told to finish hears nothing of the meeting any more.
+            assert!(engine.finished.lock().unwrap().is_empty(), "the meeting's engine was told that no more speech comes");
+            assert_eq!((*asked.lock().unwrap(), r.session.segment_count(), r.session.status().as_str()), (0, 0, "recording"));
+            r.say("The launch is in May");
+            assert_eq!(r.session.finish().await.unwrap().full_transcript_text, "You: The launch is in May");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_practice_is_kept_when_this_service_hears_late_that_it_was_left() {
+        // The X and Finish end the session first, and tell this service a moment later. Meanwhile the wait for the last
+        // words sees that there is no session any more, and a meeting can begin.
+        for (way, meeting) in [("the X", false), ("the X", true), ("Finish", false), ("Finish", true)] {
+            let what = format!("{way}, a meeting at once: {meeting}");
+            let r = settling("Next", 1, true).await;
+            let (closing, is_closing) = std::sync::mpsc::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new((closing, may_go_on));
+            let calls = AtomicU64::new(0);
+            *r.engine().at_the_end.lock().unwrap() = Some(Arc::new(move || {
+                // It was asked for the last words before. Now it is closed.
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let (closing, may_go_on) = &*held.lock().unwrap();
+                    closing.send(()).unwrap();
+                    let _ = may_go_on.recv_timeout(Duration::from_secs(20));
+                }
+            }));
+            let session = r.session.clone();
+            let leaving = std::thread::spawn(move || if way == "the X" { drop(session.cancel()) } else { assert!(tauri::async_runtime::block_on(session.finish()).is_none()) });
+            is_closing.recv().unwrap();
+            if meeting {
+                r.session.start().await.unwrap();
+            }
+            until("the practice", || !r.meetings.list().is_empty()).await;
+            go_on.send(()).unwrap();
+            leaving.join().unwrap();
+            assert_eq!((r.practice.state()["phase"].as_str(), r.stored().status.as_str(), r.turns()), (Some("idle"), "failed", pairs(&[("Why now?", "It is time for us too")])), "{what}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(r.main.requests().len(), 1, "{what}: nobody waits for a feedback");
+            assert_eq!(r.session.status(), if meeting { "recording" } else { "idle" }, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_look_at_what_was_said_does_not_replace_the_first() {
+        // The page's Cancel and the X at once: both copy the words, and the X clears them in between.
+        let r = settling("Next", 2, false).await;
+        let run = r.practice.current_run().unwrap();
+        r.practice.keep_words(&run);
+        let first: Vec<String> = run.facts().heard.iter().flatten().map(|s| s.text.clone()).collect();
+        assert_eq!(first, ["I like the product", "It is time"]);
+        r.session.cancel();
+        assert_eq!(r.session.segment_count(), 0);
+        r.practice.keep_words(&run);
+        assert_eq!(run.facts().heard.as_ref().map(Vec::len), Some(first.len()));
     }
 
     #[tokio::test]

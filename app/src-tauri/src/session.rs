@@ -60,6 +60,8 @@ struct State {
     reconnects: u32,
     reconnect_pending: bool,
     segments: Vec<Segment>,
+    /// What the last practice has heard, once another session has begun. Whoever runs a practice may read it late.
+    practised: Vec<Segment>,
     pending: HashMap<String, Vec<Segment>>,
     last_utterance: Option<Utterance>,
     /// The last utterance that was not the user's own (an engine without channels counts as the other side).
@@ -97,6 +99,11 @@ impl State {
     /// This very session has not ended.
     fn runs(&self, session: u64) -> bool {
         self.session == session && !self.over()
+    }
+
+    /// This very session is there, also while it ends.
+    fn is_there(&self, session: u64) -> bool {
+        self.session == session && self.status != "idle"
     }
 
     /// No request may carry the words of this session.
@@ -293,7 +300,7 @@ impl RecordingSession {
         Ok(self.state())
     }
 
-    /// Records a practice conversation: the microphone only, for the caller to read with `segments_from`. It ends
+    /// Records a practice conversation: the microphone only, for the caller to read with `practised_from`. It ends
     /// with `end_practice`.
     pub async fn start_practice(&self) -> Result<(), String> {
         match self.begin(true).await? {
@@ -313,6 +320,9 @@ impl RecordingSession {
             // Taken in the same step, so of two starts at once only one goes on, and a practice stays one.
             st.status = "connecting".into();
             st.session += 1;
+            if st.practice {
+                st.practised = std::mem::take(&mut st.segments);
+            }
             st.practice = practice;
             st.muted = false;
             st.open_sentences.clear();
@@ -345,13 +355,16 @@ impl RecordingSession {
     }
 
     pub fn pause(&self) -> Value {
-        let pauses = {
-            let st = self.state.lock().unwrap();
-            st.status == "recording" && !st.ending && !st.practice
-        };
-        if pauses {
-            self.set_status("paused", None);
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.status != "recording" || st.ending || st.practice {
+                drop(st);
+                return self.state();
+            }
+            st.status = "paused".into();
+            st.notice = None;
         }
+        self.emit_state();
         self.state()
     }
 
@@ -405,27 +418,71 @@ impl RecordingSession {
         }
     }
 
+    // Two ends of one session can meet: the X, Finish, Quit, and the practice that is over by itself. The next session
+    // can begin as soon as one of them is through, so every step below looks again whether its own session is there.
+
     /// The first step of Finish and Discard: from here on chat hears nothing more, and no request can read a private
-    /// session's transcript. Lasts until the status is "idle".
-    fn begin_ending(&self) {
+    /// session's transcript. Lasts until the status is "idle". False when this session is over.
+    fn begin_ending(&self, session: u64) -> bool {
         self.sync_privacy();
-        self.state.lock().unwrap().ending = true;
+        let mut st = self.state.lock().unwrap();
+        let there = st.is_there(session);
+        st.ending |= there;
+        there
+    }
+
+    /// The engine of this session. None when the session is over.
+    fn engine_of(&self, session: u64) -> Option<Arc<dyn TranscriptionSocket>> {
+        let st = self.state.lock().unwrap();
+        st.socket.clone().filter(|_| st.is_there(session))
     }
 
     /// Everything that the engine still has: the sentences in their second pass, and then the words that are still being
     /// spoken. Only when the session ends now, because the engine gives nothing more after it.
-    fn take_last_words(&self) {
-        let socket = self.state.lock().unwrap().socket.clone();
-        if let Some(s) = socket {
+    fn take_last_words(&self, session: u64) {
+        if let Some(s) = self.engine_of(session) {
             s.flush();
             s.hand_on_live();
         }
     }
 
-    /// The same for a practice whose last answer is over. Nothing when no practice is running.
+    /// The last step of Finish and Discard, taken at once: the session is over, and its engine is closed. True for the
+    /// one call that ended it.
+    fn end(&self, session: u64, keep_words: bool) -> bool {
+        let socket = {
+            let mut st = self.state.lock().unwrap();
+            if !st.is_there(session) {
+                return false;
+            }
+            st.status = "idle".into();
+            st.ending = false;
+            st.started_at = None;
+            st.notice = None;
+            st.generation += 1;
+            st.reconnect_pending = false;
+            if !keep_words {
+                st.segments.clear();
+                st.pending.clear();
+            }
+            st.socket.take()
+        };
+        if let Some(s) = socket {
+            s.close();
+        }
+        self.emit_state();
+        true
+    }
+
+    /// The number of the practice that runs now.
+    pub fn running_practice(&self) -> Option<u64> {
+        let st = self.state.lock().unwrap();
+        st.practising().then_some(st.session)
+    }
+
+    /// `take_last_words` for a practice whose last answer is over. Nothing when no practice is running.
     pub fn take_last_words_of_practice(&self) {
-        if self.state.lock().unwrap().practising() {
-            self.take_last_words();
+        if let Some(session) = self.running_practice() {
+            self.take_last_words(session);
         }
     }
 
@@ -433,32 +490,25 @@ impl RecordingSession {
     /// None when nothing was transcribed, for a practice, which only ends, and when the session is discarded or already
     /// saved by another call. Every call returns only when there is nothing left to save.
     pub async fn finish(&self) -> Option<Meeting> {
-        let session = self.state.lock().unwrap().session;
+        let (session, practice) = self.newest();
         let _saving = self.finish.lock().await;
-        if !self.is_still(session) {
+        if practice {
+            self.end_this_practice(session);
             return None;
         }
-        if self.is_practice() {
-            self.end_practice();
+        if !self.begin_ending(session) {
             return None;
         }
-        self.begin_ending();
         self.emit_state();
-        let socket = self.state.lock().unwrap().socket.clone();
-        if let Some(s) = socket {
+        if let Some(s) = self.engine_of(session) {
             s.finish_speech(FINISH_LIMIT).await;
         }
-        if !self.is_still(session) {
-            return None; // discarded meanwhile
-        }
-        self.take_last_words();
+        self.take_last_words(session);
         self.sync_privacy(); // the switch may have been turned on since
         let meeting = self.to_meeting(now_ms());
-        if !self.is_still(session) {
-            return None;
+        if !self.end(session, true) {
+            return None; // discarded meanwhile
         }
-        self.teardown();
-        self.set_status("idle", None);
         let mut saved = meeting?;
         // Private: never synced, and only the private model may read it. Without one it stays as it is.
         let local = saved.is_local_only();
@@ -476,10 +526,10 @@ impl RecordingSession {
         Some(saved)
     }
 
-    /// This session is there, also while it ends.
-    fn is_still(&self, session: u64) -> bool {
+    /// The session that runs, or the last one: its number, and whether it is a practice.
+    fn newest(&self) -> (u64, bool) {
         let st = self.state.lock().unwrap();
-        st.session == session && st.status != "idle"
+        (st.session, st.practice)
     }
 
     /// The session so far, saved nowhere (the transcript file is written from it every minute).
@@ -491,29 +541,19 @@ impl RecordingSession {
         }
     }
 
+    /// Discard. Changes nothing when the session is over.
     pub fn cancel(&self) -> Value {
-        if self.state.lock().unwrap().practising() {
+        let (session, practice) = self.newest();
+        if practice {
             // Its words go only after everybody has heard of the end: whoever runs the practice may keep them.
-            self.end_practice();
-            {
+            if self.end_this_practice(session) {
                 let mut st = self.state.lock().unwrap();
-                if st.practice && st.status == "idle" {
+                if st.session == session {
                     st.segments.clear();
                     st.pending.clear();
                 }
             }
-            return self.state();
-        }
-        let active = self.status() != "idle";
-        self.begin_ending();
-        self.teardown();
-        {
-            let mut st = self.state.lock().unwrap();
-            st.segments.clear();
-            st.pending.clear();
-        }
-        self.set_status("idle", None);
-        if active {
+        } else if self.begin_ending(session) && self.end(session, false) {
             if let Some(f) = &self.deps.on_discarded {
                 f();
             }
@@ -521,37 +561,45 @@ impl RecordingSession {
         self.state()
     }
 
-    /// Ends a practice like Discard, but what was said stays readable until the next start. Does nothing when no
+    /// Ends a practice like Discard, but what was said stays readable until the next practice. Does nothing when no
     /// practice is running: a meeting may have begun since.
     pub fn end_practice(&self) {
-        if !self.state.lock().unwrap().practising() {
-            return;
+        if let Some(session) = self.running_practice() {
+            self.end_this_practice(session);
         }
-        self.begin_ending();
-        self.take_last_words();
-        self.teardown();
-        self.set_status("idle", None);
     }
 
-    /// How many finished pieces of speech there are, to read later ones with `segments_from`.
+    fn end_this_practice(&self, session: u64) -> bool {
+        if !self.begin_ending(session) {
+            return false;
+        }
+        self.take_last_words(session);
+        self.end(session, true)
+    }
+
+    /// How many finished pieces of speech there are, to read later ones of a practice with `practised_from`.
     pub fn segment_count(&self) -> usize {
         self.state.lock().unwrap().segments.len()
     }
 
-    pub fn segments_from(&self, from: usize) -> Vec<Segment> {
-        self.state.lock().unwrap().segments.get(from..).unwrap_or_default().to_vec()
+    /// What the practice that runs, or the last one, has heard. Also when a meeting has begun since.
+    pub fn practised_from(&self, from: usize) -> Vec<Segment> {
+        let st = self.state.lock().unwrap();
+        let heard = if st.practice { &st.segments } else { &st.practised };
+        heard.get(from..).unwrap_or_default().to_vec()
     }
 
-    /// Waits until the speaker is done: no sentence is open, also none that has no words yet, and nothing came in for
-    /// `quiet`, counted from this call or from the last words after it. Waits at most `max`. The engine then hands on
-    /// what it still works on.
+    /// Waits until the speaker in a practice is done: no sentence is open, also none that has no words yet, and nothing
+    /// came in for `quiet`, counted from this call or from the last words after it. Waits at most `max`. The engine then
+    /// hands on what it still works on. Returns at once when the practice is over.
     pub async fn settle(&self, quiet: Duration, max: Duration) {
+        let Some(session) = self.running_practice() else { return };
         let called = Instant::now();
         loop {
             let (over, open, since) = {
                 let st = self.state.lock().unwrap();
                 let open = !st.open_sentences.is_empty() || st.socket.as_ref().is_some_and(|s| s.hears_speech());
-                (st.status == "idle", open, st.last_words_at.map_or(called, |at| at.max(called)))
+                (!st.is_there(session), open, st.last_words_at.map_or(called, |at| at.max(called)))
             };
             if over {
                 return;
@@ -561,8 +609,7 @@ impl RecordingSession {
             }
             tokio::time::sleep(SETTLE_CHECK).await;
         }
-        let socket = self.state.lock().unwrap().socket.clone();
-        if let Some(s) = socket {
+        if let Some(s) = self.engine_of(session) {
             s.flush();
         }
     }
@@ -570,9 +617,9 @@ impl RecordingSession {
     /// `settle` after the last answer of a practice. The engine is told that no more speech comes, so it finishes the
     /// last sentence with its second pass, and hears nothing after this.
     pub async fn settle_for_good(&self, quiet: Duration, max: Duration) {
-        let socket = self.state.lock().unwrap().socket.clone();
+        let engine = self.running_practice().and_then(|session| self.engine_of(session));
         let finish = async {
-            if let Some(s) = socket {
+            if let Some(s) = engine {
                 s.finish_speech(max).await;
             }
         };
@@ -828,32 +875,6 @@ impl RecordingSession {
             u
         };
         self.events.emit("utterance", &serde_json::to_value(&utterance).unwrap_or_default());
-    }
-
-    fn teardown(&self) {
-        let socket = {
-            let mut st = self.state.lock().unwrap();
-            st.generation += 1;
-            st.reconnect_pending = false;
-            st.started_at = None;
-            st.notice = None;
-            st.socket.take()
-        };
-        if let Some(s) = socket {
-            s.close();
-        }
-    }
-
-    fn set_status(&self, status: &str, notice: Option<String>) {
-        {
-            let mut st = self.state.lock().unwrap();
-            st.status = status.into();
-            st.notice = notice;
-            if status == "idle" {
-                st.ending = false;
-            }
-        }
-        self.emit_state();
     }
 
     fn emit_state(&self) {
@@ -1404,6 +1425,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn two_finishes_that_are_both_under_way_store_the_meeting_once() {
+        use futures_util::FutureExt;
+        let (session, socket, meetings) = setup();
+        session.start().await.unwrap();
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        let done = engine.has_last_words();
+        let (mut button, mut quit) = (Box::pin(session.finish()), Box::pin(session.finish()));
+        // Both have seen that the session runs, and none has stored anything.
+        assert!((&mut button).now_or_never().is_none() && (&mut quit).now_or_never().is_none());
+        assert!(meetings.list().is_empty());
+        done.send(()).unwrap();
+        // The second is asked first, so it would be the one to store when nothing held it back.
+        let (second, first) = tokio::join!(quit, button);
+        assert_eq!((first.is_some(), second.is_some(), meetings.list().len()), (true, false, 1));
+    }
+
+    #[tokio::test]
     async fn a_second_finish_leaves_the_next_session_alone() {
         let (session, socket, meetings) = setup();
         session.start().await.unwrap();
@@ -1473,6 +1512,144 @@ pub(crate) mod tests {
         assert!(session.finish().await.is_none());
         assert_eq!((session.status().as_str(), meetings.list().len()), ("recording", 0));
         assert!(socket.lock().unwrap().clone().unwrap().is_open());
+    }
+
+    /// An end of the session on a thread of its own that has stopped inside the engine, until `go_on`.
+    struct Held {
+        go: std::sync::mpsc::Sender<()>,
+        thread: std::thread::JoinHandle<bool>,
+    }
+
+    impl Held {
+        /// `end` stops at its call number `call` to the engine.
+        fn at(engine: &FakeSocket, call: usize, end: impl FnOnce() -> bool + Send + 'static) -> Held {
+            let (stopped, has_stopped) = std::sync::mpsc::channel();
+            let (go, may_go) = std::sync::mpsc::channel();
+            let steps = Mutex::new((0, Some((stopped, may_go))));
+            *engine.at_the_end.lock().unwrap() = Some(Arc::new(move || {
+                let hold = {
+                    let mut steps = steps.lock().unwrap();
+                    steps.0 += 1;
+                    if steps.0 == call + 1 { steps.1.take() } else { None }
+                };
+                if let Some((stopped, may_go)) = hold {
+                    stopped.send(()).unwrap();
+                    let _: Result<(), _> = may_go.recv_timeout(Duration::from_secs(20));
+                }
+            }));
+            let thread = std::thread::spawn(end);
+            has_stopped.recv().unwrap();
+            Held { go, thread }
+        }
+        /// Whether that end stored a meeting.
+        fn go_on(self) -> bool {
+            self.go.send(()).unwrap();
+            self.thread.join().unwrap()
+        }
+    }
+
+    /// Ends the session in this way. True when that stored a meeting.
+    fn end_by(session: &RecordingSession, way: &str) -> bool {
+        match way {
+            "the X" => drop(session.cancel()),
+            "the end of the practice" => session.end_practice(),
+            _ => return tauri::async_runtime::block_on(session.finish()).is_some(),
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_end_that_comes_late_leaves_the_next_session_alone() {
+        // Two ends of one session meet. The first has got as far as asking the engine for its last words, or as closing
+        // it, when the other runs through and a meeting begins. Then the first goes on.
+        let (x, finish, over) = ("the X", "Finish", "the end of the practice");
+        let mut cases = vec![(false, x, "close", finish), (false, x, "close", x), (false, finish, "last words", x), (false, finish, "close", x)];
+        for late in [x, finish, over] {
+            // One Finish waits for another.
+            for other in [x, finish, over].into_iter().filter(|other| (late, *other) != (finish, finish)) {
+                cases.extend(["last words", "close"].map(|at| (true, late, at, other)));
+            }
+        }
+        for (practice, late, at, other) in cases {
+            let what = format!("practice: {practice}, {late} held at \"{at}\", then {other}");
+            let discarded = Arc::new(Mutex::new(0));
+            let d = discarded.clone();
+            let (session, socket, meetings) = setup_hooked(None, Some(Arc::new(move || *d.lock().unwrap() += 1)));
+            if practice { session.start_practice().await.unwrap() } else { drop(session.start().await.unwrap()) }
+            let engine = socket.lock().unwrap().clone().unwrap();
+            said(&engine, "The launch is in May.", "you", true);
+            // Discard does not ask a meeting's engine for words.
+            let call = usize::from(at == "close" && (practice || late == finish));
+            let s = session.clone();
+            let held = Held::at(&engine, call, move || end_by(&s, late));
+            let s = session.clone();
+            let other_stored = std::thread::spawn(move || end_by(&s, other)).join().unwrap();
+            assert_eq!(session.status(), "idle", "{what}");
+
+            session.start().await.unwrap();
+            let next = socket.lock().unwrap().clone().unwrap();
+            said(&next, "The next meeting.", "them", true);
+            live_from(&next, "And who", "them");
+            let told = Arc::new(Mutex::new(vec![]));
+            let log = told.clone();
+            session.events.on("state", move |s| log.lock().unwrap().push(s["status"].clone()));
+            let late_stored = held.go_on();
+
+            // One of the two has ended the first session: the one that got to closing the engine before the other.
+            let by = if at == "close" { late } else { other };
+            assert_eq!((late_stored, other_stored), (!practice && by == finish && by == late, !practice && by == finish && by == other), "{what}");
+            assert_eq!(*discarded.lock().unwrap(), usize::from(!practice && by == x), "{what}");
+            assert_eq!(meetings.list().len(), usize::from(!practice && by == finish), "{what}");
+            // Nothing has touched the meeting.
+            assert_eq!((session.status().as_str(), session.state()["finishing"].clone(), next.is_open()), ("recording", json!(false), true), "{what}");
+            assert_eq!((session.segment_count(), next.live.lock().unwrap().len()), (1, 1), "{what}");
+            assert!(told.lock().unwrap().iter().all(|status| status == "recording"), "{what}: {told:?}");
+            session.send_audio(&[1; 8]);
+            assert_eq!(next.audio.lock().unwrap().len(), 8, "{what}");
+            assert_eq!(session.finish().await.expect(&what).full_transcript_text, "Them: The next meeting. And who", "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_single_step_of_an_end_reaches_the_next_session() {
+        // Wherever a late end stands when the next session begins: before each of its steps.
+        for practice in [false, true] {
+            let (session, socket, _m) = setup();
+            if practice { session.start_practice().await.unwrap() } else { drop(session.start().await.unwrap()) }
+            let (ended, _) = session.newest();
+            session.cancel();
+            session.start().await.unwrap();
+            let engine = socket.lock().unwrap().clone().unwrap();
+            said(&engine, "The next meeting.", "them", true);
+            live_from(&engine, "And who", "them");
+            let asked = Arc::new(Mutex::new(0));
+            let count = asked.clone();
+            *engine.at_the_end.lock().unwrap() = Some(Arc::new(move || *count.lock().unwrap() += 1));
+
+            assert!(!session.begin_ending(ended));
+            assert_eq!(session.state()["finishing"], false, "a meeting that ends takes no sound any more");
+            session.take_last_words(ended);
+            session.take_last_words_of_practice();
+            session.settle(Duration::ZERO, Duration::ZERO).await;
+            session.settle_for_good(Duration::ZERO, Duration::ZERO).await;
+            assert!(!session.end(ended, false));
+            session.end_practice();
+            assert_eq!((*asked.lock().unwrap(), engine.finished.lock().unwrap().len()), (0, 0));
+            assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: The next meeting. And who");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_x_after_the_end_leaves_what_was_said() {
+        for practice in [true, false] {
+            let (session, socket, _m) = setup();
+            if practice { session.start_practice().await.unwrap() } else { drop(session.start().await.unwrap()) }
+            said(&socket.lock().unwrap().clone().unwrap(), "I led the migration", "you", true);
+            session.finish().await;
+            // Pressed twice, or a moment after Finish: there is nothing left to discard.
+            session.cancel();
+            assert_eq!((session.status().as_str(), session.transcript().as_str()), ("idle", "You: I led the migration"));
+        }
     }
 
     #[tokio::test]
@@ -1884,7 +2061,7 @@ pub(crate) mod tests {
         session.start().await.unwrap();
         said(&current(), "Session A words", "them", true);
         autosave.save().unwrap();
-        session.set_status("idle", None); // the engine gave up: no Finish, no Discard
+        session.state.lock().unwrap().status = "idle".into(); // the engine gave up: no Finish, no Discard
 
         // Session B is discarded before its first save: A's file is not B's to remove.
         session.start().await.unwrap();
@@ -1959,7 +2136,7 @@ pub(crate) mod tests {
     }
 
     fn spoken(session: &RecordingSession, from: usize) -> Vec<String> {
-        session.segments_from(from).into_iter().map(|s| s.text).collect()
+        session.practised_from(from).into_iter().map(|s| s.text).collect()
     }
 
     #[tokio::test]
@@ -2022,7 +2199,7 @@ pub(crate) mod tests {
         session.pause();
         session.resume();
         assert_eq!((session.status().as_str(), session.is_practice()), ("recording", true));
-        session.set_status("paused", None); // the engine is gone for good
+        session.state.lock().unwrap().status = "paused".into(); // the engine is gone for good
         session.resume();
         assert_eq!(session.status(), "paused");
 
@@ -2269,6 +2446,22 @@ pub(crate) mod tests {
             }
             assert_eq!(session.finish().await.expect("the meeting").full_transcript_text, text);
             assert_eq!((meetings.list().len(), engines.open()), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_while_a_resume_waits_for_its_engine_keeps_the_meeting() {
+        for result in [Ok(()), Err("stopped".to_string())] {
+            let (session, engines, meetings) = SlowEngines::setup();
+            engines.recording(&session).await;
+            said(&engines.get(0), "The launch is in May.", "them", true);
+            session.pause();
+            engines.get(0).close();
+            session.resume();
+            until("the engine", || engines.count() == 2).await;
+            assert_eq!(session.finish().await.expect("the meeting").full_transcript_text, "Them: The launch is in May.");
+            engines.report(1, result.clone()).await;
+            assert_eq!((session.status().as_str(), meetings.list().len(), engines.open()), ("idle", 1, 0), "{result:?}");
         }
     }
 
