@@ -89,7 +89,7 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
  Search meetings...                [Practice]
  Today
    Weekly sync          42 min   report ready
-   Acme pricing call    18 min   on this computer
+   Acme pricing call    18 min   private
  Yesterday
    ...
 ```
@@ -172,14 +172,17 @@ The user said on 2026-12-27 that the app will be used mostly in Turkish, so Turk
 - **Practice and chat.** During and after a practice nothing of it goes along with chat or suggestions, also when it is not private.
 - **Practice and its model.** A private practice keeps the model it began with. It is stored before the feedback is asked for, so an error loses nothing.
 - **Language of the feedback.** The stronger answers are in the language of the practice, because they are to be said. The rest is in the answer language.
-- **Finish and the X.** Finish keeps words that only the live model has written. The X asks once more when something was heard.
+- **Finish and the X.** Finish keeps words that only the live model has written. The X asks once more when something was heard. Quit in a practice keeps the answers so far, without feedback.
+- **Crash, full disk, damaged file.** What is going on is copied to the disk every minute, and the next start puts it into the Meetings tab. What the disk does not take stays in memory and is tried again every minute. A file that cannot be read is renamed and kept. The app says so in each case.
+- **The other side on a Mac.** The app makes its own tap on everything the computer plays. The sound library would record the microphone of a headset instead.
 - **Shortcuts.** They can be changed in the settings, because this fork has no web dashboard for it. The defaults are Ctrl+Option with a letter on a Mac (the user's decision on 2026-12-28), so that other apps keep their ⌘ keys. Windows and Linux get Alt+Shift, because Ctrl+Alt types letters on many Windows keyboards. Moving the toolbar has no keys at first, because window managers and editors use the arrows.
 
 ## Data
 
-- `meetings.json` keeps its format. New optional fields: `kind` ("practice"), `practice` (who, topic, documents) and `reportError`. A practice keeps its feedback in `summary`.
+- `meetings.json` keeps its format. New optional fields: `kind` ("practice"), `practice` (who, topic, documents), `reportError` and `unfinished` (the app ended in the middle of it). A practice keeps its feedback in `summary`.
 - Regenerate `src-tauri/generated` in every step that changes `app/shared`.
 - `settings.json` gains `answerMemoryMinutes` and `privateModel`. Its key is sealed like the own key, and the page only learns whether one is saved. Neither syncs. Of the shortcuts only the changed ones are saved.
+- `unfinished-<id>.json` holds the meeting or practice that is going on, until the archive has it.
 - Old files load unchanged.
 
 ## Build order
