@@ -18,7 +18,9 @@ use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
 use crate::test_server::{Reply, TestServer};
 use crate::transcript_files::TranscriptAutosave;
+use crate::unfinished::Unfinished;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,10 +39,20 @@ struct World {
     questions: Arc<MeetingQuestions>,
     practice: Arc<PracticeService>,
     documents: Arc<DocumentStore>,
+    autosave: Arc<TranscriptAutosave>,
+    unfinished: Arc<Unfinished>,
+}
+
+fn new_folder() -> PathBuf {
+    std::env::temp_dir().join(format!("meetingly-privacy-{}-{}", std::process::id(), crate::chat::new_id()))
 }
 
 fn world() -> World {
-    let dir = std::env::temp_dir().join(format!("meetingly-privacy-{}-{}", std::process::id(), crate::chat::new_id()));
+    world_in(&new_folder())
+}
+
+/// One run of the app with this data folder.
+fn world_in(dir: &Path) -> World {
     let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
     let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
     let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
@@ -49,6 +61,7 @@ fn world() -> World {
     let questions = MeetingQuestions::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
     let socket = LastSocket::default();
     let autosave = TranscriptAutosave::new(dir.join("Documents"), dir.join("transcripts"));
+    let files = autosave.clone();
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
         meetings: meetings.clone(),
@@ -57,12 +70,16 @@ fn world() -> World {
         refine: None,
         cloud_transcription: Arc::new(|| false),
         on_finished: Some(Arc::new(move |m| {
-            write_transcript(&autosave, m).expect("the text file");
+            write_transcript(&files, m);
         })),
         on_discarded: None,
         on_started: None,
         create_socket: Some(fake_sockets(socket.clone())),
     });
+    let draft = Arc::downgrade(&session);
+    autosave.set_draft(Arc::new(move || draft.upgrade()?.draft()));
+    let draft = Arc::downgrade(&session);
+    let unfinished = Unfinished::new(dir, Arc::new(move || draft.upgrade()?.draft()));
     let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
     let background = documents.clone();
     let chat = ChatService::new(ChatDeps {
@@ -78,7 +95,7 @@ fn world() -> World {
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
     let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents: documents.clone(), voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
-    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents }
+    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, unfinished }
 }
 
 impl World {
@@ -519,4 +536,68 @@ async fn the_log_holds_no_words_of_a_meeting_a_question_a_document_or_a_practice
     }
     let told: Vec<_> = lines.iter().filter(|l| l.to_lowercase().contains("walnut")).collect();
     assert!(told.is_empty(), "{told:#?}");
+}
+
+/// The same for what goes wrong on the disk. The word is in a meeting that a crash cuts short, in every file that cannot
+/// be read, and in all that cannot be written or deleted.
+#[tokio::test]
+async fn the_log_holds_no_words_of_what_the_disk_lost_or_refused() {
+    let dir = new_folder();
+    let write = |name: &str, content: &str| std::fs::write(dir.join(name), content).unwrap();
+
+    // A meeting whose text file, named after its first words, cannot leave Documents when it turns private. Then a crash.
+    let w = world_in(&dir);
+    w.session.start().await.unwrap();
+    w.hear("We let PISTACHIO go in March, and please keep that between the two of us for now.");
+    w.autosave.save();
+    let file = std::fs::read_dir(dir.join("Documents")).unwrap().next().unwrap().unwrap().path();
+    assert!(file.to_string_lossy().contains("PISTACHIO"), "{file:?}");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap(); // held by something: a folder is not deleted like a file
+    w.settings.update(&json!({ "keepMeetingsLocal": true }), Origin::Local);
+    w.autosave.follow_privacy(&w.session);
+    assert!(w.autosave.problem().unwrap().contains("PISTACHIO"), "the user hears which file it is");
+    w.unfinished.save().unwrap();
+
+    // The next start finds damaged files. An error of serde quotes the value that it did not expect.
+    write("settings.json", r#""PISTACHIO""#);
+    write("documents.json", r#"[{"id":"d","name":"PISTACHIO cv.pdf","text":"PISTACHIO","enabled":"PISTACHIO"}]"#);
+    write("meetings.json", r#"[{"id":"r","title":"PISTACHIO","duration":"PISTACHIO"}]"#);
+    write("unfinished-x.json", r#"{"id":"x","startTime":"PISTACHIO"}"#);
+    let w = world_in(&dir);
+    let back = w.unfinished.recover(&w.meetings, false);
+    assert!(back.len() == 1 && back[0].is_local_only() && back[0].full_transcript_text.contains("PISTACHIO"), "{back:?}");
+    write("meetings.json", r#""PISTACHIO""#);
+    assert!(MeetingStore::new(dir.join("meetings.json")).list().is_empty());
+
+    // From here on the disk takes nothing: where a temporary file goes there is a folder, and Documents is a file.
+    for name in ["settings.json", "documents.json", "meetings.json"] {
+        std::fs::create_dir_all(dir.join(format!("{name}.tmp")).join("x")).unwrap();
+    }
+    std::fs::remove_dir_all(dir.join("Documents")).unwrap();
+    write("Documents", "");
+    let prompt = json!({ "id": "p", "title": "PISTACHIO", "content": "I worked for PISTACHIO." });
+    w.settings.update(&json!({ "prompts": [prompt], "keepMeetingsLocal": false }), Origin::Local);
+    crate::log_failure("documents:add", &w.documents.add("PISTACHIO cv.pdf", "PISTACHIO is where I worked.").unwrap_err());
+    w.session.start().await.unwrap();
+    w.hear("So PISTACHIO has left us, and the new team begins on the first of April.");
+    w.autosave.save();
+    let id = w.session.finish().await.unwrap().id;
+    assert!(w.settings.unsaved().is_some() && w.meetings.unsaved().is_some() && w.autosave.problem().is_some());
+    assert!(w.meetings.get(&id).unwrap().full_transcript_text.contains("PISTACHIO"), "it is in memory");
+
+    let lines = crate::logger::lines();
+    let here = dir.to_string_lossy();
+    for about in ["settings.json cannot be read", "documents.json cannot be read", "meetings.json cannot be read", "settings.json cannot be written", "documents.json cannot be written", "meetings.json cannot be written"] {
+        assert!(lines.iter().any(|l| l.contains("[disk]") && l.contains(&*here) && l.contains(about)), "nothing was logged about {about}");
+    }
+    for (scope, about) in [
+        ("[session]", "could not delete an earlier transcript file"), ("[session]", "could not save the transcript so far"), ("[session]", "could not save the transcript file"),
+        ("[session]", "the unfinished meeting cannot be read"), ("[session]", "a meeting that was not finished is in the archive now"), ("[meetings]", "a record cannot be read"), ("[ipc]", "documents:add"),
+    ] {
+        assert!(lines.iter().any(|l| l.contains(scope) && l.contains(about)), "nothing was logged about {scope} {about}");
+    }
+    let told: Vec<_> = lines.iter().filter(|l| l.to_lowercase().contains("pistachio")).collect();
+    assert!(told.is_empty(), "{told:#?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
