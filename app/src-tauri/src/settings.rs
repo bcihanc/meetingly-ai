@@ -72,6 +72,7 @@ pub struct Settings {
     pub answer_memory_minutes: u32,
     pub suggestions: bool,
     pub keep_meetings_local: bool,
+    pub remove_echo: bool,
     pub stealth: bool,
     pub auto_launch: bool,
     pub prompts: Vec<Prompt>,
@@ -183,7 +184,7 @@ pub fn normalize(s: &Value) -> Settings {
     let known = [
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
-        "suggestions", "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
+        "suggestions", "keepMeetingsLocal", "removeEcho", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
@@ -204,6 +205,7 @@ pub fn normalize(s: &Value) -> Settings {
             .unwrap_or_else(|| defaults["answerMemoryMinutes"].as_u64().unwrap_or(15) as u32),
         suggestions: !matches!(s.get("suggestions"), Some(Value::Bool(false))),
         keep_meetings_local: matches!(s.get("keepMeetingsLocal"), Some(Value::Bool(true))),
+        remove_echo: !matches!(s.get("removeEcho"), Some(Value::Bool(false))),
         stealth: !matches!(s.get("stealth"), Some(Value::Bool(false))),
         auto_launch: matches!(s.get("autoLaunch"), Some(Value::Bool(true))),
         prompts,
@@ -659,5 +661,17 @@ mod tests {
     fn booleans_follow_the_typescript_rules() {
         let s = normalize(&json!({ "suggestions": "yes", "keepMeetingsLocal": "true", "stealth": 0, "autoLaunch": 1 }));
         assert!(s.suggestions && s.stealth && !s.keep_meetings_local && !s.auto_launch);
+    }
+
+    #[test]
+    fn the_echo_is_removed_until_the_user_switches_that_off() {
+        // A profile from before this setting has no value for it.
+        let file = tmp("echo");
+        std::fs::write(&file, r#"{"__v":4,"answerLength":"short"}"#).unwrap();
+        let store = SettingsStore::new(file.clone(), meta());
+        assert!(store.get().remove_echo);
+        store.update(&json!({ "removeEcho": false }), Origin::Local);
+        assert!(!SettingsStore::new(file, meta()).get().remove_echo);
+        assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "removeEcho"), "it is about this computer, so it is not synced");
     }
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { EventChannel, EventMap } from "@shared/ipc"
 import type { CloudState } from "@shared/cloud"
-import type { Notices, PlanState, SessionState, SettingsView, SuggestionsState, WindowsState } from "@shared/types"
+import type { Feature, Notices, PlanState, SessionState, SettingsView, SuggestionsState, WindowsState } from "@shared/types"
 import { api } from "./api"
 
 /** Subscribe to a main-process event for the lifetime of the component. */
@@ -43,6 +43,15 @@ export function useNotices(): Notices {
   }, [])
   useEvent("app:notices", setNotices)
   return notices
+}
+
+/** What the app can do on this computer. None until it has answered, and in the Electron app. */
+export function useFeatures(): Feature[] {
+  const [features, setFeatures] = useState<Feature[]>([])
+  useEffect(() => {
+    void api.invoke("app:features").then(setFeatures).catch(() => {})
+  }, [])
+  return features
 }
 
 export function useWindowsState(): WindowsState {

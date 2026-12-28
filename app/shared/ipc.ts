@@ -6,6 +6,7 @@ import type {
   ChatChunk,
   ChatMessage,
   DocumentInfo,
+  Feature,
   Meeting,
   MeetingAnswer,
   MeetingAsk,
@@ -56,6 +57,8 @@ export interface InvokeMap {
   /** Show the last saved transcript (.txt) in the file manager, or the transcripts folder when there is none. */
   "transcripts:reveal": () => void
   "app:quit": () => void
+  /** Rust app only: what it can do on this computer. */
+  "app:features": () => Feature[]
   /** Rust app only. */
   "app:notices": () => Notices
   /** The user has read the line about a damaged file. */
@@ -222,6 +225,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "windows:drag",
   "transcripts:reveal",
   "app:quit",
+  "app:features",
   "app:notices",
   "app:notice-seen",
   "app:open-logs",

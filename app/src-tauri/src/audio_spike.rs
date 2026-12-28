@@ -28,6 +28,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         on_levels: Arc::new(|_, _| {}),
         on_hears: Arc::new(|_| {}),
         on_notice: Arc::new(move |notice| n.lock().unwrap().extend(notice)),
+        removes_echo: Arc::new(|| false),
     };
     let capture = audio_capture::start(source, "", Default::default(), listeners)?;
     std::thread::sleep(Duration::from_secs_f64(seconds));

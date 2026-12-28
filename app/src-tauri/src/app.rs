@@ -102,11 +102,20 @@ pub fn user_data_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Meetingly")
 }
 
-const EDITABLE: [&str; 15] = [
+const EDITABLE: [&str; 16] = [
     "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "answerMemoryMinutes",
     "suggestions",
-    "keepMeetingsLocal", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
+    "keepMeetingsLocal", "removeEcho", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
 ];
+
+/// What this app can do only on some computers. The interface shows the controls of these (`Feature` in shared/types.ts).
+fn features() -> Vec<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        vec!["echo"]
+    } else {
+        vec![]
+    }
+}
 
 /// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
 const HOSTED_CHANNELS: [&str; 7] =
@@ -120,7 +129,7 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
         if !EDITABLE.contains(&k.as_str()) {
             continue;
         }
-        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal"].contains(&k.as_str()) && !v.is_boolean() {
+        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho"].contains(&k.as_str()) && !v.is_boolean() {
             return Err(format!("Invalid {k}: expected a boolean"));
         }
         out.insert(k.clone(), v.clone());
@@ -1057,6 +1066,7 @@ impl App {
                 }
                 ok
             }
+            "app:features" => Ok(json!(features())),
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
                 if s(0) == "sound" {
@@ -1114,6 +1124,7 @@ impl App {
                 let handle = self.handle.clone();
                 let target = label.to_string();
                 let (hears, notices) = (session.clone(), self.notices.clone());
+                let (settings, can_remove_echo) = (self.settings.clone(), features().contains(&"echo"));
                 let listeners = Listeners {
                     on_chunk: Arc::new(move |pcm| session.send_audio(&pcm)),
                     on_levels: Arc::new(move |mic, sys| {
@@ -1121,6 +1132,7 @@ impl App {
                     }),
                     on_hears: Arc::new(move |other_side| hears.set_hears_other_side(other_side)),
                     on_notice: Arc::new(move |line| notices.set(Cause::Sound, line)),
+                    removes_echo: Arc::new(move || can_remove_echo && settings.get().remove_echo),
                 };
                 let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), self.audio.heard(of), listeners)
                     .inspect_err(|why| self.practice.microphone_failed(why))?;
@@ -1285,7 +1297,14 @@ mod tests {
         let patch = renderer_settings_patch(&json!({ "answerLength": "short", "cloud": { "token": "x" }, "ownKey": {}, "privateModel": {}, "deviceId": "abc" })).unwrap();
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
+        assert_eq!(renderer_settings_patch(&json!({ "removeEcho": false })).unwrap(), json!({ "removeEcho": false }));
+        assert!(renderer_settings_patch(&json!({ "removeEcho": "no" })).is_err());
         assert!(renderer_settings_patch(&json!([1])).is_err());
+    }
+
+    #[test]
+    fn the_interface_hears_what_this_computer_can_do() {
+        assert_eq!(features(), if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec!["echo"] } else { vec![] });
     }
 
     #[test]

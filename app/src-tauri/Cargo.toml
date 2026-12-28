@@ -47,6 +47,8 @@ quick-xml = "0.43"
 encoding_rs = "0.8"
 # Finds speech by its sound (asr/speech_gate.rs): pure Rust, no crates of its own.
 earshot = "2"
+# Takes the other side out of the microphone (echo.rs): the echo canceller of WebRTC, pure Rust (BSD-3-Clause).
+sonora = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

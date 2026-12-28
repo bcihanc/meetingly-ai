@@ -211,6 +211,8 @@ export interface Settings {
    * meeting, answers, suggestions and screen analysis still go to the main AI. Not synced.
    */
   keepMeetingsLocal: boolean
+  /** Take the other side's voice out of the microphone, for calls without headphones; Rust app only. Not synced. */
+  removeEcho: boolean
   stealth: boolean
   autoLaunch: boolean
   prompts: Prompt[]
@@ -362,6 +364,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // Off until turned on (the button left of the panel's close button), so a session can be a plain transcript.
   suggestions: false,
   keepMeetingsLocal: false,
+  removeEcho: true,
   stealth: true,
   autoLaunch: false,
   prompts: [DEFAULT_PROMPT],
@@ -372,6 +375,9 @@ export const DEFAULT_SETTINGS: Settings = {
   ownKey: null,
   privateModel: null
 }
+
+/** What the app can do only on some computers. The interface shows the controls of those that app:features names. */
+export type Feature = "echo" | "recordings" | "people" | "calendar" | "calls" | "screen"
 
 /** Settings as seen by the renderer, plus resolved facts about the environment. */
 export interface SettingsView extends Omit<Settings, "ownKey" | "privateModel"> {

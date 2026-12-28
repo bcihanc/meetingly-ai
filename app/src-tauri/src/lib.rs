@@ -13,6 +13,7 @@ pub mod cloud;
 pub mod deepgram;
 pub mod disk;
 pub mod documents;
+pub mod echo;
 pub mod events;
 pub mod fit;
 pub mod i18n;
@@ -119,6 +120,7 @@ fn dev_tool(args: &[String]) -> bool {
         Some("--audio-spike") => run(audio_spike::run(&args[2..]), "audio spike"),
         Some("--asr-spike") => run(asr_spike::run(&args[2..]), "asr spike"),
         Some("--asr-bench") => run(asr_bench::run(&args[2..]), "asr bench"),
+        Some("--clean-echo") => run(echo::clean_file(&args[2..]), "echo remover"),
         Some("--chat-sim") => run(chat_sim::run(&args[2..]), "chat simulator"),
         _ => return false,
     }
