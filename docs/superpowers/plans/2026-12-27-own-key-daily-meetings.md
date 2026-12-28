@@ -560,7 +560,7 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 - A real profile of the original app, with its settings, meetings and key. Old files are read in unit tests only.
 - The workflows in `.github/`, because nothing was pushed.
 - The second server for the speech models. The download used Hugging Face only.
-- A release build was made once, on 2026-12-28, and never started. The installer, starting with the system and an update from a feed were not tried. Only the rule "no feed, no update" has a test. The speed of the search was measured with a release build of the tests.
+- Release builds were made on 2026-12-28 and never started. Only the document reader and the two speech workers of one were run, from inside the bundle. The installer, starting with the system and an update from a feed were not tried. Only the rule "no feed, no update" has a test. The speed of the search was measured with a release build of the tests.
 
 **AI**
 
