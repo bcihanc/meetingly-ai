@@ -3,26 +3,31 @@
 //! Port of electron/asr-worker.ts.
 //!
 //! Parent → worker, framed on stdin: one byte type, a little-endian u32 length, then the payload.
-//!   1 start         JSON { libDir, modelPath, language, threads, keepAudio }
+//!   1 start         JSON { libDir, modelPath, language, threads, keepAudio, bySound }
 //!   2 audio         16 kHz stereo signed 16-bit, interleaved: left = microphone (you), right = system audio (them)
 //!   3 stop
 //!   4 start-refine  JSON { libDir, modelPath, threads, backend }   (the second pass, in a worker of its own)
 //!   5 refine        u32 id, u8 language length, language, then 16 kHz mono 16-bit PCM
 //!   6 finish        no more speech comes: the live worker ends the open sentences, and ignores audio from here on
 //! Worker → parent: one JSON object per line on stdout:
-//!   {"type":"ready"} | {"type":"partial","channel","text"} | {"type":"final","channel","text","speechFinal","audio"?}
+//!   {"type":"ready"} | {"type":"partial","channel","text"}
+//!   {"type":"final","channel","text","speechFinal","audio"?,"clear"?}
+//!   {"type":"speaking","channel"} only with bySound: somebody has begun to speak, and a final follows
 //!   {"type":"finished"} after the finals that `finish` brought out
 //!   {"type":"refined","id","text","ms","audioMs"} | {"type":"error","message"} | {"type":"log","message"}
-//!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on. A refined text is empty when the
+//!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on. With bySound the text of a final is
+//!   empty when the live model has heard nothing of it, and `clear` says whether its sound was surely speech. A refined text is empty when the
 //!   model failed or was guessing.
 
 pub mod engine;
 pub mod ffi;
 pub mod history;
 pub mod segmenter;
+pub mod speech_gate;
 
 use base64::Engine as _;
 use segmenter::{Event, Segmenter};
+use speech_gate::SpeechGate;
 use serde_json::{json, Value};
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
@@ -87,6 +92,25 @@ fn finish_sides<E: engine::Engine>(segmenters: &mut [Segmenter<E>], events: &mut
     results.into_iter().collect()
 }
 
+/// What the parent is told.
+fn line(event: Event) -> Value {
+    match event {
+        Event::Partial { channel, text } => json!({ "type": "partial", "channel": channel, "text": text }),
+        Event::Speaking { channel } => json!({ "type": "speaking", "channel": channel }),
+        Event::Final { channel, text, speech_final, audio, clear } => {
+            let mut v = json!({ "type": "final", "channel": channel, "text": text, "speechFinal": speech_final });
+            if let Some(a) = audio {
+                let bytes: Vec<u8> = a.iter().flat_map(|s| s.to_le_bytes()).collect();
+                v["audio"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+            }
+            if let Some(clear) = clear {
+                v["clear"] = json!(clear);
+            }
+            v
+        }
+    }
+}
+
 /// The worker's main loop. Returns when told to stop or when the parent goes away.
 pub fn worker_main() {
     let stdin = std::io::stdin();
@@ -117,9 +141,14 @@ pub fn worker_main() {
                     let language = msg["language"].as_str().unwrap_or("en-US").to_string();
                     let keep = msg["keepAudio"] == true;
                     let m = engine::Model::load(&PathBuf::from(msg["libDir"].as_str().unwrap_or_default()), &PathBuf::from(msg["modelPath"].as_str().unwrap_or_default()), &language, threads, backend(&msg))?;
-                    segmenters = vec![Segmenter::with_audio(m.open_stream()?, 0, keep), Segmenter::with_audio(m.open_stream()?, 1, keep)];
+                    let by_sound = msg["bySound"] == true;
+                    let side = |channel| -> Result<_, String> {
+                        let stream = m.open_stream()?;
+                        Ok(if by_sound { Segmenter::by_sound(stream, channel, SpeechGate::default()) } else { Segmenter::with_audio(stream, channel, keep) })
+                    };
+                    segmenters = vec![side(0)?, side(1)?];
                     model = Some(m);
-                    post(&mut out, json!({ "type": "log", "message": format!("model ready in {} ms, {threads} threads, {language}, 2 channels{}", started.elapsed().as_millis(), if keep { ", second pass on" } else { "" }) }));
+                    post(&mut out, json!({ "type": "log", "message": format!("model ready in {} ms, {threads} threads, {language}, 2 channels{}{}", started.elapsed().as_millis(), if keep { ", second pass on" } else { "" }, if by_sound { ", sentences cut by sound" } else { "" }) }));
                     post(&mut out, json!({ "type": "ready" }));
                 }
                 FRAME_START_REFINE => {
@@ -178,17 +207,7 @@ pub fn worker_main() {
             Ok(())
         })();
         for e in events.drain(..) {
-            post(&mut out, match e {
-                Event::Partial { channel, text } => json!({ "type": "partial", "channel": channel, "text": text }),
-                Event::Final { channel, text, speech_final, audio } => {
-                    let mut v = json!({ "type": "final", "channel": channel, "text": text, "speechFinal": speech_final });
-                    if let Some(a) = audio {
-                        let bytes: Vec<u8> = a.iter().flat_map(|s| s.to_le_bytes()).collect();
-                        v["audio"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
-                    }
-                    v
-                }
-            });
+            post(&mut out, line(e));
         }
         if let Err(message) = result {
             post(&mut out, json!({ "type": "error", "message": message }));
@@ -250,6 +269,14 @@ mod tests {
             assert_eq!(finals, expected, "{first} began, {broken:?} broke");
             assert_eq!(result.err(), broken.map(|b| format!("{} broke", ["you", "them"][b as usize])), "the reason still goes to the log");
         }
+    }
+
+    #[test]
+    fn only_a_sentence_that_was_cut_by_sound_says_whether_it_is_clear() {
+        let sentence = |clear| Event::Final { channel: 1, text: "Yes.".into(), speech_final: true, audio: Some(vec![1, -1]), clear };
+        assert_eq!(line(sentence(None)), json!({ "type": "final", "channel": 1, "text": "Yes.", "speechFinal": true, "audio": "AQD//w==" }));
+        assert_eq!(line(sentence(Some(false)))["clear"], false);
+        assert_eq!(line(Event::Speaking { channel: 0 }), json!({ "type": "speaking", "channel": 0 }));
     }
 
     #[test]

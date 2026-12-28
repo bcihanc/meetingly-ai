@@ -1,0 +1,20 @@
+Sprint sonunda release'i deploy edip feedback toplayacağız.
+Bu task'ı backlog'a alalım, önceliği düşük görünüyor.
+Pull request'i review ettim, merge edebilirsin.
+Yarınki demo için staging ortamını hazırlamamız lazım.
+Müşteri API dokümantasyonunu istiyor, linki mail atar mısın?
+Dün akşam production'da bir bug çıktı, hotfix attık.
+Frontend tarafında login ekranını refactor ediyoruz.
+Bu feature'ın deadline'ı cuma günü, yetişir mi?
+Daily'de konuştuğumuz gibi önce database migration'ı yapalım.
+Slack'ten mesaj attım ama henüz cevap gelmedi.
+Performans testinde response time iki saniyeyi geçti.
+Backend ekibi yeni endpoint'i bugün canlıya alacak.
+Bu konuyu product owner ile bir call'da netleştirelim.
+Dashboard'daki grafikler cache yüzünden geç güncelleniyor.
+Kullanıcı onboarding akışında çok fazla drop var.
+Unit testleri yazmadan branch'i main'e almayalım.
+Excel export özelliği için ayrı bir ticket açtım.
+Bütçe onayı gelince vendor ile kick-off toplantısı yapacağız.
+Meeting notlarını Confluence'a ekledim, herkes comment bırakabilir.
+Roadmap'te bu çeyrek için üç büyük milestone var.

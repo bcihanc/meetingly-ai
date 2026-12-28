@@ -1,0 +1,520 @@
+//! Finds speech by its sound, for the second pass: where a sentence begins and where it ends. Sound in, events out, one
+//! gate per channel. The live model hears nothing in much of a conversation, and what it does not hear had no sentence.
+//! The numbers below are measured (docs/turkish-speech.md). The detector is a small neural network without a runtime of
+//! its own (the earshot crate); it tells voices from hum, music and typing, which the loudness alone does not.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+
+/// 16 ms at 16 kHz: what the detector takes at once. All times here are counted in these.
+pub const FRAME: usize = earshot::FRAME_SIZE;
+const fn frames(ms: usize) -> usize {
+    ms * 16 / FRAME
+}
+
+/// A sentence begins when this many of the last WITHIN frames sound like a voice, and goes on for as long as one does.
+const BEGIN_SCORE: f32 = 0.6;
+const GO_ON_SCORE: f32 = 0.45;
+const BEGIN_FRAMES: u32 = 6;
+const WITHIN: usize = 10;
+/// It ends after this pause.
+const PAUSE: usize = frames(704);
+/// What the second pass gets before the first and after the last voice.
+const AROUND: usize = frames(256);
+/// Whisper takes 30 s at once. A longer sentence is cut before this, at the quietest QUIET_POINT in its last three
+/// quarters. That is short enough to lie completely within a pause of 150 ms.
+const LONGEST: usize = frames(28_000);
+const QUIET_POINT: usize = frames(128);
+/// It also ends when for this long nothing was louder than SOFTER (18 dB) below its loudest moment of the last seconds.
+/// The speaker is done then, and what keeps the detector busy is somebody in the background. That is a sentence of its
+/// own. Loudness is the power of the last WITHIN frames.
+const BACKGROUND: usize = frames(1008);
+const SOFTER: f32 = 0.0158;
+const LOUDEST_OF: usize = frames(5008);
+/// Below this power a frame is digital silence, whatever the detector says.
+const SILENCE: f32 = 1e-8;
+/// A sentence with this many frames that surely sound like a voice holds clear speech.
+const SURE_SCORE: f32 = 0.9;
+const SURE_FRAMES: usize = 10;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateEvent {
+    Nothing,
+    /// Somebody has begun to speak. An end always follows.
+    Started,
+    /// A sentence, as samples counted from the first one of the channel. No sample is ever in two of them.
+    Ended { audio: Range<usize> },
+}
+
+/// How much a frame sounds like a voice, from 0 to 1.
+type Voice = Box<dyn FnMut(&[f32]) -> f32>;
+
+struct Open {
+    from: usize,
+    /// After the last frame with a voice, and after the last one that was not much softer than the rest.
+    to: usize,
+    strong: usize,
+    sure: usize,
+    loudness: VecDeque<f32>,
+}
+
+impl Open {
+    fn new(from: usize, now: usize) -> Open {
+        Open { from, to: now, strong: now, sure: 0, loudness: VecDeque::with_capacity(LOUDEST_OF) }
+    }
+}
+
+pub struct SpeechGate {
+    voice: Voice,
+    /// What was not looked at yet.
+    rest: VecDeque<f32>,
+    /// Frames looked at so far, the power of the newest of them, and which of the last ones sounded like a voice (the
+    /// newest in the lowest bit).
+    now: usize,
+    power: VecDeque<f32>,
+    voiced: u32,
+    open: Option<Open>,
+    /// The frame after the last sentence that was given out.
+    given: usize,
+    clear: bool,
+    cut: bool,
+}
+
+impl Default for SpeechGate {
+    fn default() -> Self {
+        let mut detector = earshot::Detector::default_boxed();
+        Self::with(Box::new(move |frame| detector.predict(frame).as_f32()))
+    }
+}
+
+impl SpeechGate {
+    pub fn with(voice: Voice) -> Self {
+        SpeechGate { voice, rest: VecDeque::new(), now: 0, power: VecDeque::with_capacity(LONGEST), voiced: 0, open: None, given: 0, clear: false, cut: false }
+    }
+
+    /// The next sound of the channel. One event at a time: what comes after it in this block is looked at in the next call.
+    pub fn push(&mut self, block: &[f32]) -> GateEvent {
+        self.rest.extend(block);
+        while self.rest.len() >= FRAME {
+            let frame: Vec<f32> = self.rest.drain(..FRAME).collect();
+            let event = self.look_at(&frame);
+            if event != GateEvent::Nothing {
+                return event;
+            }
+        }
+        GateEvent::Nothing
+    }
+
+    /// No more sound comes: ends the open sentence. Nothing when there is none.
+    pub fn finish(&mut self) -> GateEvent {
+        loop {
+            match self.push(&[]) {
+                GateEvent::Started => {}
+                GateEvent::Ended { audio } => return GateEvent::Ended { audio },
+                GateEvent::Nothing => return self.open.take().map_or(GateEvent::Nothing, |open| self.end(open)),
+            }
+        }
+    }
+
+    /// Whether the sentence that ended last was only too long, and the same person goes on.
+    pub fn was_cut(&self) -> bool {
+        self.cut
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Nobody speaks, and nobody is just beginning to.
+    pub fn is_quiet(&self) -> bool {
+        self.open.is_none() && self.voiced == 0
+    }
+
+    /// Where the open sentence begins.
+    pub fn began(&self) -> Option<usize> {
+        self.open.as_ref().map(|open| open.from * FRAME)
+    }
+
+    /// Whether the sentence that ended last held clear speech, or only a sound that is a little like it.
+    pub fn was_clear(&self) -> bool {
+        self.clear
+    }
+
+    /// Everything up to here was given out in another way, and is in no sentence of the gate.
+    pub fn skip_to(&mut self, sample: usize) {
+        self.given = self.given.max(sample.div_ceil(FRAME));
+    }
+
+    fn look_at(&mut self, frame: &[f32]) -> GateEvent {
+        let power = frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;
+        let score = (self.voice)(frame);
+        let score = if power < SILENCE { 0.0 } else { score };
+        if self.power.len() == LONGEST {
+            self.power.pop_front();
+        }
+        self.power.push_back(power);
+        self.now += 1;
+        let loudness: f32 = self.power.iter().rev().take(WITHIN).sum();
+        let begins = score >= BEGIN_SCORE;
+        self.voiced = (self.voiced << 1 | u32::from(begins)) & ((1 << WITHIN) - 1);
+        let Some(open) = self.open.as_mut() else {
+            if !begins || self.voiced.count_ones() < BEGIN_FRAMES {
+                return GateEvent::Nothing;
+            }
+            let first = self.now - (u32::BITS - self.voiced.leading_zeros()) as usize;
+            let from = first.saturating_sub(AROUND).max(self.given);
+            let mut open = Open::new(from, self.now);
+            open.loudness.push_back(loudness);
+            open.sure = usize::from(score >= SURE_SCORE);
+            self.open = Some(open);
+            return GateEvent::Started;
+        };
+        open.sure += usize::from(score >= SURE_SCORE);
+        if open.loudness.len() == LOUDEST_OF {
+            open.loudness.pop_front();
+        }
+        open.loudness.push_back(loudness);
+        if score >= GO_ON_SCORE {
+            open.to = self.now;
+            if loudness >= SOFTER * open.loudness.iter().fold(0.0, |a, b| b.max(a)) {
+                open.strong = self.now;
+            }
+        }
+        if self.now - open.to >= PAUSE {
+            let open = self.open.take().expect("open");
+            return self.end(open);
+        }
+        if self.now - open.strong >= BACKGROUND {
+            let open = self.open.take().expect("open");
+            if self.voiced.count_ones() < BEGIN_FRAMES {
+                return self.end(open);
+            }
+            let at = self.quietest(open.strong);
+            self.clear = open.sure >= SURE_FRAMES;
+            self.cut = false;
+            self.open = Some(Open::new(at, self.now));
+            return self.give(open.from, at);
+        }
+        if self.now - open.from >= LONGEST { self.cut() } else { GateEvent::Nothing }
+    }
+
+    fn give(&mut self, from: usize, to: usize) -> GateEvent {
+        self.given = to;
+        GateEvent::Ended { audio: from * FRAME..to * FRAME }
+    }
+
+    /// The middle of the quietest moment since this frame.
+    fn quietest(&mut self, since: usize) -> usize {
+        let oldest = self.now - self.power.len();
+        let power = &self.power.make_contiguous()[since - oldest..];
+        let quietest = power.windows(QUIET_POINT).map(|w| w.iter().sum::<f32>()).enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
+        since + quietest.map_or(0, |(i, _)| i) + QUIET_POINT / 2
+    }
+
+    fn end(&mut self, open: Open) -> GateEvent {
+        self.clear = open.sure >= SURE_FRAMES;
+        self.cut = false;
+        self.give(open.from, (open.to + AROUND).min(self.now))
+    }
+
+    /// Gives out the longer part of a sentence that goes on.
+    fn cut(&mut self) -> GateEvent {
+        let Some(mut open) = self.open.take() else { return GateEvent::Nothing };
+        let (from, at) = (open.from, self.quietest(open.from + LONGEST / 4));
+        self.clear = open.sure >= SURE_FRAMES;
+        self.cut = open.strong > at;
+        if self.cut {
+            // The rest counts as clear when the whole was.
+            open.from = at;
+            self.open = Some(open);
+        } else if open.to > at {
+            // Only somebody in the background goes on.
+            self.open = Some(Open { to: open.to, ..Open::new(at, self.now) });
+        }
+        self.give(from, at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: usize = 16;
+
+    /// A gate for which everything loud is a voice.
+    fn gate() -> SpeechGate {
+        SpeechGate::with(Box::new(|frame| if frame.iter().any(|x| x.abs() > 0.05) { 0.95 } else { 0.1 }))
+    }
+
+    /// Sound from (ms, loudness) parts.
+    fn sound(parts: &[(usize, f32)]) -> Vec<f32> {
+        parts.iter().flat_map(|&(ms, a)| (0..ms * MS).map(move |i| if i % 2 == 0 { a } else { -a })).collect()
+    }
+
+    fn events(gate: &mut SpeechGate, sound: &[f32], block: usize) -> Vec<(usize, GateEvent)> {
+        let mut out = vec![];
+        for (n, part) in sound.chunks(block).enumerate() {
+            let event = gate.push(part);
+            if event != GateEvent::Nothing {
+                out.push(((n * block + part.len()) / MS, event));
+            }
+        }
+        out
+    }
+
+    fn sentences(events: &[(usize, GateEvent)]) -> Vec<Range<usize>> {
+        events.iter().filter_map(|(_, e)| if let GateEvent::Ended { audio } = e { Some(audio.start / MS..audio.end / MS) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_sentence_ends_after_a_pause_and_has_a_little_sound_around_it() {
+        let mut g = gate();
+        let heard = events(&mut g, &sound(&[(960, 0.001), (1600, 0.3), (2000, 0.001)]), FRAME);
+        assert_eq!(heard, [(960 + 96, GateEvent::Started), (2560 + 704, GateEvent::Ended { audio: (960 - 256) * MS..(2560 + 256) * MS })]);
+        assert!(g.was_clear() && g.is_quiet());
+    }
+
+    #[test]
+    fn a_short_pause_is_in_the_sentence_and_a_long_one_is_between_two() {
+        let mut g = gate();
+        let said = sound(&[(800, 0.3), (640, 0.001), (800, 0.3), (720, 0.001), (320, 0.3), (1600, 0.001)]);
+        assert_eq!(sentences(&events(&mut g, &said, 2560)), [0..2240 + 256, 2960 - 256..3280 + 256]);
+    }
+
+    #[test]
+    fn a_click_is_no_sentence_but_a_short_yes_is_one() {
+        let mut g = gate();
+        for _ in 0..5 {
+            assert_eq!(events(&mut g, &sound(&[(80, 0.9), (320, 0.0)]), FRAME), []);
+        }
+        let heard = events(&mut g, &sound(&[(160, 0.2), (1600, 0.0)]), FRAME);
+        assert_eq!((heard.len(), sentences(&heard).len()), (2, 1), "{heard:?}");
+    }
+
+    #[test]
+    fn a_long_monologue_is_cut_in_a_pause_and_nothing_is_lost_or_given_twice() {
+        // Words of 1.2 s with 80 ms between them, and one pause of 150 ms.
+        let words = |n: usize| std::iter::repeat_n([(1200, 0.3), (80, 0.02)], n).flatten().collect::<Vec<_>>();
+        let mut parts = words(12);
+        parts.extend([(1200, 0.3), (150, 0.02)]);
+        let pause = 12 * 1280 + 1200..12 * 1280 + 1350;
+        parts.extend(words(20));
+        parts.push((2000, 0.001));
+        let mut g = gate();
+        let heard = events(&mut g, &sound(&parts), 3200);
+        let cut = sentences(&heard);
+        assert!(cut.len() >= 2 && cut.iter().all(|r| r.len() <= 28_000), "{cut:?}");
+        assert!(pause.contains(&cut[0].end), "{cut:?}");
+        assert!(cut.windows(2).all(|w| w[0].end == w[1].start), "{cut:?}");
+        let end = 12 * 1280 + 1350 + 20 * 1280 - 80 + 256;
+        assert!(cut[0].start == 0 && cut.last().unwrap().end.abs_diff(end) <= 16, "{cut:?}, the end is at {end}");
+        assert_eq!(heard.iter().filter(|(_, e)| *e == GateEvent::Started).count(), 1, "it is one sentence for whoever waits for its end");
+        assert!(!g.was_cut(), "not the last part");
+    }
+
+    #[test]
+    fn without_any_pause_the_cut_is_at_the_quietest_point() {
+        let mut g = gate();
+        let cut = sentences(&events(&mut g, &sound(&[(15_008, 0.3), (160, 0.1), (20_000, 0.3), (2000, 0.0)]), 2560));
+        assert!((15_008..15_168).contains(&cut[0].end), "{cut:?}");
+        assert_eq!(cut[1].start, cut[0].end);
+        let mut g = gate();
+        events(&mut g, &sound(&[(28_160, 0.3)]), 2560);
+        assert!(g.was_cut() && g.is_open());
+    }
+
+    #[test]
+    fn a_cut_in_the_pause_at_the_end_leaves_no_empty_sentence() {
+        // The limit comes 480 ms after the last word.
+        let mut g = gate();
+        let heard = events(&mut g, &sound(&[(27_520, 0.3), (5000, 0.001)]), 2560);
+        assert_eq!(sentences(&heard).len(), 1, "{heard:?}");
+        assert!(sentences(&heard)[0].end >= 27_520 && g.is_quiet(), "{heard:?}");
+        // And the next one begins like any other.
+        assert_eq!(events(&mut g, &sound(&[(800, 0.3), (1600, 0.001)]), 2560).len(), 2);
+    }
+
+    #[test]
+    fn at_the_end_the_open_sentence_ends_once() {
+        let mut g = gate();
+        assert_eq!(events(&mut g, &sound(&[(800, 0.3)]), 2560).len(), 1);
+        assert_eq!(g.finish(), GateEvent::Ended { audio: 0..800 * MS });
+        assert_eq!((g.finish(), g.is_open()), (GateEvent::Nothing, false));
+        // Also what came in one large block, of which it has only looked at the beginning.
+        let mut g = gate();
+        assert_eq!(g.push(&sound(&[(800, 0.3), (1600, 0.001), (800, 0.3)])), GateEvent::Started);
+        assert_eq!(g.finish(), GateEvent::Ended { audio: 0..1056 * MS });
+        assert_eq!(g.finish(), GateEvent::Ended { audio: 2144 * MS..3200 * MS });
+        assert_eq!(g.finish(), GateEvent::Nothing);
+    }
+
+    #[test]
+    fn what_was_given_out_in_another_way_is_in_no_sentence() {
+        let mut g = gate();
+        events(&mut g, &sound(&[(1600, 0.001)]), FRAME);
+        g.skip_to(1500 * MS);
+        let next = sentences(&events(&mut g, &sound(&[(800, 0.3), (1600, 0.001)]), FRAME));
+        assert_eq!(next, [1504..2400 + 256]);
+    }
+
+    /// A gate that also hears voices in the background.
+    fn fine_gate() -> SpeechGate {
+        SpeechGate::with(Box::new(|frame| if frame.iter().any(|x| x.abs() > 0.005) { 0.95 } else { 0.1 }))
+    }
+
+    #[test]
+    fn voices_in_the_background_do_not_keep_a_sentence_open() {
+        let mut g = fine_gate();
+        let heard = events(&mut g, &sound(&[(800, 0.0), (3200, 0.5), (6400, 0.02)]), FRAME);
+        let (at, first) = heard.iter().find(|(_, e)| matches!(e, GateEvent::Ended { .. })).unwrap();
+        assert!((4000 + 960..=4000 + 1200).contains(at), "{heard:?}");
+        assert!(matches!(first, GateEvent::Ended { audio } if (4000..4000 + 1100).contains(&(audio.end / MS))), "{heard:?}");
+        assert!(g.is_open() && !g.was_cut(), "whoever speaks there goes on, and the first one is done");
+        // The background is a sentence of its own, and nothing between the two is lost.
+        let rest = g.finish();
+        assert!(matches!((first, &rest), (GateEvent::Ended { audio: a }, GateEvent::Ended { audio: b }) if a.end == b.start && b.end / MS == 10_400), "{rest:?}");
+    }
+
+    #[test]
+    fn somebody_who_lowers_the_voice_for_a_moment_or_always_speaks_softly_is_not_cut() {
+        for parts in [vec![(1600, 0.5), (640, 0.02), (1600, 0.5)], vec![(6400, 0.02)], vec![(1600, 0.5), (4800, 0.1)]] {
+            let mut g = fine_gate();
+            let length: usize = parts.iter().map(|p| p.0).sum();
+            let heard = events(&mut g, &sound(&[parts.clone(), vec![(1600, 0.0)]].concat()), 2560);
+            assert_eq!(sentences(&heard), [0..length + 256], "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn digital_silence_is_no_speech_whatever_the_detector_says() {
+        let mut g = SpeechGate::with(Box::new(|_| 0.95));
+        assert_eq!(events(&mut g, &sound(&[(3000, 0.0)]), 2560), []);
+        // An idle channel ends the sentence before it.
+        assert_eq!(sentences(&events(&mut g, &sound(&[(800, 0.3), (1600, 0.0)]), 2560)), [3000 - 256 - 8..3800 + 256 + 8]);
+    }
+
+    #[test]
+    fn a_sound_that_is_only_a_little_like_a_voice_is_not_clear() {
+        for (score, clear) in [(0.7, false), (0.95, true)] {
+            let mut g = SpeechGate::with(Box::new(move |frame| if frame[0].abs() > 0.05 { score } else { 0.1 }));
+            assert_eq!(events(&mut g, &sound(&[(800, 0.3), (1600, 0.001)]), 2560).len(), 2);
+            assert_eq!(g.was_clear(), clear);
+        }
+    }
+
+    #[test]
+    fn a_soft_last_word_stays_in_its_sentence() {
+        // Quieter before it than after it.
+        let mut g = fine_gate();
+        let heard = events(&mut g, &sound(&[(1600, 0.5), (320, 0.0005), (560, 0.02), (1600, 0.001)]), FRAME);
+        assert!(matches!(sentences(&heard)[..], [ref all] if all.start == 0 && (2480..=2480 + 256).contains(&all.end)), "{heard:?}");
+    }
+
+    #[test]
+    fn a_long_sentence_that_is_cut_where_only_the_background_goes_on_leaves_no_scrap() {
+        let mut g = fine_gate();
+        let heard = events(&mut g, &sound(&[(27_200, 0.5), (304, 0.02), (144, 0.0005), (3200, 0.02), (1600, 0.0)]), FRAME);
+        let cut = sentences(&heard);
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert!((27_504..27_648).contains(&cut[0].end) && cut[1].start == cut[0].end && cut[1].end >= 30_848, "{cut:?}");
+    }
+
+    /// The same with voices of any loudness, some of them in the background, and sentences that are too long.
+    #[test]
+    fn loud_and_soft_voices_are_never_lost_or_given_twice() {
+        let mut seed = 11u32;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for round in 0..200 {
+            let mut parts: Vec<(usize, f32)> = vec![];
+            for _ in 0..60 {
+                let (long, short) = ([20, 60, 300][random(3)], [4, 10, 60][random(3)]);
+                parts.push((16 * (6 + random(long)), [0.5, 0.3, 0.06, 0.02, 0.008][random(5)]));
+                parts.push((16 * (1 + random(short)), 0.001));
+            }
+            let mut g = fine_gate();
+            let mut all = sentences(&events(&mut g, &sound(&parts), 2560));
+            while let GateEvent::Ended { audio } = g.finish() {
+                all.push(audio.start / MS..audio.end / MS);
+            }
+            assert!(all.iter().all(|r| r.start < r.end && r.len() <= 28_000) && all.windows(2).all(|w| w[0].end <= w[1].start), "round {round}: {all:?}");
+            let mut at = 0;
+            for (ms, level) in parts {
+                if level > 0.005 {
+                    let missed = (at..at + ms).step_by(16).filter(|t| !all.iter().any(|r| r.contains(t))).count();
+                    assert_eq!(missed, 0, "round {round}: a voice of {level} at {at} for {ms} ms, {all:?}");
+                }
+                at += ms;
+            }
+        }
+    }
+
+    /// Whatever is said, and in whatever blocks it comes: the sentences are in order, never overlap, are never too long,
+    /// and hold every voice that is long enough. The blocks change nothing.
+    #[test]
+    fn random_speech_is_never_lost_or_given_twice() {
+        let mut seed = 7u32;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..40 {
+            let parts: Vec<(usize, f32)> = (0..30).map(|i| if i % 2 == 0 { (16 * (6 + random(300)), 0.3) } else { (16 * (1 + random(90)), 0.001) }).collect();
+            let said = sound(&parts);
+            let mut results = vec![];
+            for block in [FRAME, 2560, 3200, 777] {
+                let mut g = gate();
+                let mut all = sentences(&events(&mut g, &said, block));
+                while let GateEvent::Ended { audio } = g.finish() {
+                    all.push(audio.start / MS..audio.end / MS);
+                }
+                results.push(all);
+            }
+            assert!(results.windows(2).all(|w| w[0] == w[1]), "{results:?}");
+            let all = &results[0];
+            assert!(all.windows(2).all(|w| w[0].end <= w[1].start) && all.iter().all(|r| r.len() <= 28_000 && !r.is_empty()), "{all:?}");
+            let mut at = 0;
+            for (ms, loud) in parts {
+                if loud > 0.05 {
+                    let missed = (at..at + ms).step_by(16).filter(|t| !all.iter().any(|r| r.contains(t))).count();
+                    assert_eq!(missed, 0, "voice at {at} for {ms} ms, {all:?}");
+                }
+                at += ms;
+            }
+        }
+    }
+
+    /// The real detector, with sounds that go on for as long as a meeting.
+    #[test]
+    fn hum_noise_and_silence_are_no_speech() {
+        let mut seed = 1u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as f32 / 32_768.0 - 1.0
+        };
+        let tone = |i: usize, hz: f32| (i as f32 / 16_000.0 * hz * std::f32::consts::TAU).sin();
+        for (name, minutes) in [("silence", 10), ("hum", 3), ("fan", 3), ("dialling tone", 3)] {
+            let mut g = SpeechGate::default();
+            let mut found = vec![];
+            for second in 0..minutes * 60 {
+                let block: Vec<f32> = (0..16_000)
+                    .map(|i| match name {
+                        "silence" => 0.0,
+                        "hum" => 0.1 * tone(i, 50.0) + 0.05 * tone(i, 100.0) + 0.03 * tone(i, 150.0),
+                        "fan" => 0.03 * noise(),
+                        _ => 0.2 * tone(i, 440.0) + 0.2 * tone(i, 480.0),
+                    })
+                    .collect();
+                for part in block.chunks(2560) {
+                    if let GateEvent::Ended { audio } = g.push(part) {
+                        found.push((second, audio.len() / MS));
+                    }
+                }
+            }
+            // The first moment of a sound can surprise the detector. It gets used to it.
+            assert!(found.len() <= 1 && found.iter().all(|(second, ms)| *second < 3 && *ms < 1500) && g.is_quiet(), "{name}: {found:?}");
+        }
+    }
+}

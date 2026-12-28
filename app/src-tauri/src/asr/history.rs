@@ -31,12 +31,17 @@ impl AudioHistory {
         self.total += pcm.len();
     }
 
-    /// Samples [start, end) as 16-bit PCM; the start moves up to the oldest sample still kept.
-    pub fn slice16(&self, start: usize, end: usize) -> Vec<i16> {
+    /// Samples [start, end); the start moves up to the oldest sample still kept.
+    pub fn slice(&self, start: usize, end: usize) -> Vec<f32> {
         let cap = self.capacity();
         let from = start.max(self.total.saturating_sub(cap));
         let to = end.min(self.total);
-        (from..to.max(from)).map(|i| (self.buf[i % cap] * 32767.0).round().clamp(-32768.0, 32767.0) as i16).collect()
+        (from..to.max(from)).map(|i| self.buf[i % cap]).collect()
+    }
+
+    /// The same as 16-bit PCM.
+    pub fn slice16(&self, start: usize, end: usize) -> Vec<i16> {
+        self.slice(start, end).into_iter().map(|x| (x * 32767.0).round().clamp(-32768.0, 32767.0) as i16).collect()
     }
 }
 

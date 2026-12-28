@@ -7,6 +7,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -57,6 +58,9 @@ pub const WHISPER: ModelSpec = ModelSpec {
 pub struct Refine {
     pub model: &'static ModelSpec,
     pub backend: i32,
+    /// Sentences are cut by their sound, so that the second pass also gets those that the live model does not hear
+    /// (asr/speech_gate.rs). Only where the second model was measured with it.
+    pub by_sound: bool,
 }
 
 /// Which model writes each finished utterance again, per meeting language; the others keep the live text.
@@ -64,13 +68,13 @@ pub fn refine_model_for(language: &str) -> Option<Refine> {
     let model = match language {
         // On the graphics chip Whisper needs 0.6 s for a Turkish sentence, on a processor 10 s. There, Qwen is the best
         // that keeps up.
-        "tr" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => return Some(Refine { model: &WHISPER, backend: BACKEND_METAL }),
+        "tr" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => return Some(Refine { model: &WHISPER, backend: BACKEND_METAL, by_sound: true }),
         "tr" => &QWEN,
         "en" | "bg" | "hr" | "cs" | "da" | "nl" | "et" | "fi" | "fr" | "de" | "hu" | "it" | "pl" | "pt" | "ro" | "ru" | "sk" | "es" | "sv" | "uk" => &PARAKEET,
         "zh" | "ja" | "ko" | "vi" => &QWEN,
         _ => return None,
     };
-    Some(Refine { model, backend: BACKEND_CPU })
+    Some(Refine { model, backend: BACKEND_CPU, by_sound: false })
 }
 
 type Progress = Arc<dyn Fn(u8) + Send + Sync>;
@@ -82,11 +86,12 @@ pub struct AsrModel {
     download: tokio::sync::Mutex<()>,
     listeners: Mutex<Vec<(u64, Progress)>>,
     next_listener: Mutex<u64>,
+    warmed_up: AtomicBool,
 }
 
 impl AsrModel {
     pub fn new(dir: PathBuf, spec: &'static ModelSpec) -> Arc<AsrModel> {
-        Arc::new(AsrModel { dir, spec, download: tokio::sync::Mutex::new(()), listeners: Default::default(), next_listener: Mutex::new(0) })
+        Arc::new(AsrModel { dir, spec, download: tokio::sync::Mutex::new(()), listeners: Default::default(), next_listener: Mutex::new(0), warmed_up: AtomicBool::new(false) })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -96,6 +101,13 @@ impl AsrModel {
     /// Present and complete (size check; the checksum is verified when downloading).
     pub fn is_ready(&self) -> bool {
         std::fs::metadata(self.path()).map(|m| m.len() == self.spec.bytes).unwrap_or(false)
+    }
+
+    /// Runs the model ahead of the first meeting (local_asr::warm_up_live), once per start of the app, when it is on disk.
+    pub fn warm_up(&self, run: impl FnOnce(PathBuf)) {
+        if self.is_ready() && !self.warmed_up.swap(true, Ordering::SeqCst) {
+            run(self.path());
+        }
     }
 
     pub fn on_progress(&self, f: impl Fn(u8) + Send + Sync + 'static) -> u64 {
@@ -215,6 +227,13 @@ pub struct RefineOptions {
     pub model_path: PathBuf,
     pub language: String,
     pub backend: i32,
+    pub by_sound: bool,
+}
+
+impl RefineOptions {
+    fn new(refine: &Refine, model_path: PathBuf, language: &str) -> RefineOptions {
+        RefineOptions { model_path, language: language.into(), backend: refine.backend, by_sound: refine.by_sound }
+    }
 }
 
 /// Runs a model once ahead of the first meeting (local_asr::warm_up).
@@ -242,7 +261,7 @@ impl RefineModels {
         }
         let model = self.model(refine.model);
         if model.is_ready() {
-            return Some(RefineOptions { model_path: model.path(), language: code.into(), backend: refine.backend });
+            return Some(RefineOptions::new(&refine, model.path(), code));
         }
         self.prefetch(code);
         None
@@ -258,7 +277,7 @@ impl RefineModels {
             }
             warmed_up.push(refine.model.file);
         }
-        (self.warm_up)(&RefineOptions { model_path: self.model(refine.model).path(), language: code.into(), backend: refine.backend });
+        (self.warm_up)(&RefineOptions::new(&refine, self.model(refine.model).path(), code));
     }
 
     /// Makes the language's second-pass model ready in the background, if it has one: downloads it when it isn't here
@@ -310,6 +329,9 @@ mod tests {
 
     #[test]
     fn second_pass_models_per_language() {
+        for code in ["ru", "ja", "en", "ko"] {
+            assert!(!refine_model_for(code).unwrap().by_sound, "{code} was only measured with sentences from the live model");
+        }
         let choice = |code: &str| refine_model_for(code).map(|r| (r.model.file, r.backend));
         assert_eq!(choice("ru"), Some((PARAKEET.file, BACKEND_CPU)));
         assert_eq!(choice("ja"), Some((QWEN.file, BACKEND_CPU)));
@@ -335,7 +357,7 @@ mod tests {
         for code in ["en", "ko", "tr"] {
             let (chosen, options) = (refine_model_for(code).unwrap(), models.for_language(code).unwrap());
             assert!(options.model_path.ends_with(chosen.model.file), "{code}: {}", options.model_path.display());
-            assert_eq!((options.language.as_str(), options.backend), (code, chosen.backend));
+            assert_eq!((options.language.as_str(), options.backend, options.by_sound), (code, chosen.backend, chosen.by_sound));
         }
         let _ = std::fs::remove_dir_all(&models.qwen.dir);
     }
@@ -370,6 +392,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::File::create(m.path()).unwrap().set_len(ASR_MODEL.bytes).unwrap();
         assert!(m.is_ready());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_live_model_is_warmed_up_once_when_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("meetingly-live-{}-{}", std::process::id(), crate::chat::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (m, mut runs) = (AsrModel::new(dir.clone(), &ASR_MODEL), vec![]);
+        m.warm_up(|path| runs.push(path));
+        assert!(runs.is_empty(), "it is not downloaded yet");
+        std::fs::File::create(m.path()).unwrap().set_len(ASR_MODEL.bytes).unwrap();
+        for _ in 0..3 {
+            m.warm_up(|path| runs.push(path)); // at the start, and at every change of a setting
+        }
+        assert_eq!(runs, [m.path()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

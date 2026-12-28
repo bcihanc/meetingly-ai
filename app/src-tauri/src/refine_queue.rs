@@ -9,8 +9,11 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinalText {
     pub channel: u8,
+    /// Empty when the live model has heard nothing of it. It then only goes on once the second pass has written it.
     pub text: String,
     pub speech_final: bool,
+    /// Its sound was surely speech. Only known when the sentence was cut by sound.
+    pub clear: bool,
 }
 
 type Emit = Arc<dyn Fn(FinalText, bool) + Send + Sync>;
@@ -69,14 +72,19 @@ impl RefineQueue {
         self.release(id, if t.is_empty() { None } else { Some(t.to_string()) });
     }
 
-    /// What the live model wrote, while the utterance still waits.
-    pub fn live_text(&self, id: u32) -> Option<String> {
-        self.waiting.lock().unwrap().0.get(&id).map(|f| f.text.clone())
+    /// The utterance as the live model wrote it, while it still waits.
+    pub fn waiting(&self, id: u32) -> Option<FinalText> {
+        self.waiting.lock().unwrap().0.get(&id).cloned()
+    }
+
+    /// Whether one of them has no words yet.
+    pub fn has_wordless(&self) -> bool {
+        self.waiting.lock().unwrap().0.values().any(|f| f.text.is_empty())
     }
 
     /// Text still waiting on a channel, oldest first: shown in front of that channel's live words meanwhile.
     pub fn waiting_text(&self, channel: u8) -> String {
-        self.waiting.lock().unwrap().0.values().filter(|f| f.channel == channel).map(|f| f.text.clone()).collect::<Vec<_>>().join(" ")
+        self.waiting.lock().unwrap().0.values().filter(|f| f.channel == channel && !f.text.is_empty()).map(|f| f.text.clone()).collect::<Vec<_>>().join(" ")
     }
 
     pub fn size(&self) -> usize {
@@ -134,7 +142,7 @@ mod tests {
     }
 
     fn fin(channel: u8, text: &str) -> FinalText {
-        FinalText { channel, text: text.into(), speech_final: true }
+        FinalText { channel, text: text.into(), speech_final: true, clear: false }
     }
 
     #[tokio::test]
@@ -147,6 +155,16 @@ mod tests {
         assert_eq!(*out.lock().unwrap(), vec![("helo".to_string(), false), ("world".to_string(), true)]);
         q.resolve(a, "hello"); // already gone on: ignored
         assert_eq!(out.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_utterance_without_words_waits_like_the_others_and_shows_nothing() {
+        let (q, _) = queue(5000);
+        let silent = q.hold(fin(1, ""));
+        q.hold(fin(1, "helo"));
+        assert_eq!((q.waiting_text(1).as_str(), q.has_wordless(), q.size()), ("helo", true, 2));
+        q.resolve(silent, "Well,");
+        assert_eq!((q.has_wordless(), q.size()), (false, 1));
     }
 
     #[tokio::test]

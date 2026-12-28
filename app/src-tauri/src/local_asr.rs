@@ -1,7 +1,7 @@
 //! On-device transcription (port of electron/services/localAsr.ts): the speech worker process (asr/mod.rs) for the
 //! live model, and with a second-pass model another worker that writes each finished utterance again before it goes
 //! out as final (the live words stay the streaming model's). If that is slow, fails or writes what nobody said, the
-//! live text goes out.
+//! live text goes out. Sentences that are cut by sound can have no live text; then nothing goes out.
 
 use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_FINISH, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::{AsrModel, RefineOptions};
@@ -104,27 +104,46 @@ fn refine_start(refine: &RefineOptions) -> Vec<u8> {
     json!({ "libDir": native_lib_dir(), "modelPath": refine.model_path, "threads": threads, "backend": refine.backend }).to_string().into_bytes()
 }
 
+/// The start frame of a live worker.
+fn live_start(model_path: PathBuf, language: &str, refine: Option<&RefineOptions>) -> Vec<u8> {
+    let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) / 2).clamp(2, 4);
+    let by_sound = refine.is_some_and(|r| r.by_sound);
+    json!({ "libDir": native_lib_dir(), "modelPath": model_path, "language": language, "threads": threads, "keepAudio": refine.is_some(), "bySound": by_sound }).to_string().into_bytes()
+}
+
 /// The first worker that a new copy of the app starts can take 16 s on a Mac, because macOS compiles the code for the
-/// graphics chip. This one does it on a second of silence, so that the first meeting does not have to.
+/// graphics chip, which the library starts for every model. This one does it on a second of silence, so that the first
+/// meeting does not have to.
 pub fn warm_up(refine: &RefineOptions) {
+    run_ahead("second pass", vec![(FRAME_START_REFINE, refine_start(refine)), (FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]))]);
+}
+
+/// The same for the live model. It only has to start.
+pub fn warm_up_live(model_path: PathBuf) {
+    run_ahead("live model", vec![(FRAME_START, live_start(model_path, "en-US", None))]);
+}
+
+/// Starts a worker of its own, gives it this work and stops it again.
+fn run_ahead(name: &'static str, work: Vec<(u8, Vec<u8>)>) {
     let started = Instant::now();
-    let on_line = |msg: Value| {
+    let on_line = move |msg: Value| {
         if msg["type"] == "error" {
-            crate::warn!("asr", "warming up the second pass: {}", msg["message"].as_str().unwrap_or(""));
+            crate::warn!("asr", "warming up the {name}: {}", msg["message"].as_str().unwrap_or(""));
         }
     };
     let on_exit = move |code| match code {
-        0 => crate::info!("asr", "second pass warmed up in {} ms", started.elapsed().as_millis()),
-        _ => crate::warn!("asr", "second pass: the warm-up stopped after {} ms (code {code})", started.elapsed().as_millis()),
+        0 => crate::info!("asr", "{name} warmed up in {} ms", started.elapsed().as_millis()),
+        _ => crate::warn!("asr", "{name}: the warm-up stopped after {} ms (code {code})", started.elapsed().as_millis()),
     };
-    match Worker::spawn("second pass", on_line, on_exit) {
+    match Worker::spawn(name, on_line, on_exit) {
         Ok(worker) => {
-            worker.send(FRAME_START_REFINE, refine_start(refine));
-            worker.send(FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]));
+            for (kind, payload) in work {
+                worker.send(kind, payload);
+            }
             worker.send(FRAME_STOP, vec![]);
             worker.kill_after(WARM_UP_LIMIT);
         }
-        Err(e) => crate::warn!("asr", "second pass could not be warmed up: {e}"),
+        Err(e) => crate::warn!("asr", "{name} could not be warmed up: {e}"),
     }
 }
 
@@ -169,9 +188,23 @@ pub fn keep_refined(live: &str, refined: &str, audio_ms: u32) -> bool {
     !made_up && !circles && !foreign
 }
 
-/// The other languages were measured without a filter, and an empty text never replaces anything.
-pub fn replaces_live(language: &str, live: &str, refined: &str, audio_ms: u32) -> bool {
-    language != "tr" || keep_refined(live, refined, audio_ms)
+/// The same for a sentence that only the gate has heard, so that there is no live text to compare with. Over a cough, a
+/// keyboard or a door Whisper writes "Evet.", over laughter "Hahaha" and over a siren "Müzik". A text of one or two
+/// words, also when it repeats them, therefore needs `clear` speech.
+pub fn keep_unheard(refined: &str, audio_ms: u32, clear: bool) -> bool {
+    let words = plain_words(refined);
+    let different = words.iter().collect::<HashSet<_>>().len();
+    keep_refined("", refined, audio_ms) && (clear || different > 2) && words != ["muzik"]
+}
+
+/// Whether the text of the second pass is used. The other languages were measured without a filter, and an empty text
+/// never replaces anything.
+pub fn uses_refined(language: &str, live: &str, refined: &str, audio_ms: u32, clear: bool) -> bool {
+    match language {
+        "tr" if live.is_empty() => keep_unheard(refined, audio_ms, clear),
+        "tr" => keep_refined(live, refined, audio_ms),
+        _ => true,
+    }
 }
 
 pub struct LocalAsrSocket {
@@ -188,6 +221,8 @@ pub struct LocalAsrSocket {
     finished: AtomicBool,
     /// The words of each side's unfinished sentence, in the order the sentences began.
     live: Mutex<Vec<(u8, String)>>,
+    /// The sides on which somebody is speaking, with words or without. Only known when sentences are cut by sound.
+    speaking: Mutex<HashSet<u8>>,
     /// Held while something that the live worker wrote is taken in, so that the end finds a sentence live, waiting or
     /// handed on, and never in between. True once `hand_on_live` has given everything out.
     given_out: Mutex<bool>,
@@ -213,6 +248,7 @@ impl LocalAsrSocket {
             closed_by_us: Arc::new(AtomicBool::new(false)),
             finished: AtomicBool::new(false),
             live: Mutex::default(),
+            speaking: Mutex::default(),
             given_out: Mutex::new(false),
             queue: OnceLock::new(),
             utterances: Mutex::new((0, 0, 0)),
@@ -266,6 +302,9 @@ impl LocalAsrSocket {
                 self.set_live(channel, msg["text"].as_str().unwrap_or(""));
                 self.emit_partial(channel);
             }
+            "speaking" => {
+                self.speaking.lock().unwrap().insert(msg["channel"].as_u64().unwrap_or(1) as u8);
+            }
             "final" => {
                 let given_out = self.turn();
                 if *given_out {
@@ -274,8 +313,10 @@ impl LocalAsrSocket {
                 let channel = msg["channel"].as_u64().unwrap_or(1) as u8;
                 self.set_live(channel, "");
                 let audio: Option<Vec<i16>> = msg["audio"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).map(|bytes| bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect());
-                let f = FinalText { channel, text: msg["text"].as_str().unwrap_or("").to_string(), speech_final: msg["speechFinal"] == true };
+                let f = FinalText { channel, text: msg["text"].as_str().unwrap_or("").to_string(), speech_final: msg["speechFinal"] == true, clear: msg["clear"] == true };
                 self.on_final(f, audio);
+                // Only now: until here somebody still spoke, and from here on the sentence waits, or is out.
+                self.speaking.lock().unwrap().remove(&channel);
             }
             "finished" => self.finished.store(true, Ordering::SeqCst),
             "error" => {
@@ -329,9 +370,9 @@ impl LocalAsrSocket {
     fn on_refined(&self, msg: &Value) {
         self.utterances.lock().unwrap().2 += msg["ms"].as_u64().unwrap_or(0);
         let id = msg["id"].as_u64().unwrap_or(0) as u32;
-        let Some(live) = self.queue().live_text(id) else { return }; // too late
+        let Some(FinalText { text: live, clear, .. }) = self.queue().waiting(id) else { return }; // too late
         let (text, audio_ms) = (msg["text"].as_str().unwrap_or(""), msg["audioMs"].as_u64().unwrap_or(0) as u32);
-        let keep = replaces_live(self.refine.as_ref().map_or("", |r| &r.language), &live, text, audio_ms);
+        let keep = uses_refined(self.refine.as_ref().map_or("", |r| &r.language), &live, text, audio_ms, clear);
         if !keep && !text.is_empty() {
             crate::info!("asr", "second pass: a text that nobody said was refused");
         }
@@ -362,11 +403,13 @@ impl LocalAsrSocket {
         if refined {
             self.utterances.lock().unwrap().1 += 1;
         }
-        if !f.text.is_empty() {
+        let wordless = f.text.is_empty();
+        if !wordless {
             (self.sink)(SocketEvent::Transcript(TranscriptEvent { text: f.text.clone(), is_final: true, speech_final: f.speech_final, confidence: 1.0, speaker: None, channel: Some(channel_name(f.channel)) }));
         }
-        // The view clears a side's live words on a final: show what is still in progress there again.
-        if !self.live_text(f.channel).is_empty() || !self.queue().waiting_text(f.channel).is_empty() {
+        // The view clears a side's live words on a final: show what is still in progress there again. Of a sentence
+        // without words it must forget those that the live model has taken back.
+        if wordless || !self.live_text(f.channel).is_empty() || !self.queue().waiting_text(f.channel).is_empty() {
             self.emit_partial(f.channel);
         }
     }
@@ -411,6 +454,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
             move |code| {
                 let Some(me) = exit_me.upgrade() else { return };
                 let was_ready = me.ready.swap(false, Ordering::SeqCst);
+                me.speaking.lock().unwrap().clear();
                 *me.child.lock().unwrap() = None;
                 if !was_ready {
                     if let Some(tx) = exit_tx.lock().unwrap().take() {
@@ -420,9 +464,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
                 (me.sink)(SocketEvent::Close { code, reason: "speech worker exited".into(), by_us: me.closed_by_us.load(Ordering::SeqCst) });
             },
         )?;
-        let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) / 2).clamp(2, 4);
-        let start = json!({ "libDir": native_lib_dir(), "modelPath": model_path, "language": self.language, "threads": threads, "keepAudio": self.refine.is_some() });
-        worker.send(FRAME_START, start.to_string().into_bytes());
+        worker.send(FRAME_START, live_start(model_path, &self.language, self.refine.as_ref()));
         *self.child.lock().unwrap() = Some(worker);
         match tokio::time::timeout(READY_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => {}
@@ -465,6 +507,10 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         crate::info!("asr", "last words after {} ms", began.elapsed().as_millis());
     }
 
+    fn hears_speech(&self) -> bool {
+        !self.speaking.lock().unwrap().is_empty() || self.queue().has_wordless()
+    }
+
     fn flush(&self) {
         self.queue().flush();
     }
@@ -476,7 +522,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         self.queue().flush();
         let live = std::mem::take(&mut *self.live.lock().unwrap());
         for (channel, text) in live {
-            self.emit_final(FinalText { channel, text, speech_final: true }, false);
+            self.emit_final(FinalText { channel, text, speech_final: true, clear: false }, false);
         }
     }
 
@@ -550,7 +596,7 @@ mod tests {
     async fn a_sentence_in_its_second_pass_goes_before_the_live_words_after_it() {
         let (asr, out) = engine(|_| {});
         asr.writes("partial", 0, "Yes");
-        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true });
+        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true, clear: false });
         asr.writes("partial", 1, "And who");
         asr.ends();
         assert_eq!(*out.lock().unwrap(), ["them: It is forty.", "you: Yes", "them: And who"]);
@@ -558,7 +604,7 @@ mod tests {
         // One that ends right after the flush.
         let (asr, out) = engine(|_| {});
         asr.flush();
-        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true });
+        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true, clear: false });
         asr.writes("partial", 1, "And who");
         asr.hand_on_live();
         assert_eq!(*out.lock().unwrap(), ["them: It is forty.", "them: And who"]);
@@ -659,13 +705,13 @@ mod tests {
     }
 
     fn turkish() -> Option<RefineOptions> {
-        Some(RefineOptions { model_path: "whisper.gguf".into(), language: "tr".into(), backend: 2 })
+        Some(RefineOptions { model_path: "whisper.gguf".into(), language: "tr".into(), backend: 2, by_sound: true })
     }
 
     #[tokio::test]
     async fn the_live_text_goes_on_for_a_refused_one_and_only_in_turkish() {
         let made_up = json!("Altyazı M.K.");
-        let wait = |asr: &Arc<LocalAsrSocket>| asr.queue().hold(FinalText { channel: 1, text: "Teklifi cuma günü yolluyoruz.".into(), speech_final: true });
+        let wait = |asr: &Arc<LocalAsrSocket>| asr.queue().hold(FinalText { channel: 1, text: "Teklifi cuma günü yolluyoruz.".into(), speech_final: true, clear: false });
         let (asr, out) = engine_with(turkish(), |_| {});
         for text in [made_up.clone(), json!("Teklifi cuma günü gönderiyoruz."), json!("")] {
             let id = wait(&asr);
@@ -679,6 +725,87 @@ mod tests {
         let id = wait(&asr);
         asr.on_refined(&json!({ "id": id, "text": made_up, "ms": 600, "audioMs": 2500 }));
         assert_eq!(*out.lock().unwrap(), ["them: Altyazı M.K."]);
+    }
+
+    #[test]
+    fn a_short_answer_that_only_the_gate_heard_needs_clear_speech() {
+        // Whisper writes these over coughs, keyboards, doors and sirens.
+        for text in ["Evet.", "Teşekkürler.", "Hı hı.", "Köh, köh, köh.", "Çık. Çık. Çık. Çık.", "O, o, o."] {
+            assert!(keep_unheard(text, 1500, true) && !keep_unheard(text, 1500, false), "{text}");
+        }
+        assert!(keep_unheard("Teklifi cuma günü gönderiyoruz.", 2500, false), "nobody coughs a sentence");
+        for (text, why) in [("", "empty"), ("...", "no words"), ("Altyazı M.K.", "made up"), ("Müzik", "what a siren is called in subtitles"), ("[Müzik]", "the same")] {
+            assert!(!keep_unheard(text, 1500, true), "{why}");
+        }
+        assert!(keep_unheard("Müzik nerede?", 1500, true));
+    }
+
+    /// What the live worker says of a sentence that was cut by sound.
+    fn cut(asr: &Arc<LocalAsrSocket>, channel: u8, text: &str) {
+        asr.on_message(json!({ "type": "final", "channel": channel, "text": text, "speechFinal": true, "clear": true, "audio": "AAAAAA==" }), &Mutex::new(None));
+    }
+
+    /// A second pass whose work the test does. Gives the ids of the sentences that it gets.
+    #[cfg(unix)]
+    fn with_refiner(asr: &Arc<LocalAsrSocket>) -> mpsc::Receiver<(u8, Vec<u8>)> {
+        let (tx, frames) = mpsc::channel();
+        *asr.refiner.lock().unwrap() = Some(Worker { tx, child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
+        asr.refiner_ready.store(true, Ordering::SeqCst);
+        frames
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sentence_without_live_words_comes_with_the_second_pass_in_its_place() {
+        let (asr, out) = engine_with(turkish(), |_| {});
+        let frames = with_refiner(&asr);
+        asr.writes("speaking", 1, "");
+        assert!(asr.hears_speech(), "somebody speaks, although there are no words");
+        cut(&asr, 1, "");
+        cut(&asr, 1, "tamam cuma");
+        assert!(asr.hears_speech() && out.lock().unwrap().is_empty());
+        let ids: Vec<u32> = frames.try_iter().map(|(_, p)| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+        assert_eq!(ids.len(), 2, "both go to the second pass");
+        asr.on_refined(&json!({ "id": ids[0], "text": "Cuma olur mu?", "ms": 600, "audioMs": 1500 }));
+        assert!(!asr.hears_speech(), "the other one has words");
+        asr.on_refined(&json!({ "id": ids[1], "text": "Tamam, cuma.", "ms": 600, "audioMs": 1500 }));
+        assert_eq!(*out.lock().unwrap(), ["them: Cuma olur mu?", "them: Tamam, cuma."]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sentence_without_live_words_leaves_no_trace_when_the_second_pass_does_not_write_it() {
+        let shown = Arc::new(Mutex::new(vec![]));
+        let log = shown.clone();
+        let sink: SocketSink = Arc::new(move |event| {
+            if let SocketEvent::Transcript(e) = event {
+                log.lock().unwrap().push((e.is_final, e.text));
+            }
+        });
+        let new = || LocalAsrSocket::new("tr-TR".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), turkish(), sink.clone());
+        // There is none, or not yet. The words that the model took back at the end go away.
+        let asr = new();
+        asr.writes("partial", 1, "eh");
+        asr.writes("speaking", 1, "");
+        cut(&asr, 1, "");
+        assert!(!asr.hears_speech());
+        assert_eq!(std::mem::take(&mut *shown.lock().unwrap()), [(false, "eh".into()), (false, String::new())]);
+        // It refuses it, or is too late.
+        let asr = new();
+        let frames = with_refiner(&asr);
+        cut(&asr, 1, "");
+        asr.on_message(json!({ "type": "final", "channel": 1, "text": "", "speechFinal": true, "clear": false, "audio": "AAAAAA==" }), &Mutex::new(None));
+        cut(&asr, 0, "");
+        let ids: Vec<u32> = frames.try_iter().map(|(_, p)| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+        for (id, text) in [(ids[0], "Altyazı M.K."), (ids[1], "Evet.")] {
+            asr.on_refined(&json!({ "id": id, "text": text, "ms": 600, "audioMs": 1500 }));
+        }
+        let began = Instant::now();
+        asr.finish_speech(Duration::from_millis(300)).await;
+        assert!((300..1500).contains(&began.elapsed().as_millis()), "it waits for the other one, and no longer than its limit");
+        asr.ends();
+        assert!(!asr.hears_speech() && asr.queue().size() == 0);
+        assert!(shown.lock().unwrap().iter().all(|(is_final, text)| !is_final && text.is_empty()), "{shown:?}");
     }
 
     /// How long `finish_speech` took, while `during` plays the workers on their own thread.
@@ -702,7 +829,7 @@ mod tests {
         let took = finishing(&asr, 5000, |asr| {
             asr.writes("partial", 1, "Teklifi cuma günü yolluyoruz");
             asr.writes("partial", 1, "");
-            let id = asr.queue().hold(FinalText { channel: 1, text: "Teklifi cuma günü yolluyoruz".into(), speech_final: true });
+            let id = asr.queue().hold(FinalText { channel: 1, text: "Teklifi cuma günü yolluyoruz".into(), speech_final: true, clear: false });
             asr.writes("finished", 0, "");
             std::thread::sleep(Duration::from_millis(200));
             asr.on_refined(&json!({ "id": id, "text": "Teklifi cuma günü gönderiyoruz.", "ms": 200, "audioMs": 2500 }));
@@ -733,7 +860,7 @@ mod tests {
         // The X, while the second pass still works.
         let (asr, _) = engine(|_| {});
         asr.ready.store(true, Ordering::SeqCst);
-        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true });
+        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true, clear: false });
         let took = finishing(&asr, 5000, |asr| asr.close()).await;
         assert!(took < 1500, "{took} ms");
 

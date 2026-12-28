@@ -4,18 +4,19 @@
 //! `app` takes the app's own second model for the language, from the folder of the live one, on the backend that the
 //! app gives it. The list holds `path<TAB>reference`; scripts/asr_wer.py scores the output against it. One JSON line
 //! per file:
-//!   { file, live, refined, audioMs, refineMs, sentences: [{ audioMs, refineMs, waitMs, refused }] }
-//! refineMs is the model's work, waitMs the time from the end of a sentence to its better text. Of a refused sentence
-//! the live text stays, as in the app.
+//!   { file, live, refined, audioMs, refineMs, sentences: [{ live, refined, clear, endedMs, audioMs, refineMs, waitMs, refused }] }
+//! endedMs is when the sentence was finished, counted from the first sample, refineMs the model's work and waitMs the time
+//! from the end of the sentence to its better text. Of a refused sentence the live text stays, as in the app.
 //!   - as the live model gives the whole file to the second pass, also when nobody speaks in it.
 //!   ASR_BENCH_REALTIME=1 plays at the speed of speech with a faint noise as the microphone, so that the live model
 //!   works on both channels all the time: only then do the times mean anything.
+//!   ASR_BENCH_GATE=0 or 1 cuts the sentences by the live model's words or by their sound, whatever the app does.
 //!   ASR_BENCH_REFINE_BACKEND=2 runs the second pass on the graphics chip (numbers as in ffi.rs, BACKEND_*).
 
 use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::refine_model_for;
 use crate::asr_spike::read_wav_mono16;
-use crate::local_asr::replaces_live;
+use crate::local_asr::uses_refined;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -88,6 +89,7 @@ fn play(mut stdin: ChildStdin, pcm: Vec<i16>, waiting: Arc<AtomicUsize>, realtim
 
 struct Sentence {
     live: String,
+    clear: bool,
     refined: Option<String>,
     audio_ms: usize,
     refine_ms: u64,
@@ -101,15 +103,16 @@ struct Bench {
     language: &'static crate::shared::Language,
     refiner: Option<ChildStdin>,
     realtime: bool,
+    by_sound: bool,
     to: Sender<Line>,
     lines: Receiver<Line>,
 }
 
 impl Bench {
     /// Hands a finished sentence to the second pass, when there is one.
-    fn sentence(&mut self, sentences: &mut Vec<Sentence>, live: String, audio: &[i16], waiting: &AtomicUsize) -> Result<(), String> {
+    fn sentence(&mut self, sentences: &mut Vec<Sentence>, live: String, clear: bool, audio: &[i16], waiting: &AtomicUsize) -> Result<(), String> {
         let id = sentences.len() as u32;
-        sentences.push(Sentence { live, refined: None, audio_ms: audio.len() / 16, refine_ms: 0, ended: Instant::now(), wait_ms: 0 });
+        sentences.push(Sentence { live, clear, refined: None, audio_ms: audio.len() / 16, refine_ms: 0, ended: Instant::now(), wait_ms: 0 });
         if let Some(refiner) = self.refiner.as_mut() {
             waiting.fetch_add(1, Ordering::SeqCst);
             write_frame(refiner, FRAME_REFINE, &refine_payload(id, &self.language.code, audio)).map_err(text)?;
@@ -124,13 +127,15 @@ impl Bench {
         let waiting = Arc::new(AtomicUsize::new(0));
         let mut sentences = vec![];
         let mut live_worker = None;
+        let mut started = Instant::now();
         if self.live_model == "-" {
-            self.sentence(&mut sentences, String::new(), &pcm, &waiting)?;
+            self.sentence(&mut sentences, String::new(), true, &pcm, &waiting)?;
         } else {
             let threads = (cpus() / 2).clamp(2, 4); // as in local_asr.rs
-            let start = json!({ "libDir": self.lib_dir, "modelPath": self.live_model, "language": self.language.asr, "threads": threads, "keepAudio": true });
+            let start = json!({ "libDir": self.lib_dir, "modelPath": self.live_model, "language": self.language.asr, "threads": threads, "keepAudio": true, "bySound": self.by_sound });
             let (child, stdin) = start_worker(Role::Live, start, &self.to)?;
             let (waiting, realtime) = (waiting.clone(), self.realtime);
+            started = Instant::now();
             std::thread::spawn(move || play(stdin, pcm, waiting, realtime));
             live_worker = Some(child);
         }
@@ -147,7 +152,7 @@ impl Bench {
                 "final" if line["channel"] == 1 => {
                     let bytes = base64::engine::general_purpose::STANDARD.decode(line["audio"].as_str().unwrap_or("")).map_err(text)?;
                     let audio: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-                    self.sentence(&mut sentences, line["text"].as_str().unwrap_or("").into(), &audio, &waiting)?;
+                    self.sentence(&mut sentences, line["text"].as_str().unwrap_or("").into(), line["clear"] == true, &audio, &waiting)?;
                 }
                 "refined" => {
                     let s = &mut sentences[line["id"].as_u64().unwrap_or(0) as usize];
@@ -157,12 +162,13 @@ impl Bench {
                     waiting.fetch_sub(1, Ordering::SeqCst);
                 }
                 "error" => return Err(line["message"].to_string()),
-                "log" if line["message"].as_str().is_some_and(|m| m.contains("failed")) => return Err(line["message"].to_string()),
+                // As in the app, the live text stays then.
+                "log" if line["message"].as_str().is_some_and(|m| m.contains("failed")) => eprintln!("{path}: {}", line["message"]),
                 _ => {}
             }
         }
         let join = |texts: Vec<&str>| texts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-        let better = |s: &Sentence| s.refined.clone().filter(|t| !t.is_empty() && replaces_live(&self.language.code, &s.live, t, s.audio_ms as u32));
+        let better = |s: &Sentence| s.refined.clone().filter(|t| !t.is_empty() && uses_refined(&self.language.code, &s.live, t, s.audio_ms as u32, s.clear));
         let refined: Vec<Option<String>> = sentences.iter().map(better).collect();
         Ok(json!({
             "file": path,
@@ -171,6 +177,10 @@ impl Bench {
             "audioMs": audio_ms,
             "refineMs": sentences.iter().map(|s| s.refine_ms).sum::<u64>(),
             "sentences": sentences.iter().zip(&refined).map(|(s, r)| json!({
+                "live": s.live,
+                "refined": s.refined,
+                "clear": s.clear,
+                "endedMs": s.ended.duration_since(started).as_millis() as u64,
                 "audioMs": s.audio_ms,
                 "refineMs": s.refined.as_ref().map(|_| s.refine_ms),
                 "waitMs": s.refined.as_ref().map(|_| s.wait_ms as u64),
@@ -196,6 +206,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         language: crate::shared::language(language),
         refiner: None,
         realtime: std::env::var("ASR_BENCH_REALTIME").as_deref() == Ok("1"),
+        by_sound: std::env::var("ASR_BENCH_GATE").map_or_else(|_| refine_model_for(&crate::shared::language(language).code).is_some_and(|r| r.by_sound), |gate| gate == "1"),
         to,
         lines,
     };

@@ -38,6 +38,11 @@ pub trait TranscriptionSocket: Send + Sync {
     /// that. Returns when nothing is left, when it is closed, or after `limit`. Audio sent after this call is ignored.
     /// By default an engine has nothing to finish.
     async fn finish_speech(&self, _limit: Duration) {}
+    /// Somebody is speaking, or a sentence is still being written, for which there are no words yet. Only an engine that
+    /// finds speech by its sound can tell.
+    fn hears_speech(&self) -> bool {
+        false
+    }
     /// Hands on at once anything finished but still being worked on (on-device: utterances in their second pass).
     fn flush(&self) {}
     /// Hands on the words of each side's unfinished sentence as final text, and forgets them. Only right before `close`,

@@ -558,14 +558,16 @@ impl RecordingSession {
         self.state.lock().unwrap().segments.get(from..).unwrap_or_default().to_vec()
     }
 
-    /// Waits until the speaker is done: no sentence is open, and nothing came in for `quiet`, counted from this call
-    /// or from the last words after it. Waits at most `max`. The engine then hands on what it still works on.
+    /// Waits until the speaker is done: no sentence is open, also none that has no words yet, and nothing came in for
+    /// `quiet`, counted from this call or from the last words after it. Waits at most `max`. The engine then hands on
+    /// what it still works on.
     pub async fn settle(&self, quiet: Duration, max: Duration) {
         let called = Instant::now();
         loop {
             let (over, open, since) = {
                 let st = self.state.lock().unwrap();
-                (st.status == "idle", !st.open_sentences.is_empty(), st.last_words_at.map_or(called, |at| at.max(called)))
+                let open = !st.open_sentences.is_empty() || st.socket.as_ref().is_some_and(|s| s.hears_speech());
+                (st.status == "idle", open, st.last_words_at.map_or(called, |at| at.max(called)))
             };
             if over {
                 return;
@@ -924,6 +926,8 @@ pub(crate) mod tests {
         start: Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
         /// What `finish_speech` waits for, besides its limit and the end of the engine; without it nothing is left.
         last_words: Mutex<Option<oneshot::Receiver<()>>>,
+        /// Somebody speaks, and there are no words yet.
+        pub(crate) speech: AtomicBool,
         /// The limit of each `finish_speech`.
         pub(crate) finished: Mutex<Vec<Duration>>,
     }
@@ -941,7 +945,7 @@ pub(crate) mod tests {
 
     impl FakeSocket {
         fn new(sink: SocketSink) -> FakeSocket {
-            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), live: Mutex::default(), at_the_end: Mutex::new(None), start: Mutex::new(None), last_words: Mutex::new(None), finished: Mutex::default() }
+            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), live: Mutex::default(), at_the_end: Mutex::new(None), start: Mutex::new(None), last_words: Mutex::new(None), speech: AtomicBool::new(false), finished: Mutex::default() }
         }
 
         /// The engine has something left to finish until the test says that it is done.
@@ -977,6 +981,9 @@ pub(crate) mod tests {
         }
         fn send_audio(&self, pcm16: &[u8]) {
             self.audio.lock().unwrap().extend_from_slice(pcm16);
+        }
+        fn hears_speech(&self) -> bool {
+            self.speech.load(Ordering::SeqCst)
         }
         async fn finish_speech(&self, limit: Duration) {
             self.finished.lock().unwrap().push(limit);
@@ -1276,7 +1283,7 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(100));
         });
 
-        let id = queue.hold(FinalText { channel: 1, text: "live words".into(), speech_final: true });
+        let id = queue.hold(FinalText { channel: 1, text: "live words".into(), speech_final: true, clear: false });
         let handing_on = std::thread::spawn(move || queue.resolve(id, "The last words"));
         has_started.recv().unwrap();
         let meeting = session.finish().await.expect("a meeting with that sentence");
@@ -2426,6 +2433,18 @@ pub(crate) mod tests {
         live(&engine, "");
         let (took, _) = settled(&session, &engine, 100, 5000).await;
         assert!(took < 1500, "{took} ms");
+
+        // Somebody speaks, and the engine has no words for it yet.
+        engine.speech.store(true, Ordering::SeqCst);
+        let late = engine.clone();
+        let speech = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            said(&late, "It was hard.", "you", true);
+            late.speech.store(false, Ordering::SeqCst);
+        });
+        let (took, _) = settled(&session, &engine, 200, 5000).await;
+        assert!((600..2500).contains(&took), "{took} ms");
+        speech.join().unwrap();
 
         // The X while it waits.
         live(&engine, "and");
