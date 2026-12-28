@@ -57,6 +57,8 @@ Large-v3 may be a little better on read speech. In conversation it changed what 
 
 English work words in Turkish sentences, 20 sentences in a computer voice, not counted in the decision: live text 69.9 clean and 95.1 call, Turbo Q5_K_M 35.0 and 62.9, Qwen3-ASR 1.7B 42.7 and 70.6. Turbo writes "release'i deploy edip feedback", "login ekranını refactor" and "kick-off" correctly, and "task'ı", "endpoint'i" without the apostrophe. It misses "pull request'i review" and "Confluence'a".
 
+Again through the app's own choice of model and with its filter, the 60 read and 60 conversation clips: 4.4 clean and 20.8 call for read speech, 34.4 and 73.9 for conversation. That is the first round within its intervals.
+
 ## Time and memory
 
 At the speed of speech, with the live model busy on both channels: 20 clips, 23 sentences. The user's other programs were running.

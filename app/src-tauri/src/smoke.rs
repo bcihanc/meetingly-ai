@@ -3,8 +3,8 @@
 //! of a call (no microphone), asks the AI once, takes a screenshot, prints SMOKE_REPORT {json} and quits.
 //!   IGPT_SMOKE=1 IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav> MEETINGLY_USER_DATA=<temp dir> meetingly.exe
 //! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
-//! is finished with its last sample, and the report holds the stored meeting. Its text file goes to the real
-//! Documents/Meetingly, unless the profile keeps meetings on this computer.
+//! is finished with its last sample, and the report holds the stored meeting and how long Finish took (`finishMs`). The
+//! meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
 
 use crate::app::App;
 use crate::archive;
@@ -54,8 +54,11 @@ fn shots(app: Arc<App>) {
 
 /// Finish while somebody is still speaking. The stored meeting as the Meetings tab gets it, with its report when one
 /// is made.
-async fn finish_meeting(app: &App) -> Value {
-    let Some(saved) = app.session.finish().await else { return Value::Null };
+async fn finish_meeting(app: &App, report: &mut Value) -> Value {
+    let t0 = Instant::now();
+    let saved = app.session.finish().await;
+    report["finishMs"] = json!(t0.elapsed().as_millis() as u64);
+    let Some(saved) = saved else { return Value::Null };
     let settings = app.settings.get();
     let gets_report = if saved.is_local_only() { settings.private_model.is_some() } else { ai_ready(&settings) };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -108,7 +111,7 @@ pub fn start(app: Arc<App>) {
                             tokio::time::sleep(pace).await;
                         }
                         if finish {
-                            report["meeting"] = finish_meeting(&app).await;
+                            report["meeting"] = finish_meeting(&app, &mut report).await;
                             report["utterances"] = json!(heard.lock().unwrap().clone());
                         } else {
                             let deadline = Instant::now() + Duration::from_secs(20);

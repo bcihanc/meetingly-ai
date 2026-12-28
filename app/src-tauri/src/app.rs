@@ -120,17 +120,17 @@ pub fn session_started(chat: &ChatService, suggestions: &SuggestionService) {
     suggestions.reset();
 }
 
-/// Chat and suggestions follow the end of the recording session. After a normal one its chat still goes along with
-/// new questions; after a private one nothing of it does.
-pub fn session_changed(was: &str, now: &str, session: &RecordingSession, chat: &ChatService, suggestions: &SuggestionService) {
-    if was != "idle" && now == "idle" {
-        if session.is_private() {
-            chat.begin_session();
-        } else {
-            chat.reset_heard();
-        }
-        suggestions.reset();
+/// Chat and suggestions follow the end of the recording session (`was` and `now` from RecordingSession::ended). After a
+/// normal one its chat still goes along with new questions; after a private one nothing of it does, also when it turned
+/// private while Finish waited for the last sentence.
+pub fn session_changed(was: Option<bool>, now: Option<bool>, chat: &ChatService, suggestions: &SuggestionService) {
+    let Some(private) = now.filter(|_| was != now) else { return };
+    if private {
+        chat.begin_session();
+    } else {
+        chat.reset_heard();
     }
+    suggestions.reset();
 }
 
 /// A finished utterance, on whichever thread the speech engine handed it on: the on-device one reads its worker on a
@@ -144,6 +144,10 @@ pub fn utterance_heard(utterance: &Value, session: &RecordingSession, chat: &Arc
         tauri::async_runtime::spawn(chat.clone().drain());
     }
     suggestions.on_utterance();
+    // In this order, so that the press on Finish cannot come in between unnoticed.
+    if session.ended().is_some() {
+        suggestions.reset();
+    }
 }
 
 impl App {
@@ -470,18 +474,19 @@ impl App {
         self.session.events.on("started", move |_| session_started(&chat, &suggestions));
         let w = self.windows.clone();
         let me = Arc::downgrade(self);
-        let last_status = Mutex::new("idle".to_string());
+        let ended = Mutex::new(Some(false));
         self.session.events.on("state", move |state| {
             let Some(a) = me.upgrade() else { return };
             {
-                // The status as it is now: events from two threads can arrive in the wrong order.
-                let mut was = last_status.lock().unwrap();
-                let now = a.session.status();
-                session_changed(&was, &now, &a.session, &a.chat, &a.suggestions);
+                // As it is now: events from two threads can arrive in the wrong order.
+                let mut was = ended.lock().unwrap();
+                let now = a.session.ended();
+                session_changed(*was, now, &a.chat, &a.suggestions);
                 *was = now;
             }
             a.fit_panel();
-            if state["status"] == "idle" {
+            // The microphone is free as soon as Finish is pressed.
+            if state["status"] == "idle" || state["finishing"] == true {
                 a.stop_audio();
             } else {
                 a.windows.ensure("chat");
@@ -626,7 +631,8 @@ impl App {
         self.windows.send("chat", "meetings:open", json!(id));
     }
 
-    /// Quitting mid-session saves it like Finish: the meeting and its .txt now, the report on the next start. A practice
+    /// Quitting mid-session saves it like Finish, within the same 3 seconds: the meeting and its .txt now, the report on
+    /// the next start. When Finish is already at it, this waits until the meeting is stored. A practice
     /// stops speaking; it is stored, without its feedback, only when the conversation was over already.
     pub fn quit(self: &Arc<Self>) {
         crate::info!("app", "quitting");

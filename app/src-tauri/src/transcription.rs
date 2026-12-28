@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +34,10 @@ pub trait TranscriptionSocket: Send + Sync {
     fn stereo(&self) -> bool;
     async fn connect(&self) -> Result<(), String>;
     fn send_audio(&self, pcm16: &[u8]);
+    /// No more speech comes: the engine finishes the sentences it is in the middle of, and writes again what waits for
+    /// that. Returns when nothing is left, when it is closed, or after `limit`. Audio sent after this call is ignored.
+    /// By default an engine has nothing to finish.
+    async fn finish_speech(&self, _limit: Duration) {}
     /// Hands on at once anything finished but still being worked on (on-device: utterances in their second pass).
     fn flush(&self) {}
     /// Hands on the words of each side's unfinished sentence as final text, and forgets them. Only right before `close`,

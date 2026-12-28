@@ -24,6 +24,8 @@ const MAX_RECONNECTS: u32 = 5;
 /// An utterance is also closed when the speaker keeps talking this long without a pause.
 const UTTERANCE_MAX_MS: f64 = 20_000.0;
 const SETTLE_CHECK: Duration = Duration::from_millis(50);
+/// Finish, and Quit with it, waits this long at most for the last sentence.
+const FINISH_LIMIT: Duration = Duration::from_secs(3);
 
 pub type CreateSocket = Arc<dyn Fn(String, String, SocketSink) -> Arc<dyn TranscriptionSocket> + Send + Sync>;
 
@@ -84,6 +86,11 @@ impl State {
         self.status == "idle" || self.ending
     }
 
+    /// Finish waits for the last sentence. Nothing but Discard works any more.
+    fn finishing(&self) -> bool {
+        self.ending && self.status != "idle"
+    }
+
     /// This very session has not ended.
     fn runs(&self, session: u64) -> bool {
         self.session == session && !self.over()
@@ -130,6 +137,8 @@ enum Begun {
 pub struct RecordingSession {
     deps: SessionDeps,
     state: Mutex<State>,
+    /// Held by the Finish that runs until its meeting is stored, so that another one, such as that of Quit, waits.
+    finish: tokio::sync::Mutex<()>,
     me: Mutex<Weak<RecordingSession>>,
     pub events: Events,
 }
@@ -210,7 +219,7 @@ pub fn title_from_transcript(text: &str) -> String {
 
 impl RecordingSession {
     pub fn new(deps: SessionDeps) -> Arc<RecordingSession> {
-        let s = Arc::new(RecordingSession { deps, state: Mutex::new(State { status: "idle".into(), ..Default::default() }), me: Mutex::new(Weak::new()), events: Events::default() });
+        let s = Arc::new(RecordingSession { deps, state: Mutex::new(State { status: "idle".into(), ..Default::default() }), finish: Default::default(), me: Mutex::new(Weak::new()), events: Events::default() });
         *s.me.lock().unwrap() = Arc::downgrade(&s);
         s
     }
@@ -231,7 +240,7 @@ impl RecordingSession {
             "status": st.status, "startedAt": st.started_at, "notice": st.notice,
             "connected": st.socket.as_ref().map_or(false, |x| x.is_open()),
             "audioSource": if practice { "microphone" } else { s.audio_source.as_str() }, "audioDeviceId": s.audio_device_id,
-            "practice": practice
+            "practice": practice, "finishing": st.finishing()
         })
     }
 
@@ -279,6 +288,13 @@ impl RecordingSession {
         let turned = st.status != "idle" && keep_local && !st.private;
         st.private |= turned;
         turned
+    }
+
+    /// For chat and suggestions: None while a session runs, and once it is over, whether it is private. A session that
+    /// Finish still waits for is over, and can still turn private.
+    pub fn ended(&self) -> Option<bool> {
+        let st = self.state.lock().unwrap();
+        st.over().then_some(st.private)
     }
 
     /// Whether the current session, or the last one until the next start, is a practice.
@@ -342,7 +358,11 @@ impl RecordingSession {
     }
 
     pub fn pause(&self) -> Value {
-        if self.status() == "recording" && !self.is_practice() {
+        let pauses = {
+            let st = self.state.lock().unwrap();
+            st.status == "recording" && !st.ending && !st.practice
+        };
+        if pauses {
             self.set_status("paused", None);
         }
         self.state()
@@ -382,7 +402,7 @@ impl RecordingSession {
     pub fn send_audio(&self, pcm16: &[u8]) {
         let (socket, muted) = {
             let st = self.state.lock().unwrap();
-            if st.status != "recording" {
+            if st.status != "recording" || st.ending {
                 return;
             }
             (st.socket.clone(), st.muted)
@@ -422,9 +442,13 @@ impl RecordingSession {
         }
     }
 
-    /// Stop and save. None when nothing was transcribed, and for a practice, which only ends.
+    /// Stop and save. Speech after this call is not recorded; the last sentence is finished, for FINISH_LIMIT at most.
+    /// None when nothing was transcribed, for a practice, which only ends, and when the session is discarded or already
+    /// saved by another call. Every call returns only when there is nothing left to save.
     pub async fn finish(&self) -> Option<Meeting> {
-        if self.status() == "idle" {
+        let session = self.state.lock().unwrap().session;
+        let _saving = self.finish.lock().await;
+        if !self.is_still(session) {
             return None;
         }
         if self.is_practice() {
@@ -432,9 +456,20 @@ impl RecordingSession {
             return None;
         }
         self.begin_ending();
+        self.emit_state();
+        let socket = self.state.lock().unwrap().socket.clone();
+        if let Some(s) = socket {
+            s.finish_speech(FINISH_LIMIT).await;
+        }
+        if !self.is_still(session) {
+            return None; // discarded meanwhile
+        }
         self.take_last_words();
         self.sync_privacy(); // the switch may have been turned on since
         let meeting = self.to_meeting(now_ms());
+        if !self.is_still(session) {
+            return None;
+        }
         self.teardown();
         self.set_status("idle", None);
         let mut saved = meeting?;
@@ -452,6 +487,12 @@ impl RecordingSession {
             reports.after_meeting(&saved.id);
         }
         Some(saved)
+    }
+
+    /// This session is there, also while it ends.
+    fn is_still(&self, session: u64) -> bool {
+        let st = self.state.lock().unwrap();
+        st.session == session && st.status != "idle"
     }
 
     /// The session so far, saved nowhere (the transcript file is written from it every minute).
@@ -535,6 +576,18 @@ impl RecordingSession {
         if let Some(s) = socket {
             s.flush();
         }
+    }
+
+    /// `settle` after the last answer of a practice. The engine is told that no more speech comes, so it finishes the
+    /// last sentence with its second pass, and hears nothing after this.
+    pub async fn settle_for_good(&self, quiet: Duration, max: Duration) {
+        let socket = self.state.lock().unwrap().socket.clone();
+        let finish = async {
+            if let Some(s) = socket {
+                s.finish_speech(max).await;
+            }
+        };
+        tokio::join!(finish, self.settle(quiet, max));
     }
 
     /// Settings changed: when the meeting language (or the engine) differs from the running engine's, it reopens.
@@ -860,6 +913,10 @@ pub(crate) mod tests {
         pub(crate) at_the_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
         /// What `connect` waits for; without it the engine is ready at once.
         start: Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
+        /// What `finish_speech` waits for, besides its limit and the end of the engine; without it nothing is left.
+        last_words: Mutex<Option<oneshot::Receiver<()>>>,
+        /// The limit of each `finish_speech`.
+        pub(crate) finished: Mutex<Vec<Duration>>,
     }
 
     /// The newest engine the session opened.
@@ -875,7 +932,14 @@ pub(crate) mod tests {
 
     impl FakeSocket {
         fn new(sink: SocketSink) -> FakeSocket {
-            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), live: Mutex::default(), at_the_end: Mutex::new(None), start: Mutex::new(None) }
+            FakeSocket { sink, open: AtomicBool::new(false), audio: Mutex::default(), stereo: AtomicBool::new(true), live: Mutex::default(), at_the_end: Mutex::new(None), start: Mutex::new(None), last_words: Mutex::new(None), finished: Mutex::default() }
+        }
+
+        /// The engine has something left to finish until the test says that it is done.
+        pub(crate) fn has_last_words(&self) -> oneshot::Sender<()> {
+            let (done, is_done) = oneshot::channel();
+            *self.last_words.lock().unwrap() = Some(is_done);
+            done
         }
 
         fn run_at_the_end(&self) {
@@ -904,6 +968,14 @@ pub(crate) mod tests {
         }
         fn send_audio(&self, pcm16: &[u8]) {
             self.audio.lock().unwrap().extend_from_slice(pcm16);
+        }
+        async fn finish_speech(&self, limit: Duration) {
+            self.finished.lock().unwrap().push(limit);
+            let Some(mut done) = self.last_words.lock().unwrap().take() else { return };
+            let began = Instant::now();
+            while self.is_open() && began.elapsed() < limit && done.try_recv() == Err(oneshot::error::TryRecvError::Empty) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         fn flush(&self) {
             self.run_at_the_end();
@@ -1228,6 +1300,222 @@ pub(crate) mod tests {
         assert_eq!((session.segment_count(), session.transcript().as_str(), meetings.list().len()), (0, "", 0));
     }
 
+    /// Finish has been pressed, and the engine still works on the last words.
+    async fn finish_waits(session: &Arc<RecordingSession>) -> tokio::task::JoinHandle<Option<Meeting>> {
+        let s = session.clone();
+        let finish = tokio::spawn(async move { s.finish().await });
+        until("the wait", || session.state()["finishing"] == true).await;
+        finish
+    }
+
+    #[tokio::test]
+    async fn finish_completes_the_last_sentence_and_hears_nothing_after_it() {
+        for paused in [false, true] {
+            let (session, socket, meetings) = setup();
+            session.start().await.unwrap();
+            assert_eq!(session.state()["finishing"], false);
+            let engine = socket.lock().unwrap().clone().unwrap();
+            said(&engine, "The launch is in May.", "them", true);
+            live_from(&engine, "And who", "them");
+            if paused {
+                session.pause();
+            }
+            let status = session.status();
+            let done = engine.has_last_words();
+            let finish = finish_waits(&session).await;
+            assert_eq!(session.status(), status, "the page still shows the session");
+            assert!(SessionView::is_idle(&*session), "for chat and suggestions it is over");
+            session.send_audio(&[1; 8]);
+            assert!(engine.audio.lock().unwrap().is_empty(), "what is said after the press is not recorded");
+            live_from(&engine, "And who owns", "them");
+            said(&engine, "And who owns it?", "them", true);
+            assert!(meetings.list().is_empty());
+            done.send(()).unwrap();
+            assert_eq!(finish.await.unwrap().unwrap().full_transcript_text, "Them: The launch is in May. And who owns it?");
+            assert_eq!((meetings.list().len(), session.state()["finishing"].clone(), engine.is_open()), (1, json!(false), false));
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_waits_three_seconds_at_most_and_loses_nothing() {
+        let (session, socket, _m) = setup();
+        session.start().await.unwrap();
+        let engine = socket.lock().unwrap().clone().unwrap();
+        live_from(&engine, "And who owns", "them");
+        let _never = engine.has_last_words();
+        let began = Instant::now();
+        assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: And who owns");
+        assert!((2900..4500).contains(&began.elapsed().as_millis()), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn several_finishes_at_one_moment_store_the_meeting_once() {
+        for _ in 0..20 {
+            let (session, socket, meetings) = setup();
+            session.start().await.unwrap();
+            let engine = socket.lock().unwrap().clone().unwrap();
+            said(&engine, "The launch is in May.", "them", true);
+            let done = engine.has_last_words();
+            // The button, Quit and once more Quit.
+            let together = Arc::new(tokio::sync::Barrier::new(3));
+            let finishes: Vec<_> = (0..3)
+                .map(|_| {
+                    let (session, meetings, together) = (session.clone(), meetings.clone(), together.clone());
+                    tokio::spawn(async move {
+                        together.wait().await;
+                        let meeting = session.finish().await;
+                        // Quit ends the app after this.
+                        (meeting.is_some(), meetings.list().len())
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            done.send(()).unwrap();
+            let mut results = vec![];
+            for f in finishes {
+                results.push(f.await.unwrap());
+            }
+            results.sort();
+            assert_eq!(results, [(false, 1), (false, 1), (true, 1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_finish_leaves_the_next_session_alone() {
+        let (session, socket, meetings) = setup();
+        session.start().await.unwrap();
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        let done = engine.has_last_words();
+        let (first, second) = (finish_waits(&session).await, tokio::spawn({ let s = session.clone(); async move { s.finish().await } }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The next meeting begins in the very moment in which this one is over.
+        let (s, begun) = (Arc::downgrade(&session), AtomicBool::new(false));
+        session.events.on("state", move |state| {
+            if state["status"] == "idle" && !begun.swap(true, Ordering::SeqCst) {
+                futures_util::future::FutureExt::now_or_never(s.upgrade().unwrap().start());
+            }
+        });
+        done.send(()).unwrap();
+        assert!(first.await.unwrap().is_some() && second.await.unwrap().is_none());
+        assert_eq!((session.status().as_str(), meetings.list().len()), ("recording", 1));
+        said(&socket.lock().unwrap().clone().unwrap(), "Next one.", "them", true);
+        assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: Next one.");
+    }
+
+    #[tokio::test]
+    async fn the_x_while_finish_waits_discards_the_meeting_at_once() {
+        for next in [false, true] {
+            let discarded = Arc::new(Mutex::new(0));
+            let d = discarded.clone();
+            let (session, socket, meetings) = setup_hooked(None, Some(Arc::new(move || *d.lock().unwrap() += 1)));
+            session.start().await.unwrap();
+            let engine = socket.lock().unwrap().clone().unwrap();
+            said(&engine, "The launch is in May.", "them", true);
+            let _never = engine.has_last_words();
+            let finish = finish_waits(&session).await;
+            let began = Instant::now();
+            session.cancel();
+            assert_eq!((session.status().as_str(), session.segment_count(), engine.is_open()), ("idle", 0, false));
+            if next {
+                session.start().await.unwrap(); // before the first Finish has noticed
+                live_from(&socket.lock().unwrap().clone().unwrap(), "Next", "them");
+            }
+            assert!(finish.await.unwrap().is_none());
+            assert_eq!(session.segment_count(), 0, "the next meeting is in the middle of that sentence");
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+            assert_eq!((meetings.list().len(), *discarded.lock().unwrap()), (0, 1));
+            if next {
+                said(&socket.lock().unwrap().clone().unwrap(), "Next one.", "them", true);
+                assert_eq!((session.status().as_str(), session.state()["finishing"].clone()), ("recording", json!(false)));
+                assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: Next one.");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_x_while_the_last_words_come_in_leaves_the_next_session_alone() {
+        let (session, socket, meetings) = setup();
+        session.start().await.unwrap();
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        let (s, pressed) = (Arc::downgrade(&session), AtomicBool::new(false));
+        *engine.at_the_end.lock().unwrap() = Some(Arc::new(move || {
+            if !pressed.swap(true, Ordering::SeqCst) {
+                let session = s.upgrade().unwrap();
+                session.cancel();
+                futures_util::future::FutureExt::now_or_never(session.start());
+            }
+        }));
+        assert!(session.finish().await.is_none());
+        assert_eq!((session.status().as_str(), meetings.list().len()), ("recording", 0));
+        assert!(socket.lock().unwrap().clone().unwrap().is_open());
+    }
+
+    #[tokio::test]
+    async fn while_finish_waits_nothing_else_moves_the_session() {
+        let (session, socket, meetings) = setup();
+        session.start().await.unwrap();
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        let done = engine.has_last_words();
+        let finish = finish_waits(&session).await;
+        // The shortcut, a second Listen, a practice, and a new meeting language.
+        session.pause();
+        session.resume();
+        session.start().await.unwrap();
+        assert!(session.start_practice().await.is_err());
+        session.deps.settings.update(&json!({ "audioLanguage": "tr" }), Origin::Local);
+        session.sync_engine();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((session.status().as_str(), session.segment_count(), engine.is_open()), ("recording", 1, true));
+        // The engine is lost: nothing is reconnected any more.
+        (engine.sink)(SocketEvent::Close { code: 1006, reason: "gone".into(), by_us: false });
+        assert!(session.state()["notice"].is_null());
+        done.send(()).unwrap();
+        assert!(finish.await.unwrap().is_some());
+        assert_eq!((meetings.list().len(), session.status().as_str()), (1, "idle"));
+        assert!(Arc::ptr_eq(&engine, &socket.lock().unwrap().clone().unwrap()), "no other engine was opened");
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_finish_still_waits_for_is_over_for_chat_and_suggestions() {
+        for kind in ["private", "turns private", "normal"] {
+            let w = wired_to(crate::app::utterance_heard);
+            w.session.deps.settings.update(&json!({ "autoAnswer": "always", "suggestions": true }), Origin::Local);
+            keep_local(&w.session, kind == "private");
+            w.session.start().await.unwrap();
+            w.hear("What salary did you offer?");
+            until("the answer", || w.chat.history().len() == 2 && !w.chat.is_busy()).await;
+            let engine = w.socket.lock().unwrap().clone().unwrap();
+            let done = engine.has_last_words();
+            let finish = finish_waits(&w.session).await;
+            // Enough for an auto-answer and for a first suggestion while the meeting runs.
+            w.hear("And what bonus did you promise to Ada for the whole of the next year, if she stays with us until then?");
+            let nothing = |sent: &str| !sent.contains("salary") && !sent.contains("bonus");
+            let mut typed = 0;
+            if kind == "private" {
+                let sent = w.ask("Write a mail").await;
+                assert!(nothing(&sent) && !sent.contains("Noted"), "{sent}");
+                assert!(!w.chat.clone().answer_last().await);
+                typed += 1;
+            }
+            if kind == "turns private" {
+                keep_local(&w.session, true);
+            }
+            done.send(()).unwrap();
+            let meeting = finish.await.unwrap().unwrap();
+            assert_eq!(meeting.is_local_only(), kind != "normal");
+            assert!(meeting.full_transcript_text.contains("bonus"));
+            // Suggestions wait two seconds for more words.
+            tokio::time::sleep(Duration::from_millis(2300)).await;
+            assert_eq!(w.server.requests().len(), 1 + typed, "{kind}: the answer from before, and what the user typed");
+            assert_eq!(w.suggestions.state(), json!({ "topic": "", "items": [], "updating": false }));
+            let sent = w.ask("Make it shorter").await;
+            assert_eq!(nothing(&sent), kind != "normal", "{kind}: {sent}");
+        }
+    }
+
     struct Wired {
         session: Arc<RecordingSession>,
         socket: LastSocket,
@@ -1281,14 +1569,14 @@ pub(crate) mod tests {
         late: Arc<AtomicBool>,
         heard: impl Fn(&Value, &RecordingSession, &Arc<ChatService>, &Arc<SuggestionService>) + Send + Sync + 'static,
     ) {
-        let (s, c, g, was) = (Arc::downgrade(session), chat.clone(), suggestions.clone(), Mutex::new("idle".to_string()));
+        let (s, c, g, was) = (Arc::downgrade(session), chat.clone(), suggestions.clone(), Mutex::new(Some(false)));
         session.events.on("state", move |_| {
             if late.load(Ordering::SeqCst) {
                 return;
             }
             let mut was = was.lock().unwrap();
-            let now = s.upgrade().unwrap().status();
-            crate::app::session_changed(&was, &now, &s.upgrade().unwrap(), &c, &g);
+            let now = s.upgrade().unwrap().ended();
+            crate::app::session_changed(*was, now, &c, &g);
             *was = now;
         });
         let (c, g) = (chat.clone(), suggestions.clone());

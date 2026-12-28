@@ -127,6 +127,21 @@ impl<E: Engine> Segmenter<E> {
         Ok(())
     }
 
+    /// When the open sentence began, to compare the two channels. Without one it is later than any other.
+    pub fn began_ms(&self) -> f64 {
+        if self.text.is_empty() { f64::MAX } else { self.utterance_start_ms }
+    }
+
+    /// Nothing more will be said. Silence ends the open sentence as if the speaker had just stopped. Then comes what the
+    /// model has heard and not written yet, such as one short word.
+    pub fn finish(&mut self, out: &mut Vec<Event>) -> Result<(), String> {
+        let block_ms = BLOCK_SAMPLES as f64 / SAMPLE_RATE * 1000.0;
+        for _ in 0..(END_SILENCE_MS / block_ms).ceil() as usize {
+            self.push(&[0; BLOCK_SAMPLES], out)?;
+        }
+        self.end_utterance(true, out)
+    }
+
     pub fn end_utterance(&mut self, speech_final: bool, out: &mut Vec<Event>) -> Result<(), String> {
         if !self.block.is_empty() {
             let rest = std::mem::take(&mut self.block);
@@ -263,6 +278,48 @@ mod tests {
             s.push(&block(false), &mut out).unwrap();
         }
         assert_eq!(out, [partial("uh"), partial("")]);
+    }
+
+    #[test]
+    fn at_the_end_the_open_sentence_is_finished_once() {
+        let mut s = Segmenter::with_audio(Fake { words: vec!["We", "send", "it"], heard: 0, feeds_per_word: 1, feeds: 0 }, 1, true);
+        let mut out = vec![];
+        s.push(&block(true), &mut out).unwrap();
+        s.push(&block(true), &mut out).unwrap();
+        s.push(&vec![3000; 100], &mut out).unwrap(); // the last word is in a block that is not full yet
+        s.finish(&mut out).unwrap();
+        let finals: Vec<_> = out.iter().filter_map(|e| if let Event::Final { text, speech_final, audio, .. } = e { Some((text.as_str(), *speech_final, audio.as_ref().unwrap().len())) } else { None }).collect();
+        // With silence behind it for the second pass, as when somebody just stops speaking.
+        assert_eq!(finals, [("We send it", true, 2 * BLOCK_SAMPLES + 100 + 10 * BLOCK_SAMPLES)]);
+        out.clear();
+        s.finish(&mut out).unwrap();
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn at_the_end_a_word_that_the_model_had_not_written_yet_comes_out() {
+        /// Writes only what it is made to: a short word right before the end.
+        struct Late(bool);
+        impl Engine for Late {
+            fn feed(&mut self, _pcm: &[f32]) -> Result<(), String> {
+                self.0 = true;
+                Ok(())
+            }
+            fn finalize(&mut self) -> Result<String, String> {
+                Ok(if std::mem::take(&mut self.0) { "Yes.".into() } else { String::new() })
+            }
+            fn text(&mut self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn begin(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut out = vec![];
+        let mut s = Segmenter::new(Late(false), 0);
+        s.push(&block(true), &mut out).unwrap();
+        s.finish(&mut out).unwrap();
+        assert_eq!(out, [Event::Final { channel: 0, text: "Yes.".into(), speech_final: true, audio: None }]);
     }
 
     #[test]

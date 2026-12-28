@@ -619,9 +619,12 @@ impl PracticeService {
                 *view = View { phase: Phase::Preparing, n: n + 1, total: run.total, ..Default::default() };
             }
         });
+        // When no question follows, the engine need not listen any more, and can finish the last sentence at once.
+        let last = n == run.total || run.end.is_cancelled();
+        let (session, quiet, max) = (&self.deps.session, self.timing.quiet, self.timing.settle);
         tokio::select! {
             _ = run.over.cancelled() => {}
-            _ = self.deps.session.settle(self.timing.quiet, self.timing.settle) => {}
+            _ = async { if last { session.settle_for_good(quiet, max).await } else { session.settle(quiet, max).await } } => {}
         }
         true
     }
@@ -1082,6 +1085,30 @@ pub(crate) mod tests {
         r.ended().await;
         assert_eq!(r.turns(), pairs(&[("Why us?", "Answer 1"), ("Why now?", "Answer 2")]));
         assert!(r.main.requests().iter().all(|b| !b.contains("Echo") && !b.contains("loudspeaker")));
+    }
+
+    #[tokio::test]
+    async fn the_engine_finishes_the_last_answer_and_only_that_one() {
+        for end_now in [false, true] {
+            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)]);
+            r.start(if end_now { 3 } else { 2 }).await.unwrap();
+            r.answer(1, "I like the product").await;
+            r.at("answering", 2).await;
+            let engine = r.engine();
+            assert!(engine.finished.lock().unwrap().is_empty(), "more is to be said");
+            live_from(&engine, "The timing", "you");
+            let done = engine.has_last_words();
+            if end_now { r.practice.finish() } else { r.practice.next() }
+            until("the engine", || !engine.finished.lock().unwrap().is_empty()).await;
+            assert_eq!(*engine.finished.lock().unwrap(), [QUICK.settle], "the practice keeps its own limit");
+            // Later than the quiet that ends any other answer.
+            tokio::time::sleep(QUICK.quiet * 5).await;
+            assert!(r.meetings.list().is_empty());
+            r.say("The timing is right.");
+            done.send(()).unwrap();
+            r.ended().await;
+            assert_eq!(r.turns(), pairs(&[("Why us?", "I like the product"), ("Why now?", "The timing is right.")]));
+        }
     }
 
     #[tokio::test]

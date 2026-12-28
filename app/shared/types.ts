@@ -368,6 +368,8 @@ export interface SessionState {
   audioDeviceId: string
   /** A practice conversation, not a meeting: no pause, no finish, no suggestions. Rust app only. */
   practice?: boolean
+  /** Finish waits for the last sentence, 3 seconds at most. Only Discard still works. Rust app only. */
+  finishing?: boolean
 }
 
 /**

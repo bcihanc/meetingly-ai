@@ -8,8 +8,10 @@
 //!   3 stop
 //!   4 start-refine  JSON { libDir, modelPath, threads, backend }   (the second pass, in a worker of its own)
 //!   5 refine        u32 id, u8 language length, language, then 16 kHz mono 16-bit PCM
+//!   6 finish        no more speech comes: the live worker ends the open sentences, and ignores audio from here on
 //! Worker → parent: one JSON object per line on stdout:
 //!   {"type":"ready"} | {"type":"partial","channel","text"} | {"type":"final","channel","text","speechFinal","audio"?}
+//!   {"type":"finished"} after the finals that `finish` brought out
 //!   {"type":"refined","id","text","ms","audioMs"} | {"type":"error","message"} | {"type":"log","message"}
 //!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on. A refined text is empty when the
 //!   model failed or was guessing.
@@ -30,6 +32,7 @@ pub const FRAME_AUDIO: u8 = 2;
 pub const FRAME_STOP: u8 = 3;
 pub const FRAME_START_REFINE: u8 = 4;
 pub const FRAME_REFINE: u8 = 5;
+pub const FRAME_FINISH: u8 = 6;
 
 pub fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> std::io::Result<()> {
     w.write_all(&[kind])?;
@@ -89,6 +92,7 @@ pub fn worker_main() {
     let mut model: Option<engine::Model> = None;
     let mut offline: Option<engine::OfflineModel> = None;
     let mut events = Vec::new();
+    let mut finished = false;
 
     loop {
         let frame = match read_frame(&mut input) {
@@ -143,13 +147,22 @@ pub fn worker_main() {
                     let ms = started.elapsed().as_millis() as u64;
                     post(&mut out, json!({ "type": "refined", "id": id, "text": text, "ms": ms, "audioMs": pcm.len() * 1000 / segmenter::SAMPLE_RATE as usize }));
                 }
-                FRAME_AUDIO if segmenters.len() == 2 => {
+                FRAME_AUDIO if segmenters.len() == 2 && !finished => {
                     let samples: Vec<i16> = frame.1.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     let frames = samples.len() / 2;
                     let left: Vec<i16> = (0..frames).map(|i| samples[2 * i]).collect();
                     let right: Vec<i16> = (0..frames).map(|i| samples[2 * i + 1]).collect();
                     segmenters[0].push(&left, &mut events)?;
                     segmenters[1].push(&right, &mut events)?;
+                }
+                FRAME_FINISH => {
+                    finished = true;
+                    // The sentence that began first comes first.
+                    let mut sides: Vec<_> = segmenters.iter_mut().collect();
+                    sides.sort_by(|a, b| a.began_ms().total_cmp(&b.began_ms()));
+                    for s in sides {
+                        s.finish(&mut events)?;
+                    }
                 }
                 FRAME_STOP => {
                     for s in segmenters.iter_mut() {
@@ -175,6 +188,9 @@ pub fn worker_main() {
         }
         if let Err(message) = result {
             post(&mut out, json!({ "type": "error", "message": message }));
+        }
+        if frame.0 == FRAME_FINISH {
+            post(&mut out, json!({ "type": "finished" }));
         }
         if frame.0 == FRAME_STOP {
             if !segmenters.is_empty() {

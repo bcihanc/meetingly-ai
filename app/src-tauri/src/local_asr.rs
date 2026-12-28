@@ -3,7 +3,7 @@
 //! out as final (the live words stay the streaming model's). If that is slow, fails or writes what nobody said, the
 //! live text goes out.
 
-use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
+use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_FINISH, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::{AsrModel, RefineOptions};
 use crate::i18n::{t, tv};
 use crate::refine_queue::{FinalText, RefineQueue};
@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const FINISH_CHECK: Duration = Duration::from_millis(20);
 
 static LIB_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -96,7 +97,7 @@ fn refine_start(refine: &RefineOptions) -> Vec<u8> {
     json!({ "libDir": native_lib_dir(), "modelPath": refine.model_path, "threads": threads, "backend": refine.backend }).to_string().into_bytes()
 }
 
-/// The first worker that a new copy of the app starts takes 16 s on a Mac, because macOS compiles the code for the
+/// The first worker that a new copy of the app starts can take 16 s on a Mac, because macOS compiles the code for the
 /// graphics chip. This one does it on a second of silence, so that the first meeting does not have to.
 pub fn warm_up(refine: &RefineOptions) {
     let started = Instant::now();
@@ -171,6 +172,8 @@ pub struct LocalAsrSocket {
     refiner_ready: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     closed_by_us: Arc<AtomicBool>,
+    /// The live worker has given out everything it heard before `finish_speech`.
+    finished: AtomicBool,
     /// The words of each side's unfinished sentence, in the order the sentences began.
     live: Mutex<Vec<(u8, String)>>,
     /// Held while something that the live worker wrote is taken in, so that the end finds a sentence live, waiting or
@@ -196,6 +199,7 @@ impl LocalAsrSocket {
             refiner_ready: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(false)),
             closed_by_us: Arc::new(AtomicBool::new(false)),
+            finished: AtomicBool::new(false),
             live: Mutex::default(),
             given_out: Mutex::new(false),
             queue: OnceLock::new(),
@@ -261,6 +265,7 @@ impl LocalAsrSocket {
                 let f = FinalText { channel, text: msg["text"].as_str().unwrap_or("").to_string(), speech_final: msg["speechFinal"] == true };
                 self.on_final(f, audio);
             }
+            "finished" => self.finished.store(true, Ordering::SeqCst),
             "error" => {
                 let message = msg["message"].as_str().unwrap_or("speech recognition failed").to_string();
                 if let Some(tx) = ready_tx.lock().unwrap().take() {
@@ -433,6 +438,19 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
             let even = pcm16.len() - pcm16.len() % 4;
             w.send(FRAME_AUDIO, pcm16[..even].to_vec());
         }
+    }
+
+    async fn finish_speech(&self, limit: Duration) {
+        let began = Instant::now();
+        if let Some(w) = self.child.lock().unwrap().as_ref().filter(|_| self.ready.load(Ordering::SeqCst)) {
+            w.send(FRAME_FINISH, vec![]);
+        }
+        // In this order: the live worker's last sentences wait for their second pass before it says that it is finished.
+        let working = || (self.ready.load(Ordering::SeqCst) && !self.finished.load(Ordering::SeqCst)) || self.queue().size() > 0;
+        while working() && !self.closed_by_us.load(Ordering::SeqCst) && began.elapsed() < limit {
+            tokio::time::sleep(FINISH_CHECK).await;
+        }
+        crate::info!("asr", "last words after {} ms", began.elapsed().as_millis());
     }
 
     fn flush(&self) {
@@ -633,5 +651,68 @@ mod tests {
         let id = wait(&asr);
         asr.on_refined(&json!({ "id": id, "text": made_up, "ms": 600, "audioMs": 2500 }));
         assert_eq!(*out.lock().unwrap(), ["them: Altyazı M.K."]);
+    }
+
+    /// How long `finish_speech` took, while `during` plays the workers on their own thread.
+    async fn finishing(asr: &Arc<LocalAsrSocket>, limit: u64, during: impl FnOnce(&Arc<LocalAsrSocket>) + Send + 'static) -> u128 {
+        let (workers, began) = (asr.clone(), Instant::now());
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            during(&workers);
+        });
+        asr.finish_speech(Duration::from_millis(limit)).await;
+        let took = began.elapsed().as_millis();
+        tokio::task::spawn_blocking(move || thread.join().unwrap()).await.unwrap();
+        took
+    }
+
+    #[tokio::test]
+    async fn finishing_waits_for_both_workers() {
+        let (asr, out) = engine_with(turkish(), |_| {});
+        asr.ready.store(true, Ordering::SeqCst);
+        asr.writes("partial", 1, "Teklifi cuma günü");
+        let took = finishing(&asr, 5000, |asr| {
+            asr.writes("partial", 1, "Teklifi cuma günü yolluyoruz");
+            asr.writes("partial", 1, "");
+            let id = asr.queue().hold(FinalText { channel: 1, text: "Teklifi cuma günü yolluyoruz".into(), speech_final: true });
+            asr.writes("finished", 0, "");
+            std::thread::sleep(Duration::from_millis(200));
+            asr.on_refined(&json!({ "id": id, "text": "Teklifi cuma günü gönderiyoruz.", "ms": 200, "audioMs": 2500 }));
+        })
+        .await;
+        assert!((300..2000).contains(&took), "{took} ms");
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), ["them: Teklifi cuma günü gönderiyoruz."], "once, and written by the better model");
+    }
+
+    #[tokio::test]
+    async fn finishing_ends_at_its_limit_when_the_engine_goes_or_when_it_is_closed() {
+        // The computer is too slow: what is live goes on, as without the wait.
+        let (asr, out) = engine(|_| {});
+        asr.ready.store(true, Ordering::SeqCst);
+        asr.writes("partial", 1, "We ship in");
+        let took = finishing(&asr, 400, |_| {}).await;
+        assert!((400..1500).contains(&took), "{took} ms");
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), ["them: We ship in"]);
+
+        // The live worker stops by itself.
+        let (asr, _) = engine(|_| {});
+        asr.ready.store(true, Ordering::SeqCst);
+        let took = finishing(&asr, 5000, |asr| asr.ready.store(false, Ordering::SeqCst)).await;
+        assert!(took < 1500, "{took} ms");
+
+        // The X, while the second pass still works.
+        let (asr, _) = engine(|_| {});
+        asr.ready.store(true, Ordering::SeqCst);
+        asr.queue().hold(FinalText { channel: 1, text: "It is forty.".into(), speech_final: true });
+        let took = finishing(&asr, 5000, |asr| asr.close()).await;
+        assert!(took < 1500, "{took} ms");
+
+        // An engine that is not ready, or not any more, has nothing to finish.
+        let (asr, _) = engine(|_| {});
+        let began = Instant::now();
+        asr.finish_speech(Duration::from_secs(5)).await;
+        assert!(began.elapsed() < Duration::from_millis(500));
     }
 }

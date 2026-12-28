@@ -94,7 +94,7 @@ export function PanelWindow() {
             <TabButton active={tab === "answers"} onClick={() => choose("answers")}>{t("Answers")}</TabButton>
             <TabButton active={tab === "transcript"} onClick={() => choose("transcript")}>
               {t("Transcript")}
-              {session.status === "recording" && <span className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />}
+              {session.status === "recording" && !session.finishing && <span className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />}
             </TabButton>
             <TabButton active={tab === "meetings"} onClick={() => choose("meetings")}>{t("Meetings")}</TabButton>
             <TabButton active={tab === "settings"} onClick={() => choose("settings")}>{t("Settings")}</TabButton>

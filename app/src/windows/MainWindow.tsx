@@ -76,33 +76,39 @@ export function MainWindow() {
           </Button>
         ) : (
           <div className="flex items-center gap-1">
-            {/* The timer doubles as the live-transcript toggle: closing that window must not strand the session. */}
-            <Button
-              variant={showing("transcript") ? "secondary" : "ghost"}
-              size="md"
-              className={cn("gap-1.5 text-xs tabular-nums", live ? "text-rose-300" : "text-white/70")}
-              onClick={() => api.invoke("panel:toggle", "transcript")}
-              title={showing("transcript") ? t("Hide the live transcript") : t("Show the live transcript")}
-            >
-              <Dot className={cn(live && "animate-pulse bg-rose-400", paused && "bg-amber-400", connecting && "animate-pulse bg-sky-400")} />
-              {elapsed}
-              <Captions className="h-4 w-4 opacity-80" />
-            </Button>
-            {session.practice && <span className="px-1 text-xs font-medium text-white/70">{t("Practice")}</span>}
-            {live && !session.practice && (
-              <Button variant="ghost" size="icon" onClick={() => run(() => api.invoke("session:pause"))} title={t("Pause")}>
-                <Pause className="h-4 w-4" />
-              </Button>
-            )}
-            {paused && !session.practice && (
-              <Button variant="ghost" size="icon" onClick={() => run(() => api.invoke("session:resume"))} title={t("Resume")}>
-                <Play className="h-4 w-4" />
-              </Button>
-            )}
-            {!session.practice && (
-              <Button variant="ghost" size="icon" className="text-emerald-300 hover:text-emerald-200" onClick={finish} title={t("Finish and save meeting")}>
-                <Check className="h-4 w-4" />
-              </Button>
+            {session.finishing ? (
+              <span role="status" className="px-2 text-xs font-medium text-white/70">{t("Finishing…")}</span>
+            ) : (
+              <>
+                {/* The timer doubles as the live-transcript toggle: closing that window must not strand the session. */}
+                <Button
+                  variant={showing("transcript") ? "secondary" : "ghost"}
+                  size="md"
+                  className={cn("gap-1.5 text-xs tabular-nums", live ? "text-rose-300" : "text-white/70")}
+                  onClick={() => api.invoke("panel:toggle", "transcript")}
+                  title={showing("transcript") ? t("Hide the live transcript") : t("Show the live transcript")}
+                >
+                  <Dot className={cn(live && "animate-pulse bg-rose-400", paused && "bg-amber-400", connecting && "animate-pulse bg-sky-400")} />
+                  {elapsed}
+                  <Captions className="h-4 w-4 opacity-80" />
+                </Button>
+                {session.practice && <span className="px-1 text-xs font-medium text-white/70">{t("Practice")}</span>}
+                {live && !session.practice && (
+                  <Button variant="ghost" size="icon" onClick={() => run(() => api.invoke("session:pause"))} title={t("Pause")}>
+                    <Pause className="h-4 w-4" />
+                  </Button>
+                )}
+                {paused && !session.practice && (
+                  <Button variant="ghost" size="icon" onClick={() => run(() => api.invoke("session:resume"))} title={t("Resume")}>
+                    <Play className="h-4 w-4" />
+                  </Button>
+                )}
+                {!session.practice && (
+                  <Button variant="ghost" size="icon" className="text-emerald-300 hover:text-emerald-200" onClick={finish} title={t("Finish and save meeting")}>
+                    <Check className="h-4 w-4" />
+                  </Button>
+                )}
+              </>
             )}
             <Button variant="ghost" size="icon" className="text-white/50" onClick={() => run(() => api.invoke("session:cancel"))} title={t("Discard session")}>
               <X className="h-4 w-4" />
