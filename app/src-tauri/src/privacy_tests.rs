@@ -564,6 +564,7 @@ async fn the_log_holds_no_words_of_what_the_disk_lost_or_refused() {
     write("documents.json", r#"[{"id":"d","name":"PISTACHIO cv.pdf","text":"PISTACHIO","enabled":"PISTACHIO"}]"#);
     write("meetings.json", r#"[{"id":"r","title":"PISTACHIO","duration":"PISTACHIO"}]"#);
     write("unfinished-x.json", r#"{"id":"x","startTime":"PISTACHIO"}"#);
+    std::fs::create_dir(dir.join("transcripts").join("2026-12-28 14-05 PISTACHIO.txt.tmp")).unwrap(); // half a file that something holds
     let w = world_in(&dir);
     let back = w.unfinished.recover(&w.meetings, false);
     assert!(back.len() == 1 && back[0].is_local_only() && back[0].full_transcript_text.contains("PISTACHIO"), "{back:?}");
@@ -593,7 +594,8 @@ async fn the_log_holds_no_words_of_what_the_disk_lost_or_refused() {
     }
     for (scope, about) in [
         ("[session]", "could not delete an earlier transcript file"), ("[session]", "could not save the transcript so far"), ("[session]", "could not save the transcript file"),
-        ("[session]", "the unfinished meeting cannot be read"), ("[session]", "a meeting that was not finished is in the archive now"), ("[meetings]", "a record cannot be read"), ("[ipc]", "documents:add"),
+        ("[session]", "the unfinished meeting cannot be read"), ("[session]", "a meeting that was not finished is in the archive now"), ("[meetings]", "a record cannot be read"), ("[disk]", "a half written file could not be removed"),
+        ("[ipc]", "documents:add"),
     ] {
         assert!(lines.iter().any(|l| l.contains(scope) && l.contains(about)), "nothing was logged about {scope} {about}");
     }
