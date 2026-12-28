@@ -118,12 +118,13 @@ fn section(text: &str, name: &str) -> String {
 /// before a small letter is part of the text ("3. çeyrek", the third quarter), unless the line is one of a list and
 /// starts with it.
 pub(crate) fn without_list_mark(line: &str, in_list: bool) -> &str {
-    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\s>#*•\-–]+|\d{1,2}[.)]\s+)").unwrap());
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\s>#*•\-–]+|\d{1,2}[.)]\s*)").unwrap());
     let (mut rest, mut marked) = (line, !in_list);
     while let Some(mark) = MARK.find(rest) {
         let after = &rest[mark.end()..];
         let number = mark.as_str().starts_with(|c: char| c.is_ascii_digit());
-        if number && marked && after.starts_with(char::is_lowercase) {
+        // With a digit behind the point it is one number: "12.000".
+        if number && (after.starts_with(|c: char| c.is_ascii_digit()) || (marked && after.starts_with(char::is_lowercase))) {
             break;
         }
         marked |= !mark.as_str().trim().is_empty();
@@ -396,12 +397,12 @@ mod tests {
 
     #[test]
     fn a_point_keeps_the_number_it_starts_with() {
-        let text = "**TITLE:**\n“3. çeyrek planı”\n\n**DECISIONS:**\n- 15 Şubat’ta demo\n- 12.000 adet sipariş\n- 3. çeyrekte yeni sürüm\n* %20 indirim\n1. Bütçe onaylandı\n2) Ekip büyüyor\n- 3. Test ortamı taşınacak\n4 yeni sunucu\n1. 预算";
+        let text = "**TITLE:**\n“3. çeyrek planı”\n\n**DECISIONS:**\n- 15 Şubat’ta demo\n- 12.000 adet sipariş\n- 3. çeyrekte yeni sürüm\n* %20 indirim\n1. Bütçe onaylandı\n2)Ekip büyüyor\n- 3. Test ortamı taşınacak\n4 yeni sunucu\n1. 预算\n1.5 milyon lira";
         let report = parse_report(text, "tr");
         assert_eq!(report["title"], "3. çeyrek planı");
         assert_eq!(
             report["decisions"],
-            json!(["15 Şubat’ta demo", "12.000 adet sipariş", "3. çeyrekte yeni sürüm", "%20 indirim", "Bütçe onaylandı", "Ekip büyüyor", "Test ortamı taşınacak", "4 yeni sunucu", "预算"])
+            json!(["15 Şubat’ta demo", "12.000 adet sipariş", "3. çeyrekte yeni sürüm", "%20 indirim", "Bütçe onaylandı", "Ekip büyüyor", "Test ortamı taşınacak", "4 yeni sunucu", "预算", "1.5 milyon lira"])
         );
     }
 
