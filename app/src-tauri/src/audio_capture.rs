@@ -16,7 +16,6 @@
 use crate::i18n::t;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
-use std::any::Any;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,12 +202,31 @@ struct Opened {
     id: String,
     inbox: Arc<Mutex<Inbox>>,
     rate: u32,
+    /// The rate that it named itself.
+    named: u32,
     /// It delivers all the time, also silence, and may name a rate that it does not have (a Mac's tap).
     steady: bool,
     /// Another rate that was counted once. A gap in the sound can look like that, so it takes two counts.
     suspected: Option<u32>,
     /// Stops when it is dropped.
-    _stream: Box<dyn Any>,
+    stream: Box<dyn Stream>,
+}
+
+/// What a device is listened to with.
+trait Stream {
+    /// What has gone wrong with it that nobody has reported. `rate`: the one that it said at the opening.
+    fn trouble(&self, _rate: u32) -> Option<String> {
+        None
+    }
+}
+
+impl Stream for cpal::Stream {}
+
+#[cfg(target_os = "macos")]
+impl Stream for crate::system_tap::SystemTap {
+    fn trouble(&self, rate: u32) -> Option<String> {
+        crate::system_tap::SystemTap::trouble(self, rate)
+    }
 }
 
 /// The sound devices of the computer. The tests have their own.
@@ -265,7 +283,7 @@ impl Devices for Computer {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stream = open_input(&device, config, inbox.clone())?;
         crate::info!("audio", "{side:?}: {} at {rate} Hz", device_name(&device));
-        Ok(Opened { id, inbox, rate, steady: false, suspected: None, _stream: Box::new(stream) })
+        Ok(Opened { id, inbox, rate, named: rate, steady: false, suspected: None, stream: Box::new(stream) })
     }
 }
 
@@ -283,7 +301,7 @@ fn open_tap() -> Result<Opened, String> {
         }
     }))?;
     crate::info!("audio", "System: a tap at {rate} Hz");
-    Ok(Opened { id, inbox, rate, steady: true, suspected: None, _stream: Box::new(tap) })
+    Ok(Opened { id, inbox, rate, named: rate, steady: true, suspected: None, stream: Box::new(tap) })
 }
 
 /// The channels of each frame averaged.
@@ -383,8 +401,9 @@ impl Input {
     /// Whether the open stream brings nothing more.
     fn is_lost(&self, pace: &Pace) -> bool {
         let Some(open) = &self.open else { return false };
+        let trouble = open.stream.trouble(open.named);
         let inbox = open.inbox.lock().unwrap();
-        if let Some(why) = &inbox.lost {
+        if let Some(why) = inbox.lost.as_ref().or(trouble.as_ref()) {
             crate::warn!("audio", "{:?} lost: {why}", self.side);
             return true;
         }
@@ -425,8 +444,9 @@ impl Input {
                     if self.refused.as_ref() != Some(&refused) {
                         crate::warn!("audio", "{:?} cannot be opened: {refused}", self.side);
                     }
-                    // The old output plays nothing any more. An old microphone still hears the user.
-                    if self.side == Side::System {
+                    // The old output plays nothing any more. An old microphone still hears the user, and an old tap
+                    // hears every output.
+                    if self.side == Side::System && !self.open.as_ref().is_some_and(|open| open.steady) {
                         changed |= self.open.take().is_some();
                     }
                     let wait = self.failed.take().filter(|failed| failed.id == id).map_or(pace.retry, |failed| (failed.wait * 2).min(pace.retry_max));
@@ -1002,8 +1022,21 @@ pub(crate) mod tests {
         /// Microphones that give digital silence.
         muted: Vec<&'static str>,
         breaking: Vec<&'static str>,
+        /// Whether the other side is a tap.
+        steady: bool,
+        /// Of all devices.
+        rate: Rate,
         /// How often each was tried.
         tries: HashMap<&'static str, usize>,
+    }
+
+    #[derive(PartialEq)]
+    struct Rate(u32);
+
+    impl Default for Rate {
+        fn default() -> Rate {
+            Rate(16_000)
+        }
     }
 
     #[derive(Clone, Default)]
@@ -1014,6 +1047,12 @@ pub(crate) mod tests {
 
     /// Takes its stream away when the capture lets go of it.
     struct FakeStream(Arc<Mutex<Desk>>, Arc<Mutex<Inbox>>);
+
+    impl Stream for FakeStream {
+        fn trouble(&self, rate: u32) -> Option<String> {
+            (self.0.lock().unwrap().rate != Rate(rate)).then(|| "another rate".into())
+        }
+    }
 
     impl Drop for FakeStream {
         fn drop(&mut self) {
@@ -1049,7 +1088,7 @@ pub(crate) mod tests {
                 inbox.lock().unwrap().report(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
             }
             desk.streams.push((id, inbox.clone()));
-            Ok(Opened { id: id.into(), inbox: inbox.clone(), rate: 16_000, steady: false, suspected: None, _stream: Box::new(FakeStream(self.desk.clone(), inbox)) })
+            Ok(Opened { id: id.into(), inbox: inbox.clone(), rate: desk.rate.0, named: desk.rate.0, steady: desk.steady, suspected: None, stream: Box::new(FakeStream(self.desk.clone(), inbox)) })
         }
     }
 
@@ -1449,6 +1488,33 @@ pub(crate) mod tests {
         t.desk(|desk| { desk.devices.insert("headset", true); });
         t.is_on(&["built-in", "headset"]).await;
         until("all well", || t.notice().is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_still_hears_every_output_stays_when_a_new_one_cannot_be_made() {
+        let t = listen("both", "", QUICK, &ALL).unwrap();
+        t.desk(|desk| desk.steady = true);
+        t.desk(|desk| desk.output = "airpods");
+        t.is_on(&["airpods", "built-in"]).await;
+        t.desk(|desk| {
+            desk.devices.insert("headset", false); // cannot be opened
+            desk.output = "headset";
+        });
+        until("some tries", || t.devices.desk.lock().unwrap().tries.get("headset").is_some_and(|n| *n >= 3)).await;
+        assert_eq!((t.open(), t.notice()), (vec!["airpods", "built-in"], None));
+        t.desk(|desk| { desk.devices.insert("headset", true); });
+        t.is_on(&["built-in", "headset"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_rate_changes_without_a_word_is_opened_again() {
+        let t = listen("system", "", QUICK, &ALL).unwrap();
+        t.is_on(&["speakers"]).await;
+        t.desk(|desk| desk.rate = Rate(24_000));
+        until("another opening", || t.devices.desk.lock().unwrap().tries["speakers"] >= 2).await;
+        let tries = t.devices.desk.lock().unwrap().tries["speakers"];
+        tokio::time::sleep(QUICK.look * 5).await;
+        assert_eq!((t.open(), t.devices.desk.lock().unwrap().tries["speakers"]), (vec!["speakers"], tries), "once is enough");
     }
 
     #[test]

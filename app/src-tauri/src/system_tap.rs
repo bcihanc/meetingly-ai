@@ -25,6 +25,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSOperatingSystemVersion
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Gets the sound, as interleaved samples and their number of channels, on Core Audio's own thread.
@@ -70,11 +71,15 @@ fn check(what: &str, status: i32) -> Result<(), String> {
 /// The tap and the device that it is read through. Both go when this is dropped.
 pub struct SystemTap(Parts);
 
+/// What the reader hands the sound to. Emptied before the tap is taken back: a stop that fails or hangs leaves a reader
+/// that still runs.
+type Outlet = Mutex<Option<Take>>;
+
 struct Parts {
     tap: AudioObjectID,
     device: AudioObjectID,
     reader: AudioDeviceIOProcID,
-    take: *mut Take,
+    outlet: *mut Outlet,
 }
 
 // Safety: the pointer is owned here, and Core Audio calls the function behind it on a thread of its own anyway.
@@ -93,7 +98,7 @@ impl SystemTap {
         }
         OPEN.fetch_add(1, Ordering::SeqCst);
         // From here on every way out takes back what was made.
-        let mut made = SystemTap(Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, take: std::ptr::null_mut() });
+        let mut made = SystemTap(Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, outlet: std::ptr::null_mut() });
         let pid = std::process::id() as i32;
         let own = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslatePIDToProcessObject, Some(&pid), kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown);
         let own: Vec<_> = own.into_iter().map(NSNumber::new_u32).collect();
@@ -135,10 +140,18 @@ impl SystemTap {
         rate(self.0.device)
     }
 
+    /// What has become of the device since then. It is there and at this rate, or it has to be made again.
+    pub fn trouble(&self, rate: u32) -> Option<String> {
+        if property(self.0.device, kAudioDevicePropertyDeviceIsAlive, None, 0u32) != Some(1) {
+            return Some("the device of the tap is gone".into());
+        }
+        self.rate().filter(|now| *now != rate).map(|now| format!("the tap is at {now} Hz now"))
+    }
+
     pub fn listen(&mut self, take: Take) -> Result<(), String> {
-        self.0.take = Box::into_raw(Box::new(take));
-        // Safety: `take` stays until the reader is gone (`Parts::undo`).
-        check("the reader", unsafe { AudioDeviceCreateIOProcID(self.0.device, Some(read), self.0.take.cast(), NonNull::from(&mut self.0.reader)) })?;
+        self.0.outlet = Box::into_raw(Box::new(Mutex::new(Some(take))));
+        // Safety: the outlet stays until the reader is gone (`Parts::undo`).
+        check("the reader", unsafe { AudioDeviceCreateIOProcID(self.0.device, Some(read), self.0.outlet.cast(), NonNull::from(&mut self.0.reader)) })?;
         check("the start", unsafe { AudioDeviceStart(self.0.device, self.0.reader) })
     }
 }
@@ -164,8 +177,8 @@ fn composition(tap: Retained<NSString>) -> Retained<NSDictionary<NSString, AnyOb
 }
 
 /// Called by Core Audio for every piece of sound.
-unsafe extern "C-unwind" fn read(_: AudioObjectID, _: NonNull<AudioTimeStamp>, input: NonNull<AudioBufferList>, _: NonNull<AudioTimeStamp>, _: NonNull<AudioBufferList>, _: NonNull<AudioTimeStamp>, take: *mut c_void) -> i32 {
-    // Safety: the list has as many buffers as it says, each with 32-bit floats, and `take` is from `listen`.
+unsafe extern "C-unwind" fn read(_: AudioObjectID, _: NonNull<AudioTimeStamp>, input: NonNull<AudioBufferList>, _: NonNull<AudioTimeStamp>, _: NonNull<AudioBufferList>, _: NonNull<AudioTimeStamp>, outlet: *mut c_void) -> i32 {
+    // Safety: the list has as many buffers as it says, each with 32-bit floats, and `outlet` is from `listen`.
     unsafe {
         let count = input.as_ref().mNumberBuffers as usize;
         if count > 0 {
@@ -173,7 +186,9 @@ unsafe extern "C-unwind" fn read(_: AudioObjectID, _: NonNull<AudioTimeStamp>, i
             let buffer = &*(&raw const (*input.as_ptr()).mBuffers).cast::<objc2_core_audio_types::AudioBuffer>().add(count - 1);
             if !buffer.mData.is_null() {
                 let samples = std::slice::from_raw_parts(buffer.mData.cast::<f32>(), buffer.mDataByteSize as usize / size_of::<f32>());
-                (*take.cast::<Take>())(samples, buffer.mNumberChannels.max(1) as usize);
+                if let Some(take) = (*outlet.cast::<Outlet>()).lock().ok().as_deref().and_then(Option::as_ref) {
+                    take(samples, buffer.mNumberChannels.max(1) as usize);
+                }
             }
         }
     }
@@ -181,22 +196,28 @@ unsafe extern "C-unwind" fn read(_: AudioObjectID, _: NonNull<AudioTimeStamp>, i
 }
 
 impl Parts {
+    /// Nothing is handed on after this, whatever the reader does.
+    fn close(&self) {
+        // Safety: it is from `listen` and still there.
+        if let Some(Ok(mut take)) = unsafe { self.outlet.as_ref() }.map(Mutex::lock) {
+            *take = None;
+        }
+    }
+
     fn undo(self) {
         // Safety: each of these was made in `make` or `listen`, or is still the empty value. In this order the reader is
         // gone before what it writes to.
         unsafe {
-            if self.reader.is_some() {
-                AudioDeviceStop(self.device, self.reader);
-                AudioDeviceDestroyIOProcID(self.device, self.reader);
-            }
+            let stopped = self.reader.is_none() || [AudioDeviceStop(self.device, self.reader), AudioDeviceDestroyIOProcID(self.device, self.reader)] == [0, 0];
             if self.device != kAudioObjectUnknown {
                 AudioHardwareDestroyAggregateDevice(self.device);
             }
             if self.tap != kAudioObjectUnknown {
                 AudioHardwareDestroyProcessTap(self.tap);
             }
-            if !self.take.is_null() {
-                drop(Box::from_raw(self.take));
+            // A reader that did not stop may look at it once more. It is a few bytes, and then they stay.
+            if stopped && !self.outlet.is_null() {
+                drop(Box::from_raw(self.outlet));
             }
         }
     }
@@ -204,8 +225,9 @@ impl Parts {
 
 impl Drop for SystemTap {
     fn drop(&mut self) {
-        let nothing = Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, take: std::ptr::null_mut() };
+        let nothing = Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, outlet: std::ptr::null_mut() };
         let parts = std::mem::replace(&mut self.0, nothing);
+        parts.close();
         // On a thread of its own: these calls can hang when a headset is gone, and whoever drops this has the microphone
         // to look after.
         let undone = std::thread::Builder::new().name("audio-tap-end".into()).spawn(move || {
@@ -230,7 +252,7 @@ pub fn wait_until_gone(limit: Duration) {
 mod tests {
     use super::*;
     use objc2_core_audio_types::AudioBuffer;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[test]
     fn the_tap_is_read_through_a_private_device_that_holds_nothing_else() {
@@ -260,18 +282,25 @@ mod tests {
         let mut list = List { count: 2, buffers: [buffer(&mut microphone, 1), buffer(&mut tap, 2)] };
         let heard = Arc::new(Mutex::new(vec![]));
         let log = heard.clone();
-        let mut take: Take = Box::new(move |samples, channels| log.lock().unwrap().push((samples.to_vec(), channels)));
-        let mut call = |list: &mut List| {
-            let (list, take) = (NonNull::from(list).cast(), std::ptr::from_mut(&mut take).cast());
+        let outlet: Outlet = Mutex::new(Some(Box::new(move |samples, channels| log.lock().unwrap().push((samples.to_vec(), channels)))));
+        let parts = Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, outlet: Box::into_raw(Box::new(outlet)) };
+        let call = |list: &mut List| {
+            let list = NonNull::from(list).cast();
             let now = NonNull::dangling(); // not looked at
-            assert_eq!(unsafe { read(0, now, list, now, list, now, take) }, 0);
+            assert_eq!(unsafe { read(0, now, list, now, list, now, parts.outlet.cast()) }, 0);
         };
         call(&mut list);
-        list.buffers[1].mData = std::ptr::null_mut();
+        let samples = std::mem::replace(&mut list.buffers[1].mData, std::ptr::null_mut());
         call(&mut list);
         list.count = 0;
         call(&mut list);
         assert_eq!(*heard.lock().unwrap(), [(vec![0.1, 0.3, 0.2, 0.4], 2)]);
+        // A reader that goes on after the end finds nobody, and what it handed the sound to is free.
+        (list.count, list.buffers[1].mData) = (2, samples);
+        parts.close();
+        call(&mut list);
+        assert_eq!((heard.lock().unwrap().len(), Arc::strong_count(&heard)), (1, 1));
+        parts.undo();
     }
 
     /// Makes a real tap and its device, and takes both back. It does not listen, so macOS asks nothing and records
@@ -287,7 +316,8 @@ mod tests {
         println!("the output: {:?}\nbefore: {before:?}", output());
         let tap = SystemTap::make().unwrap();
         println!("while it is there: {:?}, at {:?} Hz, {:?}", ours(), tap.rate(), tap.format());
-        assert_eq!((ours().len(), tap.rate().is_some()), (before.len() + 1, true));
+        let rate = tap.rate().unwrap();
+        assert_eq!((ours().len(), tap.trouble(rate), tap.trouble(rate + 1)), (before.len() + 1, None, Some(format!("the tap is at {rate} Hz now"))));
         assert_eq!(theirs(), seen, "nobody else sees it");
         let microphones: Vec<_> = crate::audio_capture::list_inputs().into_iter().map(|input| input.label).collect();
         println!("microphones to choose: {microphones:?}");
