@@ -1,6 +1,8 @@
 //! The title of a meeting before it has a report: its first sentence that says something.
 
 use crate::i18n::{lower, t};
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 const MIN_CHARS: usize = 6;
 const MAX_CHARS: usize = 60;
@@ -11,11 +13,24 @@ const CUT_CHARS: usize = 57;
 const BEFORE_A_NAME: [&str; 9] = ["av", "bkz", "doç", "dr", "ltd", "prof", "sn", "yrd", "örn"];
 /// These end a sentence only when the next one starts with a capital.
 const OFTEN_LAST: [&str; 4] = ["vb", "vd", "vs", "şti"];
-/// Turkish sentences made of nothing else are greetings.
-const GREETING: [&str; 24] = [
-    "akşamlar", "alo", "arkadaşlar", "bulduk", "çalışmalar", "evet", "geceler", "geldin", "geldiniz", "günaydın", "günler", "hepinize", "herkese", "hoş",
-    "iyi", "iyiyim", "merhaba", "merhabalar", "nasılsın", "nasılsınız", "sabahlar", "selam", "selamlar", "tekrar",
-];
+/// The words that Turkish calls begin with: greetings, whether everybody is there and can hear, and the recording. A
+/// sentence made of nothing else says nothing about the meeting.
+const OPENING: &str = "
+    merhaba merhabalar selam selamlar günaydın tünaydın iyi günler akşamlar geceler sabahlar haftalar çalışmalar hoş geldin geldiniz bulduk buldum
+    herkese hepinize hepiniz herkes hepimiz arkadaşlar arkadaşları beyler hanımlar dostlar nasıl nasılsın nasılsınız gidiyor iyiyim iyiyiz
+    teşekkür teşekkürler ederim ederiz sağ sağol sağolun ol olun var çok şükür rica kolay gelsin kusura bakma bakmayın özür dilerim geç kaldım kaldık
+    tanıştığımıza memnun oldum olduk buyurun buyrun efendim alo evet hayır tamam tamamdır peki hı hıhı tekrar ben biz sen siz sizler sizin beni bizi seni sizi
+    size bana için de da o bir lütfen
+    ses sesi sesim sesimi sesin sesini sesiniz sesinizi geliyor gelmiyor geldi gelmedi duyuyor duyuyorum duyuyoruz duyabiliyor duyabiliyorum duyamıyorum
+    duyamıyoruz duyuluyor görüyor görüyorum görüyoruz görebiliyor görebiliyorum göremiyorum görünüyor görünmüyor ekran ekranı ekranım ekranımı ekranınız
+    ekranınızı kamera kameram kameramı kameranız kameranızı mikrofon mikrofonum mikrofonumu mikrofonunuz mikrofonunuzu açık kapalı açar açabilir açtım
+    açıyorum kapatır kapatabilir paylaşıyorum paylaşayım şu an şimdi net mı mi mu mü mısın misin musun mısınız misiniz musunuz mıyım miyim muyum
+    birkaç iki üç beş dakika saniye daha biraz bekleyelim bekliyoruz diğer diğerleri diğerlerini katılsın katıldı burada tam başlayalım başlıyoruz
+    başlıyorum başlayabiliriz hazır hazırız hazırsanız hazırsak isterseniz zaman
+    kayıt kaydı alıyorum alıyoruz alabilir başlattım başlatıyorum kaydediyorum kaydediyoruz toplantıyı sorun sakıncası olur değil uygun uygunsa
+";
+/// These follow a name.
+const TITLES: [&str; 2] = ["hanım", "bey"];
 
 pub fn title_from_transcript(text: &str) -> String {
     let clean = text.trim();
@@ -25,11 +40,11 @@ pub fn title_from_transcript(text: &str) -> String {
     let mut rest = clean;
     loop {
         let (sentence, after) = first_sentence(rest);
-        if !is_greeting(sentence) {
+        if !is_opening(sentence) {
             break;
         }
         if after.chars().count() < MIN_CHARS {
-            // Nothing but greetings.
+            // Nothing better follows.
             rest = clean;
             break;
         }
@@ -69,10 +84,29 @@ fn is_end(before: &str, after: &str) -> bool {
     !(goes_on && (ordinal || initials || OFTEN_LAST.contains(&word.as_str())))
 }
 
-fn is_greeting(sentence: &str) -> bool {
-    let text = lower(sentence);
-    let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
-    words.peek().is_some() && words.all(|word| GREETING.contains(&word))
+/// Whether a sentence is only what a Turkish call begins with. Behind the first word it can also hold names: the ones
+/// before "Hanım" and "Bey", and one other word with a capital.
+fn is_opening(sentence: &str) -> bool {
+    static WORDS: LazyLock<HashSet<&str>> = LazyLock::new(|| OPENING.split_whitespace().collect());
+    let words: Vec<&str> = sentence.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    // A capital I is ı in Turkish.
+    let small = |word: &str| lower(&word.replace('I', "ı"));
+    let known: Vec<bool> = words.iter().map(|word| WORDS.contains(small(word).as_str())).collect();
+    if !known.first().is_some_and(|first| *first) {
+        return false;
+    }
+    let mut others: Vec<usize> = (1..words.len()).filter(|i| !known[*i]).collect();
+    if let Some(title) = others.iter().position(|i| TITLES.contains(&small(words[*i]).as_str())) {
+        // "Mehmet Ali Bey": up to two names, right before it.
+        let at = others[title];
+        others.retain(|i| *i > at || *i + 2 < at);
+        return others.is_empty();
+    }
+    match others[..] {
+        [] => true,
+        [name] => words[name].starts_with(char::is_uppercase),
+        _ => false,
+    }
 }
 
 /// The beginning of the text up to the last whole word, unless that would leave little of it, as in a text without
@@ -137,6 +171,73 @@ mod tests {
             // More than a greeting.
             ("Merhaba, Ayşe Hanım da geldi. Başlayalım.", "Merhaba, Ayşe Hanım da geldi"),
         ]);
+    }
+
+    /// How ordinary meetings begin.
+    const OPENINGS: [&str; 36] = [
+        "Merhaba Ayşe Hanım, hoş geldiniz.",
+        "Günaydın arkadaşlar, hoş geldiniz.",
+        "Merhaba Mehmet Ali Bey, nasılsınız?",
+        "İyi günler Selin Hanım.",
+        "Selam Ahmet.",
+        "Merhaba, ben Ahmet.",
+        "Hoş bulduk.",
+        "İyiyim, teşekkürler. Siz nasılsınız?",
+        "İyiyiz, çok teşekkür ederiz.",
+        "Kolay gelsin.",
+        "Sağ olun, siz nasılsınız?",
+        "Alo, sesim geliyor mu?",
+        "Sesim geliyor mu?",
+        "Beni duyuyor musunuz?",
+        "Beni duyabiliyor musunuz arkadaşlar?",
+        "Evet, duyuyorum.",
+        "Sizi duyamıyorum, mikrofonunuz kapalı.",
+        "Ekranı görebiliyor musunuz?",
+        "Ekranım görünüyor mu?",
+        "Ekranımı paylaşıyorum.",
+        "Kameranızı açabilir misiniz?",
+        "Birkaç dakika bekleyelim.",
+        "İki dakika daha bekleyelim, diğer arkadaşlar gelsin.",
+        "Herkes geldi mi?",
+        "Herkes burada mı?",
+        "Ses kaydı alıyorum, sorun olur mu?",
+        "Toplantıyı kaydediyorum, sizin için uygun mu?",
+        "Kusura bakmayın, geç kaldım.",
+        "Tamam, başlayalım o zaman.",
+        "Hazırsanız başlayalım.",
+        "Evet arkadaşlar, başlıyoruz.",
+        "Hı hı.",
+        "Evet. Evet. Tamam.",
+        "TÜNAYDIN HERKESE!",
+        "Rica ederim.",
+        "Tanıştığımıza memnun oldum.",
+    ];
+
+    #[test]
+    fn the_first_words_of_a_call_are_no_title() {
+        for opening in OPENINGS {
+            assert_eq!(title_from_transcript(&format!("{opening} Bütçe taslağını konuşalım. Sonra sürüm.")), "Bütçe taslağını konuşalım", "{opening}");
+        }
+        assert_eq!(title_from_transcript(&(OPENINGS.join(" ") + " Bütçe taslağını konuşalım.")), "Bütçe taslağını konuşalım");
+        // Alone they are better than nothing.
+        assert_eq!(title_from_transcript("Sesim geliyor mu? Evet, duyuyorum."), "Sesim geliyor mu");
+    }
+
+    #[test]
+    fn a_sentence_with_a_subject_stays_a_title() {
+        for title in [
+            "Merhaba, bütçe için toplandık",
+            "Merhaba Ayşe Hanım, sözleşme taslağı hazır",
+            "Sesli yanıt sistemini konuşalım",
+            "Ekranı Ahmet Bey tasarladı",
+            "İki dakika kuralını kaldırıyoruz",
+            "Kayıt sistemi çalışmıyor",
+            "Herkes için yeni izin düzeni",
+            "Mikrofon siparişi geldi mi",
+            "Ahmet Bey sunumu hazırladı",
+        ] {
+            assert_eq!(title_from_transcript(&format!("{title}. Tamam.")), title);
+        }
     }
 
     #[test]
