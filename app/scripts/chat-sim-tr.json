@@ -49,6 +49,12 @@
   { "name": "ses kontrolü, sonra gerçek soru", "lang": "tr", "lines": [
    { "text": "Beni duyuyor musunuz?", "answer": false },
    { "text": "Geçen haftaki kesintinin nedeni neydi?", "answer": true } ] },
+  { "name": "ekranda görünenle ilgili soru", "lang": "tr", "lines": [
+   { "text": "Ekranımı görüyor musunuz?", "answer": false },
+   { "text": "Ekrandaki üçüncü sütun neyi gösteriyor?", "answer": true } ] },
+  { "name": "kaydı isteyen rica", "lang": "tr", "lines": [
+   { "text": "Kaydı bizimle paylaşır mısınız?", "answer": true },
+   { "text": "Teşekkürler.", "answer": false } ] },
   { "name": "soru gibi biten bilgi", "lang": "tr", "lines": [
    { "text": "Cuma bitiyor, tamam mı?", "answer": false },
    { "text": "Sonra test ekibi devralıyor.", "answer": false } ] },

@@ -949,5 +949,6 @@ async fn a_check_counts_indirect_requests_and_questions_without_a_mark() {
     tick().await;
     let asked = h.llm.calls.lock().unwrap()[0].messages.last().unwrap().content.clone();
     assert!(asked.contains("polite or indirect request") && asked.contains("without its question mark"), "{asked}");
-    assert!(asked.contains("about the call itself does not"), "{asked}");
+    assert!(asked.contains("Only checking that the call works does not count, such as \"Can you hear me?\""), "{asked}");
+    assert!(asked.contains("what the screen shows, or a request for the recording, does count"), "{asked}");
 }
