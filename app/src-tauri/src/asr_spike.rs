@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-fn read_wav_mono16(path: &str) -> Result<Vec<i16>, String> {
+pub(crate) fn read_wav_mono16(path: &str) -> Result<Vec<i16>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("not a WAV file".into());

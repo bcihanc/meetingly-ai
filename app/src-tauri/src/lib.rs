@@ -44,6 +44,7 @@ pub mod transcript_files;
 pub mod transcription;
 pub mod updater;
 pub mod windows;
+mod asr_bench;
 mod asr_spike;
 mod audio_spike;
 
@@ -100,6 +101,7 @@ fn dev_tool(args: &[String]) -> bool {
         Some("--extract-text") => documents::worker(args.get(2).map_or("", String::as_str)),
         Some("--audio-spike") => run(audio_spike::run(&args[2..]), "audio spike"),
         Some("--asr-spike") => run(asr_spike::run(&args[2..]), "asr spike"),
+        Some("--asr-bench") => run(asr_bench::run(&args[2..]), "asr bench"),
         Some("--chat-sim") => run(chat_sim::run(&args[2..]), "chat simulator"),
         _ => return false,
     }
