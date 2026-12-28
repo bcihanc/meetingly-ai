@@ -843,6 +843,16 @@ mod tests {
             asr.on_refined(&json!({ "id": id, "text": text, "ms": 600, "audioMs": 1500 }));
         }
         assert_eq!(out.lock().unwrap()[2..], ["them: Cuma olur mu?", "them: Tamam, cuma."]);
+
+        // Four wait at most. When the oldest is given up, what came behind it need not wait any longer.
+        let (asr, out) = engine_with(turkish(), |_| {});
+        let _frames = with_refiner(&asr);
+        asr.refiner_ready.store(false, Ordering::SeqCst);
+        for (side, text) in [(1, ""), (1, "tamam cuma"), (0, ""), (0, ""), (0, "")] {
+            assert!(out.lock().unwrap().is_empty());
+            cut(&asr, side, text);
+        }
+        assert_eq!(*out.lock().unwrap(), ["them: tamam cuma"]);
     }
 
     #[cfg(unix)]
