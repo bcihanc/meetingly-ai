@@ -170,9 +170,16 @@ pub fn keep_refined(live: &str, refined: &str, audio_ms: u32) -> bool {
     });
     let different = words.iter().collect::<HashSet<_>>().len();
     let circles = different * 2 <= words.len() && words.len() * 1000 > MAX_WORDS_PER_SECOND * audio_ms as usize;
-    let latin = |c: char| c <= '\u{2ff}' || ('\u{1e00}'..='\u{1eff}').contains(&c);
-    let foreign = refined.chars().any(|c| c.is_alphabetic() && !latin(c)) && live.chars().any(|c| c.is_alphabetic() && latin(c));
+    let foreign = has_foreign_letters(refined) && live.chars().any(|c| c.is_alphabetic() && is_latin(c));
     !made_up && !circles && !foreign
+}
+
+fn is_latin(c: char) -> bool {
+    c <= '\u{2ff}' || ('\u{1e00}'..='\u{1eff}').contains(&c)
+}
+
+fn has_foreign_letters(text: &str) -> bool {
+    text.chars().any(|c| c.is_alphabetic() && !is_latin(c))
 }
 
 /// The same for a sentence that only the gate has heard, so that there is no live text to compare with. Over a cough, a
@@ -187,6 +194,11 @@ pub fn keep_unheard(refined: &str, audio_ms: u32, clear: bool) -> bool {
 /// Whether the text of the second pass is used. The other languages were measured without a filter, and an empty text
 /// never replaces anything.
 pub fn uses_refined(language: &str, live: &str, refined: &str, audio_ms: u32, clear: bool) -> bool {
+    // Without live words the language says which letters to expect.
+    let latin = !matches!(language, "ar" | "bg" | "hi" | "ja" | "ko" | "ru" | "uk" | "zh");
+    if live.is_empty() && latin && has_foreign_letters(refined) {
+        return false;
+    }
     match language {
         "tr" if live.is_empty() => keep_unheard(refined, audio_ms, clear),
         "tr" => keep_refined(live, refined, audio_ms),
@@ -374,12 +386,18 @@ impl LocalAsrSocket {
             self.queue().flush();
             return self.emit_final(f, false);
         };
-        if !refiner_ready {
-            self.queue().flush();
+        let channel = f.channel;
+        // While the second worker starts, words go out at once. A sentence without any can only wait: the worker has it in
+        // its pipe and may be ready in time. Then so does what comes behind it on its side.
+        let starting = !refiner_ready && self.refiner.lock().unwrap().is_some();
+        let waits = f.text.is_empty() || self.queue().has_wordless(Some(channel));
+        if !refiner_ready && !(starting && waits) {
+            if !starting {
+                self.queue().flush();
+            }
             return self.emit_final(f, false);
         }
-        let channel = f.channel;
-        let id = self.queue().hold(f);
+        let id = if starting && !f.text.is_empty() { self.queue().hold_behind(f) } else { self.queue().hold(f) };
         match self.refiner.lock().unwrap().as_ref() {
             Some(w) => w.send(FRAME_REFINE, refine_payload(id, &refine.language, &audio)),
             None => self.queue().resolve(id, ""),
@@ -497,7 +515,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
     }
 
     fn hears_speech(&self) -> bool {
-        !self.speaking.lock().unwrap().is_empty() || self.queue().has_wordless()
+        !self.speaking.lock().unwrap().is_empty() || self.queue().has_wordless(None)
     }
 
     fn flush(&self) {
@@ -729,6 +747,11 @@ mod tests {
             assert!(!keep_unheard(text, 1500, true), "{why}");
         }
         assert!(keep_unheard("Müzik nerede?", 1500, true));
+        // Another alphabet, in every language that is written in Latin letters.
+        for (language, text, used) in [("tr", "Сладкий чай готов.", false), ("tr", "sahательki ekip geldi", false), ("de", "Сладкий чай готов.", false), ("ru", "Сладкий чай готов.", true), ("ja", "こんにちは、元気ですか。", true), ("tr", "Kâğıt, façade ve %20.", true)] {
+            assert_eq!(uses_refined(language, "", text, 2500, true), used, "{language}: {text}");
+        }
+        assert!(uses_refined("de", "guten tag", "Сладкий чай готов.", 2500, true), "with live words the other languages stay as they were measured");
     }
 
     /// What the live worker says of a sentence that was cut by sound.
@@ -797,6 +820,49 @@ mod tests {
         asr.ends();
         assert!(!asr.hears_speech() && asr.queue().size() == 0);
         assert!(shown.lock().unwrap().iter().all(|(is_final, text)| !is_final && text.is_empty()), "{shown:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn while_the_second_worker_starts_a_sentence_without_live_words_waits_for_it() {
+        let (asr, out) = engine_with(turkish(), |_| {});
+        let frames = with_refiner(&asr);
+        asr.refiner_ready.store(false, Ordering::SeqCst); // macOS compiles
+        cut(&asr, 1, "Merhaba");
+        assert_eq!(*out.lock().unwrap(), ["them: Merhaba"], "words need not wait");
+        cut(&asr, 1, "");
+        cut(&asr, 0, "Evet");
+        assert_eq!(*out.lock().unwrap(), ["them: Merhaba", "you: Evet"], "nor those of the other side");
+        cut(&asr, 1, "tamam cuma");
+        assert_eq!((out.lock().unwrap().len(), asr.hears_speech()), (2, true), "but the lines of one side keep their order");
+        // It is ready, and has the two in its pipe.
+        asr.refiner_ready.store(true, Ordering::SeqCst);
+        let ids: Vec<u32> = frames.try_iter().map(|(_, p)| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+        assert_eq!(ids.len(), 2);
+        for (id, text) in ids.iter().zip(["Cuma olur mu?", "Tamam, cuma."]) {
+            asr.on_refined(&json!({ "id": id, "text": text, "ms": 600, "audioMs": 1500 }));
+        }
+        assert_eq!(out.lock().unwrap()[2..], ["them: Cuma olur mu?", "them: Tamam, cuma."]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_does_not_wait_longer_for_a_worker_that_still_starts() {
+        let (asr, out) = engine_with(turkish(), |_| {});
+        let _frames = with_refiner(&asr);
+        asr.refiner_ready.store(false, Ordering::SeqCst);
+        cut(&asr, 1, "");
+        cut(&asr, 1, "tamam cuma");
+        let began = Instant::now();
+        asr.finish_speech(Duration::from_millis(300)).await;
+        assert!((300..1500).contains(&began.elapsed().as_millis()));
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), ["them: tamam cuma"]);
+        // Without any worker there is nothing to wait for.
+        let (asr, out) = engine_with(turkish(), |_| {});
+        cut(&asr, 1, "");
+        cut(&asr, 1, "tamam cuma");
+        assert_eq!((asr.queue().size(), out.lock().unwrap().len()), (0, 1));
     }
 
     /// How long `finish_speech` took, while `during` plays the workers on their own thread.

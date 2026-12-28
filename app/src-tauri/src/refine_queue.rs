@@ -18,8 +18,14 @@ pub struct FinalText {
 
 type Emit = Arc<dyn Fn(FinalText, bool) + Send + Sync>;
 
+struct Waiting {
+    f: FinalText,
+    /// It waits only because one without words is before it on its side.
+    behind: bool,
+}
+
 pub struct RefineQueue {
-    waiting: Mutex<(BTreeMap<u32, FinalText>, u32)>,
+    waiting: Mutex<(BTreeMap<u32, Waiting>, u32)>,
     /// Held while a line is handed on, and by `flush`. `emit` must not call back into the queue, except for
     /// `waiting_text`.
     handing_on: Mutex<()>,
@@ -39,6 +45,16 @@ impl RefineQueue {
 
     /// Starts waiting for an utterance; returns the id its second pass reports back with.
     pub fn hold(self: &Arc<Self>, final_text: FinalText) -> u32 {
+        self.add(Waiting { f: final_text, behind: false })
+    }
+
+    /// The same for an utterance that could go on at once, if there were not one without words before it. It goes on as
+    /// soon as that one is given up.
+    pub fn hold_behind(self: &Arc<Self>, final_text: FinalText) -> u32 {
+        self.add(Waiting { f: final_text, behind: true })
+    }
+
+    fn add(self: &Arc<Self>, waiting: Waiting) -> u32 {
         loop {
             let oldest = {
                 let w = self.waiting.lock().unwrap();
@@ -47,13 +63,13 @@ impl RefineQueue {
                 }
                 *w.0.keys().next().unwrap()
             };
-            self.release(oldest, None);
+            self.give_up(oldest);
         }
         let id = {
             let mut w = self.waiting.lock().unwrap();
             let id = w.1;
             w.1 += 1;
-            w.0.insert(id, final_text);
+            w.0.insert(id, waiting);
             id
         };
         let me = self.clone();
@@ -61,7 +77,7 @@ impl RefineQueue {
         // Not tokio::spawn: utterances come in on the speech worker's reader thread, which has no tokio runtime.
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(timeout).await;
-            me.release(id, None);
+            me.give_up(id);
         });
         id
     }
@@ -69,22 +85,23 @@ impl RefineQueue {
     /// The second pass for `id` is done (`text` empty when it failed). Unknown ids (timed out) are ignored.
     pub fn resolve(&self, id: u32, text: &str) {
         let t = text.trim();
-        self.release(id, if t.is_empty() { None } else { Some(t.to_string()) });
+        let _turn = self.turn();
+        self.release_in_turn(id, if t.is_empty() { None } else { Some(t.to_string()) });
     }
 
     /// The utterance as the live model wrote it, while it still waits.
     pub fn waiting(&self, id: u32) -> Option<FinalText> {
-        self.waiting.lock().unwrap().0.get(&id).cloned()
+        self.waiting.lock().unwrap().0.get(&id).map(|w| w.f.clone())
     }
 
-    /// Whether one of them has no words yet.
-    pub fn has_wordless(&self) -> bool {
-        self.waiting.lock().unwrap().0.values().any(|f| f.text.is_empty())
+    /// Whether one of them has no words yet, on this side or on any.
+    pub fn has_wordless(&self, channel: Option<u8>) -> bool {
+        self.waiting.lock().unwrap().0.values().any(|w| w.f.text.is_empty() && channel.is_none_or(|c| c == w.f.channel))
     }
 
     /// Text still waiting on a channel, oldest first: shown in front of that channel's live words meanwhile.
     pub fn waiting_text(&self, channel: u8) -> String {
-        self.waiting.lock().unwrap().0.values().filter(|f| f.channel == channel && !f.text.is_empty()).map(|f| f.text.clone()).collect::<Vec<_>>().join(" ")
+        self.waiting.lock().unwrap().0.values().map(|w| &w.f).filter(|f| f.channel == channel && !f.text.is_empty()).map(|f| f.text.clone()).collect::<Vec<_>>().join(" ")
     }
 
     pub fn size(&self) -> usize {
@@ -101,9 +118,16 @@ impl RefineQueue {
         }
     }
 
-    fn release(&self, id: u32, text: Option<String>) {
+    /// It has waited long enough. Those behind it had nothing else to wait for, up to the next one without words.
+    fn give_up(&self, id: u32) {
         let _turn = self.turn();
-        self.release_in_turn(id, text);
+        let Some(channel) = self.waiting(id).map(|f| f.channel) else { return };
+        self.release_in_turn(id, None);
+        loop {
+            let next = self.waiting.lock().unwrap().0.iter().find(|(_, w)| w.f.channel == channel).filter(|(_, w)| w.behind && !w.f.text.is_empty()).map(|(k, _)| *k);
+            let Some(next) = next else { break };
+            self.release_in_turn(next, None);
+        }
     }
 
     /// One at a time: the timers run on other threads, and the next line must not overtake one on its way out.
@@ -114,15 +138,15 @@ impl RefineQueue {
 
     fn release_in_turn(&self, id: u32, text: Option<String>) {
         let channel = match self.waiting.lock().unwrap().0.get(&id) {
-            Some(f) => f.channel,
+            Some(w) => w.f.channel,
             None => return,
         };
         // Older utterances on the same channel go first, so a channel's lines never swap places.
-        let older: Vec<u32> = self.waiting.lock().unwrap().0.iter().filter(|(k, f)| **k < id && f.channel == channel).map(|(k, _)| *k).collect();
+        let older: Vec<u32> = self.waiting.lock().unwrap().0.iter().filter(|(k, w)| **k < id && w.f.channel == channel).map(|(k, _)| *k).collect();
         for o in older {
             self.release_in_turn(o, None);
         }
-        let Some(f) = self.waiting.lock().unwrap().0.remove(&id) else { return };
+        let Some(Waiting { f, .. }) = self.waiting.lock().unwrap().0.remove(&id) else { return };
         match text {
             Some(t) => (self.emit)(FinalText { text: t, ..f }, true),
             None => (self.emit)(f, false),
@@ -133,6 +157,7 @@ impl RefineQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn queue(timeout_ms: u64) -> (Arc<RefineQueue>, Arc<Mutex<Vec<(String, bool)>>>) {
         let out = Arc::new(Mutex::new(vec![]));
@@ -162,9 +187,40 @@ mod tests {
         let (q, _) = queue(5000);
         let silent = q.hold(fin(1, ""));
         q.hold(fin(1, "helo"));
-        assert_eq!((q.waiting_text(1).as_str(), q.has_wordless(), q.size()), ("helo", true, 2));
+        assert_eq!((q.waiting_text(1).as_str(), q.has_wordless(None), q.size()), ("helo", true, 2));
         q.resolve(silent, "Well,");
-        assert_eq!((q.has_wordless(), q.size()), (false, 1));
+        assert_eq!((q.has_wordless(None), q.size()), (false, 1));
+    }
+
+    #[tokio::test]
+    async fn what_only_waits_behind_a_wordless_one_goes_on_as_soon_as_that_is_given_up() {
+        // The first one is too slow. Its follower has its words and nothing to wait for any more, the last one has.
+        let (q, out) = queue(100);
+        q.hold(fin(1, ""));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        q.hold_behind(fin(1, "and then"));
+        let began = Instant::now();
+        while out.lock().unwrap().len() < 2 && began.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*out.lock().unwrap(), vec![(String::new(), false), ("and then".to_string(), false)]);
+        assert!(began.elapsed() < Duration::from_millis(90), "not after a time of its own: {:?}", began.elapsed());
+
+        // When the first one is written after all, its follower is written again, too.
+        let (q, out) = queue(5000);
+        let (first, second) = (q.hold(fin(1, "")), q.hold_behind(fin(1, "and then")));
+        q.resolve(first, "Well,");
+        assert_eq!((out.lock().unwrap().len(), q.size()), (1, 1));
+        q.resolve(second, "And then?");
+        assert_eq!(*out.lock().unwrap(), vec![("Well,".to_string(), true), ("And then?".to_string(), true)]);
+
+        // Also when the second model has found nothing in the first one. It is at work, so the next one comes soon.
+        let (q, out) = queue(5000);
+        let (first, second) = (q.hold(fin(1, "")), q.hold_behind(fin(1, "and then")));
+        q.resolve(first, "");
+        assert_eq!(q.size(), 1);
+        q.resolve(second, "And then?");
+        assert_eq!(out.lock().unwrap().last(), Some(&("And then?".to_string(), true)));
     }
 
     #[tokio::test]
