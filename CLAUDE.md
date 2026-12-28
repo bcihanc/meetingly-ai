@@ -112,6 +112,8 @@ A new setting needs:
 4. `EDITABLE` in `app.rs`, which drops any other key the interface sends, and the boolean check below it,
 5. a regenerated `shared.json`: Rust reads the defaults and the synced keys only from there. A fixed list of values such as `ANSWER_MEMORY_MINUTES` also needs its line in `scripts/export-shared.ts` and `shared.rs`.
 
+A new profile takes the system language for the meeting and for the answers (`load()` in `settings.rs`), whatever `DEFAULT_SETTINGS` says. A saved one keeps its own.
+
 A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it has its own channels (`private:save`), `settings.view()` leaves the key out, and Electron's `view()` in `electron/services/settings.ts` needs a value for it or the typecheck fails.
 
 ### From audio to answer
@@ -128,7 +130,9 @@ A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it 
 
 Speech events arrive on a plain thread, where `tokio::spawn` panics. Work started from an event listener uses `tauri::async_runtime::spawn`.
 
-In the "questions" mode auto-answer lets the model decline with `[no-answer]` (`SKIP_TOKEN`), so a check stays invisible until the first words show it is an answer. In "always" mode every utterance is answered. `--chat-sim` measures this against the real model.
+In the "questions" mode auto-answer lets the model decline with `[no-answer]` (`SKIP_TOKEN`), so a check stays invisible until the first words show it is an answer. In "always" mode every utterance is answered. `--chat-sim` measures this against the real model. `scripts/chat-sim-tr.json` has Turkish scenarios that say for each line whether an answer is expected: `UPSTREAM_BASE_URL=… UPSTREAM_API_KEY=… SIM_MODEL=… cargo run -- --chat-sim ../scripts/chat-sim-tr.json`.
+
+A prompt names the answer language with the `instruction` of `LANGUAGES` (`shared/types.ts`). For Turkish it also says how to write, behind the ": " after the name; `language_in` in `fit.rs` leaves that part out of a request to a small model. Headers and JSON keys that the app reads stay English, and each of these prompts says so. After a change of `DEFAULT_SYSTEM_PROMPT` the old text goes into `LEGACY_DEFAULT_SYSTEM_PROMPTS`, or saved profiles keep it.
 
 ### Stored meetings, documents and practice
 
@@ -137,6 +141,7 @@ The interface is in `src/windows/panel/`, its helpers without React in `src/lib/
 | File in `src-tauri/src/` | For |
 |---|---|
 | `archive.rs`, `search.rs` | the Meetings tab: list, one meeting in numbered lines, word search. The list and the search never send a whole transcript to the interface |
+| `search/endings.rs` | which words are forms of one Turkish word (kitap, kitabı). `search/word_pairs.rs` has the pairs it is measured with, and `search/tests.rs` the count, so a change of the rule shows there. Other languages match by the first five letters. The search marks what it found, and the page only shows the marks. `cargo test --release --lib -- --ignored search_speed --nocapture` must stay under 150 ms |
 | `private_model.rs` | the second endpoint, for meetings kept on this computer. A job takes its address and key once, with `pin()`, and never falls back to the main endpoint |
 | `fit.rs` | estimates tokens, and splits or shortens text for a small context |
 | `meeting_questions.rs` | questions about one or all stored meetings, answered with numbered sources |
@@ -158,6 +163,7 @@ The rest of this section is about the relay. The app never picks a hosted model:
 - "Keep meetings on this computer" (`keepMeetingsLocal`) means no upload and no cloud transcription. During the meeting, answers, suggestions and screen analysis still go to the main AI. After it, only the private model may get its text, for the report and for questions; without one there is no report. The .txt goes to `transcripts/` in the app's own folder instead of Documents.
 - A meeting is private if the switch was on at any moment of it. It is stored with `localOnly`, and code that handles stored meetings must check that flag (`is_local_only()`).
 - At start `reports.resume_unfinished` repeats the reports that a quit interrupted, but not for a private meeting or a practice: those wait for the button, because nothing of them is sent without the user.
+- "You", "Them", "Speaker 2" and "Unknown" are data words in stored meetings and in prompts. They are translated only on the way out: on the page (`speakerText`) and in the .txt (`transcript_files.rs`), which the app never reads back.
 - The saved API keys and the account token are never sent back to the interface: it only sees `settings.view()`.
 - Change meetings with `meetings.update` on the stored copy, not by saving an older snapshot, because sync and reports write at the same time. `update` is a read then a write, not atomic. `import_meeting` in `cloud.rs` is the exception and replaces the whole record.
 

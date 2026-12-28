@@ -1,7 +1,7 @@
 ---
 title: Own-key Meetingly for daily meetings, implementation plan
 created: 2026-12-27
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 
 # Own-key Meetingly for daily meetings: Implementation Plan
@@ -542,28 +542,32 @@ Measured on 2026-12-27 on macOS arm64 (Node 24.22.2, cargo 1.97.0), before any c
 
 ## Not tested
 
-What was checked, on 2026-12-27: a debug build on one Mac (Apple M4 Pro, macOS 26.6.2). The model was a local test server with fixed answers, the speech came from files made with `say`, and the interface ran in Chromium with a fake app (`vite.mock.config.mts`). In the real app only the four tabs were looked at, in Turkish and before the last change of those texts. Everything below is open.
+What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple M4 Pro, macOS 26.6.2, in Turkish). The model was a local test server with fixed answers, and the interface ran in Chromium with a fake app (`vite.mock.config.mts`). The speech came from files: sentences made with `say`, and for Turkish also 429 clips of public recordings and a call of two minutes (`docs/turkish-speech.md`). In the real app these were run: short meetings in Turkish and English and that call, finished with the last sample. Their stored lines were read, and in Turkish also the text file and the message of an endpoint that does not answer. Everything below is open.
 
 **Left for the user**
 
-1. One meeting with the user's own endpoint.
-2. The time to the first word with 5 and with 60 minutes of memory.
-3. One spoken practice.
+1. One meeting in Turkish with the user's own endpoint and microphone.
+2. The Turkish questions of `app/scripts/chat-sim-tr.json` against that endpoint (command in `CLAUDE.md`). It counts what auto-answer misses and what it answers for no reason.
+3. The time to the first word with 5 and with 60 minutes of memory.
+4. One spoken practice.
 
 **Systems**
 
-- Windows and Linux: nothing was run or compiled there. New and untried on them: the system voices (System.Speech, `spd-say`), the process that reads a document, windows and tray. On Windows also key storage, whose code in `secret_box.rs` changed. On Linux also the Answer button without system audio.
+- Windows and Linux: nothing was run or compiled there. New and untried on them: the system voices (System.Speech, `spd-say`), the choice of a "Natural" voice on Windows, the process that reads a document, windows and tray. On Windows also key storage, whose code in `secret_box.rs` changed. On Linux also the Answer button without system audio.
 - Linux: the list that `spd-say -L` prints was read in unit tests only, never from a real speech-dispatcher.
+- Turkish on Windows, Linux and Intel Macs: the second pass is Qwen there and sentences are not cut by sound. It was measured on the processor of the M4 only, where conversation stays far behind the Mac's result (`docs/turkish-speech.md`, "Other computers").
 - Intel Macs and older macOS versions.
 - A real profile of the original app, with its settings, meetings and key. Old files are read in unit tests only.
 - The workflows in `.github/`, because nothing was pushed.
 - The second server for the speech models. The download used Hugging Face only.
-- A release build, the installer, starting with the system, and an update from a feed. Only the rule "no feed, no update" has a test.
+- A release build, the installer, starting with the system, and an update from a feed. Only the rule "no feed, no update" has a test. The speed of the search was measured with a release build of the tests.
 
 **AI**
 
 - No real provider or model was asked. How good answers, reports, citations, practice questions and feedback are, and whether small models keep to the format, is not known.
+- So nobody has seen what the Turkish instruction and the reworded prompts change, in Turkish or in English. The prompts say that headers and JSON keys stay English; a model that translates them anyway gives no report or no suggestions.
 - Auto-answer, suggested questions and screen analysis in the real app. They send text of a running meeting to the main endpoint, so no run has shown that way.
+- Turkish sentences are now finished earlier and more of them are heard. In the "always" mode auto-answer therefore sends more requests, and a question with a pause of more than 0.7 seconds in it counts as two.
 - Real speed: long reports on a slow model, the 10-minute limit, and a transcript that is split for a real context size.
 - A saved key: the test endpoints had none, so the Mac's keychain was not used in the running app, for the main key or for the private model.
 - A private model on another computer: the question before saving was seen in the preview only.
@@ -571,19 +575,23 @@ What was checked, on 2026-12-27: a debug build on one Mac (Apple M4 Pro, macOS 2
 
 **Sound**
 
-- The real microphone, real call audio and the permission questions of macOS. The test files played the other side only; the user's own side, and both at once, were not heard by the real engine.
+- The real microphone, real call audio and the permission questions of macOS. In the app the files played the other side only; both sides at once went through the speech worker, not through the app.
 - Nothing was played aloud: the voice in a practice, stopping it, and whether the microphone hears it.
+- A downloaded voice. None is installed here, so the names "(Geliştirilmiş)" and "(Yüksek Kaliteli)" come from macOS's own table and not from a real `say -v ?`.
 - Pausing, resuming and changing the meeting language while the real engine listens.
-- Meetings of real length. The longest meeting was 14 seconds, so a second pass that falls behind, a lost engine and an hour of transcript were seen in unit tests only.
+- Meetings of real length. The longest one in the app was two minutes. A second pass that falls behind, a lost engine and an hour of transcript were seen in unit tests only.
 
 **Interface in the real app**
 
-- The Meetings tab with an opened meeting, questions, documents, "About me" and practice were used in the preview only, not in the system's web view.
+- The Meetings tab with search, an opened meeting, questions, documents, "About me" and practice were used in the preview only, not in the system's web view. The same goes for the language names, which need `Intl.DisplayNames` there.
+- The toolbar when it grows at the edge of the screen. The screen was locked when that was tried.
 - The native file picker: whether it opens above the panel, and whether it shows in a screen share while stealth mode is on.
 - Stealth mode in a real screen share, and the global shortcuts (the test profiles had none).
 - New texts in the other languages are English until the translation script runs, so their width was not looked at.
 
-**Known gap, not fixed**
+**Known gaps, not fixed**
 
-- Finish keeps the words that the engine has written so far. It writes them about every half second, so a word spoken in the last 0.6 seconds before Finish can be missing or cut. With 2 of the 3 test files that end with the last word, that word was missing.
-- The second pass can miss the start of a meeting. Once its worker needed 16 seconds to start, because macOS compiled the graphics library. Until it is ready, sentences stay as the live model wrote them.
+- Other voices behind the speaker, less than 18 dB below, make a Turkish sentence end late, by up to 28 seconds. Its text is complete, but an automatic answer to it is late too.
+- macOS sometimes compiles the graphics library again, which takes 16 seconds. Until the second pass is ready, sentences stay as the live model wrote them, and in Turkish those that the live model did not hear are lost. The app warms the pass up at start, which covers a new copy of the app but not every later time.
+- "Evet" and "Hıhı" that one person says while another speaks are lost when both are in the same channel.
+- The Turkish search knows the endings by rule. Six of its 182 test pairs are wrong, and some verb forms are not found from another one (olması, olmaz).
