@@ -430,7 +430,7 @@ mod tests {
 
     /// Hears one voice all the time. Its print tells how long the sound was, how many samples of it were exactly zero,
     /// after how many it came back, in which process it was heard, and its loudest sample. A sound that begins at -1 ends
-    /// the process, one at -0.75 hangs and says so, one at -0.5 is an error, and one at -0.25 gets an answer without
+    /// the process in the middle of its answer, one at -0.75 hangs and says so, one at -0.5 is an error, and one at -0.25 gets an answer without
     /// numbers.
     struct MadeUp;
 
@@ -439,7 +439,11 @@ mod tests {
     impl Hearing for MadeUp {
         fn hear(&mut self, sound: &[f32]) -> Result<Voices, String> {
             match (sound[0] * 4.0).round() {
-                -4.0 => std::process::exit(101),
+                -4.0 => {
+                    let mut out = std::io::stdout();
+                    write!(out, "{{\"type\":\"heard\",\"turns\":[],\"prints\":[[{}", SECRET[0]).and_then(|_| out.flush()).unwrap();
+                    std::process::exit(101)
+                }
                 -3.0 => {
                     // Not println!, which the test harness keeps to itself.
                     writeln!(std::io::stdout(), "{}", json!({ "type": "log", "message": HANGS })).unwrap();
@@ -583,13 +587,65 @@ mod tests {
         assert_eq!(worker.try_wait().unwrap(), None, "it works as long as the app is there");
 
         drop(app);
-        let (gone, mut ended) = (Instant::now(), None);
-        while ended.is_none() && gone.elapsed() < PATIENCE {
+        assert_eq!(code_of(worker), Some(0));
+    }
+
+    /// With what it ends by itself.
+    fn code_of(mut worker: std::process::Child) -> Option<i32> {
+        let (started, mut ended) = (Instant::now(), None);
+        while ended.is_none() && started.elapsed() < PATIENCE {
             std::thread::sleep(Duration::from_millis(20));
             ended = worker.try_wait().unwrap();
         }
         let _ = worker.kill();
-        assert!(ended.expect("it still runs").success());
+        ended.expect("it still runs").code()
+    }
+
+    #[test]
+    fn half_a_frame_of_an_app_that_is_gone_is_not_listened_to() {
+        let mut whole = vec![];
+        write_frame(&mut whole, FRAME_LISTEN, &[0; 1000]).unwrap();
+        assert!((0..whole.len()).all(|half| !matches!(read_frame(&mut &whole[..half]), Ok(Some(_)))));
+        // In the middle of the sound, and in the middle of its length.
+        for half in [500, 3] {
+            let mut worker = command_in(&test_dir("people"), &std::env::current_exe().unwrap()).spawn().unwrap();
+            let mut app = worker.stdin.take().unwrap();
+            write_frame(&mut app, FRAME_START, b"{}").unwrap();
+            app.write_all(&whole[..half]).unwrap();
+            let mut lines = BufReader::new(worker.stdout.take().unwrap()).lines().map(Result::unwrap);
+            assert!(lines.any(|line| line.contains("model ready")));
+            drop(app);
+            assert_eq!(code_of(worker), Some(0));
+            assert_eq!(lines.find(|line| line.contains("type")), None, "neither an answer nor an error");
+        }
+    }
+
+    /// The app goes just when the answer comes, so the last line can be cut off. The reader leaves such a line out.
+    #[test]
+    fn an_answer_in_the_moment_the_app_goes_is_whole_or_not_there() {
+        let mut answers = 0;
+        for wait in 0..12 {
+            let (tell, told) = channel();
+            let (line, code) = (tell.clone(), tell);
+            let home = test_dir("people");
+            let worker = Worker::spawn("people", |exe| command_in(&home, exe), move |value| drop(line.send(Ok(value))), move |c| drop(code.send(Err(c)))).unwrap();
+            worker.send(FRAME_START, b"{}".to_vec());
+            worker.send(FRAME_LISTEN, vec![64; SHORTEST * 2]);
+            assert!(told.recv_timeout(PATIENCE).unwrap().is_ok(), "the model is ready");
+            std::thread::sleep(Duration::from_millis(wait * 2));
+            drop(worker);
+            loop {
+                match told.recv_timeout(PATIENCE).expect("it still runs") {
+                    Ok(value) => {
+                        assert!(matches!(serde_json::from_value(value), Ok(Line::Heard { .. })));
+                        answers += 1;
+                    }
+                    Err(code) => break assert_eq!(code, 0),
+                }
+            }
+        }
+        // Some are in time and some are not, so there is nothing to assert about their number.
+        println!("{answers} of 12 were in time");
     }
 
     #[tokio::test]
