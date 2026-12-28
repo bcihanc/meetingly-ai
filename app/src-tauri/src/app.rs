@@ -377,7 +377,6 @@ impl App {
                 }
             });
         }
-        app.tell_damaged();
         app.background_start();
         Ok(app)
     }
@@ -385,8 +384,12 @@ impl App {
     fn background_start(self: &Arc<Self>) {
         let smoke = std::env::var("IGPT_SMOKE").is_ok();
         // A meeting left mid-report by a crash or a quit would sit on "processing" forever.
-        let reports = self.reports.clone();
-        tauri::async_runtime::spawn(async move { reports.resume_unfinished().await });
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            // Reads the whole archive, so not on the way to the first window.
+            me.tell_damaged();
+            me.reports.resume_unfinished().await;
+        });
         if hosted_enabled() {
             // Reconnect to the linked account, if any. Never blocks startup.
             let cloud = self.cloud.clone();
@@ -712,6 +715,8 @@ impl App {
             if state["status"] == "idle" {
                 tidy();
                 if let Some(a) = me.upgrade() {
+                    // From here on the archive says whether the meeting is on the disk.
+                    *a.unfinished_failed.lock().unwrap() = None;
                     a.check_storage();
                 }
             }

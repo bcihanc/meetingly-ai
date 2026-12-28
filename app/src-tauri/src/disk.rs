@@ -92,6 +92,9 @@ impl JsonFile {
 
     /// None when there is no file. One that cannot be read is set aside, and there is none then.
     pub fn read<T: DeserializeOwned>(&mut self) -> Option<T> {
+        // An older version may have left it open to others.
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(&self.file, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         read_json(&self.file).unwrap_or_else(|e| {
             crate::error!("disk", "{} cannot be read: {e}", self.file.display());
             self.in_the_way = true;
@@ -203,6 +206,9 @@ mod tests {
         replace(&dir.join("a.json"), b"{}", Access::Private).unwrap();
         replace(&dir.join("new/b.json"), b"{}", Access::Private).unwrap();
         assert_eq!([mode(&dir), mode(&dir.join("a.json")), mode(&dir.join("new")), mode(&dir.join("new/b.json"))], [0o700, 0o600, 0o700, 0o600]);
+        std::fs::write(dir.join("old.json"), "[]").unwrap();
+        assert_eq!(JsonFile::new(dir.join("old.json")).read::<Vec<u8>>(), Some(vec![]));
+        assert_eq!(mode(&dir.join("old.json")), 0o600);
         // A file in Documents has the rights that the folder's other files have.
         let (ours, theirs) = (dir.join("ours.txt"), dir.join("theirs.txt"));
         std::fs::write(&theirs, "").unwrap();

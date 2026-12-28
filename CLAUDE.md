@@ -1,7 +1,7 @@
 ---
 title: CLAUDE.md
 created: 2026-12-27
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 
 # CLAUDE.md
@@ -74,6 +74,7 @@ CI runs the typecheck, vitest and relay tests on pull requests. The Rust tests r
 - The app updates itself only from the feed in `MEETINGLY_UPDATE_URL`.
 - `ok: true` in `SMOKE_REPORT` only means both windows showed and the chat holds a message, even an error. Transcription runs only with `IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav>`; read `utterances`, `listenError` and `chat.kind`. The run discards the meeting.
 - `IGPT_SMOKE_FINISH=1` with a WAV finishes the session at the file's last sample instead and reports the stored `meeting` and how long Finish took (`finishMs`), with its report when the profile has a model for it and that answers within 30 seconds. Use a profile with `"keepMeetingsLocal": true`, or the .txt goes to the real `Documents/Meetingly`.
+- `IGPT_SMOKE_LEAVE=menu`, `system` or `wait` with a WAV leaves the app in the middle of the meeting (macOS): through the menu's Quit, as a log out does, or not at all, for a `kill` from outside. The profile then shows what was saved, and after a `kill` what the next start brings back.
 - `MEETINGLY_MODEL_DIR` points a throwaway profile at speech models that are already downloaded (over 1 GB). Without models the app downloads them at start (with `IGPT_SMOKE`, when it listens), from Hugging Face first and from the original project's server when that fails.
 - `app/scripts/publish-release.sh`, `app/scripts/publish-rust.sh` and `relay/deploy.sh` write to the live server over ssh.
 
@@ -104,6 +105,8 @@ The toolbar window keeps its middle when its content gets wider or narrower (`fi
 - A new event needs its `EventMap` and `EVENT_CHANNELS` entries and an emit, normally in `wire_events` (`app.rs`).
 - Both need a regenerated `shared.json`, or CI fails.
 
+What needs the user's attention for a while (nothing saved, a side not heard, a model on its way) is a line in `notices.rs`, one for each `Cause`. The toolbar and the Transcript tab choose which they show (`Notices` in `shared/types.ts`).
+
 A new setting needs:
 
 1. the `Settings` type and `DEFAULT_SETTINGS` in `shared/types.ts`,
@@ -120,13 +123,14 @@ A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it 
 
 `App::start` (`app.rs`) builds the services. They don't know about windows: most emit named JSON events (`events.rs`), and `wire_events` forwards those to the windows and to other services. Some links are elsewhere: callbacks passed in `App::start`, and `cloud.rs` subscribes to the settings and meeting stores itself.
 
-1. `audio_capture.rs` produces 16 kHz stereo PCM: left is the microphone ("you"), right is system audio ("them"). On Linux, call audio comes from a "Monitor of …" device chosen as the microphone. The panel starts capture with `audio:start` when the session records.
+1. `audio_capture.rs` produces 16 kHz stereo PCM: left is the microphone ("you"), right is system audio ("them"). On Linux, call audio comes from a "Monitor of …" device chosen as the microphone. The panel starts capture with `audio:start` as soon as the session connects; `session.rs` keeps the sound of the last minute for an engine that is not ready. One thread owns the devices, looks at the defaults every second and opens a side again when its device is lost or another one is right; the other mixes, and fills a missing side with silence, so the time line stays. `CurrentCapture` ties a capture to its session, so that a late event cannot stop the next one's.
 2. `session.rs` owns the one recording session and picks the engine. `local_asr.rs` is the default. `deepgram.rs` (through the relay) runs only when the user selected cloud transcription, on the Unlimited plan, without an own key, so never without `IGPT_RELAY_URL`.
 3. `local_asr.rs` runs the model in a child process, the same executable started with `--asr-worker`. For most languages (`refine_model_for` in `asr_model.rs`: the model, and the processor or the graphics chip) a second worker rewrites each finished utterance more accurately; `refine_queue.rs` keeps the order within each side and falls back to the live text. Turkish uses Whisper on Macs with an Apple chip, because it needs 10 seconds a sentence on a processor, and Qwen elsewhere. Whisper invents sentences over noise, so Turkish keeps the live text when `keep_refined` (`local_asr.rs`) finds one or when Whisper was guessing. `docs/turkish-speech.md` has the measurements; change the model only with new ones (`--asr-bench`). The live worker gets `GGML_METAL_DEVICES=0` (`worker_command` in `asr/mod.rs`): it runs on the processor, and starting the graphics chip for it can take 16 seconds on a Mac.
+   - A new engine in the middle of a session (language, reconnect, Resume, a second model that has just been downloaded) goes through `open_socket`, which first lets the old one finish its sentences and takes over its last words.
    - The live model hears nothing in much of a Turkish conversation. With `Refine::by_sound` (Turkish with Whisper) `asr/speech_gate.rs` therefore decides by the sound where a sentence begins and ends, and the live text only shows what is being said. A sentence can then have no live text (`text` is empty in the worker's `final`): it appears once the second pass has written it, or not at all (`keep_unheard`). Speech that only the live model hears still ends by its words.
    - The other languages end a sentence when the live model's words stop growing (`asr/segmenter.rs`). The test `without_a_gate_every_event_is_the_same` holds the fingerprint of their events; it changes only when that is meant to change.
 4. Each `utterance` event goes to `chat.rs` (auto-answer) and `suggestions.rs`. Auto-answer skips the "you" side, which exists only with on-device transcription: Deepgram gets both sides mixed into one channel. Requests carry the transcript of the last `answerMemoryMinutes`, counted back from the last thing heard, or of a longer time when that holds less than 4000 characters (3000 for suggestions; `recent_segments` in `session.rs`), and only the chat messages of the current session.
-5. Finish ends the session for chat and suggestions at once and stops the recording. Then it waits, 3 seconds at most, while the engine completes the last sentence with its second pass (`finish_speech`); the state says `finishing`, and only Discard still works (the toolbar's X asks first once something was heard). What the engine has not finished by then is taken as it is. Quit does the same, and a second Finish waits for the first. Then `meetings.rs` stores the meeting, `transcript_files.rs` writes the final .txt (also saved every minute while listening), and `reports.rs` writes the summary in the background. With `IGPT_RELAY_URL` and a linked account `cloud.rs` uploads the meeting, usually first as "processing" and again with the report.
+5. Finish ends the session for chat and suggestions at once and stops the recording. Then it waits, 3 seconds at most, while the engine completes the last sentence with its second pass (`finish_speech`); the state says `finishing`, and only Discard still works (the toolbar's X asks first once something was heard). What the engine has not finished by then is taken as it is. Quit does the same, and a second Finish waits for the first. A log out ends the app without `quit`: `save_at_exit` has 4 seconds, and nothing in it may wait for a window. Then `meetings.rs` stores the meeting, `transcript_files.rs` writes the final .txt (also saved every minute while listening), and `reports.rs` writes the summary in the background. With `IGPT_RELAY_URL` and a linked account `cloud.rs` uploads the meeting, usually first as "processing" and again with the report.
 
 Speech events arrive on a plain thread, where `tokio::spawn` panics. Work started from an event listener uses `tauri::async_runtime::spawn`.
 
@@ -142,6 +146,8 @@ The interface is in `src/windows/panel/`, its helpers without React in `src/lib/
 |---|---|
 | `archive.rs`, `search.rs` | the Meetings tab: list, one meeting in numbered lines, word search. The list and the search never send a whole transcript to the interface |
 | `search/endings.rs` | which words are forms of one Turkish word (kitap, kitabı). It is used for Turkish text only: a transcript has the meeting's language, a title and a report the report's, a document the answer language. Any other text matches by the first five letters. `search/word_pairs.rs` and `search/reviewed_pairs.txt` have the pairs it is measured with, and `search/tests.rs` the counts, so a change of the rule shows there. A common word that only looks like the form of a shorter one (bugün, bug) goes into `WHOLE_WORDS`. The search marks what it found, and the page only shows the marks. `cargo test --release --lib -- --ignored search_speed --nocapture` must stay under 150 ms |
+| `disk.rs` | every write of a file that the user would miss: beside the old one, synced, renamed. `JsonFile` is one store's file: it knows what is not on the disk yet (tried again every minute), and sets an unreadable one aside as `<name>.damaged-<date>` |
+| `unfinished.rs` | `unfinished.json`: the meeting or practice that is going on, written every minute, private ones too. The next start after a crash puts it into the archive (`unfinished: true` on the meeting) |
 | `private_model.rs` | the second endpoint, for meetings kept on this computer. A job takes its address and key once, with `pin()`, and never falls back to the main endpoint |
 | `fit.rs` | estimates tokens, and splits or shortens text for a small context |
 | `meeting_questions.rs` | questions about one or all stored meetings, answered with numbered sources |
@@ -165,7 +171,7 @@ The rest of this section is about the relay. The app never picks a hosted model:
 - At start `reports.resume_unfinished` repeats the reports that a quit interrupted, but not for a private meeting or a practice: those wait for the button, because nothing of them is sent without the user.
 - "You", "Them", "Speaker 2" and "Unknown" are data words in stored meetings and in prompts. They are translated only on the way out: on the page (`speakerText`) and in the .txt (`transcript_files.rs`), which the app never reads back.
 - The saved API keys and the account token are never sent back to the interface: it only sees `settings.view()`.
-- Change meetings with `meetings.update` on the stored copy, not by saving an older snapshot, because sync and reports write at the same time. `update` is a read then a write, not atomic. `import_meeting` in `cloud.rs` is the exception and replaces the whole record.
+- Change meetings with `meetings.update` on the stored copy, not by saving an older snapshot, because sync and reports write at the same time. The store is locked during `update`, so its closure must not call the store. `import_meeting` in `cloud.rs` is the exception and replaces the whole record.
 
 ### Translations
 
