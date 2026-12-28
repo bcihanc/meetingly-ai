@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { EventChannel, EventMap } from "@shared/ipc"
 import type { CloudState } from "@shared/cloud"
-import type { PlanState, SessionState, SettingsView, SuggestionsState, WindowsState } from "@shared/types"
+import type { Notices, PlanState, SessionState, SettingsView, SuggestionsState, WindowsState } from "@shared/types"
 import { api } from "./api"
 
 /** Subscribe to a main-process event for the lifetime of the component. */
@@ -34,6 +34,15 @@ export function useSessionState(): SessionState {
   }, [])
   useEvent("session:state", setState)
   return state
+}
+
+export function useNotices(): Notices {
+  const [notices, setNotices] = useState<Notices>({})
+  useEffect(() => {
+    void api.invoke("app:notices").then(setNotices).catch(() => {}) // the Electron app has none
+  }, [])
+  useEvent("app:notices", setNotices)
+  return notices
 }
 
 export function useWindowsState(): WindowsState {

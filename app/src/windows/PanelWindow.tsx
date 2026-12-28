@@ -25,7 +25,7 @@ import {
 import { t } from "@shared/i18n"
 import { api, shortcutLabel } from "@/lib/api"
 import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine } from "@/lib/capture"
-import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
+import { useEvent, useNotices, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
 import { languageNames, percent } from "@/lib/format"
 import { speakerText, startsNewSession } from "@/lib/meetings"
@@ -49,6 +49,7 @@ export function PanelWindow() {
   const [settings, update] = useSettings()
   const [tab, setTab] = useState<PanelTab>("answers")
   const capture = useAudioCapture(session)
+  const notices = useNotices()
   const transcript = useLiveTranscript(session)
   const suggestions = useSuggestions()
 
@@ -151,7 +152,7 @@ export function PanelWindow() {
                 status={session.status}
                 connected={session.connected}
                 source={session.audioSource}
-                notice={capture.error ?? session.notice ?? capture.warnings[0] ?? null}
+                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? null}
                 lines={transcript.lines}
                 interim={transcript.interim}
                 onSource={(s) => void update({ audioSource: s })}

@@ -3,7 +3,7 @@ import { Camera, Captions, Check, EyeOff, MessageSquare, Mic, Pause, Play, Power
 import { DEFAULT_SHORTCUTS } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api, shortcutLabel } from "@/lib/api"
-import { useElapsed, useEvent, useFitWindow, useSessionState, useSettings, useWindowsState } from "@/lib/hooks"
+import { useElapsed, useEvent, useFitWindow, useNotices, useSessionState, useSettings, useWindowsState } from "@/lib/hooks"
 import type { PanelTab, UpdateState } from "@shared/types"
 import { Button } from "@/components/ui/button"
 import { Dot } from "@/components/ui/badge"
@@ -15,6 +15,7 @@ export function MainWindow() {
   const ref = useFitWindow<HTMLDivElement>()
   const session = useSessionState()
   const windows = useWindowsState()
+  const notices = useNotices()
   const [settings] = useSettings()
   const KEYS = settings?.shortcuts ?? DEFAULT_SHORTCUTS
   const elapsed = useElapsed(session.startedAt)
@@ -97,6 +98,8 @@ export function MainWindow() {
   const live = session.status === "recording"
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
+
+  const line = error ?? session.notice ?? notices.sound ?? updateNotice
 
   return (
     <div ref={ref} className="inline-block p-1">
@@ -182,8 +185,8 @@ export function MainWindow() {
         </Button>
         <Grip />
       </div>
-      {(error || session.notice || updateNotice) && (
-        <div className="mt-1 max-w-[520px] truncate rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200">{error ?? session.notice ?? updateNotice}</div>
+      {line && (
+        <div className="mt-1 line-clamp-3 max-w-[520px] rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200" title={line}>{line}</div>
       )}
     </div>
   )

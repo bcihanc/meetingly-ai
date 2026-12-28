@@ -21,6 +21,7 @@ pub mod local_asr;
 pub mod logger;
 pub mod meeting_questions;
 pub mod meetings;
+pub mod notices;
 pub mod own_key;
 pub mod plan;
 pub mod practice;

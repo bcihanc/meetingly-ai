@@ -3,7 +3,7 @@
 
 use crate::archive;
 use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
-use crate::audio_capture::{self, AudioCapture};
+use crate::audio_capture::{self, AudioCapture, Listeners};
 use crate::chat::{ChatDeps, ChatService};
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
@@ -12,6 +12,7 @@ use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{Level, Logger};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::MeetingStore;
+use crate::notices::{Cause, Notices};
 use crate::own_key::{OwnKeyInput, OwnKeyService};
 use crate::private_model::{PrivateModelInput, PrivateModelService, Saved};
 use crate::plan::PlanService;
@@ -57,6 +58,7 @@ pub struct App {
     pub refine: Arc<RefineModels>,
     pub autosave: Arc<TranscriptAutosave>,
     unfinished: Arc<Unfinished>,
+    notices: Arc<Notices>,
     audio: Arc<Mutex<Option<AudioCapture>>>,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
     own_key_pending: AtomicBool,
@@ -306,6 +308,7 @@ impl App {
             refine,
             autosave,
             unfinished,
+            notices: Default::default(),
             audio,
             last_transcript: last_transcript.clone(),
             own_key_pending: AtomicBool::new(false),
@@ -593,6 +596,8 @@ impl App {
             crate::info!("cloud", "status {}", s["status"].as_str().unwrap_or(""));
             w8.broadcast("cloud:state", s.clone());
         });
+        let w12 = w.clone();
+        self.notices.events.on("state", move |s| w12.broadcast("app:notices", s.clone()));
         let w9 = w.clone();
         self.plan.events.on("state", move |s| w9.broadcast("plan:state", s.clone()));
         let w10 = w.clone();
@@ -837,6 +842,7 @@ impl App {
                 }
                 ok
             }
+            "app:notices" => Ok(self.notices.state()),
             "app:quit" => {
                 self.quit();
                 ok
@@ -875,19 +881,20 @@ impl App {
                 let session = self.session.clone();
                 let handle = self.handle.clone();
                 let target = label.to_string();
-                let capture = audio_capture::start(
-                    v["source"].as_str().unwrap_or("both"),
-                    v["deviceId"].as_str().unwrap_or(""),
-                    Arc::new(move |pcm| session.send_audio(&pcm)),
-                    Arc::new(move |mic, sys| {
+                let (hears, notices) = (session.clone(), self.notices.clone());
+                let listeners = Listeners {
+                    on_chunk: Arc::new(move |pcm| session.send_audio(&pcm)),
+                    on_levels: Arc::new(move |mic, sys| {
                         let _ = handle.emit_to(target.as_str(), "audio:levels", json!({ "microphone": mic, "system": sys }));
                     }),
-                )
-                .inspect_err(|why| self.practice.microphone_failed(why))?;
-                let warnings = capture.warnings.clone();
-                self.session.set_hears_other_side(capture.captures_system);
+                    on_hears: Arc::new(move |other_side| hears.set_hears_other_side(other_side)),
+                    on_notice: Arc::new(move |line| notices.set(Cause::Sound, line)),
+                };
+                let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), listeners)
+                    .inspect_err(|why| self.practice.microphone_failed(why))?;
                 *self.audio.lock().unwrap() = Some(capture);
-                Ok(json!({ "warnings": warnings }))
+                // What is wrong with the sound can change at any time, so it comes as a notice.
+                Ok(json!({ "warnings": [] }))
             }
             "audio:stop" => {
                 self.stop_audio();

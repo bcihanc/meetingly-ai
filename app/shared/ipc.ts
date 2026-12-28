@@ -12,6 +12,7 @@ import type {
   MeetingHit,
   MeetingItem,
   MeetingView,
+  Notices,
   ScreenshotResult,
   SessionState,
   OwnKeyInput,
@@ -52,6 +53,8 @@ export interface InvokeMap {
   /** Show the last saved transcript (.txt) in the file manager, or the transcripts folder when there is none. */
   "transcripts:reveal": () => void
   "app:quit": () => void
+  /** Rust app only. */
+  "app:notices": () => Notices
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
@@ -182,6 +185,8 @@ export interface EventMap {
   "cloud:state": CloudState
   "plan:state": PlanState
   "update:state": UpdateState
+  /** Rust app only. */
+  "app:notices": Notices
   /** The tray asked for the own-key form. */
   "ownkey:open": undefined
   /** Rust app only: input levels while capturing, 0..1, null for a side not captured. */
@@ -206,6 +211,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "windows:drag",
   "transcripts:reveal",
   "app:quit",
+  "app:notices",
   "app:open-logs",
   "app:log",
   "session:state",
@@ -284,6 +290,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "cloud:state",
   "plan:state",
   "update:state",
+  "app:notices",
   "ownkey:open"
 ]
 

@@ -385,6 +385,12 @@ export interface SessionState {
   heard?: boolean
 }
 
+/** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
+export interface Notices {
+  /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. */
+  sound?: string
+}
+
 /**
  * Who said it, from the audio channel: "you" is the microphone, "them" is system audio
  * (the other side of the call). Known when the two are transcribed separately (on-device).
