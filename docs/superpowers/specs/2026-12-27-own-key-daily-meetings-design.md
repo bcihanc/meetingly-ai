@@ -173,7 +173,7 @@ The user said on 2026-12-27 that the app will be used mostly in Turkish, so Turk
 - **Practice and its model.** A private practice keeps the model it began with. It is stored before the feedback is asked for, so an error loses nothing.
 - **Language of the feedback.** The stronger answers are in the language of the practice, because they are to be said. The rest is in the answer language.
 - **Finish and the X.** Finish keeps words that only the live model has written. The X asks once more when something was heard.
-- **Shortcuts.** They can be changed in the settings, because this fork has no web dashboard for it. The defaults are Ctrl+Option with a letter on a Mac (the user's decision on 2026-12-28), so that other apps keep their ⌘ keys. Windows and Linux get Alt+Shift, because Ctrl+Alt types letters on many Windows keyboards.
+- **Shortcuts.** They can be changed in the settings, because this fork has no web dashboard for it. The defaults are Ctrl+Option with a letter on a Mac (the user's decision on 2026-12-28), so that other apps keep their ⌘ keys. Windows and Linux get Alt+Shift, because Ctrl+Alt types letters on many Windows keyboards. Moving the toolbar has no keys at first, because window managers and editors use the arrows.
 
 ## Data
 

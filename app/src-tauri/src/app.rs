@@ -1065,7 +1065,9 @@ mod tests {
         for mac in [true, false] {
             let defaults = crate::shared::SHARED.default_shortcuts_on(mac);
             let active = active_shortcuts(defaults, true);
-            assert_eq!(active.len(), 10, "all are on, and no two have the same keys");
+            // Moving the toolbar is off. An empty value is no shortcut, so nothing tries to register it.
+            let off: Vec<_> = defaults.keys().filter(|action| !active.iter().any(|(on, _)| on == *action)).collect();
+            assert_eq!(off, ["moveDown", "moveLeft", "moveRight", "moveUp"]);
             for (action, keys) in active {
                 let held = keys.parse::<Shortcut>().unwrap().mods;
                 // Ctrl and Option on a Mac, and never ⌘. Elsewhere never Ctrl with Alt, which is AltGr on Windows.

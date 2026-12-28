@@ -226,25 +226,25 @@
       "showToolbar": "Control+Alt+Space",
       "toggleAll": "Control+Alt+B",
       "listen": "Control+Alt+L",
-      "chat": "Control+Alt+C",
+      "chat": "Control+Alt+S",
       "screenshot": "Control+Alt+Enter",
       "dashboard": "Control+Alt+D",
-      "moveLeft": "Control+Alt+Left",
-      "moveRight": "Control+Alt+Right",
-      "moveUp": "Control+Alt+Up",
-      "moveDown": "Control+Alt+Down"
+      "moveLeft": "",
+      "moveRight": "",
+      "moveUp": "",
+      "moveDown": ""
     },
     "other": {
       "showToolbar": "Alt+Shift+Space",
       "toggleAll": "Alt+Shift+B",
       "listen": "Alt+Shift+L",
-      "chat": "Alt+Shift+C",
+      "chat": "Alt+Shift+S",
       "screenshot": "Alt+Shift+Enter",
       "dashboard": "Alt+Shift+D",
-      "moveLeft": "Alt+Shift+Left",
-      "moveRight": "Alt+Shift+Right",
-      "moveUp": "Alt+Shift+Up",
-      "moveDown": "Alt+Shift+Down"
+      "moveLeft": "",
+      "moveRight": "",
+      "moveUp": "",
+      "moveDown": ""
     }
   },
   "retiredDefaultShortcuts": {

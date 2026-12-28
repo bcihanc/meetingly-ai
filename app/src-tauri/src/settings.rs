@@ -497,6 +497,22 @@ mod tests {
             std::fs::write(&file, json!({ "__v": 3, "shortcuts": saved }).to_string()).unwrap();
             assert_eq!(&SettingsStore::new(file, meta()).get().shortcuts, now);
         }
+        assert_eq!(now["moveLeft"], "", "so an arrow that nobody chose is off now");
+    }
+
+    #[test]
+    fn a_shortcut_that_is_off_by_default_can_be_given_keys_and_reset() {
+        for version in [3, 4] {
+            let file = tmp("arrow");
+            std::fs::write(&file, json!({ "__v": version, "shortcuts": { "moveLeft": "Control+Alt+Left" } }).to_string()).unwrap();
+            let store = SettingsStore::new(file.clone(), meta());
+            assert_eq!((store.get().shortcuts["moveLeft"].as_str(), store.get().shortcuts["moveUp"].as_str()), ("Control+Alt+Left", ""));
+            store.update(&json!({ "answerLength": "short" }), Origin::Local);
+            assert_eq!(SettingsStore::new(file.clone(), meta()).get().shortcuts["moveLeft"], "Control+Alt+Left", "the user's keys stay");
+            // What Reset sends.
+            store.update(&json!({ "shortcuts": SHARED.default_shortcuts() }), Origin::Local);
+            assert_eq!(&SettingsStore::new(file, meta()).get().shortcuts, SHARED.default_shortcuts());
+        }
     }
 
     #[test]

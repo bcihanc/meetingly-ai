@@ -157,8 +157,8 @@ describe("shortcuts", () => {
     }))
     const shortcuts = new SettingsStore(file).get().shortcuts
     expect(shortcuts.toggleAll).toBe("Alt+Shift+B")
-    expect(shortcuts.chat).toBe("Alt+Shift+C")
-    expect(shortcuts.moveLeft).toBe("Alt+Shift+Left")
+    expect(shortcuts.chat).toBe("Alt+Shift+S")
+    expect(shortcuts.moveLeft).toBe("")
     expect(shortcuts.listen).toBe("Shift+F9")
   })
 })

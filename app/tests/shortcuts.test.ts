@@ -22,7 +22,16 @@ describe("readKeys", () => {
   it("records every default as it is written, so that one set by hand counts as unchanged", () => {
     const code = (key: string) => (/^[A-Z]$/.test(key) ? `Key${key}` : /^(Left|Right|Up|Down)$/.test(key) ? `Arrow${key}` : key)
     for (const [mac, defaults, held] of [[true, DEFAULT_SHORTCUTS.mac, "⌃⌥"], [false, DEFAULT_SHORTCUTS.other, "⌥⇧"]] as const) {
-      for (const keys of Object.values(defaults)) expect(readKeys(press(code(keys.split("+").at(-1)!), held), mac)).toEqual({ keys })
+      for (const keys of Object.values(defaults).filter(Boolean)) expect(readKeys(press(code(keys.split("+").at(-1)!), held), mac)).toEqual({ keys })
+    }
+  })
+
+  it("leaves the arrows and C to window managers and editors", () => {
+    for (const defaults of Object.values(DEFAULT_SHORTCUTS)) {
+      expect(SHORTCUT_ACTIONS.filter((action) => !defaults[action])).toEqual(["moveLeft", "moveRight", "moveUp", "moveDown"])
+      expect(Object.values(defaults).filter((keys) => /\+(C|Left|Right|Up|Down)$/.test(keys))).toEqual([])
+      // Four that are off are no four with the same keys.
+      expect(SHORTCUT_ACTIONS.filter((action) => sameKeysAs(action, defaults))).toEqual([])
     }
   })
 

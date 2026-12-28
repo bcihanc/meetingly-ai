@@ -131,18 +131,18 @@ export type ShortcutAction =
 
 export type Shortcuts = Record<ShortcutAction, string>
 
-/** Every action with its own key and the same keys held. */
+/** The actions with their own keys and the same ones held. Moving the toolbar is off: the mouse does it too. */
 const holding = (held: string): Shortcuts => ({
   showToolbar: `${held}+Space`,
   toggleAll: `${held}+B`,
   listen: `${held}+L`,
-  chat: `${held}+C`,
+  chat: `${held}+S`,
   screenshot: `${held}+Enter`,
   dashboard: `${held}+D`,
-  moveLeft: `${held}+Left`,
-  moveRight: `${held}+Right`,
-  moveUp: `${held}+Up`,
-  moveDown: `${held}+Down`
+  moveLeft: "",
+  moveRight: "",
+  moveUp: "",
+  moveDown: ""
 })
 
 /**
@@ -150,6 +150,9 @@ const holding = (held: string): Shortcuts => ({
  * Ctrl+Option on a Mac (the user's decision, 2026-12-28), and Alt+Shift on Windows and Linux. Windows takes Ctrl+Alt
  * for AltGr, which types ł and ć in Polish, { in Hungarian and × on the Turkish F keyboard; Linux desktops lock the
  * screen with Ctrl+Alt+L.
+ *
+ * Left out because other apps have them: with Ctrl+Option the arrows and C (Rectangle places windows with them), with
+ * Alt+Shift the arrows (Word, VS Code) and C (Word, VS Code).
  *
  * Users change them in Settings, under Shortcuts, and an empty value is off. A profile saves only the shortcuts that
  * the user has changed, so this is the only place to change a default.
