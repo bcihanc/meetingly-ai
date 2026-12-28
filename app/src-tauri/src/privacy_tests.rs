@@ -349,7 +349,13 @@ async fn a_private_practice_reaches_only_the_private_model() {
     w.practice.start(PracticeInput { who: "SECRET Ada".into(), topic: "SECRET salary talk".into(), questions: 2, use_documents: false }).await.unwrap();
     let at = |phase: &'static str, n: usize| {
         let practice = w.practice.clone();
-        async move { until(&format!("{phase} {n}"), || practice.state()["phase"] == phase && practice.state()["n"] == n).await }
+        // One look at both: between two, the practice can go from "answering" 1 to question 2, which looks like
+        // "answering" 2.
+        let is_there = move || {
+            let state = practice.state();
+            state["phase"] == phase && state["n"] == n
+        };
+        async move { until(&format!("{phase} {n}"), is_there).await }
     };
     // From here on it is off: the practice stays private.
     keep_local(&w.session, false);
