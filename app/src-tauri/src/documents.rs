@@ -1,6 +1,7 @@
 //! The user's own documents (CV, project notes) as background for answers: text extraction from PDF, DOCX, TXT
 //! and MD files, and the store in documents.json. The files themselves are not kept, only their text.
 
+use crate::disk::JsonFile;
 use crate::i18n::t;
 use crate::search;
 use base64::Engine;
@@ -321,26 +322,20 @@ impl Choice {
 }
 
 pub struct DocumentStore {
-    file: PathBuf,
+    file: Mutex<JsonFile>,
     documents: Mutex<Vec<Loaded>>,
 }
 
 impl DocumentStore {
     pub fn new(file: PathBuf) -> DocumentStore {
-        // A file that cannot be read stays as it is until the user changes something.
-        let stored: Vec<Document> = match std::fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                crate::error!("documents", "failed to read store: {e}");
-                vec![]
-            }),
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    crate::error!("documents", "failed to read store: {e}");
-                }
-                vec![]
-            }
-        };
-        DocumentStore { file, documents: Mutex::new(stored.into_iter().map(Loaded::new).collect()) }
+        let mut file = JsonFile::new(file);
+        let stored: Vec<Document> = file.read().unwrap_or_default();
+        DocumentStore { file: Mutex::new(file), documents: Mutex::new(stored.into_iter().map(Loaded::new).collect()) }
+    }
+
+    /// Where the file went when it could not be read, for the one time that the user is told.
+    pub fn take_set_aside(&self) -> Option<PathBuf> {
+        self.file.lock().unwrap().take_set_aside()
     }
 
     pub fn list(&self) -> Vec<DocumentInfo> {
@@ -437,24 +432,8 @@ impl DocumentStore {
     }
 
     fn persist(&self, documents: &[Loaded]) -> Result<(), String> {
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = self.file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = self.file.with_extension("json.tmp");
-            let all: Vec<&Document> = documents.iter().map(|d| &d.document).collect();
-            std::fs::write(&tmp, serde_json::to_string_pretty(&all)?)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-            }
-            std::fs::rename(&tmp, &self.file)
-        })();
-        result.map_err(|e| {
-            crate::error!("documents", "failed to write store: {e}");
-            t("The document could not be saved.")
-        })
+        let all: Vec<&Document> = documents.iter().map(|d| &d.document).collect();
+        self.file.lock().unwrap().write(&all).map_err(|why| format!("{} {why}", t("The document could not be saved.")))
     }
 }
 
@@ -713,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_store_reads_as_empty_and_is_left_alone_until_a_change() {
+    fn a_broken_store_reads_as_empty_and_is_set_aside() {
         let file = tmp("broken");
         std::fs::write(&file, "[{broken").unwrap();
         let store = DocumentStore::new(file.clone());
@@ -721,9 +700,11 @@ mod tests {
         assert_eq!(store.for_question("broken", 12_000, "tr"), "");
         store.set_enabled("nothing", true).unwrap();
         store.remove("nothing").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[{broken");
+        let aside = store.take_set_aside().unwrap();
+        assert!(!file.exists() && store.take_set_aside().is_none(), "the user is told once in a run");
         store.add("a.txt", "new").unwrap();
         assert_eq!(DocumentStore::new(file).list().len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "[{broken");
     }
 
     #[test]
@@ -786,10 +767,10 @@ mod tests {
         let before = store.list();
         // A folder where the temporary file goes makes every write fail.
         std::fs::create_dir(file.with_extension("json.tmp")).unwrap();
-        let refused = Err("The document could not be saved.".to_string());
-        assert_eq!(store.add("notes.md", "Rust"), refused);
-        assert_eq!(store.set_enabled(&before[0].id, false), refused);
-        assert_eq!(store.remove(&before[0].id), refused);
+        let refused = |result: Result<(), String>| assert!(result.unwrap_err().starts_with("The document could not be saved. "));
+        refused(store.add("notes.md", "Rust"));
+        refused(store.set_enabled(&before[0].id, false));
+        refused(store.remove(&before[0].id));
         assert_eq!(store.list(), before);
         assert_eq!(store.for_question("", 12_000, "tr"), "cv.pdf:\nAda");
     }

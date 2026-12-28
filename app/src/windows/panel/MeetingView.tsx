@@ -92,6 +92,7 @@ export function MeetingView({ id, line, notice, asking, onBack }: {
         <div ref={box} className={cn("scroll selectable min-h-0 flex-1 space-y-3 px-2.5 py-2 text-[12.5px] leading-relaxed", answering && "hidden")}>
           {/* A reason that the meeting keeps is shown with the report, not twice. */}
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
+          {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
           <Report meeting={meeting} />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">

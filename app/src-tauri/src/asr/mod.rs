@@ -109,6 +109,12 @@ fn finish_sides<E: engine::Engine>(segmenters: &mut [Segmenter<E>], events: &mut
     results.into_iter().collect()
 }
 
+/// The next sound of both sides. Here too a side that fails does not cost the other one its sound.
+fn hear_sides<E: engine::Engine>(segmenters: &mut [Segmenter<E>], sides: [&[i16]; 2], events: &mut Vec<Event>) -> Result<(), String> {
+    let results: Vec<_> = segmenters.iter_mut().zip(sides).map(|(s, pcm)| s.push(pcm, events)).collect();
+    results.into_iter().collect()
+}
+
 /// What the parent is told.
 fn line(event: Event) -> Value {
     match event {
@@ -207,8 +213,7 @@ pub fn worker_main() {
                     let frames = samples.len() / 2;
                     let left: Vec<i16> = (0..frames).map(|i| samples[2 * i]).collect();
                     let right: Vec<i16> = (0..frames).map(|i| samples[2 * i + 1]).collect();
-                    segmenters[0].push(&left, &mut events)?;
-                    segmenters[1].push(&right, &mut events)?;
+                    hear_sides(&mut segmenters, [&left, &right], &mut events)?;
                 }
                 FRAME_FINISH => {
                     finished = true;
@@ -265,6 +270,34 @@ mod tests {
         }
         fn begin(&mut self) -> Result<(), String> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_side_that_breaks_does_not_silence_the_other() {
+        /// Hears until it breaks.
+        struct Ear(bool, usize);
+        impl engine::Engine for Ear {
+            fn feed(&mut self, _pcm: &[f32]) -> Result<(), String> {
+                self.1 += 1;
+                if self.0 { Err("broke".into()) } else { Ok(()) }
+            }
+            fn finalize(&mut self) -> Result<String, String> {
+                self.text()
+            }
+            fn text(&mut self) -> Result<String, String> {
+                Ok(if self.1 > 0 { "Yes.".into() } else { String::new() })
+            }
+            fn begin(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        for broken in [0, 1] {
+            let mut sides = vec![Segmenter::new(Ear(broken == 0, 0), 0), Segmenter::new(Ear(broken == 1, 0), 1)];
+            let (mut events, loud) = (vec![], vec![3000i16; 2560]);
+            assert_eq!(hear_sides(&mut sides, [&loud, &loud], &mut events), Err("broke".into()));
+            let heard: Vec<u8> = events.iter().filter_map(|e| if let Event::Partial { channel, .. } = e { Some(*channel) } else { None }).collect();
+            assert_eq!(heard, [1 - broken as u8]);
         }
     }
 

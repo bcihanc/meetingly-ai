@@ -392,6 +392,8 @@
     "windows:drag",
     "transcripts:reveal",
     "app:quit",
+    "app:notices",
+    "app:notice-seen",
     "app:open-logs",
     "app:log",
     "session:state",
@@ -469,6 +471,7 @@
     "cloud:state",
     "plan:state",
     "update:state",
+    "app:notices",
     "ownkey:open"
   ]
 }

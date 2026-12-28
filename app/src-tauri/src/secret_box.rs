@@ -122,7 +122,12 @@ mod platform {
     pub fn master_key(create: bool) -> Result<Option<Vec<u8>>, String> {
         let Some(dir) = USER_DATA.get() else { return Err(super::unavailable()) };
         let file = dir.join("Local State");
-        let mut state: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+        let stored = crate::disk::read_json::<Value>(&file);
+        if create && stored.is_err() {
+            // It may still hold the key of everything that was sealed before.
+            crate::disk::set_aside(&file).map_err(|e| e.to_string())?;
+        }
+        let mut state = stored.ok().flatten().unwrap_or_else(|| json!({}));
         if let Some(enc) = state["os_crypt"]["encrypted_key"].as_str() {
             let Ok(raw) = b64().decode(enc) else { return Ok(None) };
             return Ok(raw.strip_prefix(b"DPAPI").and_then(|blob| dpapi(blob, false)));
@@ -139,8 +144,7 @@ mod platform {
             state = json!({});
         }
         state["os_crypt"]["encrypted_key"] = json!(b64().encode(stored));
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        std::fs::write(&file, serde_json::to_string(&state).unwrap_or_default()).map_err(|e| e.to_string())?;
+        crate::disk::replace(&file, state.to_string().as_bytes(), crate::disk::Access::Private).map_err(|e| crate::disk::why(&e))?;
         Ok(Some(key))
     }
 }

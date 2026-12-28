@@ -3,6 +3,7 @@ import type { Channel, SessionState } from "@shared/types"
 import { api, log } from "@/lib/api"
 import { startAudioCapture, type AudioCapture, type AudioLevels } from "@/lib/audio"
 import { useEvent } from "@/lib/hooks"
+import { captureFor, startsOver } from "@/lib/sessions"
 
 const NO_LEVELS: AudioLevels = { microphone: null, system: null }
 
@@ -20,13 +21,16 @@ export type Interim = Partial<Record<Channel | "other", string>>
  * Captures the microphone / system audio while the session is recording and streams it to
  * the main process. Lives in the panel window, which exists (shown or hidden) for the whole
  * session, so hiding the panel never stops the recording. Changing the source while recording
- * restarts the capture with the new one.
+ * restarts the capture with the new one. It begins while the speech engine still starts: the
+ * Rust app keeps that sound for it.
  */
 export function useAudioCapture(session: SessionState): { levels: AudioLevels; error: string | null; warnings: string[] } {
   const [levels, setLevels] = useState<AudioLevels>(NO_LEVELS)
   const [error, setError] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
+  const [failed, setFailed] = useState(false)
   const captureRef = useRef<AudioCapture | null>(null)
+  const wanted = captureFor(session)
 
   useEffect(() => {
     if (captureRef.current) {
@@ -34,10 +38,9 @@ export function useAudioCapture(session: SessionState): { levels: AudioLevels; e
       captureRef.current = null
       setLevels(NO_LEVELS)
     }
-    if (session.status !== "recording") {
-      if (session.status === "idle") setWarnings([])
-      return undefined
-    }
+    setFailed(false)
+    setWarnings([])
+    if (wanted === null) return undefined
     let cancelled = false
     startAudioCapture(
       session.audioSource,
@@ -56,12 +59,16 @@ export function useAudioCapture(session: SessionState): { levels: AudioLevels; e
       .catch((err: Error) => {
         log("error", "audio", "capture failed", { source: session.audioSource, message: err.message })
         setError(err.message)
-        void api.invoke("session:pause")
+        setFailed(!cancelled)
       })
     return () => {
       cancelled = true
     }
-  }, [session.status, session.audioSource, session.audioDeviceId])
+  }, [wanted])
+  // A session that cannot hear anything pauses. One that still connects cannot do that yet.
+  useEffect(() => {
+    if (failed && session.status === "recording") void api.invoke("session:pause")
+  }, [failed, session.status])
 
   useEffect(() => () => captureRef.current?.stop(), [])
   return { levels, error, warnings }
@@ -85,11 +92,13 @@ export function useLiveTranscript(session: SessionState): { lines: TranscriptLin
       setInterim((cur) => ({ ...cur, [side]: e.text }))
     }
   })
+  const shown = useRef<number | null>(null)
   useEffect(() => {
-    if (session.status === "idle") {
+    if (startsOver(shown.current, session)) {
       setLines([])
       setInterim({})
     }
-  }, [session.status])
+    shown.current = session.startedAt
+  }, [session.status, session.startedAt])
   return { lines, interim }
 }

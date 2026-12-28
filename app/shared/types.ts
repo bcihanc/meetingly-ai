@@ -404,6 +404,23 @@ export interface SessionState {
   heard?: boolean
 }
 
+/** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
+export interface Notices {
+  /** Meetings or settings could not be saved. Tried again every minute. */
+  storage?: string
+  /** The same for a meeting's text file: the meeting itself is saved. */
+  textFile?: string
+  /** A damaged file was set aside. Stays until app:notice-seen, also over a restart. */
+  damaged?: string
+  /** Why a shortcut did nothing, for a moment. */
+  shortcut?: string
+  /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. After
+   * app:notice-seen the next one shows when something else is the matter. */
+  sound?: string
+  /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
+  model?: string
+}
+
 /**
  * Who said it, from the audio channel: "you" is the microphone, "them" is system audio
  * (the other side of the call). Known when the two are transcribed separately (on-device).
@@ -566,6 +583,8 @@ export interface MeetingView extends MeetingItem {
    * written again keeps the old one: then `status` is "completed", and this says why nothing changed.
    */
   reportError: string | null
+  /** The app ended while it was going on, so its end can be missing. */
+  unfinished: boolean
   /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
   lines: { n: number; label: string; text: string; at: number }[]
 }

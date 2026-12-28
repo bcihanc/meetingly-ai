@@ -2,7 +2,8 @@
 //! downloaded once (Hugging Face first, then the project's server), resumable, checked against their SHA-256.
 
 use crate::asr::ffi::{BACKEND_CPU, BACKEND_METAL};
-use crate::i18n::tv;
+use crate::disk;
+use crate::i18n::t;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -78,6 +79,30 @@ pub fn refine_model_for(language: &str) -> Option<Refine> {
 
 type Progress = Arc<dyn Fn(u8) + Send + Sync>;
 
+/// Why a file did not arrive. The words of the network are for the log only.
+enum Failed {
+    Network(String),
+    Disk(std::io::Error),
+}
+
+impl From<std::io::Error> for Failed {
+    fn from(e: std::io::Error) -> Failed {
+        Failed::Disk(e)
+    }
+}
+
+/// How the download of a model goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Download {
+    Percent(u8),
+    Ready,
+    /// In words for the user.
+    Failed(String),
+}
+
+/// Gets the name of the model's file.
+pub type OnDownload = Arc<dyn Fn(&'static str, Download) + Send + Sync>;
+
 /// Finds or downloads one model. One download at a time; callers share it.
 pub struct AsrModel {
     dir: PathBuf,
@@ -127,21 +152,22 @@ impl AsrModel {
         if self.is_ready() {
             return Ok(self.path()); // another caller finished it meanwhile
         }
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let mut last = String::new();
+        let saving = |e: std::io::Error| format!("{} {}", t("The speech model could not be saved."), disk::why(&e));
+        std::fs::create_dir_all(&self.dir).map_err(saving)?;
         for url in self.spec.urls() {
             match self.fetch_from(&url).await {
                 Ok(()) => return Ok(self.path()),
-                Err(e) => {
-                    crate::warn!("asr-model", "download failed from {url} - {e}");
-                    last = e;
+                Err(Failed::Network(e)) => crate::warn!("asr-model", "download failed from {url} - {e}"),
+                Err(Failed::Disk(e)) => {
+                    crate::warn!("asr-model", "the model cannot be written: {e}");
+                    return Err(saving(e));
                 }
             }
         }
-        Err(tv("Could not download the speech model: {error}", &[("error", last)]))
+        Err(t("The speech model could not be downloaded. Check your internet connection and press Listen again."))
     }
 
-    async fn fetch_from(&self, url: &str) -> Result<(), String> {
+    async fn fetch_from(&self, url: &str) -> Result<(), Failed> {
         let part = PathBuf::from(format!("{}.part", self.path().display()));
         // Resume a partial download when the server supports ranges.
         let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -154,34 +180,34 @@ impl AsrModel {
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
         }
-        let res = req.send().await.map_err(|e| e.to_string())?;
+        let res = req.send().await.map_err(|e| Failed::Network(e.to_string()))?;
         let status = res.status().as_u16();
         if status == 200 && have > 0 {
             have = 0; // server ignored the range: start over
         } else if status != 200 && status != 206 {
-            return Err(format!("HTTP {status}"));
+            return Err(Failed::Network(format!("HTTP {status}")));
         }
         let mut hash = Sha256::new();
         if have > 0 {
             // Hash the bytes already here so the checksum covers the whole file.
-            let mut f = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+            let mut f = std::fs::File::open(&part)?;
             let mut buf = vec![0u8; 1 << 20];
             loop {
-                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                let n = f.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
                 hash.update(&buf[..n]);
             }
         }
-        let mut out = std::fs::OpenOptions::new().create(true).write(true).append(have > 0).truncate(have == 0).open(&part).map_err(|e| e.to_string())?;
+        let mut out = std::fs::OpenOptions::new().create(true).write(true).append(have > 0).truncate(have == 0).open(&part)?;
         let mut received = have;
         let mut last_percent = 255u8;
         let mut stream = res.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
+            let chunk = chunk.map_err(|e| Failed::Network(e.to_string()))?;
             hash.update(&chunk);
-            out.write_all(&chunk).map_err(|e| e.to_string())?;
+            out.write_all(&chunk)?;
             received += chunk.len() as u64;
             let percent = ((received as f64 / self.spec.bytes as f64) * 100.0).floor().min(100.0) as u8;
             if percent != last_percent {
@@ -189,17 +215,17 @@ impl AsrModel {
                 self.progress(percent);
             }
         }
-        out.flush().map_err(|e| e.to_string())?;
+        out.flush()?;
         drop(out);
         if received != self.spec.bytes {
-            return Err(format!("incomplete download ({received} of {} bytes)", self.spec.bytes));
+            return Err(Failed::Network(format!("incomplete download ({received} of {} bytes)", self.spec.bytes)));
         }
         let digest = format!("{:x}", hash.finalize());
         if digest != self.spec.sha256 {
             let _ = std::fs::remove_file(&part);
-            return Err("checksum mismatch".into());
+            return Err(Failed::Network("checksum mismatch".into()));
         }
-        std::fs::rename(&part, self.path()).map_err(|e| e.to_string())
+        Ok(std::fs::rename(&part, self.path())?)
     }
 }
 
@@ -212,6 +238,7 @@ pub struct RefineModels {
     downloading: Mutex<Vec<&'static str>>,
     warm_up: WarmUp,
     warmed_up: Mutex<Vec<&'static str>>,
+    on_download: Mutex<Option<OnDownload>>,
 }
 
 pub struct RefineOptions {
@@ -233,7 +260,7 @@ pub type WarmUp = Arc<dyn Fn(&RefineOptions) + Send + Sync>;
 impl RefineModels {
     pub fn new(dir: PathBuf, warm_up: WarmUp) -> Arc<RefineModels> {
         let model = |spec| AsrModel::new(dir.clone(), spec);
-        Arc::new(RefineModels { parakeet: model(&PARAKEET), qwen: model(&QWEN), whisper: model(&WHISPER), downloading: Default::default(), warm_up, warmed_up: Default::default() })
+        Arc::new(RefineModels { parakeet: model(&PARAKEET), qwen: model(&QWEN), whisper: model(&WHISPER), downloading: Default::default(), warm_up, warmed_up: Default::default(), on_download: Default::default() })
     }
 
     fn model(&self, spec: &ModelSpec) -> Arc<AsrModel> {
@@ -242,6 +269,22 @@ impl RefineModels {
 
     fn off() -> bool {
         std::env::var("MEETINGLY_REFINE").as_deref() == Ok("0")
+    }
+
+    pub fn on_download(&self, listener: OnDownload) {
+        *self.on_download.lock().unwrap() = Some(listener);
+    }
+
+    fn tell(&self, file: &'static str, download: Download) {
+        let listener = self.on_download.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener(file, download);
+        }
+    }
+
+    /// Whether a session that starts now gets a second pass.
+    pub fn is_ready(&self, code: &str) -> bool {
+        !Self::off() && refine_model_for(code).is_some_and(|refine| self.model(refine.model).is_ready())
     }
 
     /// The second pass for a meeting language when its model is on disk; otherwise None, and the download starts.
@@ -294,22 +337,29 @@ impl RefineModels {
             let logged = Arc::new(Mutex::new(-10i32));
             let l = logged.clone();
             let file = model.spec.file;
+            let told = me.clone();
             let id = model.on_progress(move |p| {
+                told.tell(file, Download::Percent(p));
                 let mut last = l.lock().unwrap();
                 if p as i32 >= *last + 10 {
                     *last = p as i32;
                     crate::info!("asr-model", "{file} {p}%");
                 }
             });
-            match model.ensure().await {
-                Ok(_) => {
-                    crate::info!("asr-model", "{file} ready");
-                    me.warm_up(&code);
-                }
-                Err(e) => crate::warn!("asr-model", "{file} download failed: {e}"),
-            }
+            let result = model.ensure().await;
             model.off_progress(id);
             me.downloading.lock().unwrap().retain(|f| *f != file);
+            match result {
+                Ok(_) => {
+                    crate::info!("asr-model", "{file} ready");
+                    me.tell(file, Download::Ready);
+                    me.warm_up(&code);
+                }
+                Err(e) => {
+                    crate::warn!("asr-model", "{file} is not here: {e}");
+                    me.tell(file, Download::Failed(e));
+                }
+            }
         });
     }
 }
@@ -323,6 +373,9 @@ mod tests {
         for code in ["ru", "ja", "en", "ko"] {
             assert!(!refine_model_for(code).unwrap().by_sound, "{code} was only measured with sentences from the live model");
         }
+        // Where Whisper writes Turkish, the live model hears nothing in much of a conversation, and what it does not hear
+        // would have no sentence: 31 of 100 words are wrong then instead of 20 (docs/turkish-speech.md).
+        assert_eq!(refine_model_for("tr").unwrap().by_sound, cfg!(all(target_os = "macos", target_arch = "aarch64")));
         let choice = |code: &str| refine_model_for(code).map(|r| (r.model.file, r.backend));
         assert_eq!(choice("ru"), Some((PARAKEET.file, BACKEND_CPU)));
         assert_eq!(choice("ja"), Some((QWEN.file, BACKEND_CPU)));
@@ -364,6 +417,17 @@ mod tests {
         }
         let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec![("tr".to_string(), BACKEND_METAL)] } else { vec![] };
         assert_eq!(*warmed.lock().unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&models.qwen.dir);
+    }
+
+    #[test]
+    fn a_second_model_is_ready_when_its_file_is_there() {
+        let models = models_with(&[&QWEN], Arc::new(|_| {}));
+        assert_eq!(["ja", "en", "ar"].map(|code| models.is_ready(code)), [true, false, false]);
+        std::fs::File::create(models.parakeet.path()).unwrap().set_len(PARAKEET.bytes - 1).unwrap();
+        assert!(!models.is_ready("en"), "not all of it");
+        std::fs::File::create(models.parakeet.path()).unwrap().set_len(PARAKEET.bytes).unwrap();
+        assert!(models.is_ready("en"));
         let _ = std::fs::remove_dir_all(&models.qwen.dir);
     }
 

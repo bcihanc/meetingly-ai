@@ -235,15 +235,17 @@ function isNativeAudio(): boolean {
 
 /** Native capture: the chunks go straight to transcription in the app; the page only shows the levels. */
 async function startNativeCapture(source: AudioSource, deviceId: string, onLevels?: (levels: AudioLevels) => void): Promise<AudioCapture> {
+  // Also larger than any before a reload of the page.
+  const number = performance.timeOrigin + performance.now()
   const unlisten = onLevels ? api.on("audio:levels", (l) => onLevels(l)) : () => {}
   try {
-    const { warnings } = await api.invoke("audio:start", { source, deviceId })
+    const { warnings } = await api.invoke("audio:start", { source, deviceId, number })
     log("info", "audio", "native capture started", { requested: source, warnings })
     return {
       warnings,
       stop() {
         unlisten()
-        void api.invoke("audio:stop").catch(() => {})
+        void api.invoke("audio:stop", number).catch(() => {})
       }
     }
   } catch (err) {

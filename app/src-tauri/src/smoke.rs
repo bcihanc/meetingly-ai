@@ -2,6 +2,8 @@
 //! the given profile, waits for both windows, plays a speech file through on-device transcription as the other side
 //! of a call (no microphone), asks the AI once, takes a screenshot, prints SMOKE_REPORT {json} and quits.
 //!   IGPT_SMOKE=1 IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav> MEETINGLY_USER_DATA=<temp dir> meetingly.exe
+//! IGPT_SMOKE_LEAVE=menu, system or wait ends the run in the middle of the meeting (macOS; see `leave`), to look at what
+//! the archive has at the next start.
 //! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
 //! is finished with its last sample, and the report holds the stored meeting and how long Finish took (`finishMs`). The
 //! meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
@@ -12,6 +14,47 @@ use crate::llm::ai_ready;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How a run with IGPT_SMOKE_LEAVE ends, in the middle of the meeting: by the menu's Quit ("menu"), by the system
+/// ("system"), or not at all, for a kill from outside ("wait").
+fn leave() -> Option<String> {
+    std::env::var("IGPT_SMOKE_LEAVE").ok()
+}
+
+/// Whether Quit throws the session away: a smoke run leaves nothing behind, unless it tries just that.
+pub fn discards() -> bool {
+    std::env::var("IGPT_SMOKE").is_ok() && leave().is_none()
+}
+
+/// What Cmd+Q, or a log out, sends to a Mac app. It arrives between two events, as theirs does.
+#[cfg(target_os = "macos")]
+fn end_by(way: &str) {
+    use std::ffi::{c_char, c_void};
+    type Id = *mut c_void;
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Id;
+        fn objc_msgSend();
+    }
+    // Safety: AppKit's own methods with the arguments that they declare. The menu does not change while the app runs.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send_index: unsafe extern "C" fn(Id, Id, isize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let later: unsafe extern "C" fn(Id, Id, Id, Id, bool) = std::mem::transmute(objc_msgSend as *const ());
+        let app = send(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
+        let on_main = sel_registerName(c"performSelectorOnMainThread:withObject:waitUntilDone:".as_ptr());
+        if way == "system" {
+            return later(app, on_main, sel_registerName(c"terminate:".as_ptr()), std::ptr::null_mut(), false);
+        }
+        let bar = send(app, sel_registerName(c"mainMenu".as_ptr()));
+        let menu = send(send_index(bar, sel_registerName(c"itemAtIndex:".as_ptr()), 0), sel_registerName(c"submenu".as_ptr()));
+        let last = send(menu, sel_registerName(c"numberOfItems".as_ptr())) as isize - 1;
+        let quit = send_index(menu, sel_registerName(c"itemAtIndex:".as_ptr()), last);
+        let (target, action) = (send(quit, sel_registerName(c"target".as_ptr())), send(quit, sel_registerName(c"action".as_ptr())));
+        later(target, on_main, action, quit, false);
+    }
+}
 
 fn read_wav(path: &str) -> Option<Vec<i16>> {
     let bytes = std::fs::read(path).ok()?;
@@ -109,6 +152,14 @@ pub fn start(app: Arc<App>) {
                             }
                             app.session.send_audio(&stereo);
                             tokio::time::sleep(pace).await;
+                        }
+                        if let Some(way) = leave() {
+                            println!("SMOKE_LEAVES {}", json!({ "way": way, "transcript": app.session.transcript() }));
+                            #[cfg(target_os = "macos")]
+                            if way != "wait" {
+                                end_by(&way);
+                            }
+                            return;
                         }
                         if finish {
                             report["meeting"] = finish_meeting(&app, &mut report).await;

@@ -1,7 +1,7 @@
 //! A practice conversation: the app asks a question aloud, the user answers aloud and presses Next, and at the end one
 //! request writes the feedback. One task walks through the questions. The page's buttons, the session and the
 //! settings only cancel tokens that this task waits on, so a second press does nothing more than the first.
-//! Event: "state" (PracticeState in shared/types.ts).
+//! Events: "state" (PracticeState in shared/types.ts), "settled" (a practice is stored, or nothing of it is kept).
 
 use crate::archive::has_report;
 use crate::documents::{DocumentStore, ANSWER_CHARS};
@@ -10,7 +10,7 @@ use crate::fit::RESERVED_TOKENS;
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_relay_error, describe_without_quotes, no_endpoint_message, spoken_language, Chat, LlmError, Message, Task};
 use crate::meeting_questions::cancelled;
-use crate::meetings::{now_ms, Meeting, MeetingStore, PracticeAbout, Segment};
+use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingStore, PracticeAbout, Segment};
 use crate::practice_text::{clean_question, feedback_request, parse_feedback, question_request, stored_meeting, summary_of, turns_of, Material, Turn, MAX_ABOUT_CHARS};
 use crate::private_model::{without_thinking, PinnedModel, PrivateModelService};
 use crate::reports::{Claim, Running};
@@ -108,6 +108,13 @@ struct Run {
 /// What its task goes by, also when the page has already let go of the practice.
 #[derive(Default)]
 struct Facts {
+    /// Its id in the archive, and when it began to record.
+    id: String,
+    started: f64,
+    /// The questions so far. The answer to the last one can still grow.
+    turns: Vec<Turn>,
+    /// Where the newest answer begins in what the session has heard.
+    from: usize,
     /// Set as soon as the practice is private, and then kept: its model, or why there is none.
     private: Option<Result<Arc<PinnedModel>, String>>,
     /// Cancelled when the practice turns private: stops the question request that is with the main model.
@@ -116,7 +123,7 @@ struct Facts {
     cut_short: bool,
     /// Why it ended, when it was not the user.
     why: Option<String>,
-    /// It was given up when the conversation was over already: it is stored all the same.
+    /// It was given up when the conversation was over already, or because the app quits: it is stored all the same.
     keep: bool,
     /// All that the session has heard, copied when the practice was left: the session does not keep that for long.
     heard: Option<Vec<Segment>>,
@@ -162,6 +169,8 @@ struct State {
     current: Option<Current>,
     /// The newest practice's task. The next one waits for its end, so that only one of them holds the session.
     task: Option<JoinHandle<()>>,
+    /// The practice that records, or has recorded, until it is stored or nothing of it is to be kept.
+    unstored: Option<Arc<Run>>,
 }
 
 /// Who gets a request, and how many tokens it may have.
@@ -187,6 +196,8 @@ pub struct PracticeService {
     state: Mutex<State>,
     /// The stored practices whose feedback is being written.
     running: Running,
+    /// Held by `stop` until its practice is stored: Quit and a log out can come together, and both wait.
+    stopping: tokio::sync::Mutex<()>,
     me: Weak<PracticeService>,
     pub events: Events,
 }
@@ -206,6 +217,7 @@ impl PracticeService {
             timing,
             state: Default::default(),
             running: Default::default(),
+            stopping: Default::default(),
             me: me.clone(),
             events: Default::default(),
         });
@@ -299,15 +311,25 @@ impl PracticeService {
 
     /// Ends the practice without saving it. Once its phase is "feedback" the conversation is over, and it is kept.
     pub fn cancel(&self) {
-        let (run, finished) = {
+        self.leave(false);
+    }
+
+    /// `keep`: the answers so far are stored, whatever the phase is.
+    fn leave(&self, keep: bool) {
+        let (run, finished, records) = {
             let st = self.state.lock().unwrap();
             let Some(current) = &st.current else { return };
-            (current.run.clone(), st.view.phase == Phase::Feedback && current.stage == Stage::Recording)
+            (current.run.clone(), st.view.phase == Phase::Feedback, current.stage == Stage::Recording)
         };
-        if finished {
+        if records && (finished || keep) {
             // Now, because the X may follow at once.
             self.deps.session.take_last_words_of_practice();
             self.keep_words(&run);
+        }
+        if keep {
+            let mut facts = run.facts();
+            facts.keep = true;
+            facts.cut_short |= !finished;
         }
         self.close(&run, View::default());
     }
@@ -318,13 +340,43 @@ impl PracticeService {
         run.facts().heard.get_or_insert(heard);
     }
 
-    /// `cancel`, and waits until the voice is silent, the session has ended and a finished practice is stored.
+    /// The app quits: ends the practice, and stores the answers so far without feedback. Waits until that is done, the
+    /// voice is silent and the session has ended.
     pub async fn stop(&self) {
-        self.cancel();
+        let _alone = self.stopping.lock().await;
+        self.leave(true);
         let task = self.state.lock().unwrap().task.take();
         if let Some(task) = task {
             let _ = tokio::time::timeout(self.timing.stop, task).await;
         }
+    }
+
+    /// The practice so far as it would be stored if it ended now. None when nobody has answered yet, and as soon as it is
+    /// stored or nothing of it is to be kept.
+    pub fn draft(&self) -> Option<Meeting> {
+        let run = self.state.lock().unwrap().unstored.clone()?;
+        let (mut turns, from) = {
+            let facts = run.facts();
+            (facts.turns.clone(), facts.from)
+        };
+        if let Some(last) = turns.last_mut() {
+            last.answer = self.heard(&run, from);
+        }
+        if turns.last().is_some_and(|turn| turn.answer.is_empty()) {
+            turns.pop();
+        }
+        turns.iter().any(|turn| !turn.answer.is_empty()).then(|| self.meeting(&run, &turns))
+    }
+
+    fn meeting(&self, run: &Run, turns: &[Turn]) -> Meeting {
+        let facts = run.facts();
+        Meeting { id: facts.id.clone(), ..stored_meeting(&run.about, turns, facts.started, now_ms(), self.deps.settings.get().audio_language, facts.private.is_some()) }
+    }
+
+    /// There is nothing left to store of the practice that has recorded last.
+    fn settled(&self) {
+        self.state.lock().unwrap().unstored = None;
+        self.events.emit("settled", &Value::Null);
     }
 
     /// The page could not open the microphone. Does nothing when no practice listens.
@@ -353,7 +405,7 @@ impl PracticeService {
             if !st.current.as_ref().is_some_and(|c| std::ptr::eq(&*c.run, run)) {
                 return;
             }
-            run.facts().keep = st.view.phase == Phase::Feedback;
+            run.facts().keep |= st.view.phase == Phase::Feedback;
             st.current = None;
             st.view = view;
             run.over.cancel();
@@ -459,14 +511,22 @@ impl PracticeService {
             return;
         }
         self.with(&run, |current, _| current.stage = Stage::Starting);
-        let started = now_ms();
+        {
+            let mut facts = run.facts();
+            facts.started = now_ms();
+            facts.id = new_meeting_id(facts.started);
+        }
         let result = self.begin(&run).await;
         let records = result.is_ok();
-        if !records {
+        if records {
+            self.state.lock().unwrap().unstored = Some(run.clone());
+        } else {
             self.close(&run, View::default());
         }
         let _ = begun.send(result);
-        let turns = if records { self.converse(&run).await } else { vec![] };
+        if records {
+            self.converse(&run).await;
+        }
         let ends_here = self.with(&run, |current, _| {
             let runs = self.deps.session.running_practice().is_some();
             if runs {
@@ -482,8 +542,9 @@ impl PracticeService {
         // Only this task ends the session, and the next practice waits for it, so this cannot end another one.
         self.deps.session.end_practice();
         if keep {
-            self.conclude(&run, turns, started).await;
+            self.conclude(&run).await;
         }
+        self.settled();
     }
 
     async fn begin(&self, run: &Run) -> Result<(), String> {
@@ -504,35 +565,47 @@ impl PracticeService {
     }
 
     /// Asks the questions one after the other, until the last answer or an earlier end.
-    async fn converse(&self, run: &Run) -> Vec<Turn> {
-        let mut turns: Vec<Turn> = vec![];
-        // Where the newest answer begins in what the session has heard.
-        let mut from = 0;
+    async fn converse(&self, run: &Run) {
         for n in 1..=run.total {
+            let turns = run.facts().turns.clone();
             let question = self.question(run, n, &turns).await;
             if question.is_none() {
                 self.deps.session.take_last_words_of_practice();
             }
-            if let Some(last) = turns.last_mut() {
+            if n > 1 {
                 // With what the engine handed on late. The microphone has been shut since Next.
-                last.answer = self.heard(run, from);
+                self.take_answer(run);
             }
             let Some(question) = question else { break };
             let asked_at = now_ms();
             let voice = self.speak(run, &question).await;
-            from = self.deps.session.segment_count();
+            {
+                let from = self.deps.session.segment_count();
+                let mut facts = run.facts();
+                facts.from = from;
+                facts.turns.push(Turn { question, asked_at, answer: vec![] });
+            }
             let listened = self.listen(run, n, voice).await;
             if n == run.total || run.end.is_cancelled() {
                 // No answer follows. The engine may still be in the middle of a sentence.
                 self.deps.session.take_last_words_of_practice();
             }
-            let answer = if listened { self.heard(run, from) } else { vec![] };
-            turns.push(Turn { question, asked_at, answer });
+            if listened {
+                self.take_answer(run);
+            }
             if run.end.is_cancelled() {
                 break;
             }
         }
-        turns
+    }
+
+    /// What was said since the last question is its answer.
+    fn take_answer(&self, run: &Run) {
+        let from = run.facts().from;
+        let answer = self.heard(run, from);
+        if let Some(last) = run.facts().turns.last_mut() {
+            last.answer = answer;
+        }
     }
 
     /// What the user has said from there on. Sound from the computer itself is not theirs.
@@ -649,12 +722,12 @@ impl PracticeService {
     }
 
     /// Stores the conversation, and then gets its feedback, unless the user has left it.
-    async fn conclude(&self, run: &Run, mut turns: Vec<Turn>, started: f64) {
+    async fn conclude(&self, run: &Run) {
         // The switch may have been turned on since the last request.
         self.pin_if_private(run);
-        let (private, why, cut_short) = {
+        let (private, why, cut_short, mut turns) = {
             let facts = run.facts();
-            (facts.private.clone(), facts.why.clone(), facts.cut_short)
+            (facts.private.clone(), facts.why.clone(), facts.cut_short, facts.turns.clone())
         };
         if cut_short && turns.last().is_some_and(|turn| turn.answer.is_empty()) {
             turns.pop();
@@ -665,7 +738,7 @@ impl PracticeService {
             return self.close(run, View { error: why.or_else(|| Some(nothing_said())), ..Default::default() });
         }
 
-        let mut meeting = stored_meeting(&run.about, &turns, started, now_ms(), self.deps.settings.get().audio_language, private.is_some());
+        let mut meeting = self.meeting(run, &turns);
         let id = meeting.id.clone();
         let left = run.over.is_cancelled();
         if left || refused.is_some() {
@@ -673,6 +746,7 @@ impl PracticeService {
             meeting.report_error = refused.clone();
         }
         self.deps.meetings.save(meeting, false);
+        self.settled();
         if !left && refused.is_none() {
             let model = private.and_then(Result::ok).map_or_else(|| self.main_model(), Model::private);
             // Unless the Meetings tab has it written meanwhile: then the meeting itself shows how that goes.
@@ -1148,7 +1222,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_engine_finishes_the_last_answer_and_only_that_one() {
         for end_now in [false, true] {
-            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)]);
+            // The words come much later than this test needs on a busy computer, and the practice still waits.
+            let patient = Timing { settle: Duration::from_secs(60), ..QUICK };
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], patient, None);
             r.start(if end_now { 3 } else { 2 }).await.unwrap();
             r.answer(1, "I like the product").await;
             r.at("answering", 2).await;
@@ -1158,7 +1234,7 @@ pub(crate) mod tests {
             let done = engine.has_last_words();
             if end_now { r.practice.finish() } else { r.practice.next() }
             until("the engine", || !engine.finished.lock().unwrap().is_empty()).await;
-            assert_eq!(*engine.finished.lock().unwrap(), [QUICK.settle], "the practice keeps its own limit");
+            assert_eq!(*engine.finished.lock().unwrap(), [patient.settle], "the practice keeps its own limit");
             // Later than the quiet that ends any other answer.
             tokio::time::sleep(QUICK.quiet * 5).await;
             assert!(r.meetings.list().is_empty());
@@ -1442,7 +1518,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_practice_that_is_given_up_leaves_nothing() {
-        for way in ["cancel", "the X", "Finish", "quit"] {
+        for way in ["cancel", "the X", "Finish"] {
             for at in ["preparing", "speaking", "answering", "settling", "error"] {
                 let what = format!("{way} while {at}");
                 let second = match at {
@@ -1465,11 +1541,7 @@ pub(crate) mod tests {
                 match way {
                     "cancel" => r.practice.cancel(),
                     "the X" => drop(r.session.cancel()),
-                    "Finish" => assert!(r.session.finish().await.is_none()),
-                    _ => {
-                        r.practice.stop().await;
-                        assert!(!r.voice.speaking.load(Ordering::SeqCst) && r.session.status() == "idle", "{what}: the app may go now");
-                    }
+                    _ => assert!(r.session.finish().await.is_none()),
                 }
                 let nothing = json!({ "phase": "idle", "n": 0, "total": 0, "question": "", "voice": true, "meetingId": null, "error": null });
                 assert_eq!(r.practice.state(), nothing, "{what}");
@@ -1699,6 +1771,121 @@ pub(crate) mod tests {
         r.practice.stop().await;
         assert_eq!((r.stored().local_only, r.stored().status.as_str()), (Some(true), "failed"));
         assert_eq!((r.main.requests().len(), r.private.requests().len()), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn quitting_in_the_middle_stores_the_answers_so_far() {
+        let patient = Timing { stop: Duration::from_secs(20), ..QUICK };
+        // In the order of a practice: the moment, what the last answer is then, and what is stored.
+        let first = ("Why us?", "I like the product");
+        for (at, stored) in [
+            ("the first question", vec![]),
+            ("preparing", vec![first]),
+            ("error", vec![first]),
+            ("speaking", vec![first]),
+            ("answering", vec![first]),
+            ("a word", vec![first, ("Why now?", "It is")]),
+            ("settling", vec![first, ("Why now?", "It is time")]),
+        ] {
+            let second = match at {
+                "preparing" => Reply::Never,
+                "error" => Reply::Status(401),
+                _ => Reply::Text("Why now?"),
+            };
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), second, Reply::Never], vec![Reply::Text("Unused?")], patient, None);
+            r.start(3).await.unwrap();
+            r.at("answering", 1).await;
+            assert_eq!(r.practice.draft(), None, "nobody has answered yet");
+            if at != "the first question" {
+                r.voice.held.store(at == "speaking", Ordering::SeqCst);
+                r.answer(1, first.1).await;
+            }
+            match at {
+                "the first question" => {}
+                "preparing" => r.has_asked(2).await,
+                "speaking" => r.speaks().await,
+                "error" => r.at("error", 2).await,
+                "a word" => {
+                    r.at("answering", 2).await;
+                    live_from(&r.engine(), "It is", "you");
+                }
+                "settling" => r.answer(2, "It is time").await,
+                _ => r.at("answering", 2).await,
+            }
+            // What a crash in this moment would leave: all but the words of an unfinished sentence.
+            let draft = r.practice.draft();
+            let settled = Arc::new(AtomicBool::new(false));
+            let told = settled.clone();
+            r.practice.events.on("settled", move |_| told.store(true, Ordering::SeqCst));
+
+            r.practice.stop().await;
+            assert!(!r.voice.speaking.load(Ordering::SeqCst) && r.session.status() == "idle", "{at}: the app may go now");
+            assert!(settled.load(Ordering::SeqCst) && r.practice.draft().is_none(), "{at}");
+            let requests = r.main.requests().len();
+            if stored.is_empty() {
+                assert!(r.meetings.list().is_empty() && draft.is_none(), "{at}");
+                continue;
+            }
+            let (meeting, draft) = (r.stored(), draft.unwrap());
+            assert_eq!(r.turns(), pairs(&stored), "{at}");
+            assert_eq!((meeting.kind.as_deref(), meeting.status.as_str(), meeting.report_error.clone(), meeting.summary.clone()), (Some("practice"), "failed", None, None), "{at}");
+            assert_eq!((&draft.id, draft.start_time, &draft.title, &draft.practice), (&meeting.id, meeting.start_time, &meeting.title, &meeting.practice), "{at}");
+            assert_eq!(turns_of(&draft), pairs(if at == "a word" { &stored[..1] } else { &stored }), "{at}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(r.main.requests().len(), requests, "{at}: no feedback");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_copy_for_the_next_start_goes_with_every_normal_end() {
+        let patient = Timing { stop: Duration::from_secs(20), ..QUICK };
+        for end in ["Finish", "the X", "quit in a practice", "the X in a practice", "a practice to its end"] {
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], patient, None);
+            keep_local(&r.session, end == "Finish"); // no report follows, which would change the archive again
+            let dir = std::env::temp_dir().join(format!("meetingly-unfinished-end-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+            let copies = || std::fs::read_dir(&dir).into_iter().flatten().count();
+            let (session, practice) = (Arc::downgrade(&r.session), Arc::downgrade(&r.practice));
+            let draft = move || session.upgrade().and_then(|s| s.draft()).or_else(|| practice.upgrade().and_then(|p| p.draft()));
+            let unfinished = crate::unfinished::Unfinished::new(&dir, Arc::new(draft));
+            unfinished.follow(&r.session, &r.practice, &r.meetings);
+            if end.contains("practice") {
+                r.start(1).await.unwrap();
+                r.at("answering", 1).await;
+            } else {
+                r.session.start().await.unwrap();
+            }
+            r.say("I like the product");
+            unfinished.save().unwrap(); // the minute
+            assert_eq!(copies(), 1, "{end}");
+            match end {
+                "Finish" => drop(r.session.finish().await.unwrap()),
+                "the X" | "the X in a practice" => drop(r.session.cancel()),
+                "quit in a practice" => r.practice.stop().await,
+                _ => {
+                    r.practice.next();
+                    r.ended().await;
+                }
+            }
+            until(end, || copies() == 0).await;
+            assert_eq!(r.meetings.list().len(), usize::from(!end.contains("the X")), "{end}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quit_and_a_log_out_at_once_both_wait_until_the_practice_is_stored() {
+        let patient = Timing { stop: Duration::from_secs(20), ..QUICK };
+        let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?")], vec![Reply::Text("Unused?")], patient, None);
+        r.start(2).await.unwrap();
+        r.answer(1, "I like the product").await;
+        r.at("answering", 2).await;
+        r.voice.stops_after.store(100, Ordering::SeqCst);
+        let stored = || r.meetings.list().len();
+        let stop = || async {
+            r.practice.stop().await;
+            stored()
+        };
+        assert_eq!(tokio::join!(stop(), stop(), stop()), (1, 1, 1));
     }
 
     #[tokio::test]

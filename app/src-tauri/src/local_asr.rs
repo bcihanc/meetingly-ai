@@ -191,12 +191,20 @@ pub fn keep_unheard(refined: &str, audio_ms: u32, clear: bool) -> bool {
     keep_refined("", refined, audio_ms) && (clear || different > 2) && words != ["muzik"]
 }
 
+/// A single word of the second pass does not replace this many live ones: "Evet." for a sentence that was on the screen.
+/// In the measured sentences it never wrote one for more than three (docs/turkish-speech.md).
+const MUCH_LONGER: usize = 4;
+
 /// Whether the text of the second pass is used. The other languages were measured without a filter, and an empty text
 /// never replaces anything.
 pub fn uses_refined(language: &str, live: &str, refined: &str, audio_ms: u32, clear: bool) -> bool {
     // Without live words the language says which letters to expect.
     let latin = !matches!(language, "ar" | "bg" | "hi" | "ja" | "ko" | "ru" | "uk" | "zh");
     if live.is_empty() && latin && has_foreign_letters(refined) {
+        return false;
+    }
+    // Chinese and Japanese have no spaces between words.
+    if !matches!(language, "zh" | "ja") && plain_words(refined).len() == 1 && plain_words(live).len() >= MUCH_LONGER {
         return false;
     }
     match language {
@@ -409,7 +417,7 @@ impl LocalAsrSocket {
             if !starting {
                 self.queue().flush();
             }
-            return self.emit_final(f, false);
+            return self.queue().pass(f);
         }
         let id = if starting && !f.text.is_empty() { self.queue().hold_behind(f) } else { self.queue().hold(f) };
         match self.refiner.lock().unwrap().as_ref() {
@@ -690,6 +698,17 @@ mod tests {
         assert!(keep_refined("altyazılar ne zaman hazır olur", "Altyazılar ne zaman hazır olur?", 2500));
         assert!(keep_refined("tesekur ederim toplantı için", "Teşekkür ederim toplantı için.", 2500));
         assert!(keep_refined("altyazı dosyasını yollar mısın", "Altyazı dosyasını yollar mısın?", 2500));
+    }
+
+    #[test]
+    fn one_word_does_not_replace_a_whole_sentence() {
+        let sentence = "teklifi cuma günü gönderiyoruz fiyat da kırk iki bin lira";
+        for language in ["tr", "en", "ko"] {
+            assert!(!uses_refined(language, sentence, "Evet.", 6000, true), "{language}");
+            assert!(uses_refined(language, "e e evet", "Evet.", 900, true), "{language}: a stammer");
+        }
+        assert!(uses_refined("tr", sentence, "Teklifi cuma günü gönderiyoruz.", 6000, true), "shorter is not wrong by itself");
+        assert!(uses_refined("ja", "見 積 も り は 金 曜 日", "見積もりは金曜日です。", 2000, true), "written without spaces");
     }
 
     #[test]

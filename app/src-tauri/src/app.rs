@@ -2,9 +2,10 @@
 //! renderer's invoke channels (shared/ipc.ts), and the events pushed to the windows.
 
 use crate::archive;
-use crate::asr_model::{AsrModel, RefineModels, ASR_MODEL};
-use crate::audio_capture::{self, AudioCapture};
+use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, ASR_MODEL};
+use crate::audio_capture::{self, CurrentCapture, Listeners};
 use crate::chat::{ChatDeps, ChatService};
+use crate::disk;
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
@@ -12,6 +13,7 @@ use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{self, Level, Logger};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
+use crate::notices::{Cause, Notices};
 use crate::own_key::{OwnKeyInput, OwnKeyService, Saved};
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
@@ -22,6 +24,7 @@ use crate::settings::{Meta, Origin, Settings, SettingsStore};
 use crate::speech_out::SystemVoice;
 use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
+use crate::unfinished::Unfinished;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -56,7 +59,16 @@ pub struct App {
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
     pub autosave: Arc<TranscriptAutosave>,
-    audio: Arc<Mutex<Option<AudioCapture>>>,
+    unfinished: Arc<Unfinished>,
+    /// Why the last copy of it could not be written.
+    unfinished_failed: Mutex<Option<String>>,
+    /// Quit has said that a meeting is not on the disk. The next one goes through.
+    asked_to_quit: AtomicBool,
+    /// Held by a quit that is at work. An impatient second press on it is no answer to what it says at its end.
+    quitting: Arc<tokio::sync::Mutex<()>>,
+    notices: Arc<Notices>,
+    audio: Arc<CurrentCapture>,
+    follower: SessionFollower,
     last_transcript: Arc<Mutex<Option<PathBuf>>>,
     own_key_pending: AtomicBool,
     /// The meeting `meetings:show` asked for, until the panel takes it.
@@ -65,6 +77,11 @@ pub struct App {
     /// New keys are being recorded, so none of the present ones is registered.
     shortcuts_paused: Mutex<bool>,
 }
+
+/// The system waits about this long for an app that it ends.
+const EXIT_LIMIT: Duration = Duration::from_secs(4);
+/// The menu bar's own Quit. The tray's item is "quit", and both handlers hear of every item.
+const MENU_QUIT: &str = "menu-quit";
 
 fn platform() -> &'static str {
     if cfg!(windows) {
@@ -184,6 +201,41 @@ pub fn session_changed(was: Option<bool>, now: Option<bool>, chat: &ChatService,
     suggestions.reset();
 }
 
+/// What follows from a change of the session. An event can arrive late, when the next session has begun already, and
+/// two can overtake each other. So this goes by the session as it is now, and never by the event.
+pub struct SessionFollower {
+    /// What `RecordingSession::ended` was at the last look.
+    ended: Mutex<Option<bool>>,
+    /// Held from the look at the session until the page has it, so that the page gets the newest state last.
+    telling: Mutex<()>,
+}
+
+impl Default for SessionFollower {
+    fn default() -> SessionFollower {
+        SessionFollower { ended: Mutex::new(Some(false)), telling: Mutex::default() }
+    }
+}
+
+impl SessionFollower {
+    pub fn changed(&self, session: &RecordingSession, chat: &ChatService, suggestions: &SuggestionService, sound: &CurrentCapture) {
+        {
+            let mut was = self.ended.lock().unwrap();
+            let now = session.ended();
+            session_changed(*was, now, chat, suggestions);
+            *was = now;
+        }
+        // The microphone is free as soon as Finish is pressed.
+        if let (newest, true) = session.newest_is_over() {
+            sound.session_over(newest);
+        }
+    }
+
+    pub fn tell(&self, session: &RecordingSession, page: impl FnOnce(Value)) {
+        let _in_order = self.telling.lock().unwrap();
+        page(session.state());
+    }
+}
+
 /// A finished utterance, on whichever thread the speech engine handed it on: the on-device one reads its worker on a
 /// plain thread, where tokio::spawn panics. In a practice there is nobody to answer.
 pub fn utterance_heard(utterance: &Value, session: &RecordingSession, chat: &Arc<ChatService>, suggestions: &Arc<SuggestionService>) {
@@ -236,12 +288,17 @@ impl App {
     /// Builds every service and wires them together. Runs inside Tauri's setup.
     pub fn start(handle: &AppHandle, bridge: String) -> Result<Arc<App>, String> {
         let user_data = user_data_dir();
+        // Before the log's folder is made in it.
+        let closed = disk::close_dir(&user_data);
         let log_file = user_data.join("logs").join("meetingly.log");
         logger::delete_old_files(&log_file);
         Logger::new(log_file, Level::parse(&std::env::var("IGPT_LOG_LEVEL").unwrap_or_default())).install();
         logger::log_panics();
         let version = handle.package_info().version.to_string();
         crate::info!("app", "starting {version} {} (Rust)", platform());
+        if let Err(e) = closed {
+            crate::warn!("app", "the data folder cannot be closed to others: {e}");
+        }
         let locale = std::env::var("IGPT_SMOKE_LOCALE").ok().or_else(sys_locale::get_locale).unwrap_or_else(|| "en".into());
         let settings = Arc::new(SettingsStore::new(user_data.join("settings.json"), Meta { version, platform: platform().into(), locale }));
         i18n::set_locale(&settings.ui_locale());
@@ -319,7 +376,7 @@ impl App {
             })
         };
         let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
-        let audio: Arc<Mutex<Option<AudioCapture>>> = Default::default();
+        let audio: Arc<CurrentCapture> = Default::default();
         let captured = audio.clone();
         let practice = PracticeService::new(PracticeDeps {
             session: session.clone(),
@@ -330,7 +387,7 @@ impl App {
             documents: documents.clone(),
             voice: Arc::new(SystemVoice::default()),
             hand_on_sound: Arc::new(move || {
-                let out = captured.lock().unwrap().as_ref().map(AudioCapture::hand_on);
+                let out = captured.hand_on();
                 Box::pin(async move {
                     if let Some(out) = out {
                         out.await;
@@ -338,6 +395,12 @@ impl App {
                 })
             }),
         });
+        let unfinished = {
+            let (session, practice) = (session.clone(), practice.clone());
+            Unfinished::new(&user_data, Arc::new(move || session.draft().or_else(|| practice.draft())))
+        };
+        // Before the reports that the last run left are looked for: this meeting can be one of them.
+        unfinished.recover(&meetings, settings.get().keep_meetings_local);
         let opener = handle.clone();
         let cloud = CloudSync::new(
             settings.clone(),
@@ -371,7 +434,13 @@ impl App {
             asr_model,
             refine,
             autosave,
+            unfinished,
+            unfinished_failed: Default::default(),
+            asked_to_quit: AtomicBool::new(false),
+            quitting: Default::default(),
+            notices: Default::default(),
             audio,
+            follower: Default::default(),
             last_transcript: last_transcript.clone(),
             own_key_pending: AtomicBool::new(false),
             meeting_pending: Mutex::new(None),
@@ -385,9 +454,13 @@ impl App {
             app.settings.on_change(move |_, _| {
                 if let Some(a) = a.upgrade() {
                     a.autosave.follow_privacy(&a.session);
+                    // The copy for the next start must know at once that it is private.
+                    a.save_unfinished();
+                    a.check_storage();
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();
+                    a.forget_old_model();
                     a.prefetch_refine();
                 }
             });
@@ -399,8 +472,12 @@ impl App {
     fn background_start(self: &Arc<Self>) {
         let smoke = std::env::var("IGPT_SMOKE").is_ok();
         // A meeting left mid-report by a crash or a quit would sit on "processing" forever.
-        let reports = self.reports.clone();
-        tauri::async_runtime::spawn(async move { reports.resume_unfinished().await });
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            // Reads the whole archive, so not on the way to the first window.
+            me.tell_damaged();
+            me.reports.resume_unfinished().await;
+        });
         if hosted_enabled() {
             // Reconnect to the linked account, if any. Never blocks startup.
             let cloud = self.cloud.clone();
@@ -410,39 +487,121 @@ impl App {
             }
         }
         // While listening, the transcript so far is saved every minute.
-        let autosave = self.autosave.clone();
+        let me = self.clone();
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                if let Err(e) = autosave.save() {
-                    crate::warn!("session", "could not save the transcript so far: {e}");
-                }
+                me.save_all();
             }
         });
+        let me = Arc::downgrade(self);
+        self.refine.on_download(Arc::new(move |file, download| {
+            if let Some(a) = me.upgrade() {
+                a.second_model(file, download);
+            }
+        }));
         // Fetch the on-device speech model in the background so the first Listen does not wait for it.
-        if self.settings.get().transcription_engine == "local" && !self.asr_model.is_ready() && !smoke {
+        let settings = self.settings.get();
+        let on_device = settings.transcription_engine == "local" || settings.keep_meetings_local || !hosted_enabled();
+        if on_device && !self.asr_model.is_ready() && !smoke {
             let me = self.clone();
             tauri::async_runtime::spawn(async move {
                 let logged = Arc::new(Mutex::new(-10i32));
                 let l = logged.clone();
+                let notices = me.notices.clone();
                 let id = me.asr_model.on_progress(move |p| {
+                    notices.set(Cause::Model, Some(tv("Downloading the speech model, {percent}%. This happens once.", &[("percent", p.to_string())])));
                     let mut last = l.lock().unwrap();
                     if p as i32 >= *last + 10 {
                         *last = p as i32;
                         crate::info!("asr", "model download {p}%");
                     }
                 });
-                match me.asr_model.ensure().await {
+                let result = me.asr_model.ensure().await;
+                me.asr_model.off_progress(id);
+                me.notices.set(Cause::Model, result.as_ref().err().cloned());
+                match result {
                     Ok(_) => {
                         crate::info!("asr", "model ready");
                         me.prefetch_refine();
                     }
-                    Err(e) => crate::warn!("asr", "model download failed: {e}"),
+                    Err(e) => crate::warn!("asr", "the model is not here: {e}"),
                 }
-                me.asr_model.off_progress(id);
             });
         } else {
             self.prefetch_refine();
+        }
+    }
+
+    /// The second model of a meeting language is on its way. Until it is there the transcript is the live model's, which
+    /// makes far more mistakes in some languages, so the Transcript tab says so.
+    fn second_model(self: &Arc<Self>, file: &str, download: Download) {
+        if refine_model_for(&self.settings.get().audio_language).is_none_or(|refine| refine.model.file != file) {
+            return; // for a language that is not spoken any more
+        }
+        let line = match &download {
+            Download::Percent(p) => Some(tv("Downloading the second speech model, {percent}%. Until it is here, the transcript has more mistakes.", &[("percent", p.to_string())])),
+            Download::Ready => None,
+            Download::Failed(why) => Some(format!("{why} {}", t("Without the second model the transcript has more mistakes."))),
+        };
+        self.notices.set(Cause::Model, line);
+        if download == Download::Ready {
+            let session = self.session.clone();
+            tauri::async_runtime::spawn(async move { session.second_model_arrived().await });
+        }
+    }
+
+    /// What is going on, for the next start in case this run does not get to the end of it.
+    fn save_unfinished(&self) {
+        let failed = self.unfinished.save().err();
+        if let Some(e) = &failed {
+            crate::warn!("session", "could not save the unfinished meeting: {e}");
+        }
+        *self.unfinished_failed.lock().unwrap() = failed.map(|e| disk::why(&e));
+    }
+
+    /// Every minute: what is going on, and everything that the disk did not take before.
+    fn save_all(&self) {
+        self.meetings.retry();
+        self.unfinished.tidy(&self.meetings);
+        self.settings.retry();
+        self.save_unfinished();
+        self.autosave.save();
+        self.check_storage();
+    }
+
+    /// Tells the user what is not on the disk, until it is.
+    fn check_storage(&self) {
+        let meetings = || self.meetings.unsaved().map(|why| format!("{} {why}", t("Your meetings could not be saved.")));
+        let so_far = || self.unfinished_failed.lock().unwrap().clone().map(|why| format!("{} {why}", t("The meeting so far could not be saved.")));
+        let settings = || self.settings.unsaved().map(|why| format!("{} {why}", t("Your settings could not be saved.")));
+        let line = meetings().or_else(so_far).or_else(settings);
+        if line.is_none() {
+            self.asked_to_quit.store(false, Ordering::SeqCst);
+        }
+        for (cause, line) in [(Cause::Storage, line), (Cause::TextFile, self.autosave.problem())] {
+            self.notices.set(cause, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
+        }
+    }
+
+    /// Damaged files are told at every start until the user has closed the line.
+    fn tell_damaged(&self) {
+        let name = |file: PathBuf| [("file", file.file_name().unwrap_or_default().to_string_lossy().into_owned())];
+        let lines = [
+            self.settings.take_set_aside().map(|file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.unfinished.damaged().map(|file| tv("A meeting that was cut short could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
+        ];
+        let lines: Vec<String> = lines.into_iter().flatten().collect();
+        self.notices.set(Cause::Damaged, (!lines.is_empty()).then(|| lines.join(" ")));
+    }
+
+    /// The line about a model goes when everything is here that the meeting language needs.
+    fn forget_old_model(&self) {
+        let code = self.settings.get().audio_language;
+        if self.asr_model.is_ready() && (refine_model_for(&code).is_none() || self.refine.is_ready(&code)) {
+            self.notices.set(Cause::Model, None);
         }
     }
 
@@ -527,6 +686,14 @@ impl App {
                     let _ = chat.screenshot(None).await;
                 });
             }
+            "listen" if self.session.state()["finishing"] == true => {
+                self.notices.set(Cause::Shortcut, Some(t("The last meeting is still being saved. Try again in a moment.")));
+                let notices = self.notices.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    notices.set(Cause::Shortcut, None);
+                });
+            }
             "listen" => match self.session.status().as_str() {
                 "idle" => {
                     w.show_panel("transcript", false);
@@ -564,24 +731,17 @@ impl App {
         self.session.events.on("started", move |_| session_started(&chat, &suggestions));
         let w = self.windows.clone();
         let me = Arc::downgrade(self);
-        let ended = Mutex::new(Some(false));
-        self.session.events.on("state", move |state| {
+        self.session.events.on("state", move |_| {
             let Some(a) = me.upgrade() else { return };
-            {
-                // As it is now: events from two threads can arrive in the wrong order.
-                let mut was = ended.lock().unwrap();
-                let now = a.session.ended();
-                session_changed(*was, now, &a.chat, &a.suggestions);
-                *was = now;
+            a.follower.changed(&a.session, &a.chat, &a.suggestions, &a.audio);
+            if !a.windows.is_quitting() {
+                a.fit_panel();
+                if a.session.ended().is_none() {
+                    a.windows.ensure("chat");
+                }
             }
-            a.fit_panel();
-            // The microphone is free as soon as Finish is pressed.
-            if state["status"] == "idle" || state["finishing"] == true {
-                a.stop_audio();
-            } else {
-                a.windows.ensure("chat");
-            }
-            a.windows.broadcast("session:state", state.clone());
+            a.forget_old_model();
+            a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
         });
         let w1 = w.clone();
         self.session.events.on("transcript", move |e| w1.broadcast("session:transcript", e.clone()));
@@ -617,11 +777,28 @@ impl App {
         self.meetings.on_changed(move |_| {
             let _ = handle.emit("meetings:changed", Value::Null);
         });
+        self.unfinished.follow(&self.session, &self.practice, &self.meetings);
+        let me = Arc::downgrade(self);
+        self.meetings.on_changed(move |_| {
+            if let Some(a) = me.upgrade() {
+                a.check_storage();
+            }
+        });
+        let me = Arc::downgrade(self);
+        self.session.events.on("state", move |state| {
+            if let Some(a) = me.upgrade().filter(|_| state["status"] == "idle") {
+                // From here on the archive says whether the meeting is on the disk.
+                *a.unfinished_failed.lock().unwrap() = None;
+                a.check_storage();
+            }
+        });
         let w8 = w.clone();
         self.cloud.events.on("state", move |s| {
             crate::info!("cloud", "status {}", s["status"].as_str().unwrap_or(""));
             w8.broadcast("cloud:state", s.clone());
         });
+        let w12 = w.clone();
+        self.notices.events.on("state", move |s| w12.broadcast("app:notices", s.clone()));
         let w9 = w.clone();
         self.plan.events.on("state", move |s| w9.broadcast("plan:state", s.clone()));
         let w10 = w.clone();
@@ -647,8 +824,29 @@ impl App {
             }
             a.windows.broadcast("settings:changed", a.settings.view());
             // Session state carries the audio source, so the capture restarts when it changes mid-session.
-            a.windows.broadcast("session:state", a.session.state());
+            a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
         });
+    }
+
+    /// The menu that a Mac app has even when it shows none: Cmd+C and Cmd+V come from it, and Cmd+Q. The system's own
+    /// Quit ends the app without a word to it, so this one takes its place.
+    #[cfg(target_os = "macos")]
+    pub fn create_menu(self: &Arc<Self>) -> tauri::Result<()> {
+        let menu = Menu::default(&self.handle)?;
+        let items = menu.items()?;
+        let app_menu = items.first().and_then(|item| item.as_submenu()).ok_or_else(|| std::io::Error::other("no app menu"))?;
+        if let Some(quit) = app_menu.items()?.last() {
+            app_menu.remove(quit)?;
+        }
+        app_menu.append(&MenuItem::with_id(&self.handle, MENU_QUIT, t("Quit Meetingly"), true, Some("CmdOrCtrl+Q"))?)?;
+        self.handle.set_menu(menu)?;
+        let me = Arc::downgrade(self);
+        self.handle.on_menu_event(move |_, event| {
+            if let Some(a) = me.upgrade().filter(|_| event.id().as_ref() == MENU_QUIT) {
+                a.quit();
+            }
+        });
+        Ok(())
     }
 
     pub fn create_tray(self: &Arc<Self>) -> tauri::Result<()> {
@@ -720,21 +918,20 @@ impl App {
         self.windows.send("chat", "meetings:open", json!(id));
     }
 
-    /// Quitting mid-session saves it like Finish, within the same 3 seconds: the meeting and its .txt now, the report on
-    /// the next start. When Finish is already at it, this waits until the meeting is stored. A practice
-    /// stops speaking; it is stored, without its feedback, only when the conversation was over already.
+    /// Quitting mid-session saves it, see `end_session`. When Finish is already at it, this waits until the meeting is
+    /// stored.
     pub fn quit(self: &Arc<Self>) {
+        let Ok(alone) = self.quitting.clone().try_lock_owned() else { return };
         crate::info!("app", "quitting");
-        self.windows.set_quitting();
+        self.windows.set_quitting(true);
         let _ = self.handle.global_shortcut().unregister_all();
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
-            me.finish_audio().await;
-            me.practice.stop().await;
-            if std::env::var("IGPT_SMOKE").is_ok() {
-                me.session.cancel();
-            } else {
-                me.session.finish().await;
+            let _alone = alone;
+            me.end_session().await;
+            me.meetings.retry();
+            if me.meetings.unsaved().is_some() && !me.asked_to_quit.swap(true, Ordering::SeqCst) {
+                return me.stay();
             }
             // A downloaded update goes in now; its installer restarts the app.
             crate::updater::install_pending();
@@ -742,18 +939,40 @@ impl App {
         });
     }
 
-    /// Before Finish: what was said up to the press is still on its way through the mixer, and belongs to the session.
-    async fn finish_audio(&self) {
-        let capture = self.audio.lock().unwrap().take();
-        if let Some(c) = capture {
-            c.finish().await;
+    /// Quit would lose a meeting that the disk did not take.
+    fn stay(self: &Arc<Self>) {
+        crate::warn!("app", "not quitting: the archive is not on the disk");
+        self.windows.set_quitting(false);
+        self.register_shortcuts(None);
+        let why = self.meetings.unsaved().unwrap_or_default();
+        let what_now = if why == disk::full() { t("Free some space and quit again. If you quit now, the last meeting is lost.") } else { t("Quit again if you want to leave anyway. The last meeting is then lost.") };
+        self.notices.set(Cause::Storage, Some(format!("{} {why} {what_now}", t("Your meetings could not be saved."))));
+        self.windows.center_main();
+    }
+
+    /// Like Finish, within the same 3 seconds: the meeting and its .txt now, the report on the next start. A practice
+    /// stops speaking, and is stored with the answers so far, without feedback.
+    async fn end_session(&self) {
+        self.audio.finish().await;
+        self.practice.stop().await;
+        if crate::smoke::discards() {
+            self.session.cancel();
+        } else {
+            self.session.finish().await;
         }
     }
 
-    fn stop_audio(&self) {
-        if let Some(c) = self.audio.lock().unwrap().take() {
-            c.stop();
-        }
+    /// The app ends now, whoever wanted that: after `quit` there is nothing left to do, but a log out or a restart of
+    /// the computer comes without a word, and gives a few seconds. What is not done by then waits for the next start.
+    /// Runs on the thread of the windows, so nothing in here may wait for a window.
+    pub fn save_at_exit(&self) {
+        self.windows.set_quitting(true);
+        self.save_unfinished();
+        let ended = tauri::async_runtime::block_on(async { tokio::time::timeout(EXIT_LIMIT, self.end_session()).await });
+        // What it listened to the other side with is taken back, so that nothing of it stays in the system.
+        #[cfg(target_os = "macos")]
+        crate::system_tap::wait_until_gone(Duration::from_secs(1));
+        crate::info!("app", "{}", if ended.is_ok() { "ended" } else { "ended before everything was saved" });
     }
 
     /// The renderer's `window.api.invoke(channel, ...args)`.
@@ -770,7 +989,10 @@ impl App {
             "settings:update" => {
                 let patch = renderer_settings_patch(&arg(0))?;
                 self.settings.update(&patch, Origin::Local);
-                Ok(self.settings.view())
+                match self.settings.unsaved() {
+                    Some(why) => Err(format!("{} {why}", t("Your settings could not be saved."))),
+                    None => Ok(self.settings.view()),
+                }
             }
             "shortcuts:pause" => {
                 self.register_shortcuts(Some(arg(0) == true));
@@ -831,6 +1053,18 @@ impl App {
                 }
                 ok
             }
+            "app:notices" => Ok(self.notices.state()),
+            "app:notice-seen" => {
+                if s(0) == "sound" {
+                    self.notices.set(Cause::Sound, None);
+                } else {
+                    self.notices.set(Cause::Damaged, None);
+                    if let Err(e) = disk::damaged_seen(&self.user_data) {
+                        crate::warn!("app", "the line about a damaged file comes again: {e}");
+                    }
+                }
+                ok
+            }
             "app:quit" => {
                 self.quit();
                 ok
@@ -853,8 +1087,10 @@ impl App {
             "session:pause" => Ok(self.session.pause()),
             "session:resume" => Ok(self.session.resume()),
             "session:finish" => {
-                self.finish_audio().await;
-                Ok(serde_json::to_value(self.session.finish().await).unwrap_or(Value::Null))
+                self.audio.finish().await;
+                let meeting = self.session.finish().await;
+                self.check_storage();
+                Ok(serde_json::to_value(meeting).unwrap_or(Value::Null))
             }
             "session:cancel" => Ok(self.session.cancel()),
             "session:audio" => ok, // the Rust app captures audio itself (audio:start)
@@ -862,39 +1098,43 @@ impl App {
             "session:last-utterance" => Ok(serde_json::to_value(self.session.last_to_answer()).unwrap_or(Value::Null)),
             "audio:start" => {
                 let v = arg(0);
-                self.stop_audio();
+                // What is wrong with the sound can change at any time, so it comes as a notice and not as a warning.
+                let started = Ok(json!({ "warnings": [] }));
+                let number = v["number"].as_f64().unwrap_or(0.0);
                 // Smoke runs feed a speech file instead: never the real microphone or system sound.
-                if std::env::var("IGPT_SMOKE").is_ok() {
-                    return Ok(json!({ "warnings": [] }));
+                if !self.audio.begin(number) || std::env::var("IGPT_SMOKE").is_ok() {
+                    return started;
                 }
+                let (of, _) = self.session.newest_is_over();
                 let session = self.session.clone();
                 let handle = self.handle.clone();
                 let target = label.to_string();
-                let capture = audio_capture::start(
-                    v["source"].as_str().unwrap_or("both"),
-                    v["deviceId"].as_str().unwrap_or(""),
-                    Arc::new(move |pcm| session.send_audio(&pcm)),
-                    Arc::new(move |mic, sys| {
+                let (hears, notices) = (session.clone(), self.notices.clone());
+                let listeners = Listeners {
+                    on_chunk: Arc::new(move |pcm| session.send_audio(&pcm)),
+                    on_levels: Arc::new(move |mic, sys| {
                         let _ = handle.emit_to(target.as_str(), "audio:levels", json!({ "microphone": mic, "system": sys }));
                     }),
-                )
-                .inspect_err(|why| self.practice.microphone_failed(why))?;
-                let warnings = capture.warnings.clone();
-                self.session.set_hears_other_side(capture.captures_system);
-                *self.audio.lock().unwrap() = Some(capture);
-                Ok(json!({ "warnings": warnings }))
+                    on_hears: Arc::new(move |other_side| hears.set_hears_other_side(other_side)),
+                    on_notice: Arc::new(move |line| notices.set(Cause::Sound, line)),
+                };
+                let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), self.audio.heard(of), listeners)
+                    .inspect_err(|why| self.practice.microphone_failed(why))?;
+                self.audio.set(number, of, capture);
+                // It may have ended while the devices opened.
+                if let (newest, true) = self.session.newest_is_over() {
+                    self.audio.session_over(newest);
+                }
+                started
             }
             "audio:stop" => {
-                self.stop_audio();
+                self.audio.stop(arg(0).as_f64().unwrap_or(0.0));
                 ok
             }
             "audio:devices" => Ok(serde_json::to_value(audio_capture::list_inputs()).unwrap_or(json!([]))),
             "chat:history" => Ok(serde_json::to_value(self.chat.history()).unwrap_or(json!([]))),
-            "chat:send" => {
-                // Fire and forget: the reply streams back through events.
-                tauri::async_runtime::spawn(self.chat.clone().send(s(0), None));
-                ok
-            }
+            // The reply streams back through events.
+            "chat:send" => Ok(json!(self.chat.send_typed(&s(0)))),
             "chat:answer-last" => Ok(json!(self.chat.clone().answer_last().await)),
             "chat:clear" => {
                 self.chat.clear();

@@ -6,7 +6,7 @@ use crate::fit::{estimate_tokens, language_in, shorten_to_fit};
 use crate::i18n::tv;
 use crate::llm::Message;
 use crate::meeting_questions::without_marks;
-use crate::meetings::{now_ms, Meeting, PracticeAbout, Segment};
+use crate::meetings::{new_meeting_id, now_ms, Meeting, PracticeAbout, Segment};
 use crate::reports::without_list_mark;
 use crate::session::format_transcript;
 use crate::shared::Language;
@@ -344,7 +344,7 @@ pub fn stored_meeting(about: &PracticeAbout, turns: &[Turn], start: f64, end: f6
         transcript.extend(turn.answer.iter().cloned());
     }
     Meeting {
-        id: format!("meeting_{}_{}", start as u64, &crate::chat::new_id()[..6].to_lowercase()),
+        id: new_meeting_id(start),
         title: title(&about.topic),
         start_time: start,
         end_time: end,

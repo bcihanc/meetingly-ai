@@ -3,7 +3,7 @@ import { Camera, Captions, Check, EyeOff, MessageSquare, Mic, Pause, Play, Power
 import { DEFAULT_SHORTCUTS } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api, isMac, shortcutLabel } from "@/lib/api"
-import { useElapsed, useEvent, useFitWindow, useSessionState, useSettings, useWindowsState } from "@/lib/hooks"
+import { useElapsed, useEvent, useFitWindow, useNotices, useSessionState, useSettings, useWindowsState } from "@/lib/hooks"
 import type { PanelTab, UpdateState } from "@shared/types"
 import { Button } from "@/components/ui/button"
 import { Dot } from "@/components/ui/badge"
@@ -15,6 +15,7 @@ export function MainWindow() {
   const ref = useFitWindow<HTMLDivElement>()
   const session = useSessionState()
   const windows = useWindowsState()
+  const notices = useNotices()
   const [settings] = useSettings()
   const KEYS = settings?.shortcuts ?? DEFAULT_SHORTCUTS[isMac ? "mac" : "other"]
   const elapsed = useElapsed(session.startedAt)
@@ -47,7 +48,9 @@ export function MainWindow() {
     run(async () => {
       // Every finished session becomes a meeting and a .txt in Documents/Meetingly; the panel opens on the meeting.
       const meeting = await api.invoke("session:finish")
-      if (meeting) await api.invoke("meetings:show", meeting.id)
+      if (meeting) return api.invoke("meetings:show", meeting.id)
+      // There is no meeting either when the X was pressed while Finish waited. That needs no words.
+      if ((await api.invoke("session:state")).heard === false) throw new Error(t("Nothing was heard, so no meeting was saved."))
     })
   const screenshot = () =>
     run(async () => {
@@ -97,6 +100,10 @@ export function MainWindow() {
   const live = session.status === "recording"
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
+
+  // A meeting that nobody hears is worse than a text file that is missing.
+  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.textFile ?? notices.damaged ?? updateNotice
+  const closes = line === notices.sound ? "sound" : line === notices.damaged ? "damaged" : null
 
   return (
     <div ref={ref} className="inline-block p-1">
@@ -182,8 +189,15 @@ export function MainWindow() {
         </Button>
         <Grip />
       </div>
-      {(error || session.notice || updateNotice) && (
-        <div className="mt-1 max-w-[520px] truncate rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200">{error ?? session.notice ?? updateNotice}</div>
+      {line && (
+        <div className="mt-1 flex max-w-[520px] items-start gap-1 rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200">
+          <p className="line-clamp-3 min-w-0 flex-1" title={line}>{line}</p>
+          {closes && (
+            <button type="button" className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white" title={t("Close")} onClick={() => void api.invoke("app:notice-seen", closes)}>
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       )}
     </div>
   )

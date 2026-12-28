@@ -576,9 +576,10 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 **Sound**
 
 - The real microphone, real call audio and the permission questions of macOS. In the app the files played the other side only; both sides at once went through the speech worker, not through the app.
+- A sound device that changes or disappears during a meeting, a headset that opens its own microphone, and system audio without the permission. The code that decides is tested with made-up devices; no stream was opened on a real one. The tap for the other side was made on this Mac and taken back, but nothing listened to it, because macOS would have asked for the permission.
 - Nothing was played aloud: the voice in a practice, stopping it, and whether the microphone hears it.
 - A downloaded voice. None is installed here, so the names "(Geliştirilmiş)" and "(Yüksek Kaliteli)" come from macOS's own table and not from a real `say -v ?`.
-- Pausing, resuming and changing the meeting language while the real engine listens.
+- Pausing, resuming and changing the meeting language while the real engine listens. A second model that arrived during a meeting was tried in the real app: it joined after the first words.
 - Meetings of real length. The longest one in the app was two minutes. A second pass that falls behind, a lost engine and an hour of transcript were seen in unit tests only.
 
 **Interface in the real app**
@@ -591,6 +592,9 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 
 **Known gaps, not fixed**
 
+- On Linux there is no system audio: the sound library knows one default device for both directions, and it hands out the microphone. The other side is heard only through a "Monitor of …" device chosen as the microphone, and the app says so. Whether the sound library lists such a device was not tried.
+- On Windows system audio is the sound of the default output. A call that plays on another device is not heard; after 30 seconds without any sound the app says what to look at. A Mac hears every output.
+- A crash loses what was said since the last minute, and a sentence that was not finished then.
 - Other voices behind the speaker, less than 18 dB below, make a Turkish sentence end late, by up to 28 seconds. Its text is complete, but an automatic answer to it is late too.
 - macOS sometimes compiles the graphics library again, which takes 16 seconds. Until the second pass is ready, sentences stay as the live model wrote them, and in Turkish those that the live model did not hear are lost. The app warms the pass up at start, which covers a new copy of the app but not every later time.
 - "Evet" and "Hıhı" that one person says while another speaks are lost when both are in the same channel.

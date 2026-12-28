@@ -12,6 +12,7 @@ import type {
   MeetingHit,
   MeetingItem,
   MeetingView,
+  Notices,
   ScreenshotResult,
   SessionState,
   OwnKeyInput,
@@ -55,6 +56,10 @@ export interface InvokeMap {
   /** Show the last saved transcript (.txt) in the file manager, or the transcripts folder when there is none. */
   "transcripts:reveal": () => void
   "app:quit": () => void
+  /** Rust app only. */
+  "app:notices": () => Notices
+  /** The user has read the line about a damaged file. */
+  "app:notice-seen": (cause: "damaged" | "sound") => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
@@ -73,8 +78,11 @@ export interface InvokeMap {
   "session:last-utterance": () => Utterance | null
 
   "chat:history": () => ChatMessage[]
-  /** Streams the reply through chat:chunk / chat:message events. */
-  "chat:send": (text: string) => void
+  /**
+   * Streams the reply through chat:chunk / chat:message events. False when another answer has just begun: then the
+   * question was not taken (Rust app).
+   */
+  "chat:send": (text: string) => boolean | void
   /** Answer the last thing heard in the meeting right now, whatever the hands-free setting. */
   "chat:answer-last": () => boolean
   "chat:clear": () => void
@@ -156,9 +164,12 @@ export interface InvokeMap {
   "documents:toggle": (id: string, enabled: boolean) => DocumentInfo[]
   "documents:remove": (id: string) => DocumentInfo[]
 
-  /** Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). */
-  "audio:start": (opts: { source: string; deviceId: string }) => { warnings: string[] }
-  "audio:stop": () => void
+  /**
+   * Rust app only: audio is captured natively; the panel starts and stops it and gets levels (audio:levels). `number`
+   * grows with every start, so that a late start or stop does nothing to a newer capture.
+   */
+  "audio:start": (opts: { source: string; deviceId: string; number: number }) => { warnings: string[] }
+  "audio:stop": (number: number) => void
   "audio:devices": () => { id: string; label: string; isMonitor: boolean }[]
 
 }
@@ -184,6 +195,8 @@ export interface EventMap {
   "cloud:state": CloudState
   "plan:state": PlanState
   "update:state": UpdateState
+  /** Rust app only. */
+  "app:notices": Notices
   /** The tray asked for the own-key form. */
   "ownkey:open": undefined
   /** Rust app only: input levels while capturing, 0..1, null for a side not captured. */
@@ -209,6 +222,8 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "windows:drag",
   "transcripts:reveal",
   "app:quit",
+  "app:notices",
+  "app:notice-seen",
   "app:open-logs",
   "app:log",
   "session:state",
@@ -287,6 +302,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "cloud:state",
   "plan:state",
   "update:state",
+  "app:notices",
   "ownkey:open"
 ]
 
