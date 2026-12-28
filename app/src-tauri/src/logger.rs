@@ -3,8 +3,8 @@
 //! <userData>/logs/meetingly.log, rotated at 5 MB, 3 kept.
 //!
 //! People open the folder and paste lines into bug reports, so no line holds words of a meeting, a question, an answer,
-//! a prompt or a document, nor a file name made from a title: log counts and folders. A server's own words go through
-//! own_key::log_refusal. Keys are hidden here, whatever a line says.
+//! a prompt or a document, nor a file name made from a title or the name of a sound device: log counts, folders and
+//! kinds. A server's own words go through own_key::log_refusal. Keys are hidden here, whatever a line says.
 
 use regex::Regex;
 use serde_json::Value;

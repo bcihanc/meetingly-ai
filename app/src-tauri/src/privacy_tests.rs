@@ -481,6 +481,8 @@ async fn the_log_holds_no_words_of_a_meeting_a_question_a_document_or_a_practice
     let w = world();
     w.documents.add("WALNUT cv.pdf", "WALNUT is where I worked for five years.").unwrap();
     failed("documents:extract", documents::extract_apart("WALNUT.pdf".into(), b"WALNUT".to_vec()).await.map(Value::from));
+    // The name of a headset can be that of a person.
+    crate::audio_capture::tests::a_microphone_opens("WALNUT’s AirPods");
 
     // A meeting: checks that need no answer, checks that fail, suggestions, a typed question and the screen.
     w.set("ownKey", &quiet);
@@ -531,6 +533,7 @@ async fn the_log_holds_no_words_of_a_meeting_a_question_a_document_or_a_practice
     for (scope, about) in [
         ("[session]", "transcript saved"), ("[auto-answer]", "no answer needed"), ("[auto-answer]", "failed"), ("[suggestions]", "unreadable"), ("[suggestions]", "failed"),
         ("[reports]", "failed"), ("[practice]", "question 1 failed"), ("[practice]", "feedback failed"), ("[ipc]", "chat:screenshot"), ("[ipc]", "meetings:ask"), ("[ipc]", "documents:extract"),
+        ("[audio]", "Microphone: chosen input, Bluetooth"),
     ] {
         assert!(lines.iter().any(|l| l.contains(scope) && l.contains(about)), "nothing was logged about {scope} {about}");
     }

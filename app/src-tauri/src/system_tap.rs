@@ -13,8 +13,11 @@ use objc2::runtime::AnyObject;
 use objc2::AnyThread;
 use objc2_core_audio::{
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
-    kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreamFormat, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown,
+    kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreamFormat, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeAirPlay, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeBuiltIn,
+    kAudioDeviceTransportTypeContinuityCaptureWired, kAudioDeviceTransportTypeContinuityCaptureWireless, kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeHDMI,
+    kAudioDeviceTransportTypeThunderbolt, kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeVirtual, kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown,
     kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
     AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData,
     AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertySelector, CATapDescription, CATapMuteBehavior,
@@ -50,14 +53,16 @@ pub fn is_unanswered() -> bool {
 /// The taps that are not completely gone yet.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
-fn property<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, about: Option<&i32>, empty: T) -> Option<T> {
+/// `about`: what the question is about, where the object alone does not say it.
+fn property<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, about: Option<(*const c_void, usize)>, empty: T) -> Option<T> {
     // The format of a device is that of what it hands out, and here that is its input.
     let scope = if selector == kAudioDevicePropertyStreamFormat { kAudioObjectPropertyScopeInput } else { kAudioObjectPropertyScopeGlobal };
     let address = AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain };
     let (mut value, mut size) = (empty, size_of::<T>() as u32);
-    let (about, about_size) = about.map_or((std::ptr::null(), 0), |pid| (std::ptr::from_ref(pid).cast(), size_of::<i32>() as u32));
-    // Safety: every caller names the type that this property has, and `size` keeps Core Audio within it.
-    let status = unsafe { AudioObjectGetPropertyData(object, NonNull::from(&address), about_size, about, NonNull::from(&mut size), NonNull::from(&mut value).cast()) };
+    let (about, about_size) = about.unwrap_or((std::ptr::null(), 0));
+    // Safety: every caller names the type that this property has, and `size` keeps Core Audio within it. `about` lives until
+    // the callers have their answer.
+    let status = unsafe { AudioObjectGetPropertyData(object, NonNull::from(&address), about_size as u32, about, NonNull::from(&mut size), NonNull::from(&mut value).cast()) };
     (status == 0 && size as usize == size_of::<T>()).then_some(value)
 }
 
@@ -68,6 +73,26 @@ pub fn output() -> Option<String> {
     // Safety: Core Audio hands out a CFString, which is an NSString, and leaves it to us to let go of it.
     let uid = unsafe { Retained::from_raw(uid) }?;
     Some(format!("{uid} at {}", rate(device)?))
+}
+
+/// How the device with this UID is connected, when macOS says it. Asks the user nothing.
+#[allow(non_upper_case_globals)]
+pub fn connection(uid: &str) -> Option<&'static str> {
+    let uid = NSString::from_str(uid);
+    let pointer: *const NSString = Retained::as_ptr(&uid);
+    let about = (std::ptr::from_ref(&pointer).cast(), size_of_val(&pointer));
+    let device = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslateUIDToDevice, Some(about), kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown)?;
+    match property(device, kAudioDevicePropertyTransportType, None, 0u32)? {
+        kAudioDeviceTransportTypeBuiltIn => Some("built-in"),
+        kAudioDeviceTransportTypeUSB => Some("USB"),
+        kAudioDeviceTransportTypeBluetooth | kAudioDeviceTransportTypeBluetoothLE => Some("Bluetooth"),
+        kAudioDeviceTransportTypeContinuityCaptureWired | kAudioDeviceTransportTypeContinuityCaptureWireless => Some("iPhone"),
+        kAudioDeviceTransportTypeHDMI | kAudioDeviceTransportTypeDisplayPort => Some("screen"),
+        kAudioDeviceTransportTypeThunderbolt => Some("Thunderbolt"),
+        kAudioDeviceTransportTypeAirPlay => Some("AirPlay"),
+        kAudioDeviceTransportTypeVirtual => Some("virtual"),
+        _ => None,
+    }
 }
 
 fn rate(device: AudioObjectID) -> Option<u32> {
@@ -110,7 +135,7 @@ impl SystemTap {
         // From here on every way out takes back what was made.
         let mut made = SystemTap(Parts { tap: kAudioObjectUnknown, device: kAudioObjectUnknown, reader: None, outlet: std::ptr::null_mut() });
         let pid = std::process::id() as i32;
-        let own = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslatePIDToProcessObject, Some(&pid), kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown);
+        let own = property(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyTranslatePIDToProcessObject, Some((std::ptr::from_ref(&pid).cast(), size_of_val(&pid))), kAudioObjectUnknown).filter(|id| *id != kAudioObjectUnknown);
         let own: Vec<_> = own.into_iter().map(NSNumber::new_u32).collect();
         // Safety: these take plain values, and the numbers are process objects, as this initializer wants them.
         let description = unsafe {

@@ -82,6 +82,28 @@ fn device_name(d: &cpal::Device) -> String {
     d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| "?".into())
 }
 
+/// The log's line about a device that is open now. It says what kind of device it is and never its name, because that
+/// can hold a person's ("Ayşe’s AirPods"). `which`: how it was picked. `connection`: from the system, where cpal does not
+/// know it.
+fn log_opened(side: Side, which: &str, device: Option<&cpal::DeviceDescription>, connection: Option<&str>, rate: u32, channels: u16) {
+    let kind = device.map(|d| d.device_type()).filter(|kind| *kind != cpal::DeviceType::Unknown).map(|kind| kind.to_string());
+    let wire = device.map(|d| d.interface_type()).filter(|wire| *wire != cpal::InterfaceType::Unknown).map(|wire| wire.to_string());
+    let both = device.is_some_and(|d| d.direction() == cpal::DeviceDirection::Duplex).then(|| "it plays and records".to_string());
+    let known: String = [kind, connection.map(String::from).or(wire), both].into_iter().flatten().map(|fact| format!("{fact}, ")).collect();
+    crate::info!("audio", "{side:?}: {which}, {known}{rate} Hz, channels: {channels}");
+}
+
+/// How a device is connected, by its id. cpal does not say it on a Mac.
+fn connection(id: &str) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    return crate::system_tap::connection(id);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 fn is_monitor(label: &str) -> bool {
     let l = label.to_lowercase();
     ["monitor of", "blackhole", "loopback", "stereo mix", "what u hear"].iter().any(|k| l.contains(k))
@@ -319,13 +341,19 @@ impl Computer {
         if side == Side::System && self.loopback {
             return open_tap();
         }
-        let (device, _) = self.device(side).ok_or("there is none")?;
+        let (device, stands_in) = self.device(side).ok_or("there is none")?;
         let config = if side == Side::System { device.default_output_config() } else { device.default_input_config() }.map_err(|e| e.to_string())?;
-        let rate = config.sample_rate();
+        let (rate, channels) = (config.sample_rate(), config.channels());
         let id = device_id(&device).unwrap_or_default();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stream = open_input(&device, config, inbox.clone())?;
-        crate::info!("audio", "{side:?}: {} at {rate} Hz", device_name(&device));
+        let which = match side {
+            Side::System => "default output",
+            Side::Microphone if self.microphone.is_empty() => "default input",
+            Side::Microphone if stands_in => "default input in place of the chosen one",
+            Side::Microphone => "chosen input",
+        };
+        log_opened(side, which, device.description().ok().as_ref(), connection(&id), rate, channels);
         Ok(Opened { id, inbox, rate, named: rate, steady: false, suspected: None, stream: Box::new(stream) })
     }
 }
@@ -1091,6 +1119,37 @@ pub(crate) mod tests {
             frames += mic.len();
         }
         assert!((32_000..36_000).contains(&frames), "2 s of silence, not {frames} samples");
+    }
+
+    /// Says in the log that a microphone with this name is open.
+    pub(crate) fn a_microphone_opens(name: &str) {
+        let device = cpal::DeviceDescriptionBuilder::new(name).manufacturer(name).address(name).direction(cpal::DeviceDirection::Duplex).build();
+        log_opened(Side::Microphone, "chosen input", Some(&device), Some("Bluetooth"), 24_000, 1);
+    }
+
+    #[test]
+    fn the_log_says_what_kind_of_device_is_open() {
+        use cpal::{DeviceDescriptionBuilder, DeviceType, InterfaceType};
+        let says = |line: &str| assert!(crate::logger::lines().iter().any(|l| l.contains(&format!("[audio] {line}\n"))), "{line}");
+        a_microphone_opens("AirPods");
+        says("Microphone: chosen input, Bluetooth, it plays and records, 24000 Hz, channels: 1");
+        // Windows knows the kind and the wire. A device of which nobody knows anything has its rate and channels.
+        let headset = DeviceDescriptionBuilder::new("Jabra").device_type(DeviceType::Headset).interface_type(InterfaceType::Usb).build();
+        log_opened(Side::System, "default output", Some(&headset), None, 48_000, 2);
+        says("System: default output, Headset, USB, 48000 Hz, channels: 2");
+        log_opened(Side::Microphone, "default input", None, None, 44_100, 2);
+        says("Microphone: default input, 44100 Hz, channels: 2");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_says_how_its_devices_are_connected_and_nothing_about_one_that_is_not_there() {
+        assert_eq!(connection("com.meetingly.no-such-device"), None);
+        // Reads properties only. Not every Mac has a microphone of its own.
+        let ids: Vec<String> = cpal::default_host().input_devices().into_iter().flatten().filter_map(|d| device_id(&d)).collect();
+        for id in ids.iter().filter(|id| *id == "BuiltInMicrophoneDevice") {
+            assert_eq!(connection(id), Some("built-in"));
+        }
     }
 
     /// The sound devices of a made-up computer. A device that plays or hears something delivers it to every stream that
