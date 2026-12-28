@@ -1054,7 +1054,8 @@ pub(crate) mod tests {
         assert_eq!(*r.voice.spoken.lock().unwrap(), pairs(&[("Neden biz?", "tr"), ("Neden şimdi?", "tr"), ("Neden sen?", "tr")]));
         assert!(r.private.requests().is_empty());
 
-        // What the page was told, one after the other.
+        // What the page was told, one after the other. The last one comes a moment after the state itself.
+        until("the last state", || r.states.lock().unwrap().last().is_some_and(|s| s["phase"] == "idle")).await;
         let mut phases: Vec<String> = r.states.lock().unwrap().iter().map(|s| format!("{} {}", s["phase"].as_str().unwrap(), s["n"])).collect();
         phases.dedup();
         let expected = ["preparing 1", "speaking 1", "answering 1", "preparing 2", "speaking 2", "answering 2", "preparing 3", "speaking 3", "answering 3", "feedback 3", "idle 0"];
