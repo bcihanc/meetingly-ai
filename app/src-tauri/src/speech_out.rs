@@ -55,7 +55,7 @@ impl Voice for SystemVoice {
             run(powershell(locale), text.as_bytes(), &cancel).await
         } else {
             let Some(language) = self.spd_language(locale, &cancel).await else { return false };
-            let spoken = run(spd_say(language, text), b"", &cancel).await;
+            let spoken = run(spd_say(language), spd_input(text).as_bytes(), &cancel).await;
             if !spoken && cancel.is_cancelled() {
                 // The speech service goes on without the program that asked it to speak.
                 let stop = Command::new("spd-say").arg("-S").stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -210,11 +210,18 @@ fn powershell(locale: &str) -> Command {
     command
 }
 
-/// Takes the text as an argument, and waits for the end.
-fn spd_say(language: &str, text: &str) -> Command {
+/// Reads the text from its input (`-e`), because other users of the computer can read a command line, and waits for the
+/// end of each line. `-P text` is what it takes without `-e`.
+fn spd_say(language: &str) -> Command {
     let mut command = Command::new("spd-say");
-    command.args(["-w", "-l", language, "--", text]);
+    command.args(["-w", "-e", "-P", "text", "-l", language]);
     command
+}
+
+/// One line, so that the voice does not pause in it. With the space in front it is never one of the commands that
+/// spd-say takes there ("!-!").
+fn spd_input(text: &str) -> String {
+    format!(" {}\n", text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Runs the command with `input`, and says whether it ended well. When cancelled, the process is gone on return.
@@ -369,8 +376,9 @@ Zarvox              en_US    # Hello! My name is Zarvox.
     #[test]
     fn the_text_is_never_part_of_a_command_line_that_is_interpreted() {
         assert_eq!(arguments(&say("Bad News")), ["-v", "Bad News", "-f", "-"]);
-        // spd-say takes the text as one argument; after "--" it cannot be an option.
-        assert_eq!(arguments(&spd_say("nb", "--stop $(reboot)")), ["-w", "-l", "nb", "--", "--stop $(reboot)"]);
+        // spd-say reads commands from its input too, in lines that begin with "!-!".
+        assert_eq!(arguments(&spd_say("nb")), ["-w", "-e", "-P", "text", "-l", "nb"]);
+        assert_eq!(spd_input("!-!SET SELF RATE 100\nNeden?"), " !-!SET SELF RATE 100 Neden?\n");
 
         let args = arguments(&powershell("tr-TR"));
         assert_eq!(args[..3], ["-NoProfile", "-NonInteractive", "-Command"]);

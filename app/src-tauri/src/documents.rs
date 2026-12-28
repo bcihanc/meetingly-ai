@@ -50,21 +50,26 @@ pub fn from_base64(data: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| unreadable())
 }
 
-/// The text of a PDF, DOCX, TXT or MD file, told apart by the file's ending.
+/// The kind of a file, told by its ending.
+fn kind_of(name: &str) -> Result<&'static str, String> {
+    let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    ["pdf", "docx", "txt", "md"].into_iter().find(|kind| *kind == ending).ok_or_else(|| t("Use a PDF, DOCX, TXT or MD file."))
+}
+
+/// The text of a PDF, DOCX, TXT or MD file.
 pub fn extract(name: &str, bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(too_large());
     }
-    let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let raw = match ending.as_str() {
+    let kind = kind_of(name)?;
+    let raw = match kind {
         "pdf" => pdf_extract::extract_text_from_mem(&bytes).map_err(|_| unreadable())?,
         "docx" => docx_text(bytes)?,
-        "txt" | "md" => plain_text(&bytes)?,
-        _ => return Err(t("Use a PDF, DOCX, TXT or MD file.")),
+        _ => plain_text(&bytes)?,
     };
     let text = clean(&raw);
     if text.is_empty() {
-        return Err(if ending == "pdf" { t("This PDF has no text in it. It is probably a scan.") } else { no_text() });
+        return Err(if kind == "pdf" { t("This PDF has no text in it. It is probably a scan.") } else { no_text() });
     }
     checked_length(&text)?;
     Ok(text)
@@ -80,13 +85,15 @@ fn checked_length(text: &str) -> Result<(), String> {
 /// `extract` in a process of its own: a damaged PDF can overflow the stack of the PDF library or never leave it,
 /// and neither may take the app along.
 pub async fn extract_apart(name: String, bytes: Vec<u8>) -> Result<String, String> {
+    let kind = kind_of(&name)?;
     let app = std::env::current_exe().map_err(|_| unreadable())?;
-    apart(worker_command(app, &name), bytes, EXTRACT_LIMIT).await
+    apart(worker_command(app, kind), bytes, EXTRACT_LIMIT).await
 }
 
-fn worker_command(app: PathBuf, name: &str) -> Command {
+/// The file's own name stays out of it: other users of the computer can read a command line.
+fn worker_command(app: PathBuf, kind: &str) -> Command {
     let mut command = Command::new(app);
-    command.arg("--extract-text").arg(name);
+    command.arg("--extract-text").arg(format!("file.{kind}"));
     command
 }
 
@@ -642,9 +649,12 @@ mod tests {
     }
 
     #[test]
-    fn the_app_executable_is_started_as_the_worker_with_the_file_name() {
-        let command = worker_command("meetingly".into(), "Özgeçmiş.pdf");
-        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), ["--extract-text", "Özgeçmiş.pdf"]);
+    fn the_app_executable_is_started_as_the_worker_without_the_file_s_name() {
+        let command = worker_command("meetingly".into(), kind_of("Ada’nın özgeçmişi.v2.PDF").unwrap());
+        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), ["--extract-text", "file.pdf"]);
+        for name in ["Ada", "a.exe", "a.Ada’nın özgeçmişi"] {
+            assert_eq!(kind_of(name).unwrap_err(), "Use a PDF, DOCX, TXT or MD file.");
+        }
     }
 
     #[test]
