@@ -1,7 +1,7 @@
 //! Meetings persisted as one JSON array, newest first (port of electron/services/meetings.ts; same file,
 //! <userData>/meetings.json). Records are typed where the app reads them and keep any other field as it was.
 
-use crate::disk::JsonFile;
+use crate::disk::{self, JsonFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -140,7 +140,7 @@ impl MeetingStore {
                 Ok(m) => archive.meetings.push(m),
                 // One unreadable record must not cost the rest, nor itself.
                 Err(e) => {
-                    crate::error!("meetings", "a record cannot be read, and stays as it is: {e}");
+                    crate::error!("meetings", "a record cannot be read, and stays as it is: {}", disk::broken(&e));
                     archive.unreadable.push(record);
                 }
             }

@@ -918,6 +918,7 @@ impl RecordingSession {
 
     /// `generation` is the engine that was lost. Once there is another one, there is nothing to reconnect.
     fn schedule_reconnect(&self, session: u64, generation: u64) {
+        let (_, local, _) = self.engine_choice();
         let delay = {
             let mut st = self.state.lock().unwrap();
             if st.reconnect_pending || st.generation != generation || !st.runs(session) {
@@ -925,13 +926,14 @@ impl RecordingSession {
             }
             if st.reconnects >= MAX_RECONNECTS {
                 st.status = "paused".into();
-                st.notice = Some(t("Connection lost. Press resume to reconnect."));
+                st.notice = Some(if local { t("Speech recognition stopped. Press resume to start it again.") } else { t("Connection lost. Press resume to reconnect.") });
                 drop(st);
                 return self.emit_state();
             }
             st.reconnects += 1;
             st.reconnect_pending = true;
-            st.notice = Some(tv("Connection lost, reconnecting ({n}/{max})…", &[("n", st.reconnects.to_string()), ("max", MAX_RECONNECTS.to_string())]));
+            let numbers = [("n", st.reconnects.to_string()), ("max", MAX_RECONNECTS.to_string())];
+            st.notice = Some(if local { tv("Speech recognition stopped, restarting ({n}/{max})…", &numbers) } else { tv("Connection lost, reconnecting ({n}/{max})…", &numbers) });
             Duration::from_millis((1000u64 << (st.reconnects - 1)).min(30_000))
         };
         self.emit_state();
@@ -2408,6 +2410,11 @@ pub(crate) mod tests {
         session.second_model_arrived().await;
         session.sync_engine();
         assert!(Arc::ptr_eq(&engine(), &second));
+        // This engine is a program on the computer, so nobody is told of a connection.
+        second.open.store(false, Ordering::SeqCst);
+        (second.sink)(SocketEvent::Close { code: 1, reason: "gone".into(), by_us: false });
+        assert_eq!(session.state()["notice"], "Speech recognition stopped, restarting (1/5)…");
+        lose_for_good(&session, &second);
         assert_eq!(session.finish().await.unwrap().full_transcript_text, "Them: The price is forty. And it starts in May.");
         let _ = std::fs::remove_dir_all(dir);
     }

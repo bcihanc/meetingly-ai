@@ -1,7 +1,7 @@
-//! Utterance bookkeeping (port of Segmenter in electron/asr-worker.ts, without the second pass yet). Audio is fed
-//! to the model continuously in 160 ms blocks and the model's own output decides what speech is: an utterance ends
-//! when its text stops growing, after 0.7 s if it ends a sentence and after 1.5 s otherwise. With `keep_audio`, each
-//! final carries its utterance's audio for the second pass.
+//! Utterance bookkeeping (port of Segmenter in electron/asr-worker.ts). Audio is fed to the model continuously in
+//! 160 ms blocks and the model's own output decides what speech is: an utterance ends when its text stops growing,
+//! after 0.7 s if it ends a sentence and after 1.5 s otherwise. With `keep_audio`, each final carries its utterance's
+//! audio for the second pass.
 //! With a gate (`by_sound`) the sound decides instead, and the model's output only shows what is being said. Words that
 //! the gate does not hear still end as described above.
 

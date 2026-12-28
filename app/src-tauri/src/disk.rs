@@ -147,10 +147,15 @@ pub fn why(e: &std::io::Error) -> String {
     }
 }
 
-/// The JSON of a file. None when there is no file, and an error when there is one that cannot be read.
+/// Where JSON is broken, for the log. The error's own words can quote what somebody said.
+pub fn broken(e: &serde_json::Error) -> String {
+    format!("{:?} error, line {} column {}", e.classify(), e.line(), e.column())
+}
+
+/// The JSON of a file. None when there is no file, and an error for the log when there is one that cannot be read.
 pub fn read_json<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, String> {
     match std::fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string()),
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| broken(&e)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -235,6 +240,10 @@ mod tests {
             assert_eq!((std::fs::read(&aside).unwrap().as_slice(), file.exists()), (damaged, false));
             kept.push(aside);
         }
+        // A record of the wrong kind: serde would name the value.
+        replace(&file, br#"[{"text":"the salary is confidential","speaker":"Ann"}]"#, Access::Private).unwrap();
+        let why = read_json::<Vec<crate::meetings::Segment>>(&file).unwrap_err();
+        assert!(why.starts_with("Data error, line 1 column ") && !why.contains("Ann"), "{why}");
         kept.dedup();
         assert_eq!(kept.len(), 3, "also three in one second");
         replace(&file, b"[1,2]", Access::Private).unwrap();

@@ -252,7 +252,7 @@ impl App {
                 cloud_transcription: Arc::new(move || plan.plan_name().as_deref() == Some("unlimited")),
                 on_finished: Some(Arc::new(move |m| match autosave_f.finish(m) {
                     Ok(path) => {
-                        crate::info!("session", "transcript saved to {}", path.display());
+                        crate::info!("session", "transcript saved in {}", path.parent().unwrap_or(&path).display());
                         *last.lock().unwrap() = Some(path);
                     }
                     Err(e) => crate::warn!("session", "could not save the transcript file: {e}"),
@@ -865,7 +865,7 @@ impl App {
     /// Like Finish, within the same 3 seconds: the meeting and its .txt now, the report on the next start. A practice
     /// stops speaking, and is stored with the answers so far, without feedback.
     async fn end_session(&self) {
-        self.finish_audio().await;
+        self.audio.finish().await;
         self.practice.stop().await;
         if crate::smoke::discards() {
             self.session.cancel();
@@ -885,13 +885,6 @@ impl App {
         #[cfg(target_os = "macos")]
         crate::system_tap::wait_until_gone(Duration::from_secs(1));
         crate::info!("app", "{}", if ended.is_ok() { "ended" } else { "ended before everything was saved" });
-    }
-
-    /// Before Finish: what was said up to the press is still on its way through the mixer, and belongs to the session.
-    async fn finish_audio(&self) {
-        if let Some(c) = self.audio.take() {
-            c.finish().await;
-        }
     }
 
     /// The renderer's `window.api.invoke(channel, ...args)`.
@@ -996,7 +989,7 @@ impl App {
             "session:pause" => Ok(self.session.pause()),
             "session:resume" => Ok(self.session.resume()),
             "session:finish" => {
-                self.finish_audio().await;
+                self.audio.finish().await;
                 let meeting = self.session.finish().await;
                 self.check_storage();
                 Ok(serde_json::to_value(meeting).unwrap_or(Value::Null))

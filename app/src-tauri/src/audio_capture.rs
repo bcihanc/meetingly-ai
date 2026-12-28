@@ -651,7 +651,11 @@ impl Drop for AudioCapture {
 /// The capture that runs. The page starts one for each session and for each change of the source, and numbers them, so
 /// that a late start or stop does nothing to a newer one. What ends a session stops only the sound of that session.
 #[derive(Default)]
-pub struct CurrentCapture(Mutex<Running>);
+pub struct CurrentCapture {
+    running: Mutex<Running>,
+    /// Held by `finish` until the last words have gone out.
+    finishing: tokio::sync::Mutex<()>,
+}
 
 #[derive(Default)]
 struct Running {
@@ -663,7 +667,7 @@ struct Running {
 impl CurrentCapture {
     /// Makes room for this one. False when a newer one has begun.
     pub fn begin(&self, number: f64) -> bool {
-        let mut running = self.0.lock().unwrap();
+        let mut running = self.running.lock().unwrap();
         let newer = number > running.newest;
         if newer {
             running.newest = number;
@@ -674,14 +678,14 @@ impl CurrentCapture {
 
     /// The devices of this one are open now.
     pub fn set(&self, number: f64, session: u64, capture: AudioCapture) {
-        let mut running = self.0.lock().unwrap();
+        let mut running = self.running.lock().unwrap();
         if number == running.newest {
             running.capture = Some((session, capture));
         }
     }
 
     pub fn stop(&self, number: f64) {
-        let mut running = self.0.lock().unwrap();
+        let mut running = self.running.lock().unwrap();
         if number == running.newest {
             running.capture = None;
         }
@@ -689,19 +693,27 @@ impl CurrentCapture {
 
     /// This session is over.
     pub fn session_over(&self, session: u64) {
-        let mut running = self.0.lock().unwrap();
+        let mut running = self.running.lock().unwrap();
         if running.capture.as_ref().is_some_and(|(of, _)| *of <= session) {
             running.capture = None;
         }
     }
 
-    pub fn take(&self) -> Option<AudioCapture> {
-        self.0.lock().unwrap().capture.take().map(|(_, capture)| capture)
+    fn take(&self) -> Option<AudioCapture> {
+        self.running.lock().unwrap().capture.take().map(|(_, capture)| capture)
+    }
+
+    /// See `AudioCapture::finish`. Finish, Quit and a log out can come together: each goes on once the words are out.
+    pub async fn finish(&self) {
+        let _alone = self.finishing.lock().await;
+        if let Some(capture) = self.take() {
+            capture.finish().await;
+        }
     }
 
     /// See `AudioCapture::hand_on`.
     pub fn hand_on(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        self.0.lock().unwrap().capture.as_ref().map(|(_, capture)| capture.hand_on())
+        self.running.lock().unwrap().capture.as_ref().map(|(_, capture)| capture.hand_on())
     }
 }
 
@@ -1324,6 +1336,25 @@ pub(crate) mod tests {
             assert_eq!(heard.lock().unwrap().len(), at_once, "nothing comes later");
             assert!(if finish { (3990..=4000).contains(&loud) } else { loud == 0 }, "{loud} samples");
         }
+    }
+
+    #[tokio::test]
+    async fn a_quit_and_a_log_out_at_once_both_wait_for_the_last_words() {
+        let heard = Arc::new(Mutex::new(0));
+        let h = heard.clone();
+        let (capture, inbox) = capture(Arc::new(move |pcm| {
+            std::thread::sleep(Duration::from_millis(20));
+            *h.lock().unwrap() += pcm.len() / 4;
+        }));
+        let current = CurrentCapture::default();
+        assert!(current.begin(1.0));
+        current.set(1.0, 1, capture);
+        inbox.lock().unwrap().samples = vec![0.5; 4000];
+        let words = || async {
+            current.finish().await;
+            *heard.lock().unwrap() >= 4000
+        };
+        assert_eq!(tokio::join!(words(), words()), (true, true));
     }
 
     #[tokio::test]

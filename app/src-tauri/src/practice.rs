@@ -196,6 +196,8 @@ pub struct PracticeService {
     state: Mutex<State>,
     /// The stored practices whose feedback is being written.
     running: Running,
+    /// Held by `stop` until its practice is stored: Quit and a log out can come together, and both wait.
+    stopping: tokio::sync::Mutex<()>,
     me: Weak<PracticeService>,
     pub events: Events,
 }
@@ -215,6 +217,7 @@ impl PracticeService {
             timing,
             state: Default::default(),
             running: Default::default(),
+            stopping: Default::default(),
             me: me.clone(),
             events: Default::default(),
         });
@@ -340,6 +343,7 @@ impl PracticeService {
     /// The app quits: ends the practice, and stores the answers so far without feedback. Waits until that is done, the
     /// voice is silent and the session has ended.
     pub async fn stop(&self) {
+        let _alone = self.stopping.lock().await;
         self.leave(true);
         let task = self.state.lock().unwrap().task.take();
         if let Some(task) = task {
@@ -1858,6 +1862,22 @@ pub(crate) mod tests {
             assert_eq!(r.meetings.list().len(), usize::from(!end.contains("the X")), "{end}");
             let _ = std::fs::remove_dir_all(file.parent().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_quit_and_a_log_out_at_once_both_wait_until_the_practice_is_stored() {
+        let patient = Timing { stop: Duration::from_secs(20), ..QUICK };
+        let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?")], vec![Reply::Text("Unused?")], patient, None);
+        r.start(2).await.unwrap();
+        r.answer(1, "I like the product").await;
+        r.at("answering", 2).await;
+        r.voice.stops_after.store(100, Ordering::SeqCst);
+        let stored = || r.meetings.list().len();
+        let stop = || async {
+            r.practice.stop().await;
+            stored()
+        };
+        assert_eq!(tokio::join!(stop(), stop(), stop()), (1, 1, 1));
     }
 
     #[tokio::test]
