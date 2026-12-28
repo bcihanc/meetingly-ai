@@ -142,7 +142,7 @@ A fourth tab in the panel, next to Answers, Transcript and Settings.
 
 The user said on 2026-12-27 that the app will be used mostly in Turkish, so Turkish must have the best quality it can reach.
 
-- **Speech.** Today Turkish has only the live model. A better model writes each finished Turkish sentence again, as English already has it. Which one is decided by measuring real Turkish speech. Sentences that a model invents over noise or silence never enter the transcript.
+- **Speech.** Today Turkish has only the live model. A better model writes each finished Turkish sentence again, as English already has it. Which one is decided by measuring real Turkish speech. Sentences that a model invents over noise or silence never enter the transcript. Sentences are cut by sound, so speech that the live model does not hear is written too.
 - **Finish.** The last sentence is completed and improved too. Finish may take up to 3 seconds for it.
 - **Answers.** A new installation answers in the system language. The instruction for Turkish asks for natural spoken Turkish, not translated English.
 - **Search.** Turkish endings and changing consonants match: "ürün" finds "ürünleri", "kitap" finds "kitabı".
