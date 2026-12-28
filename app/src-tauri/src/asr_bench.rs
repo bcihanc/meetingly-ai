@@ -13,7 +13,7 @@
 //!   ASR_BENCH_GATE=0 or 1 cuts the sentences by the live model's words or by their sound, whatever the app does.
 //!   ASR_BENCH_REFINE_BACKEND=2 runs the second pass on the graphics chip (numbers as in ffi.rs, BACKEND_*).
 
-use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
+use crate::asr::{refine_payload, worker_command, write_frame, FRAME_AUDIO, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::refine_model_for;
 use crate::asr_spike::read_wav_mono16;
 use crate::local_asr::uses_refined;
@@ -21,7 +21,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -44,8 +44,7 @@ fn text(e: impl std::fmt::Display) -> String {
 }
 
 fn start_worker(role: Role, start: Value, to: &Sender<Line>) -> Result<(Child, ChildStdin), String> {
-    let mut cmd = Command::new(std::env::current_exe().map_err(text)?);
-    cmd.arg("--asr-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut cmd = worker_command(&std::env::current_exe().map_err(text)?, role == Role::Live);
     if let (Role::Refine, Ok(backend)) = (role, std::env::var("ASR_BENCH_REFINE_BACKEND")) {
         cmd.env("MEETINGLY_ASR_BACKEND", backend);
     }

@@ -303,7 +303,7 @@ impl App {
                     a.apply_settings();
                     // A new meeting language applies at once, mid-session too.
                     a.session.sync_engine();
-                    a.prepare_speech();
+                    a.prefetch_refine();
                 }
             });
         }
@@ -350,24 +350,22 @@ impl App {
                 match me.asr_model.ensure().await {
                     Ok(_) => {
                         crate::info!("asr", "model ready");
-                        me.prepare_speech();
+                        me.prefetch_refine();
                     }
                     Err(e) => crate::warn!("asr", "model download failed: {e}"),
                 }
                 me.asr_model.off_progress(id);
             });
         } else {
-            self.prepare_speech();
+            self.prefetch_refine();
         }
     }
 
-    /// Makes the first meeting start as fast as the later ones: the live model runs once, and the meeting language's
-    /// second-pass model is downloaded and runs once. Again when the language changes.
-    fn prepare_speech(&self) {
+    /// The meeting language's second-pass model comes after the live one, and again when the language changes.
+    fn prefetch_refine(&self) {
         let s = self.settings.get();
         let on_device = s.transcription_engine == "local" || s.keep_meetings_local || self.plan.plan_name().as_deref() != Some("unlimited");
         if on_device && self.asr_model.is_ready() && std::env::var("IGPT_SMOKE").is_err() {
-            self.asr_model.warm_up(crate::local_asr::warm_up_live);
             self.refine.prefetch(&s.audio_language);
         }
     }

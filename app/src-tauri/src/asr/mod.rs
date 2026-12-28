@@ -30,7 +30,8 @@ use segmenter::{Event, Segmenter};
 use speech_gate::SpeechGate;
 use serde_json::{json, Value};
 use std::io::{BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub const FRAME_START: u8 = 1;
 pub const FRAME_AUDIO: u8 = 2;
@@ -81,6 +82,22 @@ fn backend_from(forced: Option<String>, start: &Value) -> i32 {
 
 fn cpus() -> i64 {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i64
+}
+
+/// The live model works on the processor. The library starts the graphics chip of a Mac for it all the same, and every now
+/// and then macOS compiles the code for that chip, which takes 16 s. So the live worker is told that there is none.
+fn without_chip(live: bool, forced_backend: Option<String>) -> bool {
+    cfg!(target_os = "macos") && live && backend_from(forced_backend, &Value::Null) == ffi::BACKEND_CPU
+}
+
+/// The command that starts a worker, `live` for the live model.
+pub fn worker_command(exe: &Path, live: bool) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--asr-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if without_chip(live, std::env::var("MEETINGLY_ASR_BACKEND").ok()) {
+        cmd.env("GGML_METAL_DEVICES", "0");
+    }
+    cmd
 }
 
 /// Ends the open sentence of each side, the one that began first before the other. A side that fails does not keep the
@@ -269,6 +286,22 @@ mod tests {
             assert_eq!(finals, expected, "{first} began, {broken:?} broke");
             assert_eq!(result.err(), broken.map(|b| format!("{} broke", ["you", "them"][b as usize])), "the reason still goes to the log");
         }
+    }
+
+    #[test]
+    fn only_the_live_worker_of_a_mac_starts_without_the_graphics_chip() {
+        let chip = |live| {
+            let cmd = worker_command(Path::new("meetingly"), live);
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--asr-worker"]);
+            let vars: Vec<_> = cmd.get_envs().map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned))).collect();
+            vars
+        };
+        let none = if cfg!(target_os = "macos") { vec![("GGML_METAL_DEVICES".into(), Some("0".into()))] } else { vec![] };
+        assert_eq!((chip(true), chip(false)), (none, vec![]), "Whisper needs it");
+        assert!(std::env::var_os("GGML_METAL_DEVICES").is_none(), "nor has the app itself lost it");
+        // Unless somebody wants to try the live model on it.
+        let mac = cfg!(target_os = "macos");
+        assert_eq!([None, Some("1"), Some("2"), Some("metal")].map(|forced| without_chip(true, forced.map(String::from))), [mac, mac, false, mac]);
     }
 
     #[test]

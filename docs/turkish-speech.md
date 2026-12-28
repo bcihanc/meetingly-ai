@@ -87,8 +87,9 @@ At the speed of speech, with the live model busy on both channels: 20 clips, 23 
 - The time runs from the end of a sentence, as the segmenter reports it, to the better text. The segmenter itself waits 0.7 to 1.5 seconds before that.
 - Whisper on the processor, 8 sentences without the live model: Turbo Q5_K_M 10.6 to 10.8 s, Turbo Q8_0 6.6 to 14.4 s, large-v3 12 s and more.
 - Loading takes 0.2 to 0.4 s for both turbo files, 0.4 to 0.8 s for large-v3 and 0.5 to 0.6 s for Qwen3-ASR 1.7B on the graphics chip, and 0.3 s for Qwen3-ASR 0.6B on the processor.
-- The first start of a new app version took 16 to 18 s, because macOS compiles the code for the graphics chip. The live model has to wait for that too, since the library starts the chip for every model. The app therefore starts both once in the background after its launch.
-- macOS sometimes compiles again later. That happened in 1 of 60 starts of the live model, and once for Turbo in a program that had been used for an hour.
+- The first start of a new app version took 16 to 18 s, because macOS compiles the code for the graphics chip. It sometimes compiles again later: in 1 of 60 starts of the live model, and once for Turbo in a program that had been used for an hour.
+- The app starts Turbo once in the background after its launch. When it is late all the same, the live text goes on.
+- The live model runs on the processor, but the library starts the chip for it too. The app therefore hides the chip from the live worker (`GGML_METAL_DEVICES=0`, `worker_command` in `asr/mod.rs`). On 60 clips, in Turkish cut by sound and in English cut by the words, the worker wrote the same 1524 lines, byte for byte. It is ready after 0.17 instead of 0.20 s and takes 1.13 instead of 1.19 GB at most. A first start is then as fast as any other, so it needs no warm-up.
 
 ## Invented sentences
 
@@ -194,17 +195,19 @@ At the speed of speech, 10 read and 20 conversation clips, each clean and as a c
 | Better text there, call | 2.1 / 2.9 / 3.7 | **1.5** / 3.5 / 4.6 |
 
 - The slowest in the calls are clips in which the murmur of voices goes on after the speaker.
-- One of the 60 clips is left out. Its live worker needed 16 s to start, see below.
+- One of the 60 clips is left out. Its live worker needed 16 s to start, see [Time and memory](#time-and-memory). That was before the chip was hidden from it.
 - Load: the detector needs 0.007% of a processor core per side. In two whole calls of 16 and 25 minutes both sides together had 11 to 13 sentences a minute, so the graphics chip works for 7 to 8 s of each minute. Never more than 2 sentences waited at the same time.
 
-**Voices in the background.** Other people behind the speaker are speech too. Without the 18 dB rule they kept the sentence open for 1 to 20 s, even 30 dB below the speaker. Now, 8 tries each, seconds of sound behind the last word that are still in the sentence. It is finished at most 1 s after that:
+### Voices in the background
+
+An open office, a café or a television: other people behind the speaker are speech too. Without the 18 dB rule they kept the sentence open for 1 to 20 s, even 30 dB below the speaker. Now, 8 tries each, seconds of sound behind the last word that are still in the sentence. It is finished at most 1 s after that:
 
 | Behind the speaker | 10 dB below | 15 dB | 20 dB | 25 dB | 30 dB |
 |---|---|---|---|---|---|
 | Six voices, half of the tries (longest) | 6.4 (15.8) | 2.1 (20.3) | 0.5 (1.2) | 0.5 (1.2) | 1.1 (1.2) |
 | Two voices | 4.2 (10.9) | 2.3 (14.0) | 0.5 (20.3) | 0.3 (0.8) | 0.8 (1.2) |
 
-So a murmur that is less than 18 dB below the speaker still delays the end by seconds, 28 at most. The rule changes the word errors by +0.2 points (-0.1 to +0.6).
+**Not solved:** voices less than 18 dB below the speaker still delay the end by seconds, 28 at most. The finished sentence, and with it auto-answer, then comes late. Its text is complete. The rule changes the word errors by +0.2 points (-0.1 to +0.6).
 
 ### A starting prompt with English work words
 
@@ -252,6 +255,7 @@ Limits:
 
 - The conversation transcripts are not checked by hand, and only six people speak. Compare the models with these numbers, but do not read them as the share of wrong words in a real meeting.
 - One computer. Windows, Linux and Macs without an Apple chip were not measured.
+- Loud voices behind the speaker make a sentence end late, see [Voices in the background](#voices-in-the-background).
 
 ## Sources
 

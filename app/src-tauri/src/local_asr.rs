@@ -3,7 +3,7 @@
 //! out as final (the live words stay the streaming model's). If that is slow, fails or writes what nobody said, the
 //! live text goes out. Sentences that are cut by sound can have no live text; then nothing goes out.
 
-use crate::asr::{refine_payload, write_frame, FRAME_AUDIO, FRAME_FINISH, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
+use crate::asr::{refine_payload, worker_command, write_frame, FRAME_AUDIO, FRAME_FINISH, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::{AsrModel, RefineOptions};
 use crate::i18n::{t, tv};
 use crate::refine_queue::{FinalText, RefineQueue};
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -42,10 +42,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(name: &str, on_line: impl Fn(Value) + Send + 'static, on_exit: impl FnOnce(i32) + Send + 'static) -> Result<Worker, String> {
+    fn spawn(name: &str, live: bool, on_line: impl Fn(Value) + Send + 'static, on_exit: impl FnOnce(i32) + Send + 'static) -> Result<Worker, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(exe);
-        cmd.arg("--asr-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut cmd = worker_command(&exe, live);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -112,38 +111,26 @@ fn live_start(model_path: PathBuf, language: &str, refine: Option<&RefineOptions
 }
 
 /// The first worker that a new copy of the app starts can take 16 s on a Mac, because macOS compiles the code for the
-/// graphics chip, which the library starts for every model. This one does it on a second of silence, so that the first
-/// meeting does not have to.
+/// graphics chip. This one does it on a second of silence, so that the first meeting does not have to.
 pub fn warm_up(refine: &RefineOptions) {
-    run_ahead("second pass", vec![(FRAME_START_REFINE, refine_start(refine)), (FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]))]);
-}
-
-/// The same for the live model. It only has to start.
-pub fn warm_up_live(model_path: PathBuf) {
-    run_ahead("live model", vec![(FRAME_START, live_start(model_path, "en-US", None))]);
-}
-
-/// Starts a worker of its own, gives it this work and stops it again.
-fn run_ahead(name: &'static str, work: Vec<(u8, Vec<u8>)>) {
     let started = Instant::now();
-    let on_line = move |msg: Value| {
+    let on_line = |msg: Value| {
         if msg["type"] == "error" {
-            crate::warn!("asr", "warming up the {name}: {}", msg["message"].as_str().unwrap_or(""));
+            crate::warn!("asr", "warming up the second pass: {}", msg["message"].as_str().unwrap_or(""));
         }
     };
     let on_exit = move |code| match code {
-        0 => crate::info!("asr", "{name} warmed up in {} ms", started.elapsed().as_millis()),
-        _ => crate::warn!("asr", "{name}: the warm-up stopped after {} ms (code {code})", started.elapsed().as_millis()),
+        0 => crate::info!("asr", "second pass warmed up in {} ms", started.elapsed().as_millis()),
+        _ => crate::warn!("asr", "second pass: the warm-up stopped after {} ms (code {code})", started.elapsed().as_millis()),
     };
-    match Worker::spawn(name, on_line, on_exit) {
+    match Worker::spawn("second pass", false, on_line, on_exit) {
         Ok(worker) => {
-            for (kind, payload) in work {
-                worker.send(kind, payload);
-            }
+            worker.send(FRAME_START_REFINE, refine_start(refine));
+            worker.send(FRAME_REFINE, refine_payload(0, &refine.language, &[0; 16_000]));
             worker.send(FRAME_STOP, vec![]);
             worker.kill_after(WARM_UP_LIMIT);
         }
-        Err(e) => crate::warn!("asr", "{name} could not be warmed up: {e}"),
+        Err(e) => crate::warn!("asr", "second pass could not be warmed up: {e}"),
     }
 }
 
@@ -338,6 +325,7 @@ impl LocalAsrSocket {
         let ready = self.refiner_ready.clone();
         let worker = Worker::spawn(
             "second pass",
+            false,
             move |msg| {
                 let Some(me) = weak.upgrade() else { return };
                 match msg["type"].as_str().unwrap_or("") {
@@ -450,6 +438,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         let exit_tx = ready_tx.clone();
         let worker = Worker::spawn(
             "speech recognition",
+            true,
             move |msg| me.on_message(msg, &rt),
             move |code| {
                 let Some(me) = exit_me.upgrade() else { return };
@@ -546,6 +535,8 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
 mod tests {
     use super::*;
     use crate::asr_model::ASR_MODEL;
+    #[cfg(unix)]
+    use std::process::Command;
 
     /// An engine without its workers: the tests write what those would. Finished sentences land in the list.
     fn engine(on_final: impl Fn(&str) + Send + Sync + 'static) -> (Arc<LocalAsrSocket>, Arc<Mutex<Vec<String>>>) {

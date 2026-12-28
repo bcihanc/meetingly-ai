@@ -7,7 +7,6 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -86,12 +85,11 @@ pub struct AsrModel {
     download: tokio::sync::Mutex<()>,
     listeners: Mutex<Vec<(u64, Progress)>>,
     next_listener: Mutex<u64>,
-    warmed_up: AtomicBool,
 }
 
 impl AsrModel {
     pub fn new(dir: PathBuf, spec: &'static ModelSpec) -> Arc<AsrModel> {
-        Arc::new(AsrModel { dir, spec, download: tokio::sync::Mutex::new(()), listeners: Default::default(), next_listener: Mutex::new(0), warmed_up: AtomicBool::new(false) })
+        Arc::new(AsrModel { dir, spec, download: tokio::sync::Mutex::new(()), listeners: Default::default(), next_listener: Mutex::new(0) })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -101,13 +99,6 @@ impl AsrModel {
     /// Present and complete (size check; the checksum is verified when downloading).
     pub fn is_ready(&self) -> bool {
         std::fs::metadata(self.path()).map(|m| m.len() == self.spec.bytes).unwrap_or(false)
-    }
-
-    /// Runs the model ahead of the first meeting (local_asr::warm_up_live), once per start of the app, when it is on disk.
-    pub fn warm_up(&self, run: impl FnOnce(PathBuf)) {
-        if self.is_ready() && !self.warmed_up.swap(true, Ordering::SeqCst) {
-            run(self.path());
-        }
     }
 
     pub fn on_progress(&self, f: impl Fn(u8) + Send + Sync + 'static) -> u64 {
@@ -392,21 +383,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::File::create(m.path()).unwrap().set_len(ASR_MODEL.bytes).unwrap();
         assert!(m.is_ready());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_live_model_is_warmed_up_once_when_it_is_there() {
-        let dir = std::env::temp_dir().join(format!("meetingly-live-{}-{}", std::process::id(), crate::chat::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (m, mut runs) = (AsrModel::new(dir.clone(), &ASR_MODEL), vec![]);
-        m.warm_up(|path| runs.push(path));
-        assert!(runs.is_empty(), "it is not downloaded yet");
-        std::fs::File::create(m.path()).unwrap().set_len(ASR_MODEL.bytes).unwrap();
-        for _ in 0..3 {
-            m.warm_up(|path| runs.push(path)); // at the start, and at every change of a setting
-        }
-        assert_eq!(runs, [m.path()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
