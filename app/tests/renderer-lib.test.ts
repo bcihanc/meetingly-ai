@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { formatDuration, formatWhen, truncate } from "../src/lib/format"
+import { formatDuration, formatWhen, languageNames, percent, truncate } from "../src/lib/format"
 import { renderMarkdown } from "../src/lib/markdown"
-import { suggestionsVisible } from "../shared/types"
+import { setLocale } from "../shared/i18n"
+import { LANGUAGES, suggestionsVisible, type LanguageCode } from "../shared/types"
 
 describe("formatDuration", () => {
   it("formats seconds, minutes and hours", () => {
@@ -48,6 +49,10 @@ describe("renderMarkdown", () => {
   it("renders numbered lists, also right after a line", () => {
     expect(renderMarkdown("Steps:\n1. measure\n2) fix")).toBe("<p>Steps:</p><ol><li>measure</li><li>fix</li></ol>")
   })
+  it("keeps the number that a line starts with: 3. çeyrek is the third quarter", () => {
+    expect(renderMarkdown("3. çeyrekte satış arttı.")).toBe('<ol start="3"><li>çeyrekte satış arttı.</li></ol>')
+    expect(renderMarkdown("4. a\n5. b")).toBe('<ol start="4"><li>a</li><li>b</li></ol>')
+  })
   it("renders bold, inline code, lists and fenced code", () => {
     const html = renderMarkdown("**bold** and `code`\n\n- one\n- two\n\n```js\nlet a = 1 < 2\n```")
     expect(html).toContain("<strong>bold</strong>")
@@ -73,5 +78,47 @@ describe("renderMarkdown", () => {
     expect(renderMarkdown('<button class="cite" data-cite="1">x</button> [1" onclick="x]', 1)).toBe(
       "<p>&lt;button class=&quot;cite&quot; data-cite=&quot;1&quot;&gt;x&lt;/button&gt; [1&quot; onclick=&quot;x]</p>"
     )
+  })
+})
+
+describe("languageNames", () => {
+  const names = (locale: LanguageCode) => languageNames(locale).map((l) => l.name)
+  it("names the languages in the interface language, the user's own first, the others in that language's order", () => {
+    const turkish = languageNames("tr")
+    expect(turkish[0]).toEqual({ code: "tr", name: "Türkçe" })
+    expect(turkish).toHaveLength(LANGUAGES.length)
+    expect(turkish.find((l) => l.code === "en")?.name).toBe("İngilizce")
+    // ç comes after c, i after ı, and o before p, as in a Turkish dictionary.
+    const rest = names("tr").slice(1)
+    expect(rest).toEqual([...rest].sort(new Intl.Collator("tr").compare))
+    expect(rest.indexOf("Çekçe")).toBeGreaterThan(rest.indexOf("Bulgarca"))
+    expect(rest.indexOf("Çekçe")).toBeLessThan(rest.indexOf("Danca"))
+  })
+  it("starts each name with a capital, by the rules of the interface language", () => {
+    expect(names("es")[0]).toBe("Español")
+    expect(names("fr")).toContain("Anglais")
+    expect(names("en").slice(0, 3)).toEqual(["English", "Arabic", "Bulgarian"])
+    for (const { code } of LANGUAGES) {
+      for (const name of names(code)) expect(name[0], `${name} in ${code}`).toBe(name[0].toLocaleUpperCase(code))
+    }
+  })
+  it("keeps the names in the code where the system has none", () => {
+    const { DisplayNames } = Intl
+    try {
+      // @ts-expect-error an older web view
+      delete Intl.DisplayNames
+      expect(languageNames("tr").slice(0, 3).map((l) => l.name)).toEqual(["Turkish (Türkçe)", "Arabic (العربية)", "Bulgarian (Български)"])
+    } finally {
+      Object.defineProperty(Intl, "DisplayNames", { value: DisplayNames, configurable: true, writable: true })
+    }
+  })
+})
+
+describe("percent", () => {
+  it("puts the sign where the interface language has it", () => {
+    setLocale("tr")
+    expect(percent(0.154)).toBe("%15")
+    setLocale("en")
+    expect(percent(0.154)).toBe("15%")
   })
 })

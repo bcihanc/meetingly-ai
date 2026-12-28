@@ -1,11 +1,10 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Camera, Check, CircleHelp, Copy, Eraser, FolderOpen, ListChecks, MessageSquareQuote, MessageSquareReply, Mic, PanelLeft, RefreshCw, SendHorizontal, Volume2, X, Zap } from "lucide-react"
 import {
   ANSWER_LENGTHS,
   ANSWER_MEMORY_MINUTES,
   AUDIO_SOURCE_LABELS,
   AUTO_ANSWER_LABELS,
-  LANGUAGES,
   OWN_KEY_PRESETS,
   QUICK_ACTIONS,
   segmentLabel,
@@ -28,6 +27,7 @@ import { api, shortcutLabel } from "@/lib/api"
 import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine } from "@/lib/capture"
 import { useEvent, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
+import { languageNames, percent } from "@/lib/format"
 import { speakerText, startsNewSession } from "@/lib/meetings"
 import { cn, copyText } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
@@ -585,6 +585,7 @@ function SettingsTab({ settings, update, onAbout }: {
   update: (patch: Partial<SettingsView>) => Promise<void>
   onAbout: () => void
 }) {
+  const languages = useMemo(() => languageNames(settings.uiLocale), [settings.uiLocale])
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="scroll min-h-0 flex-1 divide-y divide-white/[0.06] px-2.5">
@@ -593,12 +594,12 @@ function SettingsTab({ settings, update, onAbout }: {
         </SettingRow>
         <SettingRow label={t("Meeting language")} hint={t("The language spoken in the meeting.")}>
           <Select value={settings.audioLanguage} onChange={(e) => void update({ audioLanguage: e.target.value as LanguageCode })} className={PICK} aria-label={t("Meeting language")}>
-            {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
+            {languages.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
           </Select>
         </SettingRow>
         <SettingRow label={t("Answer language")} hint={t("For answers and the meeting report.")}>
           <Select value={settings.outputLanguage} onChange={(e) => void update({ outputLanguage: e.target.value as LanguageCode })} className={PICK} aria-label={t("Answer language")}>
-            {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
+            {languages.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
           </Select>
         </SettingRow>
         <SettingRow label={t("Audio source")} hint={t("System audio is the call; the microphone is you.")}>
@@ -735,15 +736,23 @@ function MicPicker({ value, onChange, className }: { value: string; onChange: (i
   const [devices, setDevices] = useState<AudioInputDevice[]>([])
   const refresh = () => void listAudioInputs().then(setDevices).catch(() => setDevices([]))
   useEffect(refresh, [])
+  const names = [
+    { id: "", name: t("Default microphone") },
+    ...devices.map((d) => ({ id: d.id, name: d.isMonitor ? t("{label} (system audio)", { label: d.label }) : d.label }))
+  ]
+  if (!names.some((d) => d.id === value)) names.push({ id: value, name: t("Previously selected device (unplugged)") })
+  // The box is narrow, so its title has the whole name.
+  const chosen = names.find((d) => d.id === value)?.name
   return (
-    <Select value={value} onChange={(e) => onChange(e.target.value)} onFocus={refresh} className={className ?? "h-7 min-w-0 flex-[2] bg-black/30 px-1 py-0 text-[11px]"} title={t("Microphone")}>
-      <option value="">{t("Default microphone")}</option>
-      {devices.map((d) => (
-        <option key={d.id} value={d.id}>
-          {d.isMonitor ? t("{label} (system audio)", { label: d.label }) : d.label}
-        </option>
-      ))}
-      {value && !devices.some((d) => d.id === value) && <option value={value}>{t("Previously selected device (unplugged)")}</option>}
+    <Select
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onFocus={refresh}
+      className={className ?? "h-7 min-w-0 flex-[2] bg-black/30 px-1 py-0 text-[11px]"}
+      title={`${t("Microphone")}: ${chosen}`}
+      aria-label={t("Microphone")}
+    >
+      {names.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
     </Select>
   )
 }
@@ -781,7 +790,7 @@ function Meter({ icon, level, title }: { icon: React.ReactNode; level: number | 
   const active = level !== null
   const pct = Math.round((level ?? 0) * 100)
   return (
-    <div className={cn("flex items-center gap-1", active ? "text-white/70" : "text-white/25")} title={active ? `${title}: ${pct}%` : t("{title}: not captured", { title })}>
+    <div className={cn("flex items-center gap-1", active ? "text-white/70" : "text-white/25")} title={active ? `${title}: ${percent(pct / 100)}` : t("{title}: not captured", { title })}>
       {icon}
       <div className="h-1 w-9 overflow-hidden rounded-full bg-white/10 group-[.compact]:hidden">
         <div className={cn("h-full rounded-full transition-[width] duration-100", pct > 70 ? "bg-rose-400" : "bg-emerald-400")} style={{ width: `${active ? Math.max(pct, 2) : 0}%` }} />

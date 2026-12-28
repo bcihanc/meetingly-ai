@@ -1,4 +1,25 @@
 import { getLocale, t } from "@shared/i18n"
+import { LANGUAGES, type LanguageCode } from "@shared/types"
+
+/**
+ * The languages to choose from, as the interface language names and sorts them, the user's own first: "Türkçe",
+ * "Almanca", "Arapça". A name that the system does not know stays as it is in LANGUAGES.
+ */
+export function languageNames(locale: LanguageCode): { code: LanguageCode; name: string }[] {
+  // Missing in old web views.
+  const known = Intl.DisplayNames && new Intl.DisplayNames([locale], { type: "language", fallback: "none" })
+  const named = LANGUAGES.map(({ code, name }) => {
+    const own = known?.of(code) ?? name
+    return { code, name: own.charAt(0).toLocaleUpperCase(locale) + own.slice(1) }
+  })
+  const { compare } = new Intl.Collator(locale)
+  return named.sort((a, b) => Number(b.code === locale) - Number(a.code === locale) || compare(a.name, b.name))
+}
+
+/** "15%", "%15" */
+export function percent(share: number): string {
+  return share.toLocaleString(getLocale(), { style: "percent" })
+}
 
 /** 1:05, 12:30, 1:02:03 */
 export function formatDuration(ms: number): string {
