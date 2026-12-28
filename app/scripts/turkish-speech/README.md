@@ -1,7 +1,7 @@
 ---
 title: Turkish test clips
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Turkish test clips
@@ -33,3 +33,5 @@ python3 ../scripts/asr_wer.py dialog.jsonl /tmp/turkish/lists/dialog179.tsv
 - `ASR_BENCH_GATE=0` cuts the sentences by the live model's words, `ASR_BENCH_GATE=1` by their sound.
 - Of a list without speech, every text in `refined` is a mistake.
 - The other settings are in the head of `src/asr_bench.rs`.
+
+`speakers.py` is about who speaks: it makes and scores the calls of `docs/turkish-speakers.md`, where the commands are.

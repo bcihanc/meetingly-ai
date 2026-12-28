@@ -73,8 +73,12 @@ def pink(n: int, noise: np.random.Generator) -> np.ndarray:
 
 def like_a_call(sound: np.ndarray, noise: np.ndarray) -> np.ndarray:
     mixed = sound + (noise * (speech_level(sound) / 10 ** (10 / 20)))[: len(sound)]
-    mixed = mixed / max(1, np.abs(mixed).max() / 0.98)
-    raw = (mixed * 32767).astype("<i2").tobytes()
+    return through_opus(mixed / max(1, np.abs(mixed).max() / 0.98))
+
+
+def through_opus(sound: np.ndarray) -> np.ndarray:
+    """As a call sends it, at 16 kbit/s."""
+    raw = (sound * 32767).astype("<i2").tobytes()
     command = ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-", "-c:a", "libopus", "-b:a", "16k", "-application", "voip", "-f", "ogg", "-"]
     return decode("-", subprocess.run(command, input=raw, capture_output=True, check=True).stdout)[: len(sound)]
 
