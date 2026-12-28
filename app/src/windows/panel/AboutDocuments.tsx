@@ -105,7 +105,7 @@ export function DocumentList({ documents }: { documents: Documents }) {
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <h3 className="text-[12px] font-medium text-white/90">{t("Documents")}</h3>
-          <p className="text-[10.5px] leading-snug text-white/40">{t("Files are read on this computer. Their text goes to your AI with the answers.")}</p>
+          <p className="text-[10.5px] leading-snug text-white/40">{t("Files are read on this computer. Their text goes to your AI with every answer and every automatic check of what was heard.")}</p>
         </div>
         <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" disabled={reading !== null} onClick={() => input.current?.click()}>
           <Plus className="h-3 w-3" /> {t("Add file")}

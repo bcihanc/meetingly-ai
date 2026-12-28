@@ -25,11 +25,12 @@ export function KeyBar() {
   // The form reads the saved endpoint only when it mounts, so wait for the settings.
   if (!settings) return null
   const ownKey = settings.ownKey
+  const sent = t("What is said goes straight to this provider: for answers, for suggested questions, and for the report when a meeting ends.")
   if (open || !ownKey) {
     return (
       <EndpointForm
         title={t("Main model (your own API key)")}
-        note={t("Answers go straight to this provider. The key stays on this computer.")}
+        note={`${sent} ${t("The key stays on this computer.")}`}
         current={ownKey}
         localHint={t("For long meetings, give the model a larger context size. Ollama often uses 4096.")}
         question={({ host }) => t("The connection to {host} is not encrypted. On the way, others can read your key and your conversations. Use it anyway?", { host })}
@@ -46,7 +47,7 @@ export function KeyBar() {
   return (
     <div className="flex items-center gap-1.5 border-t border-white/10 px-2.5 py-1 text-[11px] text-white/45">
       <KeyRound className="h-3 w-3 shrink-0" />
-      <span className="min-w-0 flex-1 truncate" title={ownKey.baseUrl}>
+      <span className="min-w-0 flex-1 truncate" title={`${ownKey.baseUrl}\n${sent}`}>
         {t("Your own key: {model} at {host}", { model: ownKey.model, host: ownKey.destination ?? hostOf(ownKey.baseUrl) })}
       </span>
       <button type="button" className="font-medium text-sky-300 hover:text-sky-200" onClick={() => setOpen(true)}>

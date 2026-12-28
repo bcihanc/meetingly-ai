@@ -575,7 +575,7 @@ function Transcript(props: {
         {source !== "system" && <MicPicker value={deviceId} onChange={onDevice} />}
         <label
           className="flex shrink-0 cursor-pointer items-center gap-1.5 px-1.5 text-[11px] text-white/55"
-          title={t("Suggested questions while listening. Off: just the transcript, nothing is sent to the AI for suggestions.")}
+          title={t("Suggested questions while listening. When this is off, nothing is sent to the AI for them.")}
         >
           {t("Suggestions")}
           <Toggle size="sm" checked={suggestions} onChange={onSuggestions} label={t("Suggested questions")} />
@@ -644,19 +644,19 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
             {ANSWER_MEMORY_MINUTES.map((minutes) => <option key={minutes} value={minutes}>{t("{minutes} min", { minutes })}</option>)}
           </Select>
         </SettingRow>
-        <SettingRow label={t("Suggested questions")} hint={t("Off: just the transcript, nothing is sent to the AI for them.")}>
+        <SettingRow label={t("Suggested questions")} hint={t("When this is off, nothing is sent to the AI for them.")}>
           <Toggle checked={settings.suggestions} onChange={(on) => void update({ suggestions: on })} label={t("Suggested questions")} />
         </SettingRow>
         <SettingRow
           label={t("Keep meetings on this computer")}
           hint={settings.privateModel
-            ? t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. The report is made by your private model ({host}).", { host: settings.privateModel.destination })
-            : t("The text file stays out of Documents, and nothing is synced. During the meeting, answers and suggested questions still go to your main AI. No report is made.")}
+            ? t("These meetings are private: the text file stays out of Documents, and nothing is synced. During the meeting, answers, suggested questions and screen analysis still go to your main AI. The report is made by your private model ({host}).", { host: settings.privateModel.destination })
+            : t("These meetings are private: the text file stays out of Documents, and nothing is synced. During the meeting, answers, suggested questions and screen analysis still go to your main AI. No report is made.")}
         >
           <Toggle checked={settings.keepMeetingsLocal} onChange={(on) => void update({ keepMeetingsLocal: on })} label={t("Keep meetings on this computer")} />
         </SettingRow>
         <PrivateModelRow current={settings.privateModel} />
-        <SettingRow label={t("Stealth mode")} hint={t("Hidden from screen sharing, recordings and screenshots.")}>
+        <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Try it before you rely on it.")}>
           <Toggle checked={settings.stealth} onChange={(on) => void update({ stealth: on })} label={t("Stealth mode")} />
         </SettingRow>
         <div ref={shortcuts}>
