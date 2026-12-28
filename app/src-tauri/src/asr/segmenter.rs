@@ -117,6 +117,10 @@ impl<E: Engine> Segmenter<E> {
         if self.gate.is_none() {
             return self.hear(&joined, GateEvent::Nothing, out);
         }
+        let rest = !self.text.is_empty() && self.audio_ms - self.last_change_ms >= END_SILENCE_MS;
+        if let Some(gate) = self.gate.as_mut() {
+            gate.words_rest(rest);
+        }
         // Up to each event of the gate and no further, so that the model hears the next sentence from its beginning.
         let (mut from, mut to) = (0, 0);
         for frame in joined.chunks(FRAME) {
@@ -242,7 +246,6 @@ impl<E: Engine> Segmenter<E> {
     fn forget_sentence(&mut self, end: usize) {
         self.text.clear();
         self.written.clear();
-        self.given = 0;
         self.utterance_start_ms = -1.0;
         self.first_text = None;
         self.prev_end = end;
@@ -280,7 +283,6 @@ impl<E: Engine> Segmenter<E> {
         }
         let text = self.asr.finalize()?;
         self.asr.begin()?;
-        let text = self.own_words(text);
         let had_words = !self.text.is_empty();
         let mut audio = None;
         let mut end = 0;
@@ -694,6 +696,20 @@ mod gate_tests {
         assert_eq!((done.len(), done[0].0.as_str(), done[0].2), (1, "w17000", true), "auto-answer need not wait: {done:?}");
         assert_eq!(out.last(), Some(&Event::Speaking { channel: 1 }), "somebody still speaks");
         assert!((256 + 1600..256 + 1600 + 1100).contains(&done[0].1), "{done:?}");
+    }
+
+    #[test]
+    fn a_loud_background_does_not_hold_a_sentence_whose_words_have_ended() {
+        // 11 dB softer than the speaker, and it goes on. The word is there 0.5 s after it was said, and 1.5 s later the
+        // live words are at rest.
+        let mut s = segmenter();
+        let out = hear(&mut s, &[(800, ROOM), (1600, 10_000), (2600, MUMBLED + 800)]);
+        let done = finals(&out);
+        assert_eq!((done.len(), done[0].0.as_str(), done[0].2), (1, "w7000", true), "{done:?}");
+        // As long as new words come, somebody still speaks.
+        let mut s = segmenter();
+        let parts: Vec<(usize, i16)> = (1..=8).flat_map(|word| [(320, LOUD + word), (640, MUMBLED + 800)]).collect();
+        assert!(finals(&hear(&mut s, &[vec![(1600, 10_000)], parts].concat())).is_empty());
     }
 
     #[test]

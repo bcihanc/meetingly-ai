@@ -25,12 +25,19 @@ const AROUND: usize = frames(256);
 /// quarters. That is short enough to lie completely within a pause of 150 ms.
 const LONGEST: usize = frames(28_000);
 const QUIET_POINT: usize = frames(128);
-/// It also ends when for this long nothing was louder than SOFTER (18 dB) below its loudest moment of the last seconds.
-/// The speaker is done then, and what keeps the detector busy is somebody in the background. That is a sentence of its
-/// own. Loudness is the power of the last WITHIN frames.
-const BACKGROUND: usize = frames(1008);
-const SOFTER: f32 = 0.0158;
-const LOUDEST_OF: usize = frames(5008);
+/// It also ends when for a while nothing came near its loudest moment. The speaker is done then, and what keeps the
+/// detector busy is somebody in the background. That is a sentence of its own. Loudness is the power of the last WITHIN
+/// frames. The softer the background, the sooner it is sure. When the live words rest too, they are a second witness.
+const BACKGROUND: [Background; 3] = [
+    Background { near: 0.0158, wait: frames(1008), at_rest: frames(1008) }, // 18 dB
+    Background { near: 0.0631, wait: frames(2000), at_rest: frames(1008) }, // 12 dB
+    Background { near: 0.1, wait: usize::MAX, at_rest: frames(1008) }, // 10 dB
+];
+struct Background {
+    near: f32,
+    wait: usize,
+    at_rest: usize,
+}
 /// Below this power a frame is digital silence, whatever the detector says.
 const SILENCE: f32 = 1e-8;
 /// A sentence with this many frames that surely sound like a voice holds clear speech.
@@ -51,16 +58,16 @@ type Voice = Box<dyn FnMut(&[f32]) -> f32>;
 
 struct Open {
     from: usize,
-    /// After the last frame with a voice, and after the last one that was not much softer than the rest.
+    /// After the last frame with a voice, and after the last one that was near the loudest, for each BACKGROUND.
     to: usize,
-    strong: usize,
+    strong: [usize; BACKGROUND.len()],
+    loudest: f32,
     sure: usize,
-    loudness: VecDeque<f32>,
 }
 
 impl Open {
     fn new(from: usize, now: usize) -> Open {
-        Open { from, to: now, strong: now, sure: 0, loudness: VecDeque::with_capacity(LOUDEST_OF) }
+        Open { from, to: now, strong: [now; BACKGROUND.len()], loudest: 0.0, sure: 0 }
     }
 }
 
@@ -78,6 +85,7 @@ pub struct SpeechGate {
     given: usize,
     clear: bool,
     cut: bool,
+    words_rest: bool,
 }
 
 impl Default for SpeechGate {
@@ -89,7 +97,7 @@ impl Default for SpeechGate {
 
 impl SpeechGate {
     pub fn with(voice: Voice) -> Self {
-        SpeechGate { voice, rest: VecDeque::new(), now: 0, power: VecDeque::with_capacity(LONGEST), voiced: 0, open: None, given: 0, clear: false, cut: false }
+        SpeechGate { voice, rest: VecDeque::new(), now: 0, power: VecDeque::with_capacity(LONGEST), voiced: 0, open: None, given: 0, clear: false, cut: false, words_rest: false }
     }
 
     /// The next sound of the channel. One event at a time: what comes after it in this block is looked at in the next call.
@@ -114,6 +122,11 @@ impl SpeechGate {
                 GateEvent::Nothing => return self.open.take().map_or(GateEvent::Nothing, |open| self.end(open)),
             }
         }
+    }
+
+    /// Told before each block: the live model has words for the open sentence, and has written no new one for a while.
+    pub fn words_rest(&mut self, rest: bool) {
+        self.words_rest = rest;
     }
 
     /// Whether the sentence that ended last was only too long, and the same person goes on.
@@ -164,32 +177,33 @@ impl SpeechGate {
             let first = self.now - (u32::BITS - self.voiced.leading_zeros()) as usize;
             let from = first.saturating_sub(AROUND).max(self.given);
             let mut open = Open::new(from, self.now);
-            open.loudness.push_back(loudness);
+            open.loudest = loudness;
             open.sure = usize::from(score >= SURE_SCORE);
             self.open = Some(open);
             return GateEvent::Started;
         };
         open.sure += usize::from(score >= SURE_SCORE);
-        if open.loudness.len() == LOUDEST_OF {
-            open.loudness.pop_front();
-        }
-        open.loudness.push_back(loudness);
+        open.loudest = open.loudest.max(loudness);
         if score >= GO_ON_SCORE {
             open.to = self.now;
-            if loudness >= SOFTER * open.loudness.iter().fold(0.0, |a, b| b.max(a)) {
-                open.strong = self.now;
+            for (background, strong) in BACKGROUND.iter().zip(&mut open.strong) {
+                if loudness >= background.near * open.loudest {
+                    *strong = self.now;
+                }
             }
         }
         if self.now - open.to >= PAUSE {
             let open = self.open.take().expect("open");
             return self.end(open);
         }
-        if self.now - open.strong >= BACKGROUND {
+        let wait = |b: &Background| if self.words_rest { b.at_rest } else { b.wait };
+        let done = BACKGROUND.iter().zip(open.strong).find(|(b, strong)| self.now - strong >= wait(b)).map(|(_, strong)| strong);
+        if let Some(strong) = done {
             let open = self.open.take().expect("open");
             if self.voiced.count_ones() < BEGIN_FRAMES {
                 return self.end(open);
             }
-            let at = self.quietest(open.strong);
+            let at = self.quietest(strong);
             self.clear = open.sure >= SURE_FRAMES;
             self.cut = false;
             self.open = Some(Open::new(at, self.now));
@@ -222,7 +236,7 @@ impl SpeechGate {
         let Some(mut open) = self.open.take() else { return GateEvent::Nothing };
         let (from, at) = (open.from, self.quietest(open.from + LONGEST / 4));
         self.clear = open.sure >= SURE_FRAMES;
-        self.cut = open.strong > at;
+        self.cut = open.strong[0] > at;
         if self.cut {
             // The rest counts as clear when the whole was.
             open.from = at;
@@ -375,9 +389,33 @@ mod tests {
         assert!(matches!((first, &rest), (GateEvent::Ended { audio: a }, GateEvent::Ended { audio: b }) if a.end == b.start && b.end / MS == 10_400), "{rest:?}");
     }
 
+    /// How long after the speaker the sentence is finished, with a background that is so many dB softer.
+    fn finished_after(softer: f32, words_rest: bool) -> usize {
+        let mut g = fine_gate();
+        let level = 0.5 * 10f32.powf(-softer / 20.0);
+        g.words_rest(words_rest);
+        let heard = events(&mut g, &sound(&[(3200, 0.5), (40_000, level)]), FRAME);
+        let end = heard.iter().find(|(_, e)| matches!(e, GateEvent::Ended { .. })).unwrap().0;
+        end - 3200
+    }
+
+    #[test]
+    fn the_louder_the_background_the_longer_the_gate_wants_to_be_sure() {
+        // The loudness counts the last 160 ms.
+        let about = |ms: usize| ms..ms + 200;
+        assert!(about(1008).contains(&finished_after(20.0, false)));
+        assert!(about(2000).contains(&finished_after(14.0, false)));
+        assert!(finished_after(11.0, false) > 20_000, "that can be the speaker");
+        // The live words have ended, too.
+        for softer in [20.0, 14.0, 11.0] {
+            assert!(about(1008).contains(&finished_after(softer, true)), "{softer} dB");
+        }
+        assert!(finished_after(8.0, true) > 20_000);
+    }
+
     #[test]
     fn somebody_who_lowers_the_voice_for_a_moment_or_always_speaks_softly_is_not_cut() {
-        for parts in [vec![(1600, 0.5), (640, 0.02), (1600, 0.5)], vec![(6400, 0.02)], vec![(1600, 0.5), (4800, 0.1)]] {
+        for parts in [vec![(1600, 0.5), (640, 0.02), (1600, 0.5)], vec![(6400, 0.02)], vec![(1600, 0.5), (4800, 0.2)], vec![(1600, 0.5), (1600, 0.1), (1600, 0.5)]] {
             let mut g = fine_gate();
             let length: usize = parts.iter().map(|p| p.0).sum();
             let heard = events(&mut g, &sound(&[parts.clone(), vec![(1600, 0.0)]].concat()), 2560);
