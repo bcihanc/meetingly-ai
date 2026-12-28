@@ -56,6 +56,8 @@ export function PanelWindow() {
 
   useEffect(() => {
     void api.invoke("windows:state").then((s) => setTab(s.panelTab))
+    // A page that broke off while new keys were recorded has left the shortcuts off (panel/Shortcuts.tsx).
+    void api.invoke("shortcuts:pause", false).catch(() => {})
   }, [])
   // The page stays mounted while it is open, so typed text survives a tab switched from outside.
   const about = useAboutPage()

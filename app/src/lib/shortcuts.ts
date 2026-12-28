@@ -60,8 +60,11 @@ export function readKeys(press: KeyPress, mac: boolean): Pressed {
 /** Copy, paste, cut, undo, select all, save, quit, close, and what the system does with Space. Tab cannot be chosen at all. */
 const NEEDED_EVERYWHERE = /^CommandOrControl\+([CVXZASQW]|Space)$/
 
-/** Whether these keys do something in many apps, which then no longer get them: ⌘ or Ctrl and one more key. */
-export const takenFromApps = (keys: string): boolean => /^CommandOrControl\+[^+]+$/.test(keys)
+/**
+ * Whether these keys do something in many apps, which then no longer get them: ⌘ or Ctrl and one more key (⌃C stops a
+ * program in the Terminal), and ⌥ or Alt with an arrow (from word to word on a Mac, back and forward in browsers).
+ */
+export const takenFromApps = (keys: string): boolean => /^(CommandOrControl|Control)\+[^+]+$|^Alt\+(Shift\+)?(Left|Right|Up|Down)$/.test(keys)
 
 /** The other action that has the same keys, whatever their order. */
 export function sameKeysAs(action: ShortcutAction, shortcuts: Shortcuts): ShortcutAction | undefined {

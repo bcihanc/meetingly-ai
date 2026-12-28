@@ -737,6 +737,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_report_names_the_reason_and_the_log_only_when_that_has_more() {
+        // From LM Studio (its bug tracker, 237), Ollama's two ways (openai.go, routes.go), and vLLM and FastAPI servers.
+        const LM_STUDIO: &str = r#"{"error":"<LM Studio error> Trying to keep the first 15857 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input. Error Data: n/a, Additional Data: n/a"}"#;
+        const NOT_LOADED: &str = r#"{"error":"No models loaded. Please load a model in the developer page or use the `lms load` command."}"#;
+        const OLLAMA: &str = r#"{"error":{"message":"model 'llama9' not found","type":"not_found_error","param":null,"code":null}}"#;
+        const OLLAMA_LOAD: &str = r#"{"error":{"message":"model requires more system memory (9.4 GiB) than is available (5.1 GiB)","type":"api_error","param":null,"code":null}}"#;
+        const OLLAMA_NATIVE: &str = r#"{"error":"model 'llama9' not found"}"#;
+        const VLLM: &str = r#"{"object":"error","message":"This model's maximum context length is 4096 tokens. However, you requested 9021 tokens.","type":"BadRequestError","param":null,"code":400}"#;
+        const FASTAPI: &str = r#"{"detail":"The backend is starting"}"#;
+        let too_long = "The text does not fit the model's context size ({status}). Give the model a larger context size.";
+        let no_model = "The model was not found on the AI server ({status}). Check its name, and whether it is loaded.";
+        let refused = "The AI server answered with an error ({status}).";
+        let unknown_model = "{host} answered 404: check the API address and the model name (m).";
+        let redirect = "{host} sends requests on to another address ({status}). Try the API address with https://.";
+        let in_log = "The log file has the details.";
+        for (status, body, reason, log) in [
+            (400, LM_STUDIO, too_long, "400: <LM Studio error> Trying to keep the first 15857 tokens"),
+            (400, NOT_LOADED, no_model, "400: No models loaded."),
+            (400, OLLAMA, no_model, "400 (not_found_error): model 'llama9' not found"),
+            (404, OLLAMA, unknown_model, "404 (not_found_error): model 'llama9' not found"),
+            (404, OLLAMA_NATIVE, unknown_model, "404: model 'llama9' not found"),
+            (500, OLLAMA_LOAD, refused, "500 (api_error): model requires more system memory (9.4 GiB)"),
+            (400, VLLM, too_long, "400 (BadRequestError): This model's maximum context length is 4096 tokens."),
+            (503, FASTAPI, refused, "503: The backend is starting"),
+            // Nothing for the log: so nobody is sent there.
+            (500, "<html><h1>Internal Server Error</h1></html>", refused, ""),
+            (413, "Request Entity Too Large", too_long, ""),
+            (413, "", too_long, ""),
+            (422, r#"{"detail":[{"msg":"Field required"}]}"#, refused, ""),
+            (400, "", "{host} answered with an error ({status}).", ""),
+            (307, "", redirect, ""),
+            (308, "<html>Permanent Redirect</html>", redirect, ""),
+        ] {
+            let p = private("refused", "Them: hello", 4096, vec![Reply::Body(status, body)]);
+            let host = crate::own_key::host_of(&p.model.url);
+            let mut expected = reason.replace("{status}", &status.to_string()).replace("{host}", &host);
+            if !log.is_empty() && !reason.contains("{host}") {
+                expected = format!("{expected} {in_log}");
+            }
+            assert_eq!(p.report().await.report_error.unwrap(), expected, "{status} {body}");
+            let line = crate::logger::lines().into_iter().find(|l| l.contains(&format!("{host} answered {status}"))).unwrap();
+            assert!(line.contains(log) && (!log.is_empty() || line.contains(" characters")), "{status} {body}: {line}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_reason_never_quotes_the_meeting() {
         let transcript = "Them: The offer is SECRET-42 and nobody else may know";
         for (status, code) in [(400, "context_length_exceeded"), (400, ""), (401, "x"), (404, ""), (413, ""), (429, "x"), (500, "x")] {
@@ -750,8 +796,12 @@ mod tests {
                 assert_eq!(meeting.status, "failed", "{status}");
                 let why = meeting.report_error.unwrap();
                 assert!(!why.contains("Analyze") && !why.contains("SECRET-42"), "{status}: {why}");
-                if matches!(status, 400 | 413 | 500) {
-                    assert_eq!(why, format!("The AI server answered with an error ({status}). The log file has the details."));
+                // The log has no more than the length, because the server repeats the request.
+                assert!(!why.contains("log file"), "{status}: {why}");
+                match (status, code) {
+                    (400, "context_length_exceeded") | (413, _) => assert!(why.starts_with("The text does not fit the model's context size"), "{why}"),
+                    (400 | 500, _) => assert_eq!(why, format!("The AI server answered with an error ({status}).")),
+                    _ => {}
                 }
             }
         }

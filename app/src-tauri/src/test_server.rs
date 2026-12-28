@@ -8,6 +8,8 @@ pub enum Reply {
     /// The assistant's answer: JSON, or server-sent events when the request asks to stream.
     Text(&'static str),
     Status(u16),
+    /// This answer as it is, with this status.
+    Body(u16, &'static str),
     /// An error with this code whose message repeats the request, as some servers write them.
     Echo(u16, &'static str),
     /// The same with the whole request in the message.
@@ -98,6 +100,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, keys: &Mutex<Vec<String>>
             (200, "Content-Type: application/json\r\n".to_string(), answer.to_string())
         }
         Reply::Status(code) => (*code, "Content-Type: application/json\r\n".to_string(), r#"{"error":{"message":"test status"}}"#.to_string()),
+        Reply::Body(status, text) => (*status, "Content-Type: application/json\r\n".to_string(), text.to_string()),
         Reply::Echo(status, code) => (*status, "Content-Type: application/json\r\n".to_string(), serde_json::json!({ "error": { "code": code, "message": asked(&body) } }).to_string()),
         Reply::EchoAll(status) => (*status, "Content-Type: application/json\r\n".to_string(), serde_json::json!({ "error": { "message": format!("cannot read {body}") } }).to_string()),
         Reply::Redirect(to) => (307, format!("Location: {to}\r\n"), String::new()),

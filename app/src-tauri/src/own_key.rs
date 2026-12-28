@@ -54,24 +54,65 @@ pub(crate) fn describe_connection_error(detail: &str, no_answer: bool, base_url:
     LlmError { message, own_key: true, network: true, no_answer, ..Default::default() }
 }
 
+/// What a server refuses a request for, where its status or its words say so.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Why {
+    #[default]
+    Unknown,
+    /// More text than the model's context holds.
+    TooLong,
+    /// There is no such model, or it is not loaded.
+    NoModel,
+}
+
+/// A server's refusal, after `log_refusal`.
+pub(crate) struct Refusal {
+    /// The server's words. None when its answer is in no known form.
+    pub(crate) words: Option<String>,
+    pub(crate) why: Why,
+    /// The log has the words, and not only their length.
+    pub(crate) logged: bool,
+}
+
 /// Writes a server's refusal to the log. Of `body`, what the server answered, only the known fields of an error are
-/// looked at (error.message, code and type), and its words go along only when they repeat nothing of `request`: some
-/// servers quote what they were sent.
-pub(crate) fn log_refusal(url: &str, status: u16, body: &str, request: &Value) {
+/// looked at, and its words go along only when they repeat nothing of `request`: some servers quote what they were sent.
+pub(crate) fn log_refusal(url: &str, status: u16, body: &str, request: &Value) -> Refusal {
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,60}$").unwrap());
     let asked = Asked::new(request);
     let answer: Value = serde_json::from_str(body).unwrap_or_default();
-    let error = &answer["error"];
-    let names: Vec<&str> = [&error["code"], &error["type"]].into_iter().filter_map(Value::as_str).filter(|name| NAME.is_match(name) && !asked.is_in(name)).collect();
-    let names = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
-    let said = match error["message"].as_str().map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|text| !text.is_empty()) {
-        None => format!("{} characters", body.trim().chars().count()),
-        Some(words) if asked.is_in(&words) => format!("{} characters that repeat the request", words.chars().count()),
+    // OpenAI, Ollama and llama.cpp put the fields into `error`, vLLM has them at the top. LM Studio's `error` is a text,
+    // and FastAPI's text is `detail`.
+    let fields = if answer["error"].is_object() { &answer["error"] } else { &answer };
+    let names: Vec<&str> = [&fields["code"], &fields["type"]].into_iter().filter_map(Value::as_str).filter(|name| NAME.is_match(name) && !asked.is_in(name)).collect();
+    let texts = [&fields["message"], &answer["error"], &answer["detail"]].into_iter().filter_map(Value::as_str);
+    let words = texts.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).find(|text| !text.is_empty());
+
+    let own = words.as_deref().filter(|words| !asked.is_in(words));
+    let why = why(status, &format!("{} {}", names.join(" "), own.unwrap_or_default()));
+    let said = match (own, &words) {
         // A short quotation of the request is found by itself. Without keys before it is cut: half a key would not be
         // found again.
-        Some(words) => crate::logger::redact(&crate::logger::keep_quotes(&words, |quoted| crate::logger::is_code(quoted) && !asked.has_word(quoted))).chars().take(200).collect(),
+        (Some(own), _) => crate::logger::redact(&crate::logger::keep_quotes(own, |quoted| crate::logger::is_code(quoted) && !asked.has_word(quoted))).chars().take(200).collect(),
+        (None, Some(words)) => format!("{} characters that repeat the request", words.chars().count()),
+        (None, None) => format!("{} characters", body.trim().chars().count()),
     };
+    let names = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
     crate::warn!("ai", "{} answered {status}{names}: {said}", host_of(url));
+    let logged = own.is_some();
+    Refusal { words, why, logged }
+}
+
+/// `said` is what the server wrote itself. An echo of the request is not in it: people also say "too long" in meetings.
+fn why(status: u16, said: &str) -> Why {
+    static TOO_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)context[ _-]?(?:length|size|window)|too many tokens|(?:prompt|input|request)(?: is)? too (?:long|large)").unwrap());
+    static NO_MODEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)no models? loaded|\bmodel(?:_|\b).{0,80}(?:not[ _]found|not exist|not loaded|is not available)").unwrap());
+    if status == 413 || TOO_LONG.is_match(said) {
+        Why::TooLong
+    } else if NO_MODEL.is_match(said) {
+        Why::NoModel
+    } else {
+        Why::Unknown
+    }
 }
 
 /// The texts of a request, to be found again in a server's words.
@@ -142,9 +183,11 @@ pub fn describe_own_key_error(status: u16, raw: &str, base_url: &str, model: &st
             tv("{host} sends requests on to another address ({status}). Try the API address with https://.", &[("host", host), ("status", status.to_string())])
         }
         300..=399 => tv("{host} sends requests on to another address ({status}). Check the API address.", &[("host", host), ("status", status.to_string())]),
+        s if detail.is_empty() => tv("{host} answered with an error ({status}).", &[("host", host), ("status", s.to_string())]),
         s => tv("{host} answered with an error ({status}): {detail}", &[("host", host), ("status", s.to_string()), ("detail", detail.clone())]),
     };
-    LlmError { status: Some(status), message, own_key: true, server_text: detail, ..Default::default() }
+    let repeated = !matches!(status, 300..=399 | 401 | 403 | 404 | 429);
+    LlmError { status: Some(status), message, own_key: true, server_text: if repeated { detail } else { String::new() }, ..Default::default() }
 }
 
 #[derive(Deserialize)]
@@ -218,8 +261,8 @@ pub(crate) async fn list_models(http: &reqwest::Client, base: &str, key: &str) -
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        log_refusal(base, status, &text, &Value::Null);
-        return Err(describe_own_key_error(status, &text, base, "").message);
+        let words = log_refusal(base, status, &text, &Value::Null).words.unwrap_or(text);
+        return Err(describe_own_key_error(status, &words, base, "").message);
     }
     let body: Value = res.json().await.map_err(|e| describe_connection_error(&failure_detail(&e), no_answer(&e), base).message)?;
     let mut ids: Vec<String> = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
@@ -261,9 +304,8 @@ pub(crate) async fn check(http: &reqwest::Client, base_url: &str, model: &str, k
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        log_refusal(base_url, status, &text, &body);
-        let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
-        return Err(describe_own_key_error(status, &detail, base_url, model).message);
+        let words = log_refusal(base_url, status, &text, &body).words.unwrap_or(text);
+        return Err(describe_own_key_error(status, &words, base_url, model).message);
     }
     Ok(stored)
 }
@@ -432,11 +474,41 @@ mod tests {
         assert_eq!(logged(&body.to_string(), SAID), "400 (too_long, invalid_request): This model's maximum context length is 4096 tokens, not `gpt-4o-mini`.");
         // A number for a code, and a code that is a sentence.
         assert_eq!(logged(r#"{"error":{"message":"model not found","code":404,"type":"Ayşe Hanım"}}"#, SAID), "400: model not found");
-        for (body, line) in [("", "400: 0 characters"), ("<html>Ömer</html>", "400: 17 characters"), (r#"{"detail":"Ömer"}"#, "400: 17 characters"), (r#"{"error":"Ömer"}"#, "400: 16 characters")] {
+        for (body, line) in [
+            // The other known places of a text, each with the same check.
+            (r#"{"error":"model `llama9` not found"}"#, "400: model `llama9` not found"),
+            (r#"{"object":"error","message":"no room","type":"BadRequestError","code":400}"#, "400 (BadRequestError): no room"),
+            (r#"{"status":400,"error":"Bad Request","message":"no room"}"#, "400: no room"),
+            (r#"{"detail":"no room"}"#, "400: no room"),
+            (r#"{"error":"You said: Ayşe Hanım mart sonunda ayrılıyor"}"#, "400: 43 characters that repeat the request"),
+            (r#"{"message":"You said: Ayse Hanim mart sonunda ayriliyor"}"#, "400: 43 characters that repeat the request"),
+            (r#"{"detail":"unknown name 'Ömer Şahin'"}"#, "400: unknown name “…”"),
+            // Anywhere else nobody knows what it is.
+            ("", "400: 0 characters"),
+            ("<html>Ömer</html>", "400: 17 characters"),
+            (r#"{"detail":[{"input":"Ömer"}]}"#, "400: 29 characters"),
+            (r#"{"reason":"Ömer"}"#, "400: 17 characters"),
+        ] {
             assert_eq!(logged(body, SAID), line);
         }
         let long = json!({ "error": { "message": format!("{} key: abcdefghijklmnop", "x".repeat(190)) } });
         assert!(!logged(&long.to_string(), SAID).contains("abc"));
+    }
+
+    #[test]
+    fn the_reason_comes_from_the_server_and_not_from_the_meeting() {
+        for said in ["context_length_exceeded", "exceed_context_size_error the request exceeds the available context size", "The input is too long.", "too many tokens"] {
+            assert_eq!(why(400, said), Why::TooLong, "{said}");
+        }
+        for said in ["model_not_found", "The model `gpt-9` does not exist or you do not have access to it.", "model 'llama9' not found", "Model not loaded"] {
+            assert_eq!(why(400, said), Why::NoModel, "{said}");
+        }
+        for said in ["", "invalid_request_error", "model requires more system memory (9.4 GiB) than is available (5.1 GiB)", "The server is busy"] {
+            assert_eq!(why(400, said), Why::Unknown, "{said}");
+        }
+        let echo = json!({ "error": { "message": "the contract is too long and the request too large" } }).to_string();
+        let request = json!({ "messages": [{ "role": "user", "content": "the contract is too long and the request too large" }] });
+        assert_eq!(log_refusal("http://localhost:1/v1", 400, &echo, &request).why, Why::Unknown);
     }
 
     #[test]

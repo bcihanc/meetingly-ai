@@ -72,8 +72,11 @@ describe("readKeys", () => {
 })
 
 describe("takenFromApps", () => {
-  it("is for ⌘ or Ctrl with one more key, and for no default", () => {
-    expect(["CommandOrControl+L", "CommandOrControl+Enter", "CommandOrControl+Shift+L", "Control+Alt+L", "F9", ""].map(takenFromApps)).toEqual([true, true, false, false, false, false])
+  it("is for ⌘ or Ctrl with one more key and for ⌥ with an arrow, and for no default", () => {
+    const taken = ["CommandOrControl+L", "CommandOrControl+Enter", "Control+C", "Alt+Left", "Alt+Shift+Right"]
+    const free = ["CommandOrControl+Shift+L", "Control+Alt+L", "Control+Alt+Left", "Alt+Shift+S", "Alt+Space", "F9", ""]
+    expect(taken.filter((keys) => !takenFromApps(keys))).toEqual([])
+    expect(free.filter(takenFromApps)).toEqual([])
     expect(Object.values(DEFAULT_SHORTCUTS).flatMap((defaults) => Object.values(defaults)).filter(takenFromApps)).toEqual([])
   })
 })

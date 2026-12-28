@@ -3,7 +3,7 @@
 //! server-sent events.
 
 use crate::i18n::{t, tv};
-use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for, same_server};
+use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for, same_server, Why};
 use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
 use futures_util::StreamExt;
@@ -125,8 +125,12 @@ pub struct LlmError {
     pub network: bool,
     /// Of these: there was no answer, or not a whole one (no_answer in own_key.rs).
     pub no_answer: bool,
-    /// What the server wrote, as `message` repeats it.
+    /// What the server wrote, as `message` repeats it. Empty when it does not.
     pub server_text: String,
+    /// Why the server refused, where that is known.
+    pub why: Why,
+    /// The log has the server's words.
+    pub logged: bool,
 }
 
 impl LlmError {
@@ -225,17 +229,22 @@ pub fn describe_relay_error(err: &LlmError) -> String {
 }
 
 /// `describe_relay_error` for a message that is kept. What the server wrote stays out, because it can quote the
-/// request; the log has it.
+/// request. The likely reason takes its place, and the log is named only when it has the words.
 pub fn describe_without_quotes(err: &LlmError) -> String {
     let text = describe_relay_error(err);
     // The app says a refusal it knows in its own words, also where the relay happens to use the same ones.
     let own_words = err.relay.as_ref().is_some_and(|r| !r.message.is_empty() && relay_message(r).is_some());
-    match err.status {
-        Some(status) if !own_words && !err.server_text.is_empty() && text.contains(&err.server_text) => {
-            tv("The AI server answered with an error ({status}). The log file has the details.", &[("status", status.to_string())])
-        }
-        _ => text,
-    }
+    let quotes = !err.server_text.is_empty() && text.contains(&err.server_text);
+    let status = match err.status {
+        Some(status) if !own_words && (quotes || err.why == Why::TooLong) => [("status", status.to_string())],
+        _ => return text,
+    };
+    let reason = match err.why {
+        Why::TooLong => tv("The text does not fit the model's context size ({status}). Give the model a larger context size.", &status),
+        Why::NoModel => tv("The model was not found on the AI server ({status}). Check its name, and whether it is loaded.", &status),
+        Why::Unknown => tv("The AI server answered with an error ({status}).", &status),
+    };
+    if err.logged { format!("{reason} {}", t("The log file has the details.")) } else { reason }
 }
 
 /// Receives each streamed piece of the reply (spelled out: async_trait would otherwise pin the lifetime).
@@ -349,9 +358,11 @@ pub(crate) async fn send(http: &reqwest::Client, route: &Route, body: &Value, po
                 let text = res.text().await.unwrap_or_default();
                 let parsed: Option<Value> = serde_json::from_str(&text).ok();
                 let relay = parsed.as_ref().and_then(|v| v.get("error")).and_then(|e| serde_json::from_value::<RelayError>(e.clone()).ok());
-                let message = relay.as_ref().map(|r| r.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{status} {}", text.chars().take(200).collect::<String>()));
-                log_refusal(&route.url, status, &text, body);
-                return Err(LlmError { status: Some(status), relay, server_text: message.clone(), message, ..Default::default() });
+                let refusal = log_refusal(&route.url, status, &text, body);
+                // The whole answer, when nobody knows where its words are.
+                let server_text = refusal.words.unwrap_or_else(|| text.trim().chars().take(200).collect());
+                let message = if server_text.is_empty() { tv("The AI server answered with an error ({status}).", &[("status", status.to_string())]) } else { server_text.clone() };
+                return Err(LlmError { status: Some(status), relay, server_text, message, why: refusal.why, logged: refusal.logged, ..Default::default() });
             }
             Err(e) => {
                 if attempt == 0 && (policy.repeat_after_timeout || !e.is_timeout()) {
@@ -388,7 +399,7 @@ impl StreamLines {
 fn own_error(route: &Route, err: LlmError) -> LlmError {
     match (&route.own, err.aborted) {
         (Some(own), false) => match err.status {
-            Some(status) => describe_own_key_error(status, &err.message, &own.base_url, &own.model),
+            Some(status) => LlmError { why: err.why, logged: err.logged, ..describe_own_key_error(status, &err.server_text, &own.base_url, &own.model) },
             None => describe_connection_error(&err.message, err.no_answer, &own.base_url),
         },
         _ => err,
@@ -550,7 +561,8 @@ mod tests {
         // From the relay: its own refusals stay, a text it only passes on does not.
         let passed_on = LlmError { status: Some(400), message: "400 your words".into(), server_text: "400 your words".into(), ..Default::default() };
         assert_eq!(describe_relay_error(&passed_on), "400 your words");
-        assert_eq!(describe_without_quotes(&passed_on), "The AI server answered with an error (400). The log file has the details.");
+        assert_eq!(describe_without_quotes(&passed_on), "The AI server answered with an error (400).");
+        assert_eq!(describe_without_quotes(&LlmError { logged: true, ..passed_on }), "The AI server answered with an error (400). The log file has the details.");
         assert_eq!(describe_without_quotes(&relay("busy", None, 0.0)), "Another request is still running. Try again in a moment.");
     }
 
@@ -621,7 +633,10 @@ mod tests {
             let hosted = own.is_none();
             let route = Route { url: format!("{}/chat/completions", server.url), key: "none".into(), model: "m".into(), headers: vec![], own };
             let err = chat_over(&reqwest::Client::new(), &route, policy(Task::Report), vec![Message::new("user", "SECRET words")], None, None).await.unwrap_err();
-            assert_eq!(err.server_text, "SECRET words");
+            assert!(server.requests()[0].contains("SECRET words"));
+            if !hosted && matches!(status, 400 | 402 | 413 | 422 | 500) {
+                assert!(describe_relay_error(&err).ends_with("SECRET words"), "the page may see them: {status}");
+            }
             let text = describe_without_quotes(&err);
             assert!(!text.contains("SECRET") && !text.is_empty(), "{status} {code}: {text}");
             if hosted && code == "busy" {
