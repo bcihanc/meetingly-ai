@@ -362,9 +362,23 @@ impl LocalAsrSocket {
             Ok(w) => {
                 w.send(FRAME_START_REFINE, refine_start(refine));
                 *self.refiner.lock().unwrap() = Some(w);
+                self.give_up_refiner_after(READY_TIMEOUT);
             }
             Err(e) => crate::warn!("asr", "second pass could not start: {e}"),
         }
+    }
+
+    /// A worker that is not ready by then will not be: nothing waits for it any longer, and it gets no more sound.
+    fn give_up_refiner_after(self: &Arc<Self>, limit: Duration) {
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(limit).await;
+            let Some(me) = weak.upgrade().filter(|me| !me.refiner_ready.load(Ordering::SeqCst)) else { return };
+            let Some(worker) = me.refiner.lock().unwrap().take() else { return };
+            crate::warn!("asr", "second pass was not ready after {} s, so it is stopped", limit.as_secs());
+            let _ = worker.child.lock().unwrap().kill();
+            me.queue().flush();
+        });
     }
 
     fn on_refined(&self, msg: &Value) {
@@ -853,6 +867,52 @@ mod tests {
             cut(&asr, side, text);
         }
         assert_eq!(*out.lock().unwrap(), ["them: tamam cuma"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn many_sentences_while_the_second_worker_starts_keep_their_order() {
+        let one_side = vec![(1, ""), (1, "a"), (1, "b"), (1, "c"), (1, "d"), (1, "e")];
+        let two_sides = vec![(1, ""), (0, ""), (0, ""), (0, ""), (1, "a"), (1, "b")];
+        for (said, heard) in [(one_side, vec!["them: a", "them: b", "them: c", "them: d", "them: e"]), (two_sides, vec!["them: a", "them: b"])] {
+            let (asr, out) = engine_with(turkish(), |_| {});
+            let _frames = with_refiner(&asr);
+            asr.refiner_ready.store(false, Ordering::SeqCst);
+            for (side, text) in said {
+                cut(&asr, side, text);
+            }
+            assert_eq!(*out.lock().unwrap(), heard);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_worker_that_never_gets_ready_is_given_up() {
+        let (asr, out) = engine_with(turkish(), |_| {});
+        let hanging = Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap()));
+        *asr.refiner.lock().unwrap() = Some(Worker { tx: mpsc::channel().0, child: hanging.clone() });
+        asr.give_up_refiner_after(Duration::from_millis(100));
+        cut(&asr, 1, "");
+        cut(&asr, 1, "tamam cuma");
+        assert!(out.lock().unwrap().is_empty() && asr.hears_speech());
+        for _ in 0..200 {
+            if asr.refiner.lock().unwrap().is_none() && !asr.hears_speech() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!hanging.lock().unwrap().wait().unwrap().success(), "it was stopped");
+        // Nothing waits any more, neither these nor what comes now.
+        assert_eq!(*out.lock().unwrap(), ["them: tamam cuma"]);
+        cut(&asr, 1, "");
+        cut(&asr, 1, "olur");
+        assert!(!asr.hears_speech());
+        assert_eq!(*out.lock().unwrap(), ["them: tamam cuma", "them: olur"]);
+        // One that is ready in time stays.
+        let _frames = with_refiner(&asr);
+        asr.give_up_refiner_after(Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(asr.refiner.lock().unwrap().is_some());
     }
 
     #[cfg(unix)]

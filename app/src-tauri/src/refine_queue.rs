@@ -49,9 +49,14 @@ impl RefineQueue {
     }
 
     /// The same for an utterance that could go on at once, if there were not one without words before it. It goes on as
-    /// soon as that one is given up.
+    /// soon as that one is given up, which may be to make room for it.
     pub fn hold_behind(self: &Arc<Self>, final_text: FinalText) -> u32 {
-        self.add(Waiting { f: final_text, behind: true })
+        let channel = final_text.channel;
+        let id = self.add(Waiting { f: final_text, behind: true });
+        if !self.has_wordless(Some(channel)) {
+            self.give_up(id);
+        }
+        id
     }
 
     fn add(self: &Arc<Self>, waiting: Waiting) -> u32 {
@@ -221,6 +226,30 @@ mod tests {
         assert_eq!(q.size(), 1);
         q.resolve(second, "And then?");
         assert_eq!(out.lock().unwrap().last(), Some(&("And then?".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn one_whose_only_reason_to_wait_goes_to_make_room_for_it_does_not_wait() {
+        let texts = |out: &Mutex<Vec<(String, bool)>>| out.lock().unwrap().iter().map(|(text, _)| text.clone()).collect::<Vec<_>>();
+        // Two wait at most. The one without words makes room, and nothing holds "c" any more. Left alone in the queue it
+        // would come after the next one, which sees nobody to wait for.
+        let (q, out) = queue(5000);
+        q.hold(fin(1, ""));
+        q.hold_behind(fin(1, "b"));
+        q.hold_behind(fin(1, "c"));
+        assert_eq!((texts(&out), q.size()), (vec!["".into(), "b".into(), "c".into()], 0));
+        // With the other side in between.
+        let (q, out) = queue(5000);
+        q.hold(fin(1, ""));
+        q.hold(fin(0, ""));
+        q.hold_behind(fin(1, "a"));
+        assert_eq!((texts(&out), q.size()), (vec!["".into(), "a".into()], 1));
+        // There is still one without words before this one.
+        let (q, out) = queue(5000);
+        q.hold(fin(0, ""));
+        q.hold(fin(1, ""));
+        q.hold_behind(fin(1, "a"));
+        assert_eq!((texts(&out), q.size()), (vec!["".into()], 2));
     }
 
     #[tokio::test]
