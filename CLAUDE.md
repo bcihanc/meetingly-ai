@@ -54,6 +54,7 @@ cargo test --lib chat::tests                    # one module, or a full test pat
 IGPT_SMOKE=1 MEETINGLY_USER_DATA=<temp dir> cargo run   # end-to-end self-check, prints SMOKE_REPORT and quits
 cargo run -- --extract-text cv.pdf < cv.pdf     # the document reader alone: text on stdout, or exit code 2 and the reason
 cargo run -- --audio-spike 5 system             # the app's own capture for 5 s (microphone, system or both): peaks and notices. Records. macOS asks for the permission in the name of the terminal, and never for its own Terminal.app, which then hears only silence on the system side
+MEETINGLY_MODEL_DIR=<dir> cargo run --release -- --people-bench call.wav   # who speaks when in 16 kHz mono recordings, sentence by sentence; downloads the model (152 MB) into the folder
 ```
 
 In `relay/`: `npm ci`, `npm test`, `node --test plans.test.mjs` for one file.
@@ -155,6 +156,7 @@ The interface is in `src/windows/panel/`, its helpers without React in `src/lib/
 | `fit.rs` | estimates tokens, and splits or shortens text for a small context |
 | `meeting_questions.rs` | questions about one or all stored meetings, answered with numbered sources |
 | `documents.rs` | the text of PDF, DOCX, TXT and MD files, kept in `documents.json` as background for answers. A file is read in a child process (`--extract-text`), because a damaged PDF can overflow the stack |
+| `people_worker.rs` | who speaks when on the other side, and a voice print for each voice: a child process (`--people-worker`) with the framing of `asr/mod.rs`, only on Apple chips with macOS 15. A voice print never goes into a log line or a file. A crash is an error for that one sound. The files of `PEOPLE_MODEL` (`asr_model.rs`) belong to exactly the pinned `speakrs` version, and a change of either is measured again (`docs/turkish-speakers.md`) |
 | `practice.rs`, `practice_text.rs`, `speech_out.rs` | a spoken practice: the conversation, its prompts and parsing, the system's voice. It is stored as a meeting with `kind: "practice"`, which reports and questions about all meetings leave out |
 | `test_server.rs`, `privacy_tests.rs` | tests only: a local AI endpoint that records every request, and the proof that text of a finished private meeting reaches the private model and nothing else |
 
