@@ -2,7 +2,7 @@
 //! chunks, interleaved: left = microphone (you), right = system audio (them), plus input levels for the toolbar.
 //!
 //! "microphone": the default or chosen input device. "system": what the user hears (WASAPI loopback on Windows,
-//! a CoreAudio tap on macOS 14.6+, a "Monitor of …" input on Linux). "both": one per channel.
+//! a CoreAudio tap on macOS 14.6+, see system_tap.rs, a "Monitor of …" input on Linux). "both": one per channel.
 //! Not carried over from the browser: echo cancellation, noise suppression and automatic gain on the microphone.
 //!
 //! Devices come and go in the middle of a meeting. One thread owns the streams: it opens a side again when its device
@@ -10,9 +10,10 @@
 //! in, and goes on whatever the first one waits for. A missing side is silence, so the time line stays.
 //! cpal reports a device that disappears on every system, and a changed sample rate. A new default device it reports
 //! only on Windows: a stream of macOS stays with its device and hears nothing more, without an error, so the default
-//! devices are looked at every second. On Linux "default" is a device of the sound server, which follows by itself.
+//! devices are looked at every second. The tap of a Mac hears every output, but a new output can bring another rate. On
+//! Linux "default" is a device of the sound server, which follows by itself.
 
-use crate::i18n::{t, tv};
+use crate::i18n::t;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::any::Any;
@@ -43,8 +44,10 @@ struct Pace {
     retry_max: Duration,
     /// A side that is missing for longer is told to the user. A change of the device takes about this long.
     grace: Duration,
-    /// A microphone always delivers something. One that does not for this long is opened again.
+    /// A microphone and a tap always deliver something. One that does not for this long is opened again.
     stall: Duration,
+    /// The rate at which a tap delivers is counted over this time.
+    count: Duration,
     /// Digital silence, and nothing else, for this long after a side was opened can mean that a permission is missing.
     silence: Duration,
 }
@@ -55,6 +58,7 @@ const PACE: Pace = Pace {
     retry_max: Duration::from_secs(10),
     grace: Duration::from_secs(3),
     stall: Duration::from_secs(10),
+    count: Duration::from_secs(4),
     silence: Duration::from_secs(30),
 };
 
@@ -75,12 +79,23 @@ fn is_monitor(label: &str) -> bool {
     ["monitor of", "blackhole", "loopback", "stereo mix", "what u hear"].iter().any(|k| l.contains(k))
 }
 
+/// While a Mac hears the other side, the device that it reads for that is among those that this process sees.
+fn is_own_tap(d: &cpal::Device) -> bool {
+    #[cfg(target_os = "macos")]
+    return device_id(d).is_some_and(|id| id.starts_with(crate::system_tap::UID));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = d;
+        false
+    }
+}
+
 /// Input devices (the device name is its id: stable across runs).
 pub fn list_inputs() -> Vec<InputDevice> {
     let host = cpal::default_host();
     host.input_devices()
         .map(|ds| {
-            ds.map(|d| {
+            ds.filter(|d| !is_own_tap(d)).map(|d| {
                 let name = device_name(&d);
                 InputDevice { id: name.clone(), is_monitor: is_monitor(&name), label: name }
             })
@@ -144,13 +159,15 @@ struct Inbox {
     /// When the device delivered last, and whether that was ever more than digital silence.
     at: Instant,
     sounded: bool,
+    /// Since when samples are counted, and how many have come after that.
+    counted: Option<(Instant, usize)>,
     /// Why nothing more comes.
     lost: Option<String>,
 }
 
 impl Default for Inbox {
     fn default() -> Inbox {
-        Inbox { samples: vec![], at: Instant::now(), sounded: false, lost: None }
+        Inbox { samples: vec![], at: Instant::now(), sounded: false, counted: None, lost: None }
     }
 }
 
@@ -159,6 +176,7 @@ impl Inbox {
         let before = self.samples.len();
         self.samples.extend(samples);
         self.at = Instant::now();
+        self.counted = Some(self.counted.map_or((self.at, 0), |(since, n)| (since, n + self.samples.len() - before)));
         self.sounded = self.sounded || self.samples[before..].iter().any(|s| *s != 0.0);
     }
 
@@ -169,6 +187,14 @@ impl Inbox {
             _ => self.lost = Some(e.to_string()),
         }
     }
+
+    /// The usual rate that is nearest to what has come in this time, once it is over. The next count begins then.
+    fn delivered_rate(&mut self, time: Duration) -> Option<u32> {
+        let (since, n) = self.counted.filter(|(since, _)| self.at - *since >= time)?;
+        self.counted = Some((self.at, 0));
+        let rate = n as f64 / (self.at - since).as_secs_f64();
+        [8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000].into_iter().find(|usual| (rate / f64::from(*usual) - 1.0).abs() < 0.03)
+    }
 }
 
 /// A stream that runs, on this device.
@@ -176,22 +202,12 @@ struct Opened {
     id: String,
     inbox: Arc<Mutex<Inbox>>,
     rate: u32,
-    since: Instant,
+    /// It delivers all the time, also silence, and may name a rate that it does not have (a Mac's tap).
+    steady: bool,
+    /// Another rate that was counted once. A gap in the sound can look like that, so it takes two counts.
+    suspected: Option<u32>,
     /// Stops when it is dropped.
     _stream: Box<dyn Any>,
-}
-
-/// Why a device cannot be listened to.
-struct Refused {
-    why: String,
-    /// What the user can do, when it is something special.
-    text: Option<String>,
-}
-
-impl From<String> for Refused {
-    fn from(why: String) -> Refused {
-        Refused { why, text: None }
-    }
 }
 
 /// The sound devices of the computer. The tests have their own.
@@ -199,7 +215,7 @@ trait Devices {
     /// The device that this side belongs on now, and whether it only stands in for the one that the user chose.
     fn wanted(&self, side: Side) -> Option<(String, bool)>;
     /// Listens to that device.
-    fn open(&self, side: Side) -> Result<Opened, Refused>;
+    fn open(&self, side: Side) -> Result<Opened, String>;
 }
 
 struct Computer {
@@ -209,6 +225,7 @@ struct Computer {
 }
 
 impl Computer {
+    /// The device that cpal opens for this side. On a Mac never for the other side.
     fn device(&self, side: Side) -> Option<(cpal::Device, bool)> {
         match side {
             // Loopback: an input stream opened on the output device records what the computer plays.
@@ -228,25 +245,49 @@ fn device_id(d: &cpal::Device) -> Option<String> {
 
 impl Devices for Computer {
     fn wanted(&self, side: Side) -> Option<(String, bool)> {
+        #[cfg(target_os = "macos")]
+        if side == Side::System {
+            return crate::system_tap::output().map(|id| (id, false));
+        }
         self.device(side).and_then(|(d, stands_in)| Some((device_id(&d)?, stands_in)))
     }
 
-    fn open(&self, side: Side) -> Result<Opened, Refused> {
-        let (device, _) = self.device(side).ok_or_else(|| "there is none".to_string())?;
-        let name = device_name(&device);
-        // cpal opens such a device as a microphone, and what the user says would be written as the other side.
-        if cfg!(target_os = "macos") && side == Side::System && device.supports_input() {
-            let text = tv("The sound of {device} cannot be recorded, because it is a microphone too. Choose another sound output for the computer and the call.", &[("device", name.clone())]);
-            return Err(Refused { why: format!("{name} is an input too"), text: Some(text) });
+    fn open(&self, side: Side) -> Result<Opened, String> {
+        #[cfg(target_os = "macos")]
+        if side == Side::System {
+            return open_tap();
         }
+        let (device, _) = self.device(side).ok_or("there is none")?;
         let config = if side == Side::System { device.default_output_config() } else { device.default_input_config() }.map_err(|e| e.to_string())?;
         let rate = config.sample_rate();
         let id = device_id(&device).unwrap_or_default();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stream = open_input(&device, config, inbox.clone())?;
-        crate::info!("audio", "{side:?}: {name} at {rate} Hz");
-        Ok(Opened { id, inbox, rate, since: Instant::now(), _stream: Box::new(stream) })
+        crate::info!("audio", "{side:?}: {} at {rate} Hz", device_name(&device));
+        Ok(Opened { id, inbox, rate, steady: false, suspected: None, _stream: Box::new(stream) })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn open_tap() -> Result<Opened, String> {
+    let id = crate::system_tap::output().ok_or("there is no output")?;
+    let mut tap = crate::system_tap::SystemTap::make()?;
+    let rate = tap.rate().ok_or("the tap has no rate")?;
+    let inbox = Arc::new(Mutex::new(Inbox::default()));
+    let sound = inbox.clone();
+    tap.listen(Box::new(move |samples, channels| {
+        // On Core Audio's thread nothing may panic.
+        if let Ok(mut inbox) = sound.lock() {
+            inbox.take_in(mono(samples, channels));
+        }
+    }))?;
+    crate::info!("audio", "System: a tap at {rate} Hz");
+    Ok(Opened { id, inbox, rate, steady: true, suspected: None, _stream: Box::new(tap) })
+}
+
+/// The channels of each frame averaged.
+fn mono(samples: &[f32], channels: usize) -> impl Iterator<Item = f32> + '_ {
+    samples.chunks(channels).map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
 }
 
 fn open_input(device: &cpal::Device, config: cpal::SupportedStreamConfig, inbox: Arc<Mutex<Inbox>>) -> Result<cpal::Stream, String> {
@@ -285,9 +326,13 @@ struct Input {
     open: Option<Opened>,
     missing_since: Option<Instant>,
     /// Why the last try failed.
-    refused: Option<Refused>,
+    refused: Option<String>,
     failed: Option<Failed>,
     stands_in: bool,
+    /// The right device at the last look. A headset that connects can jump there and back.
+    seen: String,
+    /// The device that has brought nothing but digital silence, and since when.
+    silent: Option<(String, Instant)>,
 }
 
 /// Where the mixing thread hears this side from now on. None: nowhere for now.
@@ -296,7 +341,7 @@ type Change = (Side, Option<Track>);
 impl Input {
     /// Opens the side for the first time.
     fn new(side: Side, devices: &dyn Devices, pace: &Pace) -> Input {
-        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false };
+        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), silent: None };
         input.look(devices, pace);
         if input.open.is_none() {
             // It is missing for sure, and not only while a device changes.
@@ -313,10 +358,10 @@ impl Input {
             crate::warn!("audio", "{:?} lost: {why}", self.side);
             return true;
         }
-        // System audio may come in only while something plays (Windows).
-        let stalled = self.side == Side::Microphone && inbox.at.elapsed() >= pace.stall;
+        // A loopback may bring something only while something plays (Windows).
+        let stalled = (self.side == Side::Microphone || open.steady) && inbox.at.elapsed() >= pace.stall;
         if stalled {
-            crate::warn!("audio", "the microphone delivers nothing");
+            crate::warn!("audio", "{:?} delivers nothing", self.side);
         }
         stalled
     }
@@ -331,18 +376,23 @@ impl Input {
         self.stands_in = wanted.as_ref().is_some_and(|w| w.1);
         let id = wanted.map(|w| w.0).unwrap_or_default();
         let right = self.open.as_ref().is_some_and(|open| open.id == id || id.is_empty());
+        let unsettled = self.open.is_some() && self.seen != id;
         let too_soon = self.failed.as_ref().is_some_and(|failed| failed.id == id && Instant::now() < failed.again);
-        if !right && !too_soon {
+        self.seen = id.clone();
+        if !right && !unsettled && !too_soon {
             match devices.open(self.side) {
                 Ok(open) => {
+                    if self.silent.as_ref().is_none_or(|(before, _)| *before != open.id) {
+                        self.silent = Some((open.id.clone(), Instant::now()));
+                    }
                     self.open = Some(open);
                     self.failed = None;
                     self.refused = None;
                     changed = true;
                 }
                 Err(refused) => {
-                    if self.refused.as_ref().is_none_or(|before| before.why != refused.why) {
-                        crate::warn!("audio", "{:?} cannot be opened: {}", self.side, refused.why);
+                    if self.refused.as_ref() != Some(&refused) {
+                        crate::warn!("audio", "{:?} cannot be opened: {refused}", self.side);
                     }
                     // The old output plays nothing any more. An old microphone still hears the user.
                     if self.side == Side::System {
@@ -354,8 +404,23 @@ impl Input {
                 }
             }
         }
+        changed |= self.has_another_rate(pace);
         self.missing_since = if self.open.is_some() { None } else { self.missing_since.or_else(|| Some(Instant::now())) };
         changed.then(|| (self.side, self.track()))
+    }
+
+    /// With a wrong rate everybody would speak too fast or too slowly, and be written wrong.
+    fn has_another_rate(&mut self, pace: &Pace) -> bool {
+        let Some(open) = self.open.as_mut().filter(|open| open.steady) else { return false };
+        let Some(counted) = open.inbox.lock().unwrap().delivered_rate(pace.count) else { return false };
+        let other = (counted != open.rate).then_some(counted);
+        if other.is_none() || open.suspected.replace(counted) != other {
+            open.suspected = other;
+            return false;
+        }
+        crate::info!("audio", "{:?} comes at {counted} Hz and not at {}", self.side, open.rate);
+        open.rate = counted;
+        true
     }
 
     fn track(&self) -> Option<Track> {
@@ -367,23 +432,25 @@ impl Input {
     }
 
     /// What the user should know about this side, and can do.
-    fn notice(&self, pace: &Pace) -> Option<String> {
+    fn notice(&mut self, pace: &Pace) -> Option<String> {
         if self.is_missing(pace) {
             return Some(self.missing_text());
         }
         if self.stands_in {
             return Some(t("The selected microphone was not found. Pick another one in Settings."));
         }
-        let open = self.open.as_ref().filter(|open| self.side == Side::System && open.since.elapsed() >= pace.silence)?;
-        let sounded = open.inbox.lock().unwrap().sounded;
-        (!sounded).then(silent_hint)
+        let sounds = self.side == Side::Microphone || self.open.as_ref().is_some_and(|open| open.inbox.lock().unwrap().sounded);
+        if let Some((_, since)) = self.silent.as_mut().filter(|_| sounds) {
+            // It is all right. Should it be opened again, it has as much time as before.
+            *since = Instant::now();
+        }
+        self.silent.as_ref().filter(|(_, since)| since.elapsed() >= pace.silence).map(|_| silent_hint())
     }
 
     fn missing_text(&self) -> String {
-        let (why, text) = self.refused.as_ref().map_or(("", None), |r| (r.why.as_str(), r.text.clone()));
         match self.side {
-            Side::Microphone => mic_error(why),
-            Side::System => format!("{} {}", t("The other side is not heard."), text.unwrap_or_else(system_hint)),
+            Side::Microphone => mic_error(self.refused.as_deref().unwrap_or("")),
+            Side::System => format!("{} {}", t("The other side is not heard."), system_hint()),
         }
     }
 }
@@ -411,10 +478,10 @@ fn system_hint() -> String {
 }
 
 /// Nobody may have spoken yet, so this only says what to look at if somebody has. Without the permission macOS hands out
-/// silence, and no error. A call can also play on another device than the default one.
+/// silence, and no error. Elsewhere a call can play on another device than the default one.
 fn silent_hint() -> String {
     if cfg!(target_os = "macos") {
-        t("No sound has come from the other side yet. If somebody is speaking, allow Meetingly in System Settings → Privacy & Security → Screen & System Audio Recording, and let the call play on the computer's default output.")
+        t("No sound has come from the other side yet. If somebody is speaking, allow Meetingly in System Settings → Privacy & Security → Screen & System Audio Recording.")
     } else {
         t("No sound has come from the other side yet. If somebody is speaking, let the call play on the computer's default output.")
     }
@@ -526,6 +593,17 @@ impl Reports {
     fn end(&self) {
         if let Some((listeners, _)) = self.0.lock().unwrap().take() {
             (listeners.on_notice)(None);
+        }
+    }
+}
+
+/// Lives as long as the thread of the devices. When that breaks, both sides are gone, and nobody else would say so.
+struct Watched(Arc<Reports>);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.say(false, Some(t("The sound was interrupted by an error. Press Pause and then Resume.")));
         }
     }
 }
@@ -701,7 +779,7 @@ fn open_all(source: &str, devices: &dyn Devices, pace: &Pace) -> Result<Vec<Inpu
 fn watch(mut inputs: Vec<Input>, devices: &dyn Devices, pace: &Pace, goes_on: &mpsc::Receiver<()>, changes: &mpsc::Sender<Change>, reports: &Reports) {
     loop {
         let hears = inputs.iter().any(|input| input.side == Side::System && !input.is_missing(pace));
-        let notices: Vec<String> = inputs.iter().filter_map(|input| input.notice(pace)).collect();
+        let notices: Vec<String> = inputs.iter_mut().filter_map(|input| input.notice(pace)).collect();
         reports.say(hears, (!notices.is_empty()).then(|| notices.join(" ")));
         if goes_on.recv_timeout(pace.look) != Err(mpsc::RecvTimeoutError::Timeout) {
             return;
@@ -729,6 +807,7 @@ fn start_on<D: Devices>(source: &str, listeners: Listeners, pace: Pace, devices:
     std::thread::Builder::new()
         .name("audio-devices".into())
         .spawn(move || {
+            let _watched = Watched(told.clone());
             let devices = devices();
             let inputs = match open_all(&source, &devices, &pace) {
                 Ok(inputs) => inputs,
@@ -872,17 +951,17 @@ pub(crate) mod tests {
             Some((id.into(), stands_in))
         }
 
-        fn open(&self, side: Side) -> Result<Opened, Refused> {
-            let id = self.wanted(side).ok_or_else(|| "there is none".to_string())?.0;
+        fn open(&self, side: Side) -> Result<Opened, String> {
+            let id = self.wanted(side).ok_or("there is none")?.0;
             let mut desk = self.desk.lock().unwrap();
             let (id, works) = desk.devices.iter().find(|(name, _)| **name == id).map(|(name, works)| (*name, *works)).unwrap();
             *desk.tries.entry(id).or_default() += 1;
             if !works {
-                return Err("it does not work".to_string().into());
+                return Err("it does not work".into());
             }
             let inbox = Arc::new(Mutex::new(Inbox::default()));
             desk.streams.push((id, inbox.clone()));
-            Ok(Opened { id: id.into(), inbox: inbox.clone(), rate: 16_000, since: Instant::now(), _stream: Box::new(FakeStream(self.desk.clone(), inbox)) })
+            Ok(Opened { id: id.into(), inbox: inbox.clone(), rate: 16_000, steady: false, suspected: None, _stream: Box::new(FakeStream(self.desk.clone(), inbox)) })
         }
     }
 
@@ -892,6 +971,7 @@ pub(crate) mod tests {
         retry_max: Duration::from_millis(40),
         grace: Duration::from_millis(100),
         stall: Duration::from_secs(60),
+        count: Duration::from_millis(100),
         silence: Duration::from_secs(60),
     };
 
@@ -911,6 +991,11 @@ pub(crate) mod tests {
     }
 
     fn listen_on(source: &str, pace: Pace, devices: FakeDevices) -> Result<Try, String> {
+        let on = devices.clone();
+        try_on(source, pace, devices, move || on)
+    }
+
+    fn try_on<D: Devices>(source: &str, pace: Pace, devices: FakeDevices, on: impl FnOnce() -> D + Send + 'static) -> Result<Try, String> {
         let (heard, hears, notices) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (h, e, n) = (heard.clone(), hears.clone(), notices.clone());
         let listeners = Listeners {
@@ -919,8 +1004,7 @@ pub(crate) mod tests {
             on_hears: Arc::new(move |hears| e.lock().unwrap().push(hears)),
             on_notice: Arc::new(move |notice| n.lock().unwrap().push(notice)),
         };
-        let on = devices.clone();
-        let capture = start_on(source, listeners, pace, move || on)?;
+        let capture = start_on(source, listeners, pace, on)?;
         Ok(Try { devices, capture: Some(capture), heard, hears, notices })
     }
 
@@ -1060,6 +1144,89 @@ pub(crate) mod tests {
         let t = listen("both", "", Pace { stall: Duration::from_millis(50), ..QUICK }, &ALL).unwrap();
         until("a second try", || t.devices.desk.lock().unwrap().tries["built-in"] >= 2).await;
         assert_eq!(t.devices.desk.lock().unwrap().tries["speakers"], 1, "the other side may just be quiet");
+    }
+
+    /// The other side on this desk, looked at by hand.
+    fn system_input(devices: &FakeDevices) -> Input {
+        *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", ..Default::default() };
+        Input::new(Side::System, devices, &QUICK)
+    }
+
+    #[test]
+    fn an_output_that_jumps_there_and_back_does_not_start_anything() {
+        // As Bluetooth headphones do when a call opens their microphone. Every new stream could set off the next jump.
+        let devices = FakeDevices::default();
+        let mut input = system_input(&devices);
+        for output in ["airpods", "speakers", "airpods", "speakers"] {
+            devices.desk.lock().unwrap().output = output;
+            assert!(input.look(&devices, &QUICK).is_none());
+        }
+        assert_eq!(devices.desk.lock().unwrap().tries.len(), 1);
+        devices.desk.lock().unwrap().output = "airpods";
+        assert!(input.look(&devices, &QUICK).is_none());
+        assert!(input.look(&devices, &QUICK).is_some_and(|(_, track)| track.is_some()), "now it stays");
+        assert_eq!(devices.desk.lock().unwrap().streams.iter().map(|s| s.0).collect::<Vec<_>>(), ["airpods"], "and the old stream is closed");
+    }
+
+    #[test]
+    fn a_tap_that_names_a_wrong_rate_is_heard_at_the_right_speed() {
+        let devices = FakeDevices::default();
+        let mut input = system_input(&devices);
+        let mut look = |delivered: usize, steady: bool| {
+            let open = input.open.as_mut().unwrap();
+            open.steady = steady;
+            {
+                let mut inbox = open.inbox.lock().unwrap();
+                inbox.at = Instant::now();
+                inbox.counted = Some((inbox.at - Duration::from_secs(4), delivered * 4));
+            }
+            let changed = input.look(&devices, &QUICK).is_some();
+            (changed, input.open.as_ref().unwrap().rate)
+        };
+        // It says 16000. Bluetooth headphones in a call are at 24000.
+        assert_eq!([look(24_100, true), look(23_900, true)], [(false, 16_000), (true, 24_000)]);
+        assert_eq!([look(24_000, true), look(24_000, true)], [(false, 24_000); 2]);
+        // One gap in the sound is no other rate, and neither is a number that no device has.
+        assert_eq!([look(22_000, true), look(24_000, true), look(22_000, true), look(24_000, true)], [(false, 24_000); 4]);
+        assert_eq!([look(19_000, true), look(19_000, true)], [(false, 24_000); 2]);
+        // A loopback of Windows delivers nothing while nothing plays, so its count says nothing.
+        assert_eq!([look(8_000, false), look(8_000, false)], [(false, 24_000); 2]);
+    }
+
+    #[test]
+    fn sound_is_counted_from_its_second_piece_on() {
+        let mut inbox = Inbox::default();
+        assert_eq!(inbox.delivered_rate(Duration::ZERO), None);
+        inbox.take_in(std::iter::repeat_n(0.0, 512));
+        assert_eq!(inbox.counted.map(|c| c.1), Some(0), "the first one came in before the clock ran");
+        inbox.take_in(std::iter::repeat_n(0.0, 512));
+        assert_eq!(inbox.counted.map(|c| c.1), Some(512));
+        assert_eq!(inbox.delivered_rate(Duration::from_secs(60)), None, "too soon");
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_breaks_lets_go_of_the_devices_and_the_user_is_told() {
+        /// Works until it has a fault.
+        #[derive(Clone)]
+        struct Breaks(FakeDevices, Arc<AtomicBool>);
+        impl Devices for Breaks {
+            fn wanted(&self, side: Side) -> Option<(String, bool)> {
+                assert!(!self.1.load(Ordering::SeqCst), "a fault");
+                self.0.wanted(side)
+            }
+            fn open(&self, side: Side) -> Result<Opened, String> {
+                self.0.open(side)
+            }
+        }
+        let desk = FakeDevices::default();
+        *desk.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", ..Default::default() };
+        let breaks = Breaks(desk, Default::default());
+        let on = breaks.clone();
+        let t = try_on("both", QUICK, breaks.0.clone(), move || on).unwrap();
+        t.is_on(&["built-in", "speakers"]).await;
+        breaks.1.store(true, Ordering::SeqCst);
+        t.says("The sound was interrupted by an error").await;
+        t.is_on(&[]).await;
     }
 
     #[tokio::test]

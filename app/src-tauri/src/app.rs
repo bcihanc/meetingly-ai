@@ -881,6 +881,9 @@ impl App {
         self.windows.set_quitting(true);
         self.save_unfinished();
         let ended = tauri::async_runtime::block_on(async { tokio::time::timeout(EXIT_LIMIT, self.end_session()).await });
+        // What it listened to the other side with is taken back, so that nothing of it stays in the system.
+        #[cfg(target_os = "macos")]
+        crate::system_tap::wait_until_gone(Duration::from_secs(1));
         crate::info!("app", "{}", if ended.is_ok() { "ended" } else { "ended before everything was saved" });
     }
 

@@ -40,6 +40,8 @@ pub mod shared;
 pub mod smoke;
 pub mod speech_out;
 pub mod suggestions;
+#[cfg(target_os = "macos")]
+pub mod system_tap;
 #[cfg(test)]
 pub mod test_server;
 pub mod title;

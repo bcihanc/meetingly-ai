@@ -576,7 +576,7 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 **Sound**
 
 - The real microphone, real call audio and the permission questions of macOS. In the app the files played the other side only; both sides at once went through the speech worker, not through the app.
-- A sound device that changes or disappears during a meeting, a headset that opens its own microphone, and system audio without the permission. The code that decides is tested with made-up devices; no stream was opened on a real one.
+- A sound device that changes or disappears during a meeting, a headset that opens its own microphone, and system audio without the permission. The code that decides is tested with made-up devices; no stream was opened on a real one. The tap for the other side was made on this Mac and taken back, but nothing listened to it, because macOS would have asked for the permission.
 - Nothing was played aloud: the voice in a practice, stopping it, and whether the microphone hears it.
 - A downloaded voice. None is installed here, so the names "(Geliştirilmiş)" and "(Yüksek Kaliteli)" come from macOS's own table and not from a real `say -v ?`.
 - Pausing, resuming and changing the meeting language while the real engine listens. A second model that arrived during a meeting was tried in the real app: it joined after the first words.
@@ -592,8 +592,8 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 
 **Known gaps, not fixed**
 
-- On a Mac the other side cannot be heard through an output that is also a microphone, such as many USB headsets: the sound library opens those as a microphone. The app says so and asks for another output.
-- System audio is the sound of the computer's default output. A call that plays on another device is not heard; after 30 seconds without any sound the app says what to look at.
+- On Linux "system audio" is the default microphone: the sound library knows one default device for both directions. The other side needs the "Monitor of …" device as the microphone.
+- On Windows system audio is the sound of the default output. A call that plays on another device is not heard; after 30 seconds without any sound the app says what to look at. A Mac hears every output.
 - A crash loses what was said since the last minute, and a sentence that was not finished then.
 - Other voices behind the speaker, less than 18 dB below, make a Turkish sentence end late, by up to 28 seconds. Its text is complete, but an automatic answer to it is late too.
 - macOS sometimes compiles the graphics library again, which takes 16 seconds. Until the second pass is ready, sentences stay as the live model wrote them, and in Turkish those that the live model did not hear are lost. The app warms the pass up at start, which covers a new copy of the app but not every later time.
