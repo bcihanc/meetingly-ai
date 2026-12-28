@@ -17,7 +17,7 @@ Share of words wrong in percent, on 250 read and 179 conversation clips, with th
 |---|---|---|---|---|
 | Live text only | 11.1 | 35.5 | 67.9 | 95.9 |
 | Second model, sentences cut by the live words | 4.2 | 18.2 | 31.3 | 75.5 |
-| **Second model, sentences cut by sound (the app)** | **4.5** | **15.9** | **20.0** | **41.6** |
+| **Second model, sentences cut by sound (the app)** | **4.5** | **15.7** | **19.8** | **41.8** |
 | Second model on the whole clip | 4.0 | 16.6 | 18.6 | 40.6 |
 
 ## Decision
@@ -120,9 +120,10 @@ The app does that. It also keeps the live text when the better text is in anothe
 The second model only got a sentence when the live model wrote something. In conversation it often writes nothing: 22 of 179 clean clips and 91 of 179 call clips had no text at all. No choice of a model gets those back. So a detector finds the speech now, and the live text only shows what is being said (`asr/speech_gate.rs`).
 
 - A sentence begins when 6 of 10 frames of 16 ms sound like a voice, and ends after a pause of 0.7 s. It gets 0.25 s of sound on both sides.
-- After 28 s it is cut at its quietest point.
-- It also ends when nothing was louder than 18 dB below the speaker for 1 s. What goes on then is somebody in the background, and that is a sentence of its own.
+- After 28 s it is cut at its quietest point. The live model goes on in its text then, and the moment at which it wrote a word tells to which sentence the word belongs.
+- It also ends when only somebody in the background still speaks, see [Voices in the background](#voices-in-the-background). That is a sentence of its own.
 - Words that only the live model hears, such as very soft speech, still make a sentence as before.
+- While the second worker starts, a sentence without live words waits for it, 8 s at most. macOS needs up to 16 s for that when it compiles.
 - Only Turkish with Whisper is cut this way.
 
 Before and after on the same clips, with the 95% interval, and the difference clip by clip:
@@ -130,14 +131,15 @@ Before and after on the same clips, with the 95% interval, and the difference cl
 | | Cut by the live words | Cut by sound | Difference | Whole clip |
 |---|---|---|---|---|
 | Read, clean | 4.2 (3.4 to 5.1) | 4.5 (3.7 to 5.5) | +0.3 (-0.0 to +0.7) | 4.0 (3.2 to 4.8) |
-| Read, call | 18.2 (16.0 to 20.6) | 15.9 (14.1 to 17.9) | -2.3 (-4.2 to -0.7) | 16.6 (14.4 to 19.1) |
-| Read, both | 11.2 (9.8 to 12.7) | 10.2 (9.0 to 11.5) | -1.0 (-2.0 to -0.1) | 10.3 (8.9 to 11.8) |
-| Conversation, clean | 31.3 (27.6 to 35.1) | 20.0 (18.3 to 21.7) | -11.4 (-15.1 to -8.0) | 18.6 (16.9 to 20.6) |
-| Conversation, call | 75.5 (71.3 to 79.8) | 41.6 (38.2 to 45.2) | -34.0 (-38.7 to -29.3) | 40.6 (37.3 to 44.0) |
-| Conversation, both | 53.4 (50.2 to 56.9) | 30.8 (28.6 to 33.0) | -22.7 (-26.1 to -19.5) | 29.6 (27.5 to 31.8) |
+| Read, call | 18.2 (16.0 to 20.6) | 15.7 (13.9 to 17.5) | -2.5 (-4.4 to -0.8) | 16.6 (14.4 to 19.1) |
+| Read, both | 11.2 (9.8 to 12.7) | 10.1 (8.9 to 11.4) | -1.1 (-2.1 to -0.2) | 10.3 (8.9 to 11.8) |
+| Conversation, clean | 31.3 (27.6 to 35.1) | 19.8 (18.1 to 21.7) | -11.5 (-15.2 to -8.2) | 18.6 (16.9 to 20.6) |
+| Conversation, call | 75.5 (71.3 to 79.8) | 41.8 (38.4 to 45.2) | -33.7 (-38.5 to -29.0) | 40.6 (37.3 to 44.0) |
+| Conversation, both | 53.4 (50.2 to 56.9) | 30.8 (28.8 to 32.9) | -22.6 (-26.0 to -19.5) | 29.6 (27.5 to 31.8) |
 
 - Clips without any text: 117 of 858 before, 5 now.
-- Of the 1182 sentences 348 had no live words. 203 of those were written, the others refused by the filter below.
+- On clean read speech the whole clip is a little better than its pieces, by 0.6 points (0.2 to 1.0).
+- Of the 1284 sentences 426 had no live words. 231 of those were written, the others refused by the filter below.
 - The 20 sentences with English words went from 35.0 to 19.6 clean and from 62.9 to 43.4 as a call.
 
 ### Which detector
@@ -177,37 +179,76 @@ Through the app from start to end:
 | Clips without speech | Sent to Whisper | Texts that got through |
 |---|---|---|
 | 30 made-up ones | 15 | none |
-| 155 recordings | 184 | 4: "Blablabla.", "Bravo." and "Evet." over sneezes, "Hahahaha." over laughter |
+| 155 recordings | 185 | 4: "Blablabla.", "Bravo." and "Evet." over sneezes, "Hahahaha." over laughter |
 
-- Whisper wrote "Altyazı M.K." 126 times and "İzlediğiniz için teşekkür ederim." 17 times over these sounds. None got through.
-- In the 858 clips with speech the rule refuses 33 short texts. 5 of them had been said, 21 had not, and 7 make no difference. It keeps 75 short answers that the live model had not heard.
+- Whisper wrote "Altyazı M.K." 127 times and "İzlediğiniz için teşekkür ederim." 17 times over these sounds. None got through.
+- In the 858 clips with speech the rule refuses 34 short texts. An earlier count of 33 of them: 5 had been said, 21 had not, and 7 make no difference. It keeps about 75 short answers that the live model had not heard.
 - With music, traffic, rain, a fan or a keyboard 10 dB below the voice the gate still closed when the speaker stopped, in 45 of 46 tries. One piece of music kept it open.
 
 ### How soon a sentence is finished
 
-At the speed of speech, 10 read and 20 conversation clips, each clean and as a call. Seconds from the end of what was said:
+10 read and 20 conversation clips, with 30 s behind each in which nobody speaks and the noise goes on, as in a real room. An earlier version of this table used clips whose noise ended with the clip. In 12 of its 14 calls with a murmur of voices the sentence was finished only because the clip was over.
 
-| | Cut by the live words | Cut by sound |
+Seconds from the end of what was said to the finished sentence, half / 9 of 10 / longest. The better text comes about 0.6 s later.
+
+| Behind the speaker | Cut by the live words | Cut by sound |
 |---|---|---|
-| Sentence finished, clean: half / 9 of 10 / longest | 1.6 / 2.4 / 2.9 | **0.9 / 1.2 / 1.4** |
-| Sentence finished, call | 1.5 / 2.2 / 2.8 | **1.0** / 2.9 / 4.0 |
-| Better text there, clean | 2.2 / 2.9 / 3.5 | **1.5 / 1.8 / 2.0** |
-| Better text there, call | 2.1 / 2.9 / 3.7 | **1.5** / 3.5 / 4.6 |
+| Nothing | 1.6 / 2.7 / 2.8 | **0.9 / 1.1 / 1.2** |
+| Pink noise, 10 dB below | 1.9 / 2.4 / 2.9 | **0.8 / 1.0 / 1.2** |
+| Six voices, 10 dB below | 2.0 / 4.1 / 4.5 | **1.8 / 2.3** / 10.8 |
 
-- The slowest in the calls are clips in which the murmur of voices goes on after the speaker.
-- One of the 60 clips is left out. Its live worker needed 16 s to start, see [Time and memory](#time-and-memory). That was before the chip was hidden from it.
+- The times count only clips in which a sentence with the last words came. Of 30 clips it was missing in 4 (nothing behind), 9 (pink noise) and 14 (voices) when cut by the live words, and in 2, 3 and 1 when cut by sound.
+- These are times by the clock of the sound: the live words were recorded once with their moment, and the segmenter of the app ran over them. Eight of the clips with voices were also played at the speed of speech, and the times were the same within 0.1 s.
 - Load: the detector needs 0.007% of a processor core per side. In two whole calls of 16 and 25 minutes both sides together had 11 to 13 sentences a minute, so the graphics chip works for 7 to 8 s of each minute. Never more than 2 sentences waited at the same time.
 
 ### Voices in the background
 
-An open office, a café or a television: other people behind the speaker are speech too. Without the 18 dB rule they kept the sentence open for 1 to 20 s, even 30 dB below the speaker. Now, 8 tries each, seconds of sound behind the last word that are still in the sentence. It is finished at most 1 s after that:
+A conference room, a telephone, a television, an open office: other people behind the speaker are speech too, and the gate stays open for them. So a sentence also ends when for a while nothing came near its loudest moment:
 
-| Behind the speaker | 10 dB below | 15 dB | 20 dB | 25 dB | 30 dB |
+| Nothing louder than | For | Or, when the live words have not changed for 1.5 s |
+|---|---|---|
+| 18 dB below | 1 s | 1 s |
+| 12 dB below | 2 s | 1 s |
+| 10 dB below | | 1 s |
+
+It is a normal end, so auto-answer hears it. What goes on is a sentence of its own.
+
+80 mixes of 10 s of speech with voices behind it that go on for 20 s, 8 for each cell. Seconds from the end of the speaker to the finished sentence, half of the tries (longest):
+
+| Behind the speaker | Rule | 10 dB below | 15 dB | 20 dB |
+|---|---|---|---|---|
+| Six voices | 18 dB alone | 9.4 (20.8) | 1.2 (13.4) | 1.2 (1.2) |
+| | all three | 2.5 (8.0) | 1.2 (5.0) | 1.2 (1.2) |
+| Two voices | 18 dB alone | 4.7 (11.4) | 1.2 (9.0) | 1.2 (10.0) |
+| | all three | 2.3 (11.4) | 1.2 (5.8) | 1.2 (2.0) |
+
+The first version of the rule compared with the last 5 s only and had 18 dB alone. With six voices 10 dB below it needed 18 s in half of the tries, and 6 of 8 sentences were ended only by the limit of 28 s. Such a cut is no end for auto-answer, which then waited for a later sentence.
+
+Other thresholds on the long set, difference to 18 dB alone in points:
+
+| Second threshold | Sentences | Read | Conversation, clean | Conversation, call | Six voices, 30 s of tail |
 |---|---|---|---|---|---|
-| Six voices, half of the tries (longest) | 6.4 (15.8) | 2.1 (20.3) | 0.5 (1.2) | 0.5 (1.2) | 1.1 (1.2) |
-| Two voices | 4.2 (10.9) | 2.3 (14.0) | 0.5 (20.3) | 0.3 (0.8) | 0.8 (1.2) |
+| none | 1207 | | | | 8.3 / 19.8 / 31.4 |
+| 12 dB, live words at rest only | 1235 | -0.1 (-0.3 to +0.2) | 0.0 (0.0 to 0.0) | +0.2 (-0.3 to +0.8) | 3.2 / 16.4 / 21.7 |
+| 12 dB, or 2 s | 1279 | -0.2 (-0.5 to +0.1) | -0.2 (-0.6 to +0.1) | -0.1 (-1.5 to +1.1) | 1.8 / 3.0 / 10.8 |
+| **12 dB, or 2 s, and 10 dB with words at rest** | 1286 | -0.2 (-0.5 to +0.1) | -0.2 (-0.5 to +0.2) | -0.0 (-1.4 to +1.2) | 1.8 / 2.3 / 10.8 |
+| 10 dB, or 2 s | 1338 | -0.1 (-0.4 to +0.3) | -0.4 (-1.0 to +0.2) | +1.2 (-0.5 to +3.0) | 1.7 / 2.1 / 2.6 |
+| 8 dB, or 3 s | 1324 | -0.0 (-0.3 to +0.3) | -0.2 (-0.8 to +0.3) | +0.5 (-1.7 to +2.7) | 2.3 / 3.0 / 21.8 |
 
-**Not solved:** voices less than 18 dB below the speaker still delay the end by seconds, 28 at most. The finished sentence, and with it auto-answer, then comes late. Its text is complete. The rule changes the word errors by +0.2 points (-0.1 to +0.6).
+Two minutes of each of two calls, both voices in one channel. Share of words wrong:
+
+| | Cut by the live words | Cut by sound |
+|---|---|---|
+| rec05, as recorded | 23.5 | 17.3 |
+| rec05, six voices 10 dB below | 96.2 | 53.3 |
+| rec01, as recorded | 54.1 | 25.9 |
+| rec01, six voices 10 dB below | 95.9 | 49.2 |
+
+**What remains:**
+
+- Voices that are at most 10 dB softer than the speaker can still delay the end by seconds. The longest delay here was 11 s. If they are louder still, only the limit of 28 s ends the sentence, and auto-answer waits for a later one.
+- The better text suffers, too. In rec05 with the six voices Whisper wrote nothing for one sentence of 20 s, and the poor live text stayed.
+- A knock or a cough that is 12 dB louder than the voice ends the sentence 2 s later, although the speaker goes on.
 
 ### A starting prompt with English work words
 
@@ -256,6 +297,8 @@ Limits:
 - The conversation transcripts are not checked by hand, and only six people speak. Compare the models with these numbers, but do not read them as the share of wrong words in a real meeting.
 - One computer. Windows, Linux and Macs without an Apple chip were not measured.
 - Loud voices behind the speaker make a sentence end late, see [Voices in the background](#voices-in-the-background).
+- A soft word right before or behind a sentence, which the gate misses and only the live model hears, is in the live text but not in the sound of the sentence. The better text then drops it.
+- Without headphones the other side comes out of the loudspeakers and into the microphone, and is written a second time as "you". That was so before, but the gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. It was not measured with real loudspeakers.
 
 ## Sources
 
