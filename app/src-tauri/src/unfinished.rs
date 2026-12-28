@@ -100,6 +100,8 @@ impl Unfinished {
     /// one waits for its report there like any other. `private`: meetings stay on this computer now, so this one does
     /// too, whatever it was.
     pub fn recover(&self, meetings: &MeetingStore, private: bool) -> Vec<Meeting> {
+        // Of all stores. The good copy of each is beside it.
+        disk::remove_half_written(&self.dir, |file| file.ends_with(".json"));
         let names = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
         let ids: Vec<String> = names.filter_map(|name| Some(name.strip_prefix(NAME)?.strip_suffix(".json")?.to_string())).collect();
         let back = ids.iter().filter_map(|id| self.recover_one(id, meetings, private)).collect();
@@ -263,6 +265,23 @@ mod tests {
         let mut back: Vec<String> = next.unfinished.recover(&next.meetings, false).into_iter().map(|m| m.id).collect();
         back.sort();
         assert_eq!((back, next.meetings.list().len(), next.copies()), (vec!["first".to_string(), "third".into()], 2, vec![]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_a_killed_run_was_writing_does_not_stay() {
+        let dir = folder("half");
+        let d = run(dir.clone());
+        d.is_going_on(Some(meeting("m", &["one"])));
+        d.unfinished.save().unwrap();
+        for name in ["unfinished-m.json.tmp", "unfinished-old.json.tmp", "meetings.json.tmp", "documents.json.tmp", "other.tmp"] {
+            std::fs::write(dir.join(name), "{\"text\":\"between us").unwrap();
+        }
+        let next = run(dir.clone());
+        assert_eq!(next.unfinished.recover(&next.meetings, false).len(), 1);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["meetings.json", "other.tmp"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

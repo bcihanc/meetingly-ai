@@ -45,6 +45,9 @@ struct Pace {
     retry_max: Duration,
     /// A side that is missing for longer is told to the user. A change of the device takes about this long.
     grace: Duration,
+    /// The same for a device that has just been opened, and nothing was wrong before. Bluetooth headphones need a while
+    /// for their microphone.
+    first: Duration,
     /// A microphone and a tap always deliver something. One that does not for this long is opened again.
     stall: Duration,
     /// A tap without any sound is opened again after `stall`, then after twice that, and so on up to this.
@@ -60,6 +63,7 @@ const PACE: Pace = Pace {
     retry: Duration::from_secs(2),
     retry_max: Duration::from_secs(10),
     grace: Duration::from_secs(3),
+    first: Duration::from_secs(5),
     stall: Duration::from_secs(10),
     again_max: Duration::from_secs(300),
     count: Duration::from_secs(4),
@@ -206,7 +210,7 @@ struct Opened {
     id: String,
     inbox: Arc<Mutex<Inbox>>,
     rate: u32,
-    /// The rate that it named itself.
+    /// The rate that it named itself, when it was asked last.
     named: u32,
     /// It delivers all the time, also silence, and may name a rate that it does not have (a Mac's tap).
     steady: bool,
@@ -218,8 +222,12 @@ struct Opened {
 
 /// What a device is listened to with.
 trait Stream {
-    /// What has gone wrong with it that nobody has reported. `rate`: the one that it said at the opening.
-    fn trouble(&self, _rate: u32) -> Option<String> {
+    /// Whether it has ended without a report.
+    fn is_gone(&self) -> bool {
+        false
+    }
+    /// The rate that it names now, when that can change without a report.
+    fn rate(&self) -> Option<u32> {
         None
     }
 }
@@ -228,8 +236,11 @@ impl Stream for cpal::Stream {}
 
 #[cfg(target_os = "macos")]
 impl Stream for crate::system_tap::SystemTap {
-    fn trouble(&self, rate: u32) -> Option<String> {
-        crate::system_tap::SystemTap::trouble(self, rate)
+    fn is_gone(&self) -> bool {
+        !self.is_alive()
+    }
+    fn rate(&self) -> Option<u32> {
+        crate::system_tap::SystemTap::rate(self)
     }
 }
 
@@ -392,6 +403,8 @@ struct Input {
     heard: Heard,
     /// When a tap without any sound is opened again, and how long that waited.
     again: Option<(Instant, Duration)>,
+    /// After a loss: how many looks the new stream has lasted. None once it has proved itself.
+    after_loss: Option<u32>,
 }
 
 /// What the user should know, with the most urgent first. The toolbar has room for one.
@@ -411,7 +424,7 @@ type Change = (Side, Option<Track>);
 impl Input {
     /// Opens the side for the first time.
     fn new(side: Side, devices: &dyn Devices, pace: &Pace, heard: Heard) -> Input {
-        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard, again: None };
+        let mut input = Input { side, open: None, missing_since: None, refused: None, failed: None, stands_in: false, seen: String::new(), listening: None, heard, again: None, after_loss: None };
         input.look(devices, pace);
         if input.open.is_none() {
             // It is missing for sure, and not only while a device changes.
@@ -425,9 +438,10 @@ impl Input {
         self.side == Side::Microphone || open.steady
     }
 
-    /// Whether the open stream has shown that it works.
+    /// Whether the open stream has shown that it works. One piece of sound is not enough for one that takes the place of a
+    /// lost one: it can be lost at once as well, each time after its first piece.
     fn works(&self, pace: &Pace) -> bool {
-        let Some(open) = &self.open else { return false };
+        let Some(open) = self.open.as_ref().filter(|_| self.after_loss.is_none()) else { return false };
         let inbox = open.inbox.lock().unwrap();
         inbox.counted.is_some() || (!self.always_delivers(open) && inbox.lost.is_none() && inbox.at.elapsed() >= pace.grace)
     }
@@ -435,10 +449,10 @@ impl Input {
     /// Whether the open stream brings nothing more.
     fn is_lost(&self, pace: &Pace) -> bool {
         let Some(open) = &self.open else { return false };
-        let trouble = open.stream.trouble(open.named);
+        let gone = open.stream.is_gone();
         let inbox = open.inbox.lock().unwrap();
-        if let Some(why) = inbox.lost.as_ref().or(trouble.as_ref()) {
-            crate::warn!("audio", "{:?} lost: {why}", self.side);
+        if gone || inbox.lost.is_some() {
+            crate::warn!("audio", "{:?} lost: {}", self.side, inbox.lost.as_deref().unwrap_or("its device is gone"));
             return true;
         }
         let stalled = self.always_delivers(open) && inbox.at.elapsed() >= pace.stall;
@@ -454,6 +468,9 @@ impl Input {
         let mut changed = self.is_lost(pace);
         if changed {
             self.open = None;
+            self.after_loss = Some(0);
+        } else if self.open.is_some() {
+            self.after_loss = self.after_loss.map(|looks| looks + 1).filter(|looks| *looks < 2);
         }
         let wanted = devices.wanted(self.side);
         self.stands_in = wanted.as_ref().is_some_and(|w| w.1);
@@ -510,9 +527,23 @@ impl Input {
         now
     }
 
-    /// With a wrong rate everybody would speak too fast or too slowly, and be written wrong.
+    /// With a wrong rate everybody would speak too fast or too slowly, and be written wrong. The stream stays: a new one
+    /// could go the same way.
     fn has_another_rate(&mut self, pace: &Pace) -> bool {
         let Some(open) = self.open.as_mut().filter(|open| open.steady) else { return false };
+        if let Some(named) = open.stream.rate().filter(|named| *named != open.named) {
+            open.named = named;
+            open.suspected = None;
+            // What has come at the old rate does not count for the new one.
+            let mut inbox = open.inbox.lock().unwrap();
+            inbox.counted = inbox.counted.map(|_| (inbox.at, 0));
+            let other = open.rate != named;
+            if other {
+                crate::info!("audio", "{:?} is at {named} Hz now and not at {}", self.side, open.rate);
+            }
+            open.rate = named;
+            return other;
+        }
         let Some(counted) = open.inbox.lock().unwrap().delivered_rate(pace.count) else { return false };
         let other = (counted != open.rate).then_some(counted);
         if other.is_none() || open.suspected.replace(counted) != other {
@@ -529,7 +560,8 @@ impl Input {
     }
 
     fn is_missing(&self, pace: &Pace) -> bool {
-        self.missing_since.is_some_and(|since| since.elapsed() >= pace.grace) && !self.works(pace)
+        let limit = if self.open.is_some() && self.after_loss.is_none() { pace.first } else { pace.grace };
+        self.missing_since.is_some_and(|since| since.elapsed() >= limit) && !self.works(pace)
     }
 
     /// What the user should know about this side, and can do.
@@ -1079,8 +1111,12 @@ pub(crate) mod tests {
         steady: bool,
         /// Why a device cannot be opened.
         unanswered: bool,
-        /// Of all devices.
+        /// Of all devices, at the opening.
         rate: Rate,
+        /// What an open stream says of its rate later on.
+        settles: Option<u32>,
+        /// The devices are gone, and nobody reports it.
+        gone: bool,
         /// How often each was tried.
         tries: HashMap<&'static str, usize>,
     }
@@ -1104,8 +1140,11 @@ pub(crate) mod tests {
     struct FakeStream(Arc<Mutex<Desk>>, Arc<Mutex<Inbox>>);
 
     impl Stream for FakeStream {
-        fn trouble(&self, rate: u32) -> Option<String> {
-            (self.0.lock().unwrap().rate != Rate(rate)).then(|| "another rate".into())
+        fn is_gone(&self) -> bool {
+            self.0.lock().unwrap().gone
+        }
+        fn rate(&self) -> Option<u32> {
+            self.0.lock().unwrap().settles
         }
     }
 
@@ -1152,6 +1191,7 @@ pub(crate) mod tests {
         retry: Duration::from_millis(20),
         retry_max: Duration::from_millis(40),
         grace: Duration::from_millis(100),
+        first: Duration::from_millis(100),
         stall: Duration::from_secs(60),
         again_max: Duration::from_secs(60),
         count: Duration::from_millis(100),
@@ -1611,15 +1651,84 @@ pub(crate) mod tests {
         assert!(t.notice().unwrap().contains("start it again"), "{:?}", t.notice());
     }
 
+    #[test]
+    fn a_tap_whose_rate_settles_after_the_opening_is_kept_and_heard_at_the_right_speed() {
+        // It names one rate when it is made and another one once sound runs. Every new tap would do the same.
+        let devices = FakeDevices::default();
+        *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "built-in", output: "speakers", steady: true, ..Default::default() };
+        let mut input = Input::new(Side::System, &devices, &QUICK, Heard::default());
+        devices.desk.lock().unwrap().settles = Some(24_000);
+        let mut changes = 0;
+        for _ in 0..50 {
+            input.open.as_ref().unwrap().inbox.lock().unwrap().take_in([0.1].into_iter());
+            changes += usize::from(input.look(&devices, &QUICK).is_some_and(|(_, track)| track.is_some()));
+        }
+        let tries = devices.desk.lock().unwrap().tries["speakers"];
+        assert_eq!((tries, changes, input.open.as_ref().unwrap().rate), (1, 1, 24_000));
+    }
+
+    #[test]
+    fn a_tap_whose_device_is_gone_is_made_again() {
+        let devices = FakeDevices::default();
+        let mut input = system_input(&devices);
+        devices.desk.lock().unwrap().gone = true;
+        assert!(input.look(&devices, &QUICK).is_some_and(|(_, track)| track.is_some()));
+        devices.desk.lock().unwrap().gone = false;
+        assert!(input.look(&devices, &QUICK).is_none());
+        let tries = devices.desk.lock().unwrap().tries["speakers"];
+        assert_eq!(tries, 2);
+    }
+
+    #[test]
+    fn a_device_has_more_time_for_its_first_sound_than_after_a_loss() {
+        // Bluetooth headphones: their microphone is open, and the first piece takes seconds.
+        let pace = Pace { grace: Duration::from_millis(50), first: Duration::from_secs(20), ..QUICK };
+        let devices = FakeDevices::default();
+        *devices.desk.lock().unwrap() = Desk { devices: ALL.iter().map(|id| (*id, true)).collect(), input: "airpods-mic", output: "airpods", dead: vec!["airpods-mic"], ..Default::default() };
+        let mut input = Input::new(Side::Microphone, &devices, &pace, Heard::default());
+        std::thread::sleep(pace.grace * 2);
+        input.look(&devices, &pace);
+        assert!(input.trouble(&pace).is_none());
+        input.open.as_ref().unwrap().inbox.lock().unwrap().report(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+        input.look(&devices, &pace);
+        std::thread::sleep(pace.grace * 2);
+        assert!(input.trouble(&pace).is_some_and(|(trouble, _)| trouble == Trouble::MicrophoneMissing));
+    }
+
+    #[test]
+    fn a_side_that_is_lost_at_every_second_look_is_told_too() {
+        let devices = FakeDevices::default();
+        let mut input = system_input(&devices);
+        for _ in 0..8 {
+            assert!(input.look(&devices, &QUICK).is_none(), "it is there");
+            input.open.as_ref().unwrap().inbox.lock().unwrap().report(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+            assert!(input.look(&devices, &QUICK).is_some(), "it is opened again");
+            std::thread::sleep(QUICK.grace / 4);
+        }
+        assert!(input.trouble(&QUICK).is_some_and(|(trouble, _)| trouble == Trouble::OtherSideMissing));
+        for _ in 0..2 {
+            input.look(&devices, &QUICK);
+        }
+        assert!(input.trouble(&QUICK).is_none(), "it has lasted");
+    }
+
     #[tokio::test]
-    async fn a_stream_whose_rate_changes_without_a_word_is_opened_again() {
-        let t = listen("system", "", QUICK, &ALL).unwrap();
-        t.is_on(&["speakers"]).await;
-        t.desk(|desk| desk.rate = Rate(24_000));
-        until("another opening", || t.devices.desk.lock().unwrap().tries["speakers"] >= 2).await;
-        let tries = t.devices.desk.lock().unwrap().tries["speakers"];
-        tokio::time::sleep(QUICK.look * 5).await;
-        assert_eq!((t.open(), t.devices.desk.lock().unwrap().tries["speakers"]), (vec!["speakers"], tries), "once is enough");
+    async fn a_side_that_opens_sounds_and_is_lost_again_and_again_is_told() {
+        for (id, line) in [("speakers", "The other side is not heard"), ("built-in", "Your microphone is not heard")] {
+            let t = listen("both", "", QUICK, &ALL).unwrap();
+            t.is_on(&["built-in", "speakers"]).await;
+            // One loss is nothing to tell. That is how a device changes.
+            t.breaks(id);
+            until("another opening", || t.devices.desk.lock().unwrap().tries[id] == 2).await;
+            tokio::time::sleep(QUICK.grace * 3).await;
+            assert!(t.notices.lock().unwrap().iter().all(Option::is_none), "{id}");
+            t.desk(|desk| desk.breaking = vec![id]);
+            t.breaks(id);
+            t.says(line).await;
+            assert_eq!(t.hears.lock().unwrap().last(), Some(&(id != "speakers")));
+            t.desk(|desk| desk.breaking = vec![]);
+            until("all well", || t.notice().is_none()).await;
+        }
     }
 
     #[test]

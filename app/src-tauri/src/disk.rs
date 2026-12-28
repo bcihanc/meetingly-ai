@@ -35,13 +35,28 @@ pub fn close_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A new copy has the name of its file and this, until it is complete.
+const HALF: &str = ".tmp";
+
+/// Removes the new copies that a run of the app left behind when it was killed in the middle of a write. They can hold
+/// words of a private meeting, and nobody reads them. `is_ours`: by the name of the file itself.
+pub fn remove_half_written(dir: &Path, is_ours: impl Fn(&str) -> bool) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().strip_suffix(HALF).is_some_and(&is_ours) {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                crate::warn!("disk", "a half written file could not be removed: {e}");
+            }
+        }
+    }
+}
+
 /// Puts this content in the place of the file, in one step. When that fails, the file is as it was.
 pub fn replace(file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         if access == Access::Private { create_private_dir(dir)? } else { std::fs::create_dir_all(dir)? }
     }
     let mut name = file.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    name.push(HALF);
     let tmp = file.with_file_name(name);
     // One that an earlier try left behind keeps its rights.
     let _ = std::fs::remove_file(&tmp);
