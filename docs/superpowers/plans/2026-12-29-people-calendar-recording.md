@@ -110,12 +110,12 @@ In `app/src/windows/`: `AskWindow.tsx`; in `panel/`: `Player.tsx`, `People.tsx`,
 
 **Interfaces:**
 - Consumes: `on_sound` (Task 2).
-- Produces: `Recordings::new(dir)` with `sound(&self, id, pcm16)`, `close(&self, id)`, `async pack(&self, id) -> Result<(), String>` (WAV to `sound.m4a`), `async other_side(&self, id) -> Result<Vec<f32>, String>` (right channel at 16 kHz from whichever file is there), `files(&self, id) -> Files { sound: Option<PathBuf>, video: Option<PathBuf> }`, `delete(&self, id, What::Picture | What::All)`, `bytes(&self) -> u64`, `tidy(&self, &MeetingStore)`; setting `keepRecordings: boolean`, default true, not synced; feature `recordings`.
+- Produces: `Recordings::new(dir)` with `sound(&self, id, pcm16)`, `close(&self, id)`, `async pack(&self, id) -> Result<(), String>` (WAV to `sound.m4a`), `async other_side(&self, id) -> Result<Vec<f32>, String>` (right channel at 16 kHz from whichever file is there), `files(&self, id) -> Files { sound: Option<PathBuf>, video: Option<PathBuf> }`, `delete(&self, id, What::Picture | What::All)`, `bytes(&self) -> u64`, `tidy(&self, &MeetingStore)`; setting `keepRecordings: boolean`, default true, not synced; feature `recordings`; `ended(&self, id, Stage::People | Stage::Report)`, after both of which the sound goes when the setting is off. Until Task 6 the app reports `Stage::People` at once.
 
 - [ ] **Step 1:** Tests: sound of 3 s gives a file whose length is 3 s; a file that was cut off by a kill (no `close`) is read up to its last whole second; `pack` keeps the length within 100 ms, both channels stay apart, and the WAV file is gone after it and only then; a discarded session leaves no folder; `tidy` packs what a crash left and deletes folders without a meeting; folder and files are readable by the user only; a write that fails sets `Cause::Storage` once, stops the sound and leaves the transcript alone; an id with `/` or `..` is refused.
 - [ ] **Step 2:** Tests for `keepRecordings` off: the sound is there until people (Task 6) and report have ended, whatever their result, also for a meeting without endpoint and a private one without private model, and is gone then.
 - [ ] **Step 3:** Implement. Writes go through one thread, so that a slow disk never holds up the capture. `pack` runs `/usr/bin/afconvert -f m4af -d aac -b 48000` and checks the length before it deletes.
-- [ ] **Step 4:** `finish` closes the file before the meeting is stored. A practice and the smoke run keep nothing. Gate, commit.
+- [ ] **Step 4:** `finish` closes the file before the meeting is stored. A practice keeps nothing. A smoke run is a session like any other: with `IGPT_SMOKE_FINISH` its sound stays, and a discarded one leaves nothing. Gate, commit.
 
 ### Task 4: Listening and deleting
 
