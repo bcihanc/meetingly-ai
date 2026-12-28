@@ -952,3 +952,48 @@ async fn a_check_counts_indirect_requests_and_questions_without_a_mark() {
     assert!(asked.contains("Only checking that the call works does not count, such as \"Can you hear me?\""), "{asked}");
     assert!(asked.contains("what the screen shows, or a request for the recording, does count"), "{asked}");
 }
+
+#[tokio::test]
+async fn a_question_typed_while_an_answer_begins_is_refused_and_not_swallowed() {
+    let h = setup("always");
+    h.hear("What is your price?");
+    tick().await;
+    assert_eq!(h.calls(), 1);
+    assert!(!h.chat.send_typed("And in dollars?"), "the page keeps it");
+    assert!(!h.chat.send_typed("  "));
+    h.finish_last("Ten.");
+    tick().await;
+    assert!(h.chat.send_typed("And in dollars?"));
+    tick().await;
+    assert_eq!((h.calls(), h.last_heard().as_str()), (2, "And in dollars?"));
+    assert!(!h.chat.send_typed("Hello?"), "one answer at a time");
+    h.finish_last("Eleven.");
+    tick().await;
+    assert_eq!(h.shown.lock().unwrap().iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["What is your price?", "Ten.", "And in dollars?", "Eleven."]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_that_arrive_while_the_check_before_them_ends_are_checked_too() {
+    for round in 0..500 {
+        let h = setup("questions");
+        // The first check ends without a request, because there is no model in this moment. Somebody speaks meanwhile.
+        assert!(h.chat.hear(&h.them("The first sentence.")));
+        h.allowed.store(false, Ordering::SeqCst);
+        let ends = tokio::spawn(h.chat.clone().drain());
+        while h.chat.state.lock().unwrap().queued.is_some() {
+            std::hint::spin_loop();
+        }
+        h.allowed.store(true, Ordering::SeqCst);
+        assert!(h.chat.hear(&h.them("What is your price?")));
+        // At once, on this thread, up to the request that never ends.
+        let _ = tokio::time::timeout(Duration::ZERO, h.chat.clone().drain()).await;
+        ends.await.unwrap();
+        for waited in 0.. {
+            if h.calls() == 1 {
+                break;
+            }
+            assert!(waited < 1000, "round {round}: nobody checks the second sentence");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}

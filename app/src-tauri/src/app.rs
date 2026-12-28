@@ -585,6 +585,14 @@ impl App {
                     let _ = chat.screenshot(None).await;
                 });
             }
+            "listen" if self.session.state()["finishing"] == true => {
+                self.notices.set(Cause::Shortcut, Some(t("The last meeting is still being saved. Try again in a moment.")));
+                let notices = self.notices.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    notices.set(Cause::Shortcut, None);
+                });
+            }
             "listen" => match self.session.status().as_str() {
                 "idle" => {
                     w.show_panel("transcript", false);
@@ -1041,11 +1049,8 @@ impl App {
             }
             "audio:devices" => Ok(serde_json::to_value(audio_capture::list_inputs()).unwrap_or(json!([]))),
             "chat:history" => Ok(serde_json::to_value(self.chat.history()).unwrap_or(json!([]))),
-            "chat:send" => {
-                // Fire and forget: the reply streams back through events.
-                tauri::async_runtime::spawn(self.chat.clone().send(s(0), None));
-                ok
-            }
+            // The reply streams back through events.
+            "chat:send" => Ok(json!(self.chat.send_typed(&s(0)))),
             "chat:answer-last" => Ok(json!(self.chat.clone().answer_last().await)),
             "chat:clear" => {
                 self.chat.clear();

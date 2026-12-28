@@ -73,6 +73,12 @@ impl Open {
     fn new(from: usize, now: usize, speaker: f32) -> Open {
         Open { from, to: now, strong: [now; BACKGROUND.len()], loudest: 0.0, speaker, sure: 0 }
     }
+
+    /// How loud the speaker is for what goes on behind this sentence: the one of this sentence, or when it was only a
+    /// murmur the one before. A laugh does not count any more when somebody has spoken since.
+    fn reference(&self) -> f32 {
+        if self.sure >= SURE_FRAMES { self.loudest } else { self.speaker }
+    }
 }
 
 pub struct SpeechGate {
@@ -210,7 +216,7 @@ impl SpeechGate {
             let at = self.quietest(strong);
             self.clear = open.sure >= SURE_FRAMES;
             self.cut = false;
-            self.open = Some(Open::new(at, self.now, open.speaker.max(open.loudest)));
+            self.open = Some(Open::new(at, self.now, open.reference()));
             return self.give(open.from, at);
         }
         if self.now - open.from >= LONGEST { self.cut() } else { GateEvent::Nothing }
@@ -247,7 +253,7 @@ impl SpeechGate {
             self.open = Some(open);
         } else if open.to > at {
             // Only somebody in the background goes on.
-            self.open = Some(Open { to: open.to, ..Open::new(at, self.now, open.speaker.max(open.loudest)) });
+            self.open = Some(Open { to: open.to, ..Open::new(at, self.now, open.reference()) });
         }
         self.give(from, at)
     }
@@ -438,6 +444,20 @@ mod tests {
             }
         }
         assert_eq!(clear, [true, false, false]);
+    }
+
+    #[test]
+    fn a_laugh_a_while_ago_does_not_make_a_soft_answer_unclear() {
+        // The murmur of the room never stops, so the gate stays open. The answer is 17 dB softer than the laugh, and 9 dB
+        // softer than the one who asked.
+        let mut g = fine_gate();
+        let mut clear = vec![];
+        for frame in sound(&[(1600, 0.5), (2400, 0.01), (3200, 0.2), (2400, 0.01), (800, 0.07), (2400, 0.01)]).chunks(FRAME) {
+            if matches!(g.push(frame), GateEvent::Ended { .. }) {
+                clear.push(g.was_clear());
+            }
+        }
+        assert_eq!(clear, [true, true, true]);
     }
 
     #[test]

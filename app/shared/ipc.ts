@@ -75,8 +75,11 @@ export interface InvokeMap {
   "session:last-utterance": () => Utterance | null
 
   "chat:history": () => ChatMessage[]
-  /** Streams the reply through chat:chunk / chat:message events. */
-  "chat:send": (text: string) => void
+  /**
+   * Streams the reply through chat:chunk / chat:message events. False when another answer has just begun: then the
+   * question was not taken (Rust app).
+   */
+  "chat:send": (text: string) => boolean | void
   /** Answer the last thing heard in the meeting right now, whatever the hands-free setting. */
   "chat:answer-last": () => boolean
   "chat:clear": () => void

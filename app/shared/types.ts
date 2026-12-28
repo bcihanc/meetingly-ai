@@ -391,6 +391,8 @@ export interface Notices {
   storage?: string
   /** A damaged file was set aside. Stays until app:notice-seen. */
   damaged?: string
+  /** Why a shortcut did nothing, for a moment. */
+  shortcut?: string
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. */
   sound?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */

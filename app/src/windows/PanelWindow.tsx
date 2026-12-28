@@ -368,7 +368,8 @@ function Answers({ listening, handsFree, aiReady }: { listening: boolean; handsF
   const send = (text: string) => {
     if (!text.trim() || busy) return
     setInput("")
-    void api.invoke("chat:send", text)
+    // An auto-answer can begin in the same moment. The text then waits in the field.
+    void api.invoke("chat:send", text).then((taken) => taken === false && setInput((now) => now || text))
     inputRef.current?.focus()
   }
 

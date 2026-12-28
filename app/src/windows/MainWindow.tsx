@@ -48,7 +48,9 @@ export function MainWindow() {
     run(async () => {
       // Every finished session becomes a meeting and a .txt in Documents/Meetingly; the panel opens on the meeting.
       const meeting = await api.invoke("session:finish")
-      if (meeting) await api.invoke("meetings:show", meeting.id)
+      if (meeting) return api.invoke("meetings:show", meeting.id)
+      // There is no meeting either when the X was pressed while Finish waited. That needs no words.
+      if ((await api.invoke("session:state")).heard === false) throw new Error(t("Nothing was heard, so no meeting was saved."))
     })
   const screenshot = () =>
     run(async () => {
@@ -99,7 +101,7 @@ export function MainWindow() {
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
 
-  const line = error ?? notices.storage ?? session.notice ?? notices.sound ?? notices.damaged ?? updateNotice
+  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.damaged ?? updateNotice
 
   return (
     <div ref={ref} className="inline-block p-1">

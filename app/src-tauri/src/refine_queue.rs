@@ -59,6 +59,13 @@ impl RefineQueue {
         id
     }
 
+    /// For an utterance that has nothing to wait for. One that another thread is handing on, or that waited behind it, comes
+    /// first.
+    pub fn pass(&self, final_text: FinalText) {
+        let _turn = self.turn();
+        (self.emit)(final_text, false);
+    }
+
     fn add(self: &Arc<Self>, waiting: Waiting) -> u32 {
         loop {
             let oldest = {
@@ -299,6 +306,31 @@ mod tests {
         q.resolve(next, "two");
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(*out.lock().unwrap(), vec!["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn one_with_nothing_to_wait_for_does_not_overtake_those_that_are_just_given_up() {
+        let out = Arc::new(Mutex::new(vec![]));
+        let sink = out.clone();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let emit: Emit = Arc::new(move |f: FinalText, _| {
+            if f.text == "a" {
+                let _ = started.send(());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            sink.lock().unwrap().push(f.text);
+        });
+        let q = RefineQueue::with(emit, Duration::from_millis(5000), 4);
+        let first = q.hold(fin(1, ""));
+        q.hold_behind(fin(1, "a"));
+        q.hold_behind(fin(1, "b"));
+        let timer = q.clone();
+        let giving_up = std::thread::spawn(move || timer.give_up(first));
+        has_started.recv().unwrap();
+        assert!(!q.has_wordless(Some(1)), "a new one sees nothing to wait for");
+        q.pass(fin(1, "c"));
+        giving_up.join().unwrap();
+        assert_eq!(*out.lock().unwrap(), ["", "a", "b", "c"]);
     }
 
     #[tokio::test]

@@ -218,6 +218,10 @@ impl ReportGenerator {
     /// Make report, or try again: starts it and returns; the page hears of the result through meetings:changed.
     pub fn make(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let meeting = self.recorded(id).ok_or_else(|| t("This meeting could not be found."))?;
+        // It was finished in the moment of the press. A new try begins with throwing the old one away.
+        if has_report(&meeting) {
+            return Ok(());
+        }
         let writer = self.writer_for(&meeting)?;
         // Unless it is being written already.
         let Some(claim) = self.running.claim(id) else { return Ok(()) };
@@ -469,9 +473,10 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(server.requests().len(), 1);
         assert_eq!(meetings.get("m1").unwrap().title, "Weekly sync");
-        // Done: it can be made again.
+        // Done. A press that comes too late does not throw it away.
         reports.make("m1").unwrap();
-        until(|| server.requests().len() == 2 && done()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(done() && server.requests().len() == 1);
     }
 
     /// "m1" as a private meeting with this transcript, a main endpoint that must stay silent, and a private model.

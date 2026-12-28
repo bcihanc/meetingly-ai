@@ -310,15 +310,40 @@ impl ChatService {
 
     /// `send` with its own transcript window: `minutes`, or the setting when None.
     pub async fn ask(self: Arc<Self>, text: String, prompt: Option<String>, minutes: Option<u32>) {
-        let trimmed = text.trim().to_string();
-        if trimmed.is_empty() || self.is_busy() {
-            return;
+        if let Some(shown) = self.take_turn(&text) {
+            self.answer_typed(shown, prompt, minutes).await;
         }
-        self.supersede_probe();
-        let shown = self.push(None, None, "user", "text", trimmed.clone());
+    }
+
+    /// A question from the page. False when another answer has just begun: nothing was taken, and the page keeps the text.
+    pub fn send_typed(self: &Arc<Self>, text: &str) -> bool {
+        let shown = self.take_turn(text);
+        let taken = shown.is_some();
+        if let Some(shown) = shown {
+            tauri::async_runtime::spawn(self.clone().answer_typed(shown, None, None));
+        }
+        taken
+    }
+
+    /// Shows the user's question. In one step with the look at `busy`, because an auto-answer can begin at any moment.
+    fn take_turn(&self, text: &str) -> Option<ChatMessage> {
+        let text = text.trim();
+        {
+            let mut st = self.state.lock().unwrap();
+            if text.is_empty() || st.busy {
+                return None;
+            }
+            Self::supersede_probe_locked(&mut st);
+            st.busy = true;
+        }
+        self.events.emit("busy", &json!(true));
+        Some(self.push(None, None, "user", "text", text.to_string()))
+    }
+
+    async fn answer_typed(self: Arc<Self>, shown: ChatMessage, prompt: Option<String>, minutes: Option<u32>) {
         let prompt = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
         let quick = prompt.is_some();
-        self.clone().reply(prompt.unwrap_or(trimmed), "text", shown.session, Some(&shown.id), None, quick, false, minutes).await;
+        self.clone().reply(prompt.unwrap_or(shown.text), "text", shown.session, Some(&shown.id), None, quick, false, minutes).await;
         self.drain_soon();
     }
 
@@ -434,33 +459,46 @@ impl ChatService {
             st.draining = true;
         }
         loop {
-            let next = {
+            let (text, session, may_decline) = {
                 let mut st = self.state.lock().unwrap();
-                if st.queued.is_none() || st.busy || self.deps.session.is_idle() {
-                    break;
+                match self.next_to_check(&mut st) {
+                    Some(next) => next,
+                    None => {
+                        // Under the same lock as the look at the queue: whoever fills it from now on is not turned away.
+                        st.draining = false;
+                        return;
+                    }
                 }
-                // A half-sentence left unanswered just before is checked together with what followed it.
-                let held = Self::held_fragment(&st);
-                st.parts = if held.is_some() { st.fragment.as_ref().map_or(1, |f| f.parts) + 1 } else { 1 };
-                let queued = st.queued.take().unwrap_or_default();
-                let next = match &held {
-                    Some(h) => tail_chars(&format!("{h} {queued}"), FRAGMENT_MAX_CHARS),
-                    None => queued,
-                };
-                st.fragment = None;
-                let mode = self.deps.settings.auto_answer();
-                if mode == "off" || !self.can_auto_answer() {
-                    break;
-                }
-                // Answered while it waited in the queue; or a short leftover with no half-sentence to complete.
-                if Self::just_answered(&st, &next) || (held.is_none() && letter_count(&next) < AUTO_ANSWER_MIN_LETTERS) {
-                    continue;
-                }
-                (next, st.session, mode == "questions")
             };
-            self.clone().answer_utterance(next.0, next.1, next.2).await;
+            self.clone().answer_utterance(text, session, may_decline).await;
         }
-        self.state.lock().unwrap().draining = false;
+    }
+
+    /// What was heard and is to be checked now: the words, their session, and whether the model may decline.
+    fn next_to_check(&self, st: &mut State) -> Option<(String, u64, bool)> {
+        loop {
+            if st.queued.is_none() || st.busy || self.deps.session.is_idle() {
+                return None;
+            }
+            // A half-sentence left unanswered just before is checked together with what followed it.
+            let held = Self::held_fragment(st);
+            st.parts = if held.is_some() { st.fragment.as_ref().map_or(1, |f| f.parts) + 1 } else { 1 };
+            let queued = st.queued.take().unwrap_or_default();
+            let next = match &held {
+                Some(h) => tail_chars(&format!("{h} {queued}"), FRAGMENT_MAX_CHARS),
+                None => queued,
+            };
+            st.fragment = None;
+            let mode = self.deps.settings.auto_answer();
+            if mode == "off" || !self.can_auto_answer() {
+                return None;
+            }
+            // Answered while it waited in the queue; or a short leftover with no half-sentence to complete.
+            if Self::just_answered(st, &next) || (held.is_none() && letter_count(&next) < AUTO_ANSWER_MIN_LETTERS) {
+                continue;
+            }
+            return Some((next, st.session, mode == "questions"));
+        }
     }
 
     fn drain_soon(self: &Arc<Self>) {

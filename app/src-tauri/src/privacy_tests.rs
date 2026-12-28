@@ -102,10 +102,13 @@ impl World {
     }
 
     /// Presses the report button and waits until the report is written, or has failed. The button does nothing while
-    /// the report before it still ends.
+    /// the report before it still ends, and there is none for a meeting that has one, so the old one goes first.
     async fn make_report(&self) -> Meeting {
         let id = self.private_meeting().id;
         until("the end of the report before", || !self.reports.is_running(&id)).await;
+        if self.private_meeting().summary.is_some() {
+            self.meetings.update(&id, true, |m| m.summary = None);
+        }
         self.reports.make(&id).unwrap();
         until("the end of the report", || !self.reports.is_running(&id)).await;
         self.private_meeting()
@@ -438,6 +441,7 @@ async fn a_running_report_keeps_the_private_model_it_began_with() {
 
     // Removed: the button says what is missing, and nothing goes anywhere else.
     w.settings.update(&json!({ "privateModel": Value::Null }), Origin::Local);
+    w.meetings.update("p", true, |m| m.summary = None);
     assert!(w.reports.make("p").is_err());
     assert!(main.requests().is_empty());
 }
