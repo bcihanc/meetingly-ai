@@ -1866,7 +1866,7 @@ pub(crate) mod tests {
         }
         async fn connect(&self) -> Result<(), String> {
             self.0.notified().await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
             Err("stopped".into())
         }
         fn send_audio(&self, _pcm16: &[u8]) {}
@@ -1892,7 +1892,9 @@ pub(crate) mod tests {
                 _ => drop(r.session.cancel()),
             }
             assert_eq!(starting.await.unwrap().unwrap_err(), "Cancelled.", "{way}");
-            assert!(began.elapsed() < Duration::from_millis(400), "it does not wait for the engine");
+            // The start answers before the session has ended.
+            r.is_over().await;
+            assert!(began.elapsed() < Duration::from_secs(10), "it does not wait for the engine");
             assert_eq!((r.practice.state()["phase"].as_str(), r.session.status().as_str()), (Some("idle"), "idle"), "{way}");
             assert_eq!(r.practice.state()["error"].as_str(), (way == "End now").then_some(NOTHING_SAID));
             assert!(r.main.requests().is_empty());

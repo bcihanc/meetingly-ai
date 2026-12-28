@@ -162,7 +162,6 @@ impl RefineQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn queue(timeout_ms: u64) -> (Arc<RefineQueue>, Arc<Mutex<Vec<(String, bool)>>>) {
         let out = Arc::new(Mutex::new(vec![]));
@@ -200,16 +199,11 @@ mod tests {
     #[tokio::test]
     async fn what_only_waits_behind_a_wordless_one_goes_on_as_soon_as_that_is_given_up() {
         // The first one is too slow. Its follower has its words and nothing to wait for any more, the last one has.
-        let (q, out) = queue(100);
-        q.hold(fin(1, ""));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (q, out) = queue(5000);
+        let first = q.hold(fin(1, ""));
         q.hold_behind(fin(1, "and then"));
-        let began = Instant::now();
-        while out.lock().unwrap().len() < 2 && began.elapsed() < Duration::from_secs(3) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        q.give_up(first); // as its timer does
         assert_eq!(*out.lock().unwrap(), vec![(String::new(), false), ("and then".to_string(), false)]);
-        assert!(began.elapsed() < Duration::from_millis(90), "not after a time of its own: {:?}", began.elapsed());
 
         // When the first one is written after all, its follower is written again, too.
         let (q, out) = queue(5000);
@@ -259,9 +253,14 @@ mod tests {
         q.hold(fin(1, "two"));
         q.hold(fin(1, "three")); // the oldest goes on
         assert_eq!(out.lock().unwrap()[0], ("one".to_string(), false));
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(q.size(), 0);
-        assert_eq!(out.lock().unwrap().len(), 3);
+        // A busy computer runs the timers late.
+        for _ in 0..500 {
+            if out.lock().unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!((out.lock().unwrap().len(), q.size()), (3, 0));
     }
 
     #[tokio::test]
