@@ -24,6 +24,8 @@ const SILENCE_RMS: f64 = 1e-4;
 const HISTORY_MS: usize = 40_000;
 /// The model writes a word only after it has heard this much more (ATT_CONTEXT_RIGHT in engine.rs).
 const LOOKAHEAD: usize = 480 * super::history::SAMPLE_RATE / 1000;
+/// Its text is read after each block. With chunks of 100 ms a block has at most this many samples.
+const READ_EVERY: usize = 3200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -57,8 +59,11 @@ pub struct Segmenter<E: Engine> {
     prev_end: usize,
     first_text: Option<usize>,
     gate: Option<SpeechGate>,
-    /// Only with a gate: how the words of the open sentence grew, each time with the samples heard until then.
-    written: Vec<(usize, String)>,
+    /// Only with a gate: how many words the open sentence had, each time with the samples heard until then.
+    written: Vec<(usize, usize)>,
+    /// With so many words the model's text begins that are in a sentence given out already. After a cut the model goes
+    /// on in its text, because it never changes a word that it has written.
+    given: usize,
     pub stats: Stats,
 }
 
@@ -87,6 +92,7 @@ impl<E: Engine> Segmenter<E> {
             first_text: None,
             gate: None,
             written: vec![],
+            given: 0,
             stats: Stats::default(),
         }
     }
@@ -165,6 +171,7 @@ impl<E: Engine> Segmenter<E> {
     /// Tells what the model has written since the last time.
     fn read_words(&mut self, out: &mut Vec<Event>) -> Result<(), String> {
         let text = self.asr.text()?;
+        let text = self.own_words(text);
         if text != self.text {
             if self.text.is_empty() && !text.is_empty() {
                 self.utterance_start_ms = self.audio_ms;
@@ -172,7 +179,7 @@ impl<E: Engine> Segmenter<E> {
             }
             self.text = text;
             if let (Some(_), Some(h)) = (&self.gate, &self.history) {
-                self.written.push((h.total, self.text.clone()));
+                self.written.push((h.total, self.text.split_whitespace().count()));
             }
             self.last_change_ms = self.audio_ms;
             if self.text.is_empty() {
@@ -186,31 +193,48 @@ impl<E: Engine> Segmenter<E> {
         Ok(())
     }
 
-    /// The gate has ended a sentence. The model begins again, so that its words belong to one sentence only. When
-    /// somebody still speaks, it hears once more what came behind the end.
-    fn end_by_sound(&mut self, audio: Range<usize>, out: &mut Vec<Event>) -> Result<(), String> {
-        let (Some(gate), Some(h)) = (&self.gate, &self.history) else { return Ok(()) };
-        let (goes_on, cut, clear, heard) = (gate.is_open(), gate.was_cut(), gate.was_clear(), h.total);
-        let mut text = self.asr.finalize()?;
-        self.asr.begin()?;
-        if goes_on && audio.end + LOOKAHEAD < heard {
-            // By then it had written what was said before the cut, and nothing of what came behind it.
-            text = self.written.iter().rev().find(|(at, _)| *at <= audio.end + LOOKAHEAD).map(|(_, text)| text.clone()).unwrap_or_default();
+    /// The model's text without the words of the sentences before.
+    fn own_words(&mut self, text: String) -> String {
+        if self.given == 0 {
+            return text;
         }
+        self.given = self.given.min(text.split_whitespace().count());
+        text.split_whitespace().skip(self.given).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The gate has ended a sentence. When nobody speaks any more, the model begins again. Otherwise it goes on, and the
+    /// moment at which it wrote a word tells to which sentence the word belongs.
+    fn end_by_sound(&mut self, audio: Range<usize>, out: &mut Vec<Event>) -> Result<(), String> {
+        let Some((goes_on, cut, clear)) = self.gate.as_ref().map(|gate| (gate.is_open(), gate.was_cut(), gate.was_clear())) else { return Ok(()) };
+        let (text, rest, behind, given) = if goes_on {
+            let by = audio.end + LOOKAHEAD + READ_EVERY;
+            let words: Vec<&str> = self.text.split_whitespace().collect();
+            let mine = self.written.iter().rev().find(|(at, _)| *at < by).map_or(0, |(_, words)| *words).min(words.len());
+            let behind = self.written.iter().filter(|(_, words)| *words > mine).map(|(at, words)| (*at, words - mine)).collect();
+            (words[..mine].join(" "), words[mine..].join(" "), behind, self.given + mine)
+        } else {
+            let all = self.asr.finalize()?;
+            self.asr.begin()?;
+            (self.own_words(all), String::new(), vec![], 0)
+        };
         // Words that were there so early were said before the gate opened, too softly for it.
         let soft = self.first_text.filter(|first| *first < audio.start + LOOKAHEAD);
         let start = soft.map_or(audio.start, |first| utterance_window(audio.end, self.prev_end, Some(first)).0.max(self.prev_end).min(audio.start));
-        let sound = h.slice16(start, audio.end);
-        let behind = if goes_on { h.slice(audio.end, heard) } else { vec![] };
+        let sound = self.history.as_ref().map(|h| h.slice16(start, audio.end));
         self.forget_sentence(audio.end);
+        self.given = given;
         self.stats.utterances += 1;
-        out.push(Event::Final { channel: self.channel, text, speech_final: !cut, audio: Some(sound), clear: Some(clear) });
+        out.push(Event::Final { channel: self.channel, text, speech_final: !cut, audio: sound, clear: Some(clear) });
         if goes_on {
             out.push(Event::Speaking { channel: self.channel });
-            for block in behind.chunks(BLOCK_SAMPLES) {
-                self.feed(block)?;
-            }
-            self.read_words(out)?;
+        }
+        if !rest.is_empty() {
+            self.first_text = behind.first().map(|(at, _): &(usize, usize)| *at);
+            self.written = behind;
+            self.utterance_start_ms = self.audio_ms;
+            self.last_partial_ms = self.audio_ms;
+            self.text = rest;
+            out.push(Event::Partial { channel: self.channel, text: self.text.clone() });
         }
         Ok(())
     }
@@ -218,6 +242,7 @@ impl<E: Engine> Segmenter<E> {
     fn forget_sentence(&mut self, end: usize) {
         self.text.clear();
         self.written.clear();
+        self.given = 0;
         self.utterance_start_ms = -1.0;
         self.first_text = None;
         self.prev_end = end;
@@ -255,6 +280,7 @@ impl<E: Engine> Segmenter<E> {
         }
         let text = self.asr.finalize()?;
         self.asr.begin()?;
+        let text = self.own_words(text);
         let had_words = !self.text.is_empty();
         let mut audio = None;
         let mut end = 0;
@@ -533,6 +559,7 @@ mod gate_tests {
     #[derive(Default)]
     struct Listener {
         heard: Vec<i16>,
+        fed: usize,
         broken: bool,
     }
     impl Listener {
@@ -554,6 +581,7 @@ mod gate_tests {
     impl Engine for Listener {
         fn feed(&mut self, pcm: &[f32]) -> Result<(), String> {
             self.heard.extend(pcm.iter().map(|x| (x.abs() * 32768.0).round() as i16));
+            self.fed += pcm.len();
             if self.broken { Err("broke".into()) } else { Ok(()) }
         }
         fn finalize(&mut self) -> Result<String, String> {
@@ -682,16 +710,35 @@ mod gate_tests {
         assert!(done.len() >= 3 && done.iter().all(|f| f.1 <= 28_000), "{done:?}");
         assert!(done[0].0.ends_with(" w20") && done[1].0.starts_with("w21 "), "in the only real pause: {done:?}");
         assert_eq!(done.iter().map(|f| f.2).collect::<Vec<_>>(), (1..=done.len()).map(|n| n == done.len()).collect::<Vec<_>>(), "only the last one is the end of what was said");
-        // The cuts after the first one go through a word when there is no pause. It is then in both, or in none, live only.
-        let mut expected = 1;
-        for word in &words[..20] {
-            assert_eq!(*word, format!("w{expected}"), "{words:?}");
-            expected += 1;
-        }
+        assert_eq!(words, (1..=60).map(|n| format!("w{n}")).collect::<Vec<_>>(), "each once, also after the second and the third cut");
+        assert!(done.iter().all(|f| !f.0.is_empty()));
         let audio: usize = done.iter().map(|f| f.1).sum();
         assert_eq!(audio, 256 + 60 * 1048 + 112 - 48 + 256, "all of the sound, and none of it twice");
         // Whoever waits for the end hears after each cut that somebody still speaks.
         assert_eq!(out.iter().filter(|e| **e == Event::Speaking { channel: 1 }).count(), done.len());
+    }
+
+    #[test]
+    fn after_a_cut_the_words_behind_it_are_shown_again_and_nothing_is_heard_twice() {
+        let parts: Vec<(usize, i16)> = (1..=45).flat_map(|word| [(1000, LOUD + word), (if word == 9 { 304 } else { 48 }, ROOM)]).collect();
+        let mut s = segmenter();
+        let samples = sound(&parts);
+        let (mut out, mut after) = (vec![], vec![]);
+        for chunk in samples.chunks(1600) {
+            let (fed, events) = (s.asr.fed, out.len());
+            s.push(chunk, &mut out).unwrap();
+            // Hearing 20 s again would stop both sides for seconds.
+            assert!(s.asr.fed - fed <= 3200, "{} samples at once", s.asr.fed - fed);
+            if let Some(at) = out[events..].iter().position(|e| matches!(e, Event::Final { .. })) {
+                after.push(out[events + at..].to_vec());
+            }
+        }
+        assert!(!after.is_empty());
+        for events in after {
+            let [Event::Final { text, .. }, Event::Speaking { .. }, Event::Partial { text: behind, .. }] = &events[..] else { panic!("{} events", events.len()) };
+            let last: i16 = text.rsplit('w').next().unwrap().parse().unwrap();
+            assert!(behind.starts_with(&format!("w{} ", last + 1)), "[{text}] [{behind}]");
+        }
     }
 
     #[test]
