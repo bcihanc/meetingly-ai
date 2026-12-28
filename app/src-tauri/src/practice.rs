@@ -1217,7 +1217,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_engine_finishes_the_last_answer_and_only_that_one() {
         for end_now in [false, true] {
-            let r = rehearsal(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)]);
+            // The words come much later than this test needs on a busy computer, and the practice still waits.
+            let patient = Timing { settle: Duration::from_secs(60), ..QUICK };
+            let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text("Why now?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], patient, None);
             r.start(if end_now { 3 } else { 2 }).await.unwrap();
             r.answer(1, "I like the product").await;
             r.at("answering", 2).await;
@@ -1227,7 +1229,7 @@ pub(crate) mod tests {
             let done = engine.has_last_words();
             if end_now { r.practice.finish() } else { r.practice.next() }
             until("the engine", || !engine.finished.lock().unwrap().is_empty()).await;
-            assert_eq!(*engine.finished.lock().unwrap(), [QUICK.settle], "the practice keeps its own limit");
+            assert_eq!(*engine.finished.lock().unwrap(), [patient.settle], "the practice keeps its own limit");
             // Later than the quiet that ends any other answer.
             tokio::time::sleep(QUICK.quiet * 5).await;
             assert!(r.meetings.list().is_empty());
@@ -1835,10 +1837,11 @@ pub(crate) mod tests {
         for end in ["Finish", "the X", "quit in a practice", "the X in a practice", "a practice to its end"] {
             let r = rehearsal_with(vec![Reply::Text("Why us?"), Reply::Text(FEEDBACK)], vec![Reply::Text("Unused?")], patient, None);
             keep_local(&r.session, end == "Finish"); // no report follows, which would change the archive again
-            let file = std::env::temp_dir().join(format!("meetingly-unfinished-end-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())).join("unfinished.json");
+            let dir = std::env::temp_dir().join(format!("meetingly-unfinished-end-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+            let copies = || std::fs::read_dir(&dir).into_iter().flatten().count();
             let (session, practice) = (Arc::downgrade(&r.session), Arc::downgrade(&r.practice));
             let draft = move || session.upgrade().and_then(|s| s.draft()).or_else(|| practice.upgrade().and_then(|p| p.draft()));
-            let unfinished = crate::unfinished::Unfinished::new(file.clone(), Arc::new(draft));
+            let unfinished = crate::unfinished::Unfinished::new(&dir, Arc::new(draft));
             unfinished.follow(&r.session, &r.practice, &r.meetings);
             if end.contains("practice") {
                 r.start(1).await.unwrap();
@@ -1848,7 +1851,7 @@ pub(crate) mod tests {
             }
             r.say("I like the product");
             unfinished.save().unwrap(); // the minute
-            assert!(file.exists(), "{end}");
+            assert_eq!(copies(), 1, "{end}");
             match end {
                 "Finish" => drop(r.session.finish().await.unwrap()),
                 "the X" | "the X in a practice" => drop(r.session.cancel()),
@@ -1858,9 +1861,9 @@ pub(crate) mod tests {
                     r.ended().await;
                 }
             }
-            until(end, || !file.exists()).await;
+            until(end, || copies() == 0).await;
             assert_eq!(r.meetings.list().len(), usize::from(!end.contains("the X")), "{end}");
-            let _ = std::fs::remove_dir_all(file.parent().unwrap());
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

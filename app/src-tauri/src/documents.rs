@@ -659,7 +659,7 @@ mod tests {
         store.set_enabled("nothing", true).unwrap();
         store.remove("nothing").unwrap();
         let aside = store.take_set_aside().unwrap();
-        assert!(!file.exists() && store.take_set_aside().is_none(), "the user is told once");
+        assert!(!file.exists() && store.take_set_aside().is_none(), "the user is told once in a run");
         store.add("a.txt", "new").unwrap();
         assert_eq!(DocumentStore::new(file).list().len(), 1);
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), "[{broken");

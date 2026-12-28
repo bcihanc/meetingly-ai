@@ -1,12 +1,12 @@
-//! The meeting or practice that is going on, on the disk (unfinished.json) from its first minute until the archive has
-//! it. When the app ends in between, by a crash, a power cut or a log out that did not wait, the next start puts it
-//! into the archive.
+//! The meeting or practice that is going on, on the disk (unfinished-<id>.json) from its first minute until the archive
+//! has it there. When the app ends in between, by a crash, a power cut or a log out that did not wait, the next start puts
+//! it into the archive. Each has a file of its own: one that the archive could not store yet is not in the next one's way.
 
 use crate::disk::{self, Access};
 use crate::meetings::{Meeting, MeetingStore};
 use crate::practice::PracticeService;
 use crate::session::RecordingSession;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 type Draft = Arc<dyn Fn() -> Option<Meeting> + Send + Sync>;
@@ -14,16 +14,28 @@ type Draft = Arc<dyn Fn() -> Option<Meeting> + Send + Sync>;
 /// What a copy on the disk is good for: whose it is, how much was said, and whether it is private.
 type Holds = (String, usize, bool);
 
+const NAME: &str = "unfinished-";
+
 pub struct Unfinished {
-    file: PathBuf,
+    dir: PathBuf,
     /// What is going on as it would be stored now. None as soon as the archive has it, or nothing is to be kept.
     draft: Draft,
-    on_disk: Mutex<Option<Holds>>,
+    on_disk: Mutex<Vec<Holds>>,
 }
 
 impl Unfinished {
-    pub fn new(file: PathBuf, draft: Draft) -> Arc<Unfinished> {
-        Arc::new(Unfinished { file, draft, on_disk: Mutex::default() })
+    /// `dir`: the app's own folder.
+    pub fn new(dir: &Path, draft: Draft) -> Arc<Unfinished> {
+        Arc::new(Unfinished { dir: dir.into(), draft, on_disk: Mutex::default() })
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{NAME}{id}.json"))
+    }
+
+    /// One that could not be read, until the user has seen the line about it.
+    pub fn damaged(&self) -> Option<PathBuf> {
+        disk::damaged(&self.dir, NAME)
     }
 
     /// The file goes with every normal end: when the archive has the meeting or the practice, and when it is discarded.
@@ -53,36 +65,55 @@ impl Unfinished {
         let mut on_disk = self.on_disk.lock().unwrap();
         let Some(m) = (self.draft)() else { return Ok(()) };
         let holds = (m.id.clone(), m.transcript.len(), m.is_local_only());
-        if on_disk.as_ref() == Some(&holds) {
+        if on_disk.contains(&holds) {
             return Ok(());
         }
-        disk::replace(&self.file, &serde_json::to_vec(&m)?, Access::Private)?;
-        *on_disk = Some(holds);
+        disk::replace(&self.file(&m.id), &serde_json::to_vec(&m)?, Access::Private)?;
+        on_disk.retain(|(id, ..)| *id != m.id);
+        on_disk.push(holds);
         Ok(())
     }
 
-    /// Removes the file when nothing is going on any more. It stays as long as the archive is not on the disk.
+    /// Removes every copy that nobody needs any more: the meeting is over, and it was discarded or is in the archive on
+    /// the disk.
     pub fn tidy(&self, meetings: &MeetingStore) {
         let mut on_disk = self.on_disk.lock().unwrap();
-        if on_disk.is_none() || (self.draft)().is_some() || meetings.unsaved().is_some() {
+        if on_disk.is_empty() {
             return;
         }
-        match std::fs::remove_file(&self.file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => crate::warn!("session", "could not remove {}: {e}", self.file.display()),
-            _ => *on_disk = None,
-        }
+        let going_on = (self.draft)().map(|m| m.id);
+        on_disk.retain(|(id, ..)| {
+            if going_on.as_ref() == Some(id) || (meetings.unsaved().is_some() && meetings.get(id).is_some()) {
+                return true;
+            }
+            match std::fs::remove_file(self.file(id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    crate::warn!("session", "could not remove the copy of a meeting that is over: {e}");
+                    true
+                }
+                _ => false,
+            }
+        });
     }
 
     /// At the start of the app: a meeting or practice that the last run did not finish goes into the archive. A normal
     /// one waits for its report there like any other. `private`: meetings stay on this computer now, so this one does
     /// too, whatever it was.
-    pub fn recover(&self, meetings: &MeetingStore, private: bool) -> Option<Meeting> {
-        let mut on_disk = self.on_disk.lock().unwrap();
-        let mut m = match disk::read_json::<Meeting>(&self.file) {
+    pub fn recover(&self, meetings: &MeetingStore, private: bool) -> Vec<Meeting> {
+        let names = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+        let ids: Vec<String> = names.filter_map(|name| Some(name.strip_prefix(NAME)?.strip_suffix(".json")?.to_string())).collect();
+        let back = ids.iter().filter_map(|id| self.recover_one(id, meetings, private)).collect();
+        self.tidy(meetings);
+        back
+    }
+
+    fn recover_one(&self, id: &str, meetings: &MeetingStore, private: bool) -> Option<Meeting> {
+        let file = self.file(id);
+        let mut m = match disk::read_json::<Meeting>(&file) {
             Ok(m) => m?,
             Err(e) => {
                 crate::error!("session", "the unfinished meeting cannot be read: {e}");
-                if let Err(e) = disk::set_aside(&self.file) {
+                if let Err(e) = disk::set_aside(&file) {
                     crate::error!("session", "and it could not be set aside: {e}");
                 }
                 return None;
@@ -101,9 +132,7 @@ impl Unfinished {
             meetings.save(m.clone(), false);
             crate::info!("session", "a meeting that was not finished is in the archive now ({} pieces)", m.transcript.len());
         }
-        *on_disk = Some((m.id.clone(), m.transcript.len(), m.is_local_only()));
-        drop(on_disk);
-        self.tidy(meetings);
+        self.on_disk.lock().unwrap().push((m.id.clone(), m.transcript.len(), m.is_local_only()));
         (!stored).then_some(m)
     }
 }
@@ -130,7 +159,7 @@ mod tests {
     fn run(dir: PathBuf) -> Desk {
         let now = Arc::new(Mutex::new(None));
         let draft = now.clone();
-        let unfinished = Unfinished::new(dir.join("unfinished.json"), Arc::new(move || draft.lock().unwrap().clone()));
+        let unfinished = Unfinished::new(&dir, Arc::new(move || draft.lock().unwrap().clone()));
         Desk { meetings: MeetingStore::new(dir.join("meetings.json")), dir, now, unfinished }
     }
 
@@ -143,7 +172,19 @@ mod tests {
             *self.now.lock().unwrap() = m;
         }
         fn is_there(&self) -> bool {
-            self.dir.join("unfinished.json").exists()
+            !self.copies().is_empty()
+        }
+        /// Whose copies there are.
+        fn copies(&self) -> Vec<String> {
+            let names = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|entry| entry.file_name().into_string().unwrap());
+            let mut ids: Vec<String> = names.filter_map(|name| Some(name.strip_prefix(NAME)?.strip_suffix(".json")?.to_string())).collect();
+            ids.sort();
+            ids
+        }
+        /// The archive cannot be written: a folder is in the way.
+        fn archive_is_stuck(&self, stuck: bool) {
+            let in_the_way = self.dir.join("meetings.json.tmp");
+            if stuck { std::fs::create_dir_all(in_the_way.join("x")).unwrap() } else { std::fs::remove_dir_all(in_the_way).unwrap() }
         }
     }
 
@@ -152,7 +193,7 @@ mod tests {
         for (local_only, switch, private, status) in [(None, false, None, "processing"), (Some(true), false, Some(true), "completed"), (None, true, Some(true), "completed")] {
             let dir = folder("crash");
             let first = run(dir.clone());
-            assert_eq!(first.unfinished.recover(&first.meetings, false), None, "nothing is left from before");
+            assert_eq!(first.unfinished.recover(&first.meetings, false), [], "nothing is left from before");
             first.is_going_on(Some(Meeting { local_only, ..meeting("m", &["one"]) }));
             first.unfinished.save().unwrap();
             first.is_going_on(Some(Meeting { local_only, ..meeting("m", &["one", "two"]) }));
@@ -160,12 +201,12 @@ mod tests {
             drop(first); // no word to anybody: a crash
 
             let next = run(dir.clone());
-            let back = next.unfinished.recover(&next.meetings, switch).unwrap();
+            let back = next.unfinished.recover(&next.meetings, switch).remove(0);
             assert_eq!((back.transcript.len(), back.unfinished, back.local_only, back.status.as_str()), (2, Some(true), private, status));
             assert_eq!((next.meetings.list().len(), next.meetings.get("m").unwrap().title), (1, "Weekly".into()));
             assert_eq!(crate::archive::view(&next.meetings.get("m").unwrap())["unfinished"], true, "the page says so");
             assert!(!next.is_there());
-            assert_eq!(run(dir.clone()).unfinished.recover(&next.meetings, switch), None, "only once");
+            assert_eq!(run(dir.clone()).unfinished.recover(&next.meetings, switch), [], "only once");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -179,20 +220,64 @@ mod tests {
         d.unfinished.tidy(&d.meetings);
         assert!(d.is_there(), "the meeting goes on");
 
-        // The archive cannot be written: a folder is in the way.
-        let in_the_way = dir.join("meetings.json.tmp/x");
-        std::fs::create_dir_all(&in_the_way).unwrap();
+        d.archive_is_stuck(true);
         d.meetings.save(meeting("m", &["one", "two"]), false);
         d.is_going_on(None);
         d.unfinished.tidy(&d.meetings);
         assert!(d.is_there(), "it is all that the disk has");
 
-        std::fs::remove_dir_all(dir.join("meetings.json.tmp")).unwrap();
+        d.archive_is_stuck(false);
         d.meetings.retry();
         d.unfinished.tidy(&d.meetings);
         assert!(!d.is_there());
         d.unfinished.save().unwrap();
         assert!(!d.is_there(), "a late save does not bring it back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn while_the_archive_cannot_be_written_every_meeting_has_its_own_copy_and_a_discarded_one_none() {
+        let dir = folder("several");
+        let d = run(dir.clone());
+        // The first one is over, and only the memory and its copy have it.
+        d.is_going_on(Some(meeting("first", &["one"])));
+        d.unfinished.save().unwrap();
+        d.archive_is_stuck(true);
+        d.meetings.save(meeting("first", &["one"]), false);
+        d.is_going_on(None);
+        d.unfinished.tidy(&d.meetings);
+        for (id, discarded) in [("second", true), ("third", false)] {
+            d.is_going_on(Some(meeting(id, &["a", "b"])));
+            d.unfinished.save().unwrap();
+            d.unfinished.tidy(&d.meetings);
+            assert_eq!(d.copies(), ["first", id], "the minute of the next one leaves the first alone");
+            if discarded {
+                d.is_going_on(None);
+                d.unfinished.tidy(&d.meetings);
+                assert_eq!(d.copies(), ["first"], "nobody wants the second back");
+            }
+        }
+        drop(d); // a crash
+        std::fs::remove_dir_all(dir.join("meetings.json.tmp")).unwrap();
+        let next = run(dir.clone());
+        let mut back: Vec<String> = next.unfinished.recover(&next.meetings, false).into_iter().map(|m| m.id).collect();
+        back.sort();
+        assert_eq!((back, next.meetings.list().len(), next.copies()), (vec!["first".to_string(), "third".into()], 2, vec![]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_is_told_and_is_not_in_the_way_of_the_others() {
+        let dir = folder("damaged");
+        let d = run(dir.clone());
+        d.is_going_on(Some(meeting("m", &["one"])));
+        d.unfinished.save().unwrap();
+        std::fs::write(d.unfinished.file("x"), "{\"id\":").unwrap();
+        let next = run(dir.clone());
+        assert_eq!(next.unfinished.recover(&next.meetings, false).len(), 1);
+        assert!(!next.is_there() && next.unfinished.damaged().is_some());
+        disk::damaged_seen(&dir).unwrap();
+        assert_eq!(next.unfinished.damaged(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -204,7 +289,7 @@ mod tests {
         d.unfinished.save().unwrap();
         d.meetings.save(meeting("m", &["one", "two"]), false);
         let next = run(dir.clone());
-        assert_eq!(next.unfinished.recover(&next.meetings, false), None);
+        assert_eq!(next.unfinished.recover(&next.meetings, false), []);
         assert_eq!((next.meetings.get("m").unwrap().transcript.len(), next.meetings.get("m").unwrap().unfinished, next.is_there()), (2, None, false));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -213,7 +298,7 @@ mod tests {
     fn it_is_written_when_there_is_something_new() {
         let dir = folder("new");
         let d = run(dir.clone());
-        let written = || std::fs::remove_file(dir.join("unfinished.json")).is_ok();
+        let written = || d.copies().iter().filter(|id| std::fs::remove_file(d.unfinished.file(id)).is_ok()).count() == 1;
         let mut m = meeting("m", &["one"]);
         for (changed, expected) in [(m.clone(), true), (m.clone(), false), ({ m.local_only = Some(true); m.clone() }, true), (meeting("n", &["one"]), true)] {
             d.is_going_on(Some(changed));

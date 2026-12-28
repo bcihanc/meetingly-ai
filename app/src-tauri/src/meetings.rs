@@ -314,7 +314,9 @@ mod tests {
             let aside = store.take_set_aside().unwrap();
             assert_eq!(std::fs::read(&aside).unwrap(), damaged);
             assert_eq!((records(&file).len(), store.take_set_aside(), store.unsaved()), (1, None, None), "told once");
-            assert_eq!(MeetingStore::new(file).take_set_aside(), None, "nor at the next start");
+            assert_eq!(MeetingStore::new(file.clone()).take_set_aside(), Some(aside), "and at the next start, until it is seen");
+            disk::damaged_seen(&dir).unwrap();
+            assert_eq!(MeetingStore::new(file).take_set_aside(), None);
             let _ = std::fs::remove_dir_all(dir);
         }
     }

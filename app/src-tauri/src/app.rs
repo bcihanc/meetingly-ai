@@ -63,6 +63,8 @@ pub struct App {
     unfinished_failed: Mutex<Option<String>>,
     /// Quit has said that a meeting is not on the disk. The next one goes through.
     asked_to_quit: AtomicBool,
+    /// Held by a quit that is at work. An impatient second press on it is no answer to what it says at its end.
+    quitting: Arc<tokio::sync::Mutex<()>>,
     notices: Arc<Notices>,
     audio: Arc<CurrentCapture>,
     follower: SessionFollower,
@@ -311,7 +313,7 @@ impl App {
         });
         let unfinished = {
             let (session, practice) = (session.clone(), practice.clone());
-            Unfinished::new(user_data.join("unfinished.json"), Arc::new(move || session.draft().or_else(|| practice.draft())))
+            Unfinished::new(&user_data, Arc::new(move || session.draft().or_else(|| practice.draft())))
         };
         // Before the reports that the last run left are looked for: this meeting can be one of them.
         unfinished.recover(&meetings, settings.get().keep_meetings_local);
@@ -351,6 +353,7 @@ impl App {
             unfinished,
             unfinished_failed: Default::default(),
             asked_to_quit: AtomicBool::new(false),
+            quitting: Default::default(),
             notices: Default::default(),
             audio,
             follower: Default::default(),
@@ -496,12 +499,13 @@ impl App {
         }
     }
 
-    /// Damaged files are told once: the next start does not find them any more.
+    /// Damaged files are told at every start until the user has closed the line.
     fn tell_damaged(&self) {
         let name = |file: PathBuf| [("file", file.file_name().unwrap_or_default().to_string_lossy().into_owned())];
         let lines = [
             self.settings.take_set_aside().map(|file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's data folder: {file}", &name(file))),
             self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's data folder: {file}", &name(file))),
+            self.unfinished.damaged().map(|file| tv("A meeting that was cut short could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
             self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's data folder: {file}", &name(file))),
         ];
         let lines: Vec<String> = lines.into_iter().flatten().collect();
@@ -838,11 +842,13 @@ impl App {
     /// Quitting mid-session saves it, see `end_session`. When Finish is already at it, this waits until the meeting is
     /// stored.
     pub fn quit(self: &Arc<Self>) {
+        let Ok(alone) = self.quitting.clone().try_lock_owned() else { return };
         crate::info!("app", "quitting");
         self.windows.set_quitting(true);
         let _ = self.handle.global_shortcut().unregister_all();
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
+            let _alone = alone;
             me.end_session().await;
             me.meetings.retry();
             if me.meetings.unsaved().is_some() && !me.asked_to_quit.swap(true, Ordering::SeqCst) {
@@ -860,7 +866,8 @@ impl App {
         self.windows.set_quitting(false);
         self.register_shortcuts();
         let why = self.meetings.unsaved().unwrap_or_default();
-        self.notices.set(Cause::Storage, Some(format!("{} {why} {}", t("Your meetings could not be saved."), t("Free some space and quit again. If you quit now, the last meeting is lost."))));
+        let what_now = if why == disk::full() { t("Free some space and quit again. If you quit now, the last meeting is lost.") } else { t("Quit again if you want to leave anyway. The last meeting is then lost.") };
+        self.notices.set(Cause::Storage, Some(format!("{} {why} {what_now}", t("Your meetings could not be saved."))));
         self.windows.center_main();
     }
 
@@ -971,6 +978,9 @@ impl App {
                     self.notices.set(Cause::Sound, None);
                 } else {
                     self.notices.set(Cause::Damaged, None);
+                    if let Err(e) = disk::damaged_seen(&self.user_data) {
+                        crate::warn!("app", "the line about a damaged file comes again: {e}");
+                    }
                 }
                 ok
             }

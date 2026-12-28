@@ -447,7 +447,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged);
             store.update(&json!({ "answerLength": "short" }), Origin::Local);
             let again = SettingsStore::new(file, meta());
-            assert_eq!((again.get().answer_length.as_str(), again.take_set_aside()), ("short", None));
+            assert_eq!((again.get().answer_length.as_str(), again.take_set_aside()), ("short", Some(aside)));
         }
     }
 
@@ -465,6 +465,20 @@ mod tests {
             b.join().unwrap();
             assert_eq!(SettingsStore::new(file.clone(), meta()).view(), store.view());
         }
+    }
+
+    #[test]
+    fn a_write_that_had_to_wait_writes_the_newest_settings() {
+        let file = tmp("waits");
+        let store = Arc::new(SettingsStore::new(file.clone(), meta()));
+        let other = store.file.lock().unwrap(); // another write is at work
+        let s = store.clone();
+        let waits = std::thread::spawn(move || s.persist());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        store.data.lock().unwrap().answer_length = "short".into();
+        drop(other);
+        waits.join().unwrap();
+        assert_eq!(SettingsStore::new(file, meta()).get().answer_length, "short");
     }
 
     #[test]
