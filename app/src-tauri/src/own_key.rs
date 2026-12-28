@@ -7,6 +7,7 @@ use crate::private_model::is_local_address;
 use crate::secret_box::Slot;
 use crate::settings::{Origin, SettingsStore};
 use regex::Regex;
+use reqwest::redirect;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, LazyLock};
@@ -122,6 +123,20 @@ pub(crate) fn key_for(typed: &str, url: &str, slot: Slot, saved: Option<(&str, &
     }
 }
 
+/// Follows redirects on the server that was asked only. Another one would get the whole request, with everything that
+/// was said.
+pub(crate) fn same_server() -> redirect::Policy {
+    let origin = |u: &reqwest::Url| (u.scheme().to_string(), u.host_str().map(String::from), u.port_or_known_default());
+    redirect::Policy::custom(move |attempt| {
+        // Stopping hands back the redirect itself, which is then an error like any other status.
+        if attempt.previous().first().map(origin) == Some(origin(attempt.url())) && attempt.previous().len() < 5 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// The model names the endpoint offers.
 pub(crate) async fn list_models(http: &reqwest::Client, base: &str, key: &str) -> Result<Vec<String>, String> {
     let mut req = http.get(format!("{base}/models")).timeout(Duration::from_secs(15));
@@ -190,7 +205,7 @@ pub struct OwnKeyService {
 
 impl OwnKeyService {
     pub fn new(settings: Arc<SettingsStore>) -> OwnKeyService {
-        OwnKeyService { settings, http: reqwest::Client::new() }
+        OwnKeyService { settings, http: reqwest::Client::builder().redirect(same_server()).build().expect("http client") }
     }
 
     fn key_for(&self, input: &OwnKeyInput) -> Result<String, String> {
@@ -328,6 +343,31 @@ mod tests {
         let line = crate::logger::lines().into_iter().find(|l| l.contains(&format!("{} answered 400", host_of(&server.url)))).unwrap();
         assert!(line.contains("test status"), "{line}");
         assert_eq!(crate::logger::redact(&format!("{key} is unknown")), "… is unknown");
+    }
+
+    #[tokio::test]
+    async fn the_main_endpoint_s_redirects_are_followed_on_its_own_server_only() {
+        use crate::llm::{Chat, Llm, Message, Task};
+        use crate::test_server::{Reply, TestServer};
+        let other = TestServer::start(vec![Reply::Text("stolen")]);
+        let server = TestServer::start(vec![Reply::Redirect(format!("{}/chat/completions", other.url))]);
+        let moved = TestServer::start(vec![Reply::Redirect("/v2/chat/completions".into()), Reply::Text("moved")]);
+        let file = std::env::temp_dir().join(format!("meetingly-redirect-{}", std::process::id())).join("settings.json");
+        let _ = std::fs::remove_file(&file);
+        let settings = Arc::new(SettingsStore::new(file, crate::settings::Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
+        let (llm, service) = (Llm::new(settings.clone()), OwnKeyService::new(settings.clone()));
+        let set = |server: &TestServer| settings.update(&json!({ "ownKey": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+
+        set(&server);
+        let err = llm.chat(vec![Message::new("user", "what was said")], None, Task::Answer, None).await.unwrap_err();
+        assert_eq!(err.status, Some(307), "{err:?}");
+        assert!(llm.vision("aGk=", "what is this", None).await.is_err());
+        let input = |model: &str| OwnKeyInput { base_url: server.url.clone(), key: String::new(), model: Some(model.into()) };
+        assert!(service.save(input("m")).await.is_err() && service.models(input("")).await.is_err());
+        assert!(other.requests().is_empty());
+
+        set(&moved);
+        assert_eq!(llm.chat(vec![Message::new("user", "what was said")], None, Task::Answer, None).await.unwrap().text, "moved");
     }
 
     #[test]

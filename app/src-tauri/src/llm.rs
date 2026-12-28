@@ -3,7 +3,7 @@
 //! server-sent events.
 
 use crate::i18n::{t, tv};
-use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for};
+use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for, same_server};
 use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
 use futures_util::StreamExt;
@@ -293,7 +293,7 @@ pub fn relay_identity(settings: &SettingsStore) -> Vec<(String, String)> {
 
 impl Llm {
     pub fn new(settings: Arc<SettingsStore>) -> Llm {
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).build().expect("http client");
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).redirect(same_server()).build().expect("http client");
         Llm { settings, http }
     }
 

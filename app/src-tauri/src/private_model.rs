@@ -6,7 +6,6 @@ use crate::llm::{chat_over, policy, spoken_language, vision_over, Chat, LlmError
 use crate::own_key::{self, host_of, normalize_base_url, OwnKeyInput};
 use crate::secret_box::{self, Slot};
 use crate::settings::{Origin, OwnKey, SettingsStore};
-use reqwest::redirect;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -53,17 +52,7 @@ pub(crate) fn is_local_address(base_url: &str) -> bool {
 /// A client for one private address: it follows redirects on the same server only, and never takes a proxy to an
 /// address on this computer or network.
 fn client_for(base_url: &str) -> Result<reqwest::Client, String> {
-    let origin = |u: &Url| (u.scheme().to_string(), u.host_str().map(String::from), u.port_or_known_default());
-    let pinned = Url::parse(base_url).ok().map(|u| origin(&u));
-    let same_server = redirect::Policy::custom(move |attempt| {
-        // Stopping hands back the redirect itself, which is then an error like any other status.
-        if pinned.as_ref() == Some(&origin(attempt.url())) && attempt.previous().len() < 5 {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).redirect(same_server);
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).redirect(own_key::same_server());
     if is_local_address(base_url) {
         builder = builder.no_proxy();
     }
