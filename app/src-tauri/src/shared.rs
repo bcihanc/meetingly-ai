@@ -13,6 +13,15 @@ pub struct Language {
     pub deepgram: String,
     pub asr: String,
     pub instruction: String,
+    #[serde(default)]
+    pub aloud: Option<String>,
+}
+
+impl Language {
+    /// The instruction for words that somebody says, and not reads.
+    pub fn said_aloud(&self) -> String {
+        [Some(&self.instruction), self.aloud.as_ref()].into_iter().flatten().cloned().collect::<Vec<_>>().join(" ")
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -70,6 +79,9 @@ mod tests {
         assert_eq!(SHARED.languages[0].code, "en");
         assert_eq!(language("ru").asr, "ru-RU");
         assert_eq!(language("xx").code, "en");
+        let turkish = language("tr");
+        assert!(turkish.said_aloud().starts_with(&turkish.instruction) && turkish.said_aloud().contains("yapıyoruz") && !turkish.instruction.contains("yapıyoruz"));
+        assert_eq!(language("de").said_aloud(), language("de").instruction);
         assert_eq!(SHARED.default_shortcuts.len(), 10);
         assert!(SHARED.legacy_default_system_prompts.len() >= 4);
         assert!(SHARED.invoke_channels.iter().any(|c| c == "settings:get"));

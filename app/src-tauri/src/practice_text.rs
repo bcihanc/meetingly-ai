@@ -184,10 +184,16 @@ pub fn question_request(material: &Material, n: usize, total: usize, language: &
 /// answers are in the one the user spoke, because they are to be said.
 pub fn feedback_request(material: &Material, read: &Language, spoken: &Language, budget: usize) -> (Vec<Message>, bool) {
     let (mut language, mut in_spoken) = (language_in(&read.instruction, budget).to_string(), String::new());
+    let aloud = spoken.said_aloud();
+    let aloud = language_in(&aloud, budget);
+    // How to write the language, where its instruction says more than its name.
+    let manner = aloud.split_once(": ");
+    if let (true, Some(_), Some(rule)) = (read.code == spoken.code, manner, &spoken.aloud) {
+        language += &format!(" The stronger answers are said aloud: {rule}");
+    }
     if read.code != spoken.code {
         language += &format!(" Write only the stronger answers in {}, the language that the user spoke", spoken.name);
-        // Where its instruction says more than its name.
-        match language_in(&spoken.instruction, budget).split_once(": ") {
+        match manner {
             Some((_, manner)) => language += &format!(", like this: {manner}"),
             None => language.push('.'),
         }
@@ -579,13 +585,13 @@ mod tests {
         assert!(ask.contains("a stronger version of answer 1 in Turkish (Türkçe), at most") && !ask.contains("German"), "{ask}");
         // One language is named once.
         let (rules, ask) = text("tr", "tr");
-        assert!(rules.ends_with(&format!("\n{}", language("tr").instruction)), "{rules}");
+        assert!(rules.contains(&format!("\n{} The stronger answers are said aloud: Use short sentences", language("tr").instruction)), "{rules}");
         assert!(!ask.contains("Turkish") && !rules.contains("only the stronger answers"), "{rules}{ask}");
         // The headers are read by the app, whatever language the rest is in.
         assert!(ask.contains("always in English"), "{ask}");
         // How Turkish is written goes along when only the stronger answers are in it.
         let (rules, _) = text("en", "tr");
-        assert!(rules.contains("Respond in English.") && rules.contains("that the user spoke, like this: natural, fluent Turkish"), "{rules}");
+        assert!(rules.contains("Respond in English.") && rules.contains("that the user spoke, like this: natural, fluent Turkish") && rules.contains("yapıyoruz"), "{rules}");
         let (rules, _) = text("tr", "de");
         assert!(rules.ends_with("Write only the stronger answers in German (Deutsch), the language that the user spoke."), "{rules}");
     }

@@ -861,7 +861,7 @@ fn compose_system_prompt_adds_notes_layout_length_and_language() {
     // The rule against inventing facts holds with and without anything to take them from.
     for prompt in [&out, &bare] {
         assert!(prompt.contains("Facts about the user (experience, employers, projects, numbers) may come only from"), "{prompt}");
-        assert!(prompt.contains("starts with \"Not in your notes:\", in the language of the answer,"), "{prompt}");
+        assert!(prompt.contains("starts with \"Not in your notes:\" translated into the language of the answer"), "{prompt}");
     }
     let with = compose_system_prompt(&p, "short", "Respond in English.", "cv.pdf:\nAda, five years of Rust");
     let at = |part: &str| with.find(part).unwrap_or_else(|| panic!("{part}: {with}"));
@@ -949,4 +949,5 @@ async fn a_check_counts_indirect_requests_and_questions_without_a_mark() {
     tick().await;
     let asked = h.llm.calls.lock().unwrap()[0].messages.last().unwrap().content.clone();
     assert!(asked.contains("polite or indirect request") && asked.contains("without its question mark"), "{asked}");
+    assert!(asked.contains("about the call itself does not"), "{asked}");
 }

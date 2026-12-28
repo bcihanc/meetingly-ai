@@ -35,9 +35,10 @@ pub(crate) fn failure_detail(error: &reqwest::Error) -> String {
     causes.fold(error.to_string(), |text, cause| format!("{text}: {cause}"))
 }
 
-/// Nobody took the connection, or no answer came in time.
+/// Nobody took the connection, no answer came in time, or it broke off. Not when there was a whole answer that is no
+/// JSON.
 pub(crate) fn no_answer(error: &reqwest::Error) -> bool {
-    error.is_connect() || error.is_timeout()
+    !std::error::Error::source(error).is_some_and(|cause| cause.is::<serde_json::Error>())
 }
 
 /// A server that did not answer, or not to the end, in plain words. `detail`, the library's own words, goes to the log.
@@ -210,6 +211,28 @@ mod tests {
         // It takes the request and says nothing.
         let silent = crate::test_server::TestServer::start(vec![crate::test_server::Reply::Never]);
         assert_eq!(check(&http, &silent.url, "m", "", Duration::from_millis(200)).await.unwrap_err(), format!("{} is not answering. Is the server running?", host_of(&silent.url)));
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_breaks_off_is_asked_after_and_not_the_internet() {
+        use std::io::{Read, Write};
+        // Sends the head of an answer and a part of it, then closes; or an answer that is no JSON.
+        let server = |answer: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+            base
+        };
+        let cut = server("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"data\": [");
+        assert_eq!(list_models(&reqwest::Client::new(), &cut, "").await.unwrap_err(), format!("{} is not answering. Is the server running?", host_of(&cut)));
+        // It did answer, but it is not that kind of server.
+        let page = server("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>");
+        assert_eq!(list_models(&reqwest::Client::new(), &page, "").await.unwrap_err(), format!("Cannot reach {}. Check the address and your internet connection.", host_of(&page)));
     }
 
     #[test]

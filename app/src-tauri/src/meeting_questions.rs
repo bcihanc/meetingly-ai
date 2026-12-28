@@ -489,7 +489,7 @@ impl MeetingQuestions {
         self.while_running(&running, |st| st.thread = thread.clone())?;
 
         let mut thread = thread.unwrap_or_else(|| Thread { scope: found.scope.clone(), meetings: HashSet::new(), exchanges: vec![] });
-        let request = build(&ask.question, &found, &thread.exchanges, &answer_language(&self.settings, None), now_ms(), budget);
+        let request = build(&ask.question, &found, &thread.exchanges, &answer_language(&self.settings), now_ms(), budget);
         let reply = tokio::select! {
             _ = running.cancelled() => return Err(cancelled()),
             reply = model.chat(request.messages, None, Task::Answer, None) => reply,

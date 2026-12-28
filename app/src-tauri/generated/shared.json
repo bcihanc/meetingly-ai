@@ -180,7 +180,8 @@
       "name": "Turkish (Türkçe)",
       "deepgram": "tr",
       "asr": "tr-TR",
-      "instruction": "Respond in Turkish (Türkçe): natural, fluent Turkish as an educated native speaker talks at work, never translated English. Use correct Turkish letters and endings. Keep technical terms in English when Turkish professionals say them in English. Say \"siz\" to the other side unless the conversation uses \"sen\"."
+      "instruction": "Respond in Turkish (Türkçe): natural, fluent Turkish as an educated native speaker talks at work, never translated English. Use correct Turkish letters and endings. Keep technical terms in English when Turkish professionals say them in English. Say \"siz\" to the other side unless the conversation uses \"sen\".",
+      "aloud": "Use short sentences and spoken verb forms (yapıyoruz, bakarız), not -mektedir, and no opener such as \"Tabii ki\"."
     },
     {
       "code": "uk",

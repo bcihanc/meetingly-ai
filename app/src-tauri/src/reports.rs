@@ -433,6 +433,11 @@ mod tests {
         let meeting = reports.generate("m1").await.unwrap();
         assert_eq!((meeting.status.as_str(), meeting.title.as_str()), ("completed", "Weekly sync"));
         assert_eq!(server.requests().len(), 1);
+        // A report is read and not said, so the rule for spoken Turkish stays out of it.
+        settings.update(&json!({ "outputLanguage": "tr" }), Origin::Local);
+        reports.generate("m1").await.unwrap();
+        let asked = &server.requests()[1];
+        assert!(asked.contains("natural, fluent Turkish") && !asked.contains("yapıyoruz"), "{asked}");
     }
 
     fn save_endpoint(settings: &SettingsStore, server: &TestServer) {

@@ -594,4 +594,4 @@ What was checked, on 2026-12-27 and 2026-12-28: a debug build on one Mac (Apple 
 - Other voices behind the speaker, less than 18 dB below, make a Turkish sentence end late, by up to 28 seconds. Its text is complete, but an automatic answer to it is late too.
 - macOS sometimes compiles the graphics library again, which takes 16 seconds. Until the second pass is ready, sentences stay as the live model wrote them, and in Turkish those that the live model did not hear are lost. The app warms the pass up at start, which covers a new copy of the app but not every later time.
 - "Evet" and "Hıhı" that one person says while another speaks are lost when both are in the same channel.
-- The Turkish search knows the endings by rule. Six of its 182 test pairs are wrong, and some verb forms are not found from another one (olması, olmaz).
+- The Turkish search knows the endings by rule and by short lists of words. Of the reviewer's 1,132 pairs 39 are still wrong, most of them arguable or different only in a mark (dış, diş), and the lists were made with these pairs at hand. With other words expect a few more. Some verb forms are not found from another one (olması, olmaz).

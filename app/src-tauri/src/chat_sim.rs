@@ -1,5 +1,5 @@
 //! The auto-answer simulator (scripts/autoanswer-sim.ts) for the Rust chat code: scripted "them" utterances with
-//! real pauses through the Rust ChatService and the real model, counting answers per scenario. Dev tool only.
+//! real pauses through the Rust ChatService and the real model, comparing what was answered line by line. Dev tool only.
 //!   meetingly.exe --chat-sim <scenarios.json> [runs] [gapMs] [set: all|quality]
 //! scripts/chat-sim-tr.json has the Turkish scenarios; the others come from scripts/export-sim-scenarios.ts.
 //! Env: UPSTREAM_BASE_URL, UPSTREAM_API_KEY, SIM_MODEL (default gpt-5.6-luna), SIM_MS_PER_CHAR (55), SIM_PARALLEL (6).
@@ -66,7 +66,7 @@ impl Chat for Upstream {
         Err(LlmError::message("not in the simulator"))
     }
     fn language_instruction(&self, _code: Option<&str>) -> String {
-        crate::shared::language(&self.language).instruction.clone()
+        crate::shared::language(&self.language).said_aloud()
     }
 }
 
@@ -119,7 +119,28 @@ fn wanted_of(scenario: &Value) -> usize {
     scenario["want"].as_u64().map_or_else(|| scenario["lines"].as_array().map_or(1, marked), |n| n as usize)
 }
 
-async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64, ms_per_char: u64) -> (usize, u64, u64, Vec<String>) {
+/// The lines that should have been answered and were not, and what was answered for no reason. `answered` holds what
+/// was heard before each answer: a line, or several that were joined.
+fn judge(scenario: &Value, answered: &[String]) -> (Vec<String>, Vec<String>) {
+    let lines: Vec<&Value> = scenario["lines"].as_array().into_iter().flatten().collect();
+    if !lines.iter().any(|line| line["answer"].is_boolean()) {
+        let wanted = wanted_of(scenario);
+        return ((answered.len()..wanted).map(|n| format!("answer {}", n + 1)).collect(), answered.iter().skip(wanted).cloned().collect());
+    }
+    let mut waiting: Vec<&str> = lines.iter().filter(|line| line["answer"] == true).map(|line| words(line)).collect();
+    let mut extra = vec![];
+    for heard in answered {
+        let before = waiting.len();
+        waiting.retain(|line| !heard.contains(line));
+        if waiting.len() == before {
+            extra.push(heard.clone());
+        }
+    }
+    (waiting.into_iter().map(String::from).collect(), extra)
+}
+
+/// Plays one scenario: what was answered, the AI calls, their tokens, and the log.
+async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64, ms_per_char: u64) -> (Vec<String>, u64, u64, Vec<String>) {
     let lang = scenario["lang"].as_str().unwrap_or("en").to_string();
     let llm = Arc::new(Upstream { http: reqwest::Client::new(), base: base.into(), key: key.into(), model: model.into(), language: lang, calls: AtomicU64::new(0), tokens: AtomicU64::new(0) });
     let session = Arc::new(Session::default());
@@ -153,7 +174,8 @@ async fn play(scenario: &Value, base: &str, key: &str, model: &str, gap_ms: u64,
         let _ = p.await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let answers = chat.history().iter().filter(|m| m.role == "assistant" && m.kind == "auto").count();
+    let history = chat.history();
+    let answers = history.windows(2).filter(|pair| pair[1].role == "assistant" && pair[1].kind == "auto").map(|pair| pair[0].text.clone()).collect();
     let lines = log.lock().unwrap().clone();
     (answers, llm.calls.load(Ordering::SeqCst), llm.tokens.load(Ordering::SeqCst), lines)
 }
@@ -184,24 +206,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
             workers.push(tokio::spawn(async move {
                 loop {
                     let Some((s, r)) = jobs.lock().unwrap().next() else { break };
-                    let want = wanted_of(&s);
-                    let (answers, calls, tokens, log) = play(&s, &base, &key, &model, gap, ms_per_char).await;
-                    let verdict = if answers == want { "OK  " } else if answers < want { "MISSED" } else { "EXTRA" };
-                    let mut out = format!("{verdict} [{}] run {}: {} utterances -> {answers} answers (want {want})", s["name"].as_str().unwrap_or(""), r + 1, s["lines"].as_array().map_or(0, |l| l.len()));
-                    if answers != want || verbose {
+                    let (answered, calls, tokens, log) = play(&s, &base, &key, &model, gap, ms_per_char).await;
+                    let (missed, extra) = judge(&s, &answered);
+                    let verdict = if !missed.is_empty() { "MISSED" } else if !extra.is_empty() { "EXTRA" } else { "OK  " };
+                    let lines = s["lines"].as_array().map_or(0, |l| l.len());
+                    let mut out = format!("{verdict} [{}] run {}: {lines} utterances -> {} answers (want {})", s["name"].as_str().unwrap_or(""), r + 1, answered.len(), wanted_of(&s));
+                    for (what, lines) in [("not answered", &missed), ("answered for no reason", &extra)] {
+                        for line in lines {
+                            out += &format!("\n   {what}: \"{line}\"");
+                        }
+                    }
+                    if !missed.is_empty() || !extra.is_empty() || verbose {
                         out.push('\n');
                         out.push_str(&log.join("\n"));
                     }
                     println!("{out}");
                     let mut t = totals.lock().unwrap();
                     t.1 += 1;
-                    if answers == want {
-                        t.0 += 1;
-                    } else if answers < want {
-                        t.2 += 1;
-                    } else {
-                        t.3 += 1;
-                    }
+                    t.0 += usize::from(missed.is_empty() && extra.is_empty());
+                    t.2 += usize::from(!missed.is_empty());
+                    t.3 += usize::from(!extra.is_empty());
                     t.4 += calls;
                     t.5 += tokens;
                 }
@@ -211,7 +235,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let _ = w.await;
         }
         let t = totals.lock().unwrap();
-        println!("\nTOTAL: {} of {} runs right; {} with a question left unanswered, {} with an extra answer; {} AI calls, {} tokens", t.0, t.1, t.2, t.3, t.4, t.5);
+        println!("\nTOTAL: {} of {} runs right; {} with a line left unanswered, {} with an answer for no reason; {} AI calls, {} tokens", t.0, t.1, t.2, t.3, t.4, t.5);
     });
     Ok(())
 }
@@ -235,5 +259,25 @@ mod tests {
         // The files of the other simulator give plain lines and one number.
         let plain = json!({ "want": 1, "lines": ["What is a deadlock?", "Okay."] });
         assert_eq!((wanted_of(&plain), words(&plain["lines"][0])), (1, "What is a deadlock?"));
+    }
+
+    #[test]
+    fn a_run_is_right_when_the_right_lines_are_answered() {
+        let scenario = json!({ "lines": [{ "text": "Dün görüştük.", "answer": false }, { "text": "Peki müşteri", "answer": false }, { "text": "ne dedi?", "answer": true }, { "text": "Kim gitti?", "answer": true }] });
+        let judged = |answered: &[&str]| {
+            let (missed, extra) = judge(&scenario, &answered.iter().map(|text| text.to_string()).collect::<Vec<_>>());
+            (missed.join("|"), extra.join("|"))
+        };
+        let is = |missed: &str, extra: &str| (missed.to_string(), extra.to_string());
+        assert_eq!(judged(&["Peki müşteri ne dedi?", "Kim gitti?"]), is("", ""));
+        // Two questions that were heard as one get one answer.
+        assert_eq!(judged(&["ne dedi? Kim gitti?"]), is("", ""));
+        // Two answers, as many as wanted, but one is to a statement.
+        assert_eq!(judged(&["Dün görüştük.", "Kim gitti?"]), is("ne dedi?", "Dün görüştük."));
+        assert_eq!(judged(&["ne dedi?", "ne dedi?", "Kim gitti?"]), is("", "ne dedi?"));
+        // Without marks on the lines only the number counts.
+        let plain = json!({ "want": 1, "lines": ["What is a deadlock?", "Okay."] });
+        assert_eq!(judge(&plain, &[]).0.len(), 1);
+        assert_eq!(judge(&plain, &["a".into(), "b".into()]), (vec![], vec!["b".to_string()]));
     }
 }

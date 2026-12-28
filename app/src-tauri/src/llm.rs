@@ -123,7 +123,7 @@ pub struct LlmError {
     pub aborted: bool,
     /// Could not connect, timed out, or broke off.
     pub network: bool,
-    /// Of these: nobody took the connection, or no answer came in time.
+    /// Of these: there was no answer, or not a whole one (no_answer in own_key.rs).
     pub no_answer: bool,
     /// What the server wrote, as `message` repeats it.
     pub server_text: String,
@@ -239,6 +239,7 @@ pub trait Chat: Send + Sync {
     /// Streams through `on_chunk` when given. `cancel` stops the request (the relay then stops the model too).
     async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError>;
     async fn vision(&self, base64_jpeg: &str, prompt: &str, system: Option<&str>) -> Result<LlmResult, LlmError>;
+    /// The sentence that names the language of answers that the user says aloud (spoken_language).
     fn language_instruction(&self, code: Option<&str>) -> String;
 }
 
@@ -470,16 +471,21 @@ pub(crate) async fn vision_over(
     Ok(LlmResult { text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(), tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0) })
 }
 
-/// The sentence that tells the model which language to answer in: `code`, else the answer language set now.
-pub(crate) fn answer_language(settings: &SettingsStore, code: Option<&str>) -> String {
+/// The sentence that tells the model which language to answer in: the answer language set now. For what is read.
+pub(crate) fn answer_language(settings: &SettingsStore) -> String {
+    crate::shared::language(&settings.get().output_language).instruction.clone()
+}
+
+/// The same for what is said aloud, in the language `code` when there is one.
+pub(crate) fn spoken_language(settings: &SettingsStore, code: Option<&str>) -> String {
     let code = code.map(String::from).unwrap_or_else(|| settings.get().output_language);
-    crate::shared::language(&code).instruction.clone()
+    crate::shared::language(&code).said_aloud()
 }
 
 #[async_trait::async_trait]
 impl Chat for Llm {
     fn language_instruction(&self, code: Option<&str>) -> String {
-        answer_language(&self.settings, code)
+        spoken_language(&self.settings, code)
     }
 
     async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
