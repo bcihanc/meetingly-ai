@@ -14,6 +14,7 @@ use crate::meetings::{now_ms, Meeting, MeetingStore, Segment};
 use crate::reports::ReportGenerator;
 use crate::settings::SettingsStore;
 use crate::suggestions::TranscriptSource;
+use crate::title::title_from_transcript;
 use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -200,23 +201,6 @@ pub fn downmix(stereo: &[u8]) -> Vec<u8> {
             (((l + r) >> 1) as i16).to_le_bytes()
         })
         .collect()
-}
-
-pub fn title_from_transcript(text: &str) -> String {
-    let clean = text.trim();
-    if clean.is_empty() {
-        return t("Untitled meeting");
-    }
-    let first = clean.split(['.', '!', '?']).next().unwrap_or("").trim();
-    let n = first.chars().count();
-    if (6..=60).contains(&n) {
-        return first.to_string();
-    }
-    if clean.chars().count() > 60 {
-        format!("{}…", clean.chars().take(57).collect::<String>().trim_end())
-    } else {
-        clean.to_string()
-    }
 }
 
 impl RecordingSession {
@@ -2464,9 +2448,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn titles_and_downmix() {
-        assert_eq!(title_from_transcript("Hi. Let's talk about the roadmap for Q3"), "Let's talk about the roadmap for Q3".chars().take(0).collect::<String>() + "Hi. Let's talk about the roadmap for Q3");
-        assert_eq!(title_from_transcript("Weekly sync with the data team. Then more"), "Weekly sync with the data team");
+    fn downmix_takes_the_average() {
         assert_eq!(downmix(&[0x10, 0x00, 0x30, 0x00]), vec![0x20, 0x00]);
     }
 }
