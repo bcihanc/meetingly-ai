@@ -40,9 +40,11 @@ struct Background {
 }
 /// Below this power a frame is digital silence, whatever the detector says.
 const SILENCE: f32 = 1e-8;
-/// A sentence with this many frames that surely sound like a voice holds clear speech.
+/// A sentence with this many frames that surely sound like a voice holds clear speech. In what goes on behind a speaker
+/// only those count that come within 12 dB of the speaker: Whisper writes "Teşekkürler." over the rest of a murmur.
 const SURE_SCORE: f32 = 0.9;
 const SURE_FRAMES: usize = 10;
+const SURE_NEAR: f32 = 0.0631;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GateEvent {
@@ -62,12 +64,14 @@ struct Open {
     to: usize,
     strong: [usize; BACKGROUND.len()],
     loudest: f32,
+    /// The loudest moment of the speaker behind whom it goes on. Zero when it began by itself.
+    speaker: f32,
     sure: usize,
 }
 
 impl Open {
-    fn new(from: usize, now: usize) -> Open {
-        Open { from, to: now, strong: [now; BACKGROUND.len()], loudest: 0.0, sure: 0 }
+    fn new(from: usize, now: usize, speaker: f32) -> Open {
+        Open { from, to: now, strong: [now; BACKGROUND.len()], loudest: 0.0, speaker, sure: 0 }
     }
 }
 
@@ -176,13 +180,13 @@ impl SpeechGate {
             }
             let first = self.now - (u32::BITS - self.voiced.leading_zeros()) as usize;
             let from = first.saturating_sub(AROUND).max(self.given);
-            let mut open = Open::new(from, self.now);
+            let mut open = Open::new(from, self.now, 0.0);
             open.loudest = loudness;
             open.sure = usize::from(score >= SURE_SCORE);
             self.open = Some(open);
             return GateEvent::Started;
         };
-        open.sure += usize::from(score >= SURE_SCORE);
+        open.sure += usize::from(score >= SURE_SCORE && loudness >= SURE_NEAR * open.speaker);
         open.loudest = open.loudest.max(loudness);
         if score >= GO_ON_SCORE {
             open.to = self.now;
@@ -206,7 +210,7 @@ impl SpeechGate {
             let at = self.quietest(strong);
             self.clear = open.sure >= SURE_FRAMES;
             self.cut = false;
-            self.open = Some(Open::new(at, self.now));
+            self.open = Some(Open::new(at, self.now, open.speaker.max(open.loudest)));
             return self.give(open.from, at);
         }
         if self.now - open.from >= LONGEST { self.cut() } else { GateEvent::Nothing }
@@ -243,7 +247,7 @@ impl SpeechGate {
             self.open = Some(open);
         } else if open.to > at {
             // Only somebody in the background goes on.
-            self.open = Some(Open { to: open.to, ..Open::new(at, self.now) });
+            self.open = Some(Open { to: open.to, ..Open::new(at, self.now, open.speaker.max(open.loudest)) });
         }
         self.give(from, at)
     }
@@ -400,6 +404,43 @@ mod tests {
     }
 
     #[test]
+    fn what_goes_on_softly_behind_a_speaker_is_not_clear_speech() {
+        // The second sentence, which begins behind the speaker, and whether it is clear.
+        let second = |behind: &[(usize, f32)]| {
+            let mut g = fine_gate();
+            let mut clear = vec![];
+            for frame in sound(&[&[(3200, 0.5)], behind, &[(1600, 0.001)]].concat()).chunks(FRAME) {
+                if matches!(g.push(frame), GateEvent::Ended { .. }) {
+                    clear.push(g.was_clear());
+                }
+            }
+            assert_eq!((clear.len(), clear[0]), (2, true), "{behind:?}");
+            clear[1]
+        };
+        let softer = |db: f32| 0.5 * 10f32.powf(-db / 20.0);
+        // Voices in the background, 14 and 20 dB below.
+        assert!(!second(&[(4000, softer(14.0))]) && !second(&[(4000, softer(20.0))]));
+        // Somebody answers almost as loudly there, or the speaker comes back.
+        assert!(second(&[(2400, softer(14.0)), (640, softer(11.0))]));
+        assert!(second(&[(2400, softer(20.0)), (640, 0.5)]));
+        // After a pause a soft voice is somebody else, who may speak like that all the time.
+        assert!(second(&[(1600, 0.001), (1600, softer(20.0))]));
+    }
+
+    #[test]
+    fn a_murmur_that_is_cut_again_is_still_behind_the_same_speaker() {
+        // It gets softer for a while, so its first part ends. When it is as loud as before, it is still a murmur.
+        let mut g = fine_gate();
+        let mut clear = vec![];
+        for frame in sound(&[(3200, 0.5), (3200, 0.07), (2400, 0.008), (1600, 0.07), (1600, 0.0001)]).chunks(FRAME) {
+            if matches!(g.push(frame), GateEvent::Ended { .. }) {
+                clear.push(g.was_clear());
+            }
+        }
+        assert_eq!(clear, [true, false, false]);
+    }
+
+    #[test]
     fn the_louder_the_background_the_longer_the_gate_wants_to_be_sure() {
         // The loudness counts the last 160 ms.
         let about = |ms: usize| ms..ms + 200;
@@ -455,6 +496,7 @@ mod tests {
         let cut = sentences(&heard);
         assert_eq!(cut.len(), 2, "{cut:?}");
         assert!((27_504..27_648).contains(&cut[0].end) && cut[1].start == cut[0].end && cut[1].end >= 30_848, "{cut:?}");
+        assert!(!g.was_clear(), "what goes on is not clear beside the speaker");
     }
 
     /// The same with voices of any loudness, some of them in the background, and sentences that are too long.

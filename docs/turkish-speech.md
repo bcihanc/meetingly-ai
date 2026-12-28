@@ -17,7 +17,7 @@ Share of words wrong in percent, on 250 read and 179 conversation clips, with th
 |---|---|---|---|---|
 | Live text only | 11.1 | 35.5 | 67.9 | 95.9 |
 | Second model, sentences cut by the live words | 4.2 | 18.2 | 31.3 | 75.5 |
-| **Second model, sentences cut by sound (the app)** | **4.5** | **15.7** | **19.8** | **41.8** |
+| **Second model, sentences cut by sound (the app)** | **4.5** | **15.4** | **19.8** | **41.8** |
 | Second model on the whole clip | 4.0 | 16.6 | 18.6 | 40.6 |
 
 ## Decision
@@ -123,7 +123,7 @@ The second model only got a sentence when the live model wrote something. In con
 - After 28 s it is cut at its quietest point. The live model goes on in its text then, and the moment at which it wrote a word tells to which sentence the word belongs.
 - It also ends when only somebody in the background still speaks, see [Voices in the background](#voices-in-the-background). That is a sentence of its own.
 - Words that only the live model hears, such as very soft speech, still make a sentence as before.
-- While the second worker starts, a sentence without live words waits for it, 8 s at most. macOS needs up to 16 s for that when it compiles.
+- While the second worker starts, a sentence without live words waits for it, 8 s at most. macOS needs up to 16 s for that when it compiles. A second worker that is not ready after 60 s is stopped, in every language, and the live text goes on.
 - Only Turkish with Whisper is cut this way.
 
 Before and after on the same clips, with the 95% interval, and the difference clip by clip:
@@ -131,15 +131,15 @@ Before and after on the same clips, with the 95% interval, and the difference cl
 | | Cut by the live words | Cut by sound | Difference | Whole clip |
 |---|---|---|---|---|
 | Read, clean | 4.2 (3.4 to 5.1) | 4.5 (3.7 to 5.5) | +0.3 (-0.0 to +0.7) | 4.0 (3.2 to 4.8) |
-| Read, call | 18.2 (16.0 to 20.6) | 15.7 (13.9 to 17.5) | -2.5 (-4.4 to -0.8) | 16.6 (14.4 to 19.1) |
-| Read, both | 11.2 (9.8 to 12.7) | 10.1 (8.9 to 11.4) | -1.1 (-2.1 to -0.2) | 10.3 (8.9 to 11.8) |
+| Read, call | 18.2 (16.0 to 20.6) | 15.4 (13.6 to 17.3) | -2.8 (-4.7 to -1.1) | 16.6 (14.4 to 19.1) |
+| Read, both | 11.2 (9.8 to 12.7) | 10.0 (8.8 to 11.3) | -1.2 (-2.2 to -0.4) | 10.3 (8.9 to 11.8) |
 | Conversation, clean | 31.3 (27.6 to 35.1) | 19.8 (18.1 to 21.7) | -11.5 (-15.2 to -8.2) | 18.6 (16.9 to 20.6) |
 | Conversation, call | 75.5 (71.3 to 79.8) | 41.8 (38.4 to 45.2) | -33.7 (-38.5 to -29.0) | 40.6 (37.3 to 44.0) |
 | Conversation, both | 53.4 (50.2 to 56.9) | 30.8 (28.8 to 32.9) | -22.6 (-26.0 to -19.5) | 29.6 (27.5 to 31.8) |
 
 - Clips without any text: 117 of 858 before, 5 now.
 - On clean read speech the whole clip is a little better than its pieces, by 0.6 points (0.2 to 1.0).
-- Of the 1284 sentences 426 had no live words. 231 of those were written, the others refused by the filter below.
+- Of the 1284 sentences 426 had no live words. 224 of those were written, the others refused by the filter below.
 - The 20 sentences with English words went from 35.0 to 19.6 clean and from 62.9 to 43.4 as a call.
 
 ### Which detector
@@ -182,7 +182,7 @@ Through the app from start to end:
 | 155 recordings | 185 | 4: "Blablabla.", "Bravo." and "Evet." over sneezes, "Hahahaha." over laughter |
 
 - Whisper wrote "Altyazı M.K." 127 times and "İzlediğiniz için teşekkür ederim." 17 times over these sounds. None got through.
-- In the 858 clips with speech the rule refuses 34 short texts. An earlier count of 33 of them: 5 had been said, 21 had not, and 7 make no difference. It keeps about 75 short answers that the live model had not heard.
+- In the 858 clips with speech the rule refuses 41 short texts. An earlier count of 33 of them: 5 had been said, 21 had not, and 7 make no difference. 7 are new because of [the rule for soft voices](#short-texts-behind-a-speaker), and none of these had been said. It keeps about 75 short answers that the live model had not heard.
 - With music, traffic, rain, a fan or a keyboard 10 dB below the voice the gate still closed when the speaker stopped, in 45 of 46 tries. One piece of music kept it open.
 
 ### How soon a sentence is finished
@@ -243,6 +243,29 @@ Two minutes of each of two calls, both voices in one channel. Share of words wro
 | rec05, six voices 10 dB below | 96.2 | 53.3 |
 | rec01, as recorded | 54.1 | 25.9 |
 | rec01, six voices 10 dB below | 95.9 | 49.2 |
+
+### Short texts behind a speaker
+
+What goes on behind a finished sentence is a sentence of its own, and over the rest of a murmur Whisper likes to write "Teşekkürler.". So such a piece holds clear speech only when it comes within 12 dB of the loudest moment of the speaker before it (`SURE_NEAR` in `asr/speech_gate.rs`). When it does not, and the live model heard nothing, a text of one or two words is refused. After a pause of 0.7 s a new sentence is judged by itself.
+
+The 858 clips and 80 made ones. In those a person speaks, a murmur goes on 15 dB below, and 2.5 s later somebody else says "Teşekkürler", "Çok teşekkür ederim", "Evet", "Tamam" or "Olur", from as loud as the speaker to 14 dB softer:
+
+| Counts as clear | Short texts that nobody said | Short answers that were said | Made clips: thanks written, of 32 | Other answers, of 48 |
+|---|---|---|---|---|
+| Any voice (before) | 47 | 34 | 23 | 21 |
+| Within 14 dB | 41 | 34 | 22 | 21 |
+| **Within 12 dB** | 40 | 34 | 22 | 21 |
+| Within 10 dB | 39 | 34 | 22 | 20 |
+| Within 8 dB | 39 | 33 | 21 | 19 |
+| Nothing behind a speaker | 38 | 33 | 20 | 14 |
+
+- These are short texts without live words. "Said" means that the reference has one of the words there. Of the 40, 29 are in clean conversation, where the reference may leave out a "Hı hı".
+- In calls, pieces without one right word went from 54 to 47, and a lone "Teşekkürler." or "Teşekkür ederim." that nobody said from 6 to 3. The first version of the gate had 26 and 0.
+- Two of these 3 have live words, so the rule does not see them. The third is a murmur within 12 dB of the speaker.
+- In the clips no lone thanks was really said, therefore the made ones. The voice is that of macOS.
+- The table is from the simulation of the segmenter. The app itself wrote 21 thanks and 21 other answers in the made clips, before and now. The missing ones are mostly the soft ones.
+- Three calls with both sides in one channel, one of them 12 dB softer, 114 minutes: 10 dB and 12 dB each refuse one real "Evet, evet.".
+- A murmur that goes on for 20 s and more is still written: 111 of 122 such pieces, 101 of them with live words. Other people do speak there.
 
 **What remains:**
 
