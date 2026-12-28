@@ -31,7 +31,13 @@ const SAMPLES_PER_MS: usize = 16;
 /// The model looks at 10 s at once. In a shorter sound that is filled up with silence it recognises nobody, so the sound
 /// is repeated instead (docs/turkish-speakers.md).
 const SHORTEST: usize = 10_000 * SAMPLES_PER_MS;
+/// The other side's channel is exactly zero while nobody speaks there, and the model then hears people who do not exist.
+/// Evenly spread up to this it is a noise of -65 dBFS. 10 dB more or less do as well (docs/turkish-speakers.md).
+const NOISE: f32 = 0.000974;
 const REST_AFTER: Duration = Duration::from_secs(60);
+/// In seconds. The model has a bundle of its own for sounds up to 30, 45, 60, 90 and 120 s, and longer ones need another
+/// file. A sentence takes the first, a meeting can take any.
+const LENGTHS: [usize; 5] = [10, 40, 55, 80, 130];
 /// A worker that needs longer than this and a tenth of the sound's length hangs. The first time on a Mac the system
 /// prepares the models, which took 34 s.
 const LIMIT: Duration = Duration::from_secs(180);
@@ -45,8 +51,8 @@ pub struct Turn {
     pub voice: usize,
 }
 
-/// The voices of a sound, numbered in the order in which they begin to speak. No two speak at the same time: the louder
-/// one has the turn.
+/// The voices of a sound, numbered in the order in which they begin to speak. No two speak at the same time: the one that
+/// the model is more sure of has the turn.
 #[derive(Clone, Default, PartialEq)]
 pub struct Voices {
     pub turns: Vec<Turn>,
@@ -192,8 +198,7 @@ impl PeopleWorker {
             result?;
             crate::info!("people", "model downloaded");
         }
-        // Up to 2 minutes of sound go another way through the model than a meeting does.
-        for seconds in [10, 130] {
+        for seconds in LENGTHS {
             self.listen(&vec![0.0; seconds * 1000 * SAMPLES_PER_MS]).await?;
         }
         // It holds more than a gigabyte now, and the first meeting can be hours away.
@@ -206,7 +211,8 @@ impl PeopleWorker {
         let on_line = move |line| match serde_json::from_value(line) {
             Ok(Line::Log { message }) => crate::info!("people", "{message}"),
             Ok(line) => drop(tx.send(line)),
-            Err(_) => {}
+            // Without what was wrong with it, which can be a number of a voice print.
+            Err(_) => drop(tx.send(Line::Error { message: "the answer cannot be read".into() })),
         };
         let worker = Worker::spawn("people", &self.command, on_line, |code| crate::info!("people", "the worker has ended (code {code})"))?;
         worker.send(FRAME_START, json!({ "model": self.model.dir() }).to_string().into_bytes());
@@ -251,11 +257,16 @@ impl PeopleWorker {
         let (running, jobs, time) = (self.running.clone(), self.jobs.clone(), self.rest_after);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(time).await;
-            let mut running = running.lock().await;
-            if jobs.load(Ordering::SeqCst) == job {
-                *running = None;
-            }
+            end_after(job, &running, &jobs).await;
         });
+    }
+}
+
+/// Ends the worker, unless it has had work after this job.
+async fn end_after(job: u64, running: &tokio::sync::Mutex<Option<Running>>, jobs: &AtomicU64) {
+    let mut running = running.lock().await;
+    if jobs.load(Ordering::SeqCst) == job {
+        *running = None;
     }
 }
 
@@ -317,6 +328,7 @@ fn serve<H: Hearing>(input: &mut impl Read, out: &mut impl Write, load: impl Fn(
                 if sound.len() < SHORTEST {
                     sound = sound.iter().copied().cycle().take(SHORTEST).collect();
                 }
+                add_noise(&mut sound);
                 model.hear(&sound).map(|voices| Line::Heard { turns: voices.turns.iter().map(|t| (t.from, t.to, t.voice)).collect(), prints: voices.prints })
             }
             _ => break,
@@ -325,6 +337,17 @@ fn serve<H: Hearing>(input: &mut impl Read, out: &mut impl Write, load: impl Fn(
             Ok(line) => post(line),
             Err(message) => return post(Line::Error { message }),
         }
+    }
+}
+
+/// Puts a noise under the sound that nobody can hear, always the same one, so that the same sound gets the same answer.
+fn add_noise(sound: &mut [f32]) {
+    let mut state = 1u32;
+    for x in sound {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *x += (state as f32 / u32::MAX as f32 * 2.0 - 1.0) * NOISE;
     }
 }
 
@@ -382,24 +405,26 @@ mod tests {
     /// The print of the made-up model begins with these, and the rest of it says what the model was given.
     const SECRET: [f32; 2] = [0.123_456_7, 0.765_432_1];
 
-    /// Hears one voice all the time. Its print tells how long the sound was, how much of it was silent, whether the end
-    /// repeats the beginning, and in which process it was heard. A sound that begins at -1 ends it, one that begins at
-    /// -0.5 hangs, and one at -0.25 is an error.
+    /// Hears one voice all the time. Its print tells how long the sound was, how many samples of it were exactly zero,
+    /// after how many it came back, in which process it was heard, and its loudest sample. A sound that begins at -1 ends
+    /// the process, one at -0.75 hangs, one at -0.5 is an error, and one at -0.25 gets an answer without numbers.
     struct MadeUp;
 
     impl Hearing for MadeUp {
         fn hear(&mut self, sound: &[f32]) -> Result<Voices, String> {
-            match sound[0] {
-                -1.0 => std::process::exit(101),
-                -0.5 => std::thread::sleep(Duration::from_secs(30)),
-                -0.25 => return Err("too strange".into()),
+            match (sound[0] * 4.0).round() {
+                -4.0 => std::process::exit(101),
+                -3.0 => std::thread::sleep(Duration::from_secs(30)),
+                -2.0 => return Err("too strange".into()),
+                -1.0 => return Ok(Voices { turns: vec![], prints: vec![vec![f32::NAN]] }),
                 _ => {}
             }
             let ms = sound.len() as f64 / 16.0;
-            let silent = sound.iter().filter(|x| **x == 0.0).count() as f32;
-            let first = sound.iter().position(|x| *x == sound[0]).unwrap();
-            let period = sound[first + 1..].iter().position(|x| *x == sound[0]).map_or(0, |n| n + 1) as f32;
-            let print = vec![SECRET[0], SECRET[1], sound.len() as f32, silent, period, std::process::id() as f32];
+            let zeros = sound.iter().filter(|x| **x == 0.0).count() as f32;
+            let mut marks = sound.iter().enumerate().filter(|(_, x)| **x > 0.8).map(|(i, _)| i);
+            let period = marks.next().and_then(|first| Some(marks.next()? - first)).unwrap_or(0) as f32;
+            let loudest = sound.iter().fold(0f32, |most, x| most.max(x.abs()));
+            let print = vec![SECRET[0], SECRET[1], sound.len() as f32, zeros, period, std::process::id() as f32, loudest];
             Ok(Voices { turns: vec![Turn { from: 0.0, to: ms, voice: 0 }], prints: vec![print] })
         }
     }
@@ -432,13 +457,13 @@ mod tests {
         ear_in(test_dir("people"), REST_AFTER)
     }
 
-    /// A sound of this many ms. For 1.25 s no two samples in it are the same.
+    /// A sound of this many ms, with a mark at its beginning.
     fn sound(ms: usize) -> Vec<f32> {
-        (0..ms * 16).map(|i| 0.1 + (i % 20_000) as f32 / 32768.0).collect()
+        beginning_at(0.9, ms)
     }
 
-    fn beginning_at(first: f32) -> Vec<f32> {
-        let mut sound = sound(2000);
+    fn beginning_at(first: f32, ms: usize) -> Vec<f32> {
+        let mut sound = vec![0.3; ms * 16];
         sound[0] = first;
         sound
     }
@@ -457,34 +482,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_model_never_hears_exact_silence_and_the_same_sound_always_the_same_way() {
+        let ear = ear();
+        // Nobody on the other side speaks for a while, and in a sentence of two words nothing is left of the pause.
+        for silent in [vec![0.0; 12_000 * 16], [sound(500), vec![0.0; 8000], sound(500)].concat()] {
+            let print = ear.print(silent.clone()).await.unwrap();
+            assert_eq!(print[3], 0.0, "samples that are exactly zero");
+            assert_eq!(ear.print(silent).await.unwrap(), print);
+        }
+        let noise = ear.print(vec![0.0; 12_000 * 16]).await.unwrap()[6];
+        assert!(noise < 0.002, "{noise} is not quiet");
+    }
+
+    #[tokio::test]
     async fn after_a_crash_an_error_or_a_change_of_mind_the_next_sound_gets_a_new_worker() {
         let ear = ear();
         let process = |print: Vec<f32>| print[5];
         let first = process(ear.print(sound(1000)).await.unwrap());
         assert_eq!(process(ear.print(sound(1000)).await.unwrap()), first, "it stays for the next sound");
-        assert_eq!(ear.people(beginning_at(-1.0)).await.unwrap_err(), "the worker has stopped");
+        assert_eq!(ear.people(beginning_at(-1.0, 2000)).await.unwrap_err(), "the worker has stopped");
         let second = process(ear.print(sound(1000)).await.unwrap());
         assert_ne!(second, first);
-        assert_eq!(ear.people(beginning_at(-0.25)).await.unwrap_err(), "too strange");
+        assert_eq!(ear.people(beginning_at(-0.5, 2000)).await.unwrap_err(), "too strange");
         let third = process(ear.print(sound(1000)).await.unwrap());
         assert_ne!(third, second);
         // Nobody waits for this answer any more, so it must not become the answer to the next sound.
-        assert!(tokio::time::timeout(Duration::from_millis(300), ear.people(beginning_at(-0.5))).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(300), ear.people(beginning_at(-0.75, 2000))).await.is_err());
         assert_ne!(process(ear.print(sound(1000)).await.unwrap()), third);
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// Until this is so, on a computer that is as busy as it likes.
+    async fn until(what: &str, so: impl AsyncFn() -> bool) {
+        let wait = async {
+            while !so().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, wait).await.expect(what);
     }
 
     #[tokio::test]
     async fn a_worker_without_work_is_ended_and_one_with_work_is_not() {
-        let ear = ear_in(test_dir("people"), Duration::from_millis(400));
-        let process = |print: Vec<f32>| print[5];
-        let first = process(ear.print(sound(1000)).await.unwrap());
-        for _ in 0..4 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert_eq!(process(ear.print(sound(1000)).await.unwrap()), first, "it has had work in between");
+        let ear = ear();
+        for _ in 0..2 {
+            ear.print(sound(1000)).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // The minute after the first sound is over, and there was a second one.
+        end_after(1, &ear.running, &ear.jobs).await;
+        assert!(ear.running.lock().await.is_some());
+        end_after(2, &ear.running, &ear.jobs).await;
         assert!(ear.running.lock().await.is_none());
-        assert_ne!(process(ear.print(sound(1000)).await.unwrap()), first);
+
+        let ear = ear_in(test_dir("people"), Duration::from_millis(50));
+        ear.print(sound(1000)).await.unwrap();
+        until("it ends", async || ear.running.lock().await.is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn two_who_ask_at_once_get_their_own_answers_from_one_worker() {
+        let ear = ear();
+        let (long, longer) = tokio::join!(ear.print(sound(11_000)), ear.print(sound(12_000)));
+        let (long, longer) = (long.unwrap(), longer.unwrap());
+        assert_eq!((long[2], longer[2]), (176_000.0, 192_000.0));
+        assert_eq!(long[5], longer[5], "in the same process");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_an_error_at_once() {
+        let ear = ear();
+        let answer = tokio::time::timeout(PATIENCE, ear.print(beginning_at(-0.25, 2000)));
+        assert_eq!(answer.await.expect("not only after the limit").unwrap_err(), "the answer cannot be read");
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn asked_twice_to_get_ready_it_does_so_once() {
+        const ONE_FILE: ModelSet =
+            ModelSet { folder: "people", repo: "", revision: "", files: &[("weights", 5, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")], empty: &[] };
+        let (url, asked) = crate::asr_model::tests::file_server(&[("weights", "hello")]);
+        let ear = Arc::new(PeopleWorker { model: Arc::new(SetModel::new(&test_dir("people"), &ONE_FILE).at(&url)), ..ear() });
+        let told = Arc::new(std::sync::Mutex::new(vec![]));
+        for name in ["first", "second"] {
+            let told = told.clone();
+            ear.prefetch(move |download| told.lock().unwrap().push((name, download)));
+        }
+        let all = LENGTHS.len() as u64;
+        until("it listens to every length and ends", async || ear.jobs.load(Ordering::SeqCst) == all && ear.running.lock().await.is_none()).await;
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let told = told.lock().unwrap();
+        assert_eq!(told.last(), Some(&("first", Download::Ready)));
+        assert!(told.iter().all(|(name, _)| *name == "first"), "{told:?}");
     }
 
     #[tokio::test]
@@ -505,7 +594,7 @@ mod tests {
         let ear = ear_in(dir.clone(), REST_AFTER);
         let voices = ear.people(sound(11_000)).await.unwrap();
         assert_eq!(voices.prints[0][..2], SECRET);
-        let _ = ear.people(beginning_at(-1.0)).await;
+        let _ = ear.people(beginning_at(-1.0, 2000)).await;
         crate::info!("people", "{voices:?}");
         let lines = crate::logger::lines();
         assert!(lines.iter().any(|line| line.contains("[people]")));
@@ -519,7 +608,7 @@ mod tests {
     async fn it_gets_ready_by_listening_once_and_tells_only_of_a_download() {
         let ear = ear();
         ear.get_ready(&|_| panic!("everything is here")).await.unwrap();
-        assert_eq!(ear.jobs.load(Ordering::SeqCst), 2, "a sound for each of the two ways that the model goes");
+        assert_eq!(ear.jobs.load(Ordering::SeqCst), LENGTHS.len() as u64);
         assert!(ear.running.lock().await.is_none(), "nobody needs it yet");
 
         const ONE_FILE: ModelSet = ModelSet { folder: "people", repo: "", revision: "", files: &[("weights", 1, "")], empty: &[] };

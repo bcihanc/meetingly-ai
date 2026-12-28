@@ -512,7 +512,7 @@ impl RefineModels {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -568,6 +568,29 @@ mod tests {
     }
 
     #[test]
+    fn it_says_whether_a_second_model_is_on_its_way() {
+        let models = models_with(&[&QWEN], Arc::new(|_| {}));
+        assert!(!models.prefetch("ja"), "it is here");
+        assert!(!models.prefetch("ar"), "there is none");
+        // Another change of a setting while it comes.
+        models.downloading.lock().unwrap().push(PARAKEET.file);
+        assert!(models.prefetch("en"));
+        let _ = std::fs::remove_dir_all(&models.qwen.dir);
+
+        // Where its folder should be there is a file, so this one fails before it asks anybody.
+        let dir = crate::test_dir::test_dir("models");
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        let models = RefineModels::new(dir, Arc::new(|_| {}));
+        let (tell, told) = std::sync::mpsc::channel();
+        models.on_download(Arc::new(move |file, download| drop(tell.send((file, download)))));
+        assert!(models.prefetch("en"));
+        let (file, download) = told.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert!(file == PARAKEET.file && matches!(download, Download::Failed(_)), "{file} {download:?}");
+        assert!(models.downloading.lock().unwrap().is_empty(), "so that it is tried again");
+    }
+
+    #[test]
     fn a_second_model_is_ready_when_its_file_is_there() {
         let models = models_with(&[&QWEN], Arc::new(|_| {}));
         assert_eq!(["ja", "en", "ar"].map(|code| models.is_ready(code)), [true, false, false]);
@@ -590,7 +613,7 @@ mod tests {
     };
 
     /// Answers like a file server, also to a request for the rest of a file, and says which paths it was asked for.
-    fn file_server(files: &'static [(&'static str, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn file_server(files: &'static [(&'static str, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (url, asked) = (format!("http://{}", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
@@ -633,6 +656,14 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 2);
         model.ensure(|_| panic!("everything is here")).await.unwrap();
         assert_eq!(asked.lock().unwrap().len(), 2, "nothing is loaded twice");
+    }
+
+    #[tokio::test]
+    async fn two_who_want_a_set_at_once_share_one_download() {
+        let (url, asked) = file_server(&[("numbers.npy", "hello"), ("a.mlmodelc/weights/weight.bin", "heavy as a rock")]);
+        let model = set_from(url);
+        assert_eq!(tokio::join!(model.ensure(|_| {}), model.ensure(|_| {})), (Ok(()), Ok(())));
+        assert_eq!(asked.lock().unwrap().len(), 2, "each file once");
     }
 
     #[tokio::test]
