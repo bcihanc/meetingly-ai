@@ -366,6 +366,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 **Older than this round**
 
 - The app says that macOS 11 is enough, but links ScreenCaptureKit, which needs 12.3.
+- The app is signed ad hoc, so every new build loses the permissions that macOS has given (picture, microphone, calendar, keychain), although System Settings can still show them as on. A certificate of one's own, also a self-signed one, would keep them.
 - The speech worker reads its orders on the thread that computes, so one that hangs can outlive the app.
 - The line "microphone … behind system" comes every 10 s in the log. It goes back to debug after the first trial.
 - Texts of this round are English in the other 26 languages, and `README.<lang>.md` is behind, until the scripts with the gateway key run.
