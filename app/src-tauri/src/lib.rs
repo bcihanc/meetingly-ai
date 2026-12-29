@@ -144,6 +144,9 @@ fn dev_tool(args: &[String]) -> bool {
         Some("--people-worker") => people_worker::worker_main(),
         // And the one that reads a document, so that a broken file cannot close the app (documents.rs).
         Some("--extract-text") => documents::worker(args.get(2).map_or("", String::as_str)),
+        // And the one that prints a report, because a crash of WebKit there would end the app (report_pdf/web_view.rs).
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Some("--print-pdf") => report_pdf::web_view::worker(args.get(2).map_or("", String::as_str)),
         Some("--audio-spike") => run(audio_spike::run(&args[2..]), "audio spike"),
         Some("--asr-spike") => run(asr_spike::run(&args[2..]), "asr spike"),
         Some("--asr-bench") => run(asr_bench::run(&args[2..]), "asr bench"),

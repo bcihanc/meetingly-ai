@@ -86,6 +86,27 @@ fn only_marks_that_are_there_are_explained() {
     assert!(!html(&m, "").contains("class=\"notes\"") && !html(&m, "").contains("No source"));
 }
 
+/// After a "No" or another name nobody in the meeting has the old one, but the texts of the report still do.
+#[test]
+fn a_name_that_was_rejected_or_changed_is_named_as_long_as_the_report_has_it() {
+    let warns = |name: Option<&str>, confirmed: bool| {
+        let mut m = meeting();
+        m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe Yılmaz".into(), "Mehmet Işık".into()], print: String::new() });
+        m.people = vec![Person { speaker: 0, name: name.map(String::from), confirmed, person_id: None }, Person { speaker: 1, name: Some("mehmet ışık".into()), confirmed: true, person_id: None }];
+        let text = read(&html(&m, ""));
+        // Mehmet is confirmed, and a capital letter makes no other name.
+        let says = text.contains("This report uses names that nobody has confirmed: Ayşe Yılmaz\nWhen the names are right, the report can be written again.");
+        assert_eq!(says, text.contains("This report uses names"), "{text}");
+        assert!(!text.contains("a name with a question mark"), "said once is enough: {text}");
+        says
+    };
+    assert!(warns(None, false), "a no");
+    assert!(warns(Some("Elif Kaya"), true), "another name");
+    assert!(warns(Some("Ayşe Yılmaz"), false), "still a guess");
+    assert!(!warns(Some("Ayşe Yılmaz"), true));
+    assert!(!read(&html(&meeting(), "")).contains("This report uses names"), "an old report does not say which names it has");
+}
+
 #[test]
 fn every_text_of_the_meeting_is_escaped() {
     let evil = "<script>alert('a')</script> & \"b\" <img src=x onerror=1>";
@@ -141,9 +162,23 @@ fn its_name_is_that_of_the_text_file() {
     assert!(file_name(&Meeting { title: "a/b: \"c\"".into(), ..meeting() }).ends_with(" a b c.pdf"));
 }
 
+/// The user has said "Replace", but a full disk gives them nothing for it.
+#[test]
+fn the_file_from_before_comes_back_when_writing_breaks_off() {
+    let dir = crate::test_dir::test_dir("pdf-broken");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.pdf");
+    let breaks_off = |out: &mut File| out.write_all(b"%PDF half").and(Err(std::io::Error::from(ErrorKind::StorageFull)));
+    assert_eq!(replace(&file, breaks_off).unwrap_err().kind(), ErrorKind::StorageFull);
+    assert!(!file.exists(), "half a file is none");
+    std::fs::write(&file, "the old one, which is longer").unwrap();
+    assert!(replace(&file, breaks_off).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the old one, which is longer");
+}
+
 #[test]
 fn a_file_that_cannot_be_opened_stays_as_it_is() {
-    let dir = crate::test_dir::test_dir("pdf");
+    let dir = crate::test_dir::test_dir("pdf-closed");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.pdf");
     store(&file, b"%PDF one").unwrap();

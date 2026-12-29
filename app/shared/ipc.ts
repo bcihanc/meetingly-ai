@@ -11,6 +11,7 @@ import type {
   DocumentInfo,
   Feature,
   MailDraft,
+  MailHandover,
   Meeting,
   MeetingAnswer,
   MeetingAsk,
@@ -174,16 +175,13 @@ export interface InvokeMap {
   "after:pdf": (id: string) => boolean
   /** Has the model that writes the reports write a mail from this one. */
   "after:mail": (id: string) => MailDraft
+  /** Opens the mail program with this text and the guests as its recipients. */
+  "after:open-mail": (id: string, draft: Pick<MailDraft, "subject" | "body">) => MailHandover
   /**
-   * Opens the mail program with this text and the guests as its recipients. True when the text was too long to go along and
-   * is on the clipboard.
+   * Adds these tasks to the Reminders app, as they stand in `actionItems`, and answers how many it has added. One that is
+   * there already is left out. macOS asks the user the first time.
    */
-  "after:open-mail": (id: string, draft: Pick<MailDraft, "subject" | "body">) => boolean
-  /**
-   * Adds these tasks of the report to the Reminders app, by their places in `actionItems`, and answers how many it has
-   * added. One that is there already is left out. macOS asks the user the first time.
-   */
-  "after:reminders": (id: string, items: number[]) => number
+  "after:reminders": (id: string, tasks: string[]) => number
   /**
    * For the question before a meeting is deleted. It looks into Documents, and macOS can ask the user whether the app may,
    * so it is not part of "meetings:get".

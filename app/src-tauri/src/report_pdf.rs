@@ -1,13 +1,13 @@
 //! The report of a meeting as a PDF on A4: title, date, length, people, and the points with their times. The transcript is
 //! not in it. It is laid out as HTML of our own, in which every text of the meeting is escaped, and printed by a web view
-//! that nobody sees (report_pdf/web_view.rs).
+//! that nobody sees, in a process of its own (report_pdf/web_view.rs).
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod page_numbers;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod web_view;
 
-use crate::archive::{lines, Line, Place};
+use crate::archive::{lines, unconfirmed_names, Line, Place};
 use crate::evidence::{self, Proof};
 use crate::i18n::{locale, t, tv};
 use crate::meetings::Meeting;
@@ -17,7 +17,8 @@ use crate::speakers::{label, Reader, Who};
 use crate::transcript_files::{date, speaker, transcript_file_name};
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::Write;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 /// Prints HTML into a PDF. The tests have a made-up one, because a web view needs the main thread of a running app.
@@ -174,9 +175,13 @@ pub fn html(m: &Meeting, user: &str) -> String {
         names if names.is_empty() => String::new(),
         names => paragraph(" class=\"about\"", &format!("{}: {}", t("People"), names.join(", "))),
     };
-    let is_guess = m.people.iter().any(|p| p.name.is_some() && !p.confirmed);
+    let unconfirmed = unconfirmed_names(m);
+    // The first note says it already about those that are in the report.
+    let is_other_guess = m.people.iter().any(|p| !p.confirmed && p.name.as_deref().is_some_and(|name| !unconfirmed.contains(&name)));
     let notes: String = [
-        (is_guess, t("Nobody has confirmed yet that a name with a question mark is right.")),
+        (!unconfirmed.is_empty(), tv("This report uses names that nobody has confirmed: {names}", &[("names", unconfirmed.join(", "))])),
+        (!unconfirmed.is_empty(), t("When the names are right, the report can be written again.")),
+        (is_other_guess, t("Nobody has confirmed yet that a name with a question mark is right.")),
         (marks.times, t("The time behind a point says when it was said, counted from the beginning of the recording.")),
         (marks.unsure, t("A time with a question mark: none of the words in the point were found there. Check it before you rely on it.")),
         (marks.unsourced, t("“No source found in the transcript”: nothing that was said stands behind this point. Check it before you rely on it.")),
@@ -196,11 +201,22 @@ pub fn html(m: &Meeting, user: &str) -> String {
 /// Writes the file where the user wants it. Not beside it first, as disk.rs does: macOS lets the app write to the place that
 /// was chosen in its dialog, and would ask the user about another file in that folder.
 pub fn store(file: &Path, pdf: &[u8]) -> std::io::Result<()> {
-    // One that cannot be opened stays as it is.
-    let mut out = std::fs::File::create(file)?;
-    let written = out.write_all(pdf).and_then(|_| crate::disk::sync(&out));
+    replace(file, |out| out.write_all(pdf).and_then(|_| crate::disk::sync(out)))
+}
+
+/// When writing fails, on a full disk or a network drive that has gone, the file that was there before comes back.
+fn replace(file: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let old = match std::fs::read(file) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let written = write(&mut File::create(file)?);
     if written.is_err() {
-        let _ = std::fs::remove_file(file);
+        let undone = old.map_or_else(|| std::fs::remove_file(file), |old| std::fs::write(file, old));
+        if let Err(e) = undone {
+            crate::warn!("pdf", "the file from before could not be put back: {e}");
+        }
     }
     written
 }

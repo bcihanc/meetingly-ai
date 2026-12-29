@@ -251,7 +251,8 @@ const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
 // What is done with a report. A mail takes 1.5 seconds, and each one says how many there were before. For the other answers:
-// window.mock.set("after:mail", () => { throw new Error("…") }), window.mock.set("after:open-mail", true) for one that is too long,
+// window.mock.set("after:mail", () => { throw new Error("…") }), and for a mail that is not sure
+// to go along whole, window.mock.set("after:open-mail", { whole: true, copied: true, withoutGuests: false }).
 // window.mock.set("after:reminders", () => { throw new Error("…") }) for a permission that was refused, and
 // window.mock.set("after:pdf", false) for a dialog that was closed.
 let mailsWritten = 0
@@ -259,7 +260,7 @@ const mailAbout = (m) => ({
   subject: `${m.title}: what we decided`,
   body: `Hello,\n\nthank you for your time (draft ${++mailsWritten}). ${m.summary.overview}\n\nWe have decided:\n${m.summary.decisions.map((d) => `- ${d}`).join("\n")}\n\nBest regards`,
   to: m.id === "m0" ? ["ayse.yilmaz@example.com", "mehmet@example.com"] : [],
-  guesses: m.people.filter((p) => p.name && !p.confirmed).map((p) => p.name)
+  names: m.id === "m0" ? ["Ayşe"] : []
 })
 const finishReport = (m) => {
   // The marks follow the same texts.
@@ -320,10 +321,10 @@ const answers = {
     }),
   "after:pdf": () => new Promise((resolve) => setTimeout(() => resolve(true), 1500)),
   "after:mail": (id) => new Promise((resolve) => setTimeout(() => resolve(mailAbout(stored(id))), 1500)),
-  "after:open-mail": false,
-  "after:reminders": (id, items) => {
+  "after:open-mail": { whole: true, copied: false, withoutGuests: false },
+  "after:reminders": (id, tasks) => {
     const m = stored(id)
-    const added = items.filter((i) => !m.reminded.includes(i))
+    const added = m.summary.actionItems.flatMap((task, i) => (tasks.includes(task) && !m.reminded.includes(i) ? [i] : []))
     m.reminded = [...m.reminded, ...added]
     emit("meetings:changed")
     return added.length

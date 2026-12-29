@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import type { MailDraft, MeetingPerson, MeetingSummary } from "../shared/types"
-import { answerDraft, arrived, asked, failed, isTyped, NO_MAIL, tasksOf, typed, unconfirmed, type Mail } from "../src/lib/after-meeting"
+import { answerDraft, arrived, asked, failed, isTyped, NO_MAIL, restOfMail, tasksOf, typed, unconfirmed, type Mail } from "../src/lib/after-meeting"
 
-const draft = (body: string, more: Partial<MailDraft> = {}): MailDraft => ({ subject: "The offer", body, to: [], guesses: [], ...more })
+const draft = (body: string, more: Partial<MailDraft> = {}): MailDraft => ({ subject: "The offer", body, to: [], names: [], ...more })
 
 describe("the mail in the box", () => {
   const first = arrived(asked(NO_MAIL), draft("Hello, one."))
@@ -48,7 +48,7 @@ describe("the mail in the box", () => {
 
 describe("names that nobody has confirmed", () => {
   const person = (name: string | null, confirmed: boolean): MeetingPerson => ({ speaker: 0, name, confirmed, clips: [] })
-  const mail: Mail = arrived(NO_MAIL, draft("Ayşe sends it.", { guesses: ["Ayşe", "Mehmet"] }))
+  const mail: Mail = arrived(NO_MAIL, draft("Ayşe sends it.", { names: ["Ayşe", "Mehmet"] }))
 
   it("stand above the draft until the user confirms them", () => {
     expect(unconfirmed(mail, [person("Ayşe", false), person("Mehmet", false)])).toEqual(["Ayşe", "Mehmet"])
@@ -57,6 +57,26 @@ describe("names that nobody has confirmed", () => {
   it("stay there when the user has said that a name is wrong: the draft still has it", () => {
     expect(unconfirmed(mail, [person(null, false), person("Mehmet", true)])).toEqual(["Ayşe"])
     expect(unconfirmed(NO_MAIL, [])).toEqual([])
+  })
+  it("stay there when the user has given another name, and not when it only has other capital letters", () => {
+    expect(unconfirmed(mail, [person("Elif", true), person("Mehmet", true)])).toEqual(["Ayşe"])
+    const isik: Mail = arrived(NO_MAIL, draft("", { names: ["ışık"] }))
+    expect(unconfirmed(isik, [person("Işık", true)])).toEqual([])
+  })
+})
+
+describe("what the user has to do in the mail program", () => {
+  const handed = (whole: boolean, copied: boolean, withoutGuests = false) => restOfMail({ whole, copied, withoutGuests })
+  it("is nothing when all has gone along", () => {
+    expect(handed(true, false)).toBeNull()
+  })
+  it("is to paste a text that did not go along, and one that was cut off", () => {
+    expect(handed(false, true)).toMatch(/too long to go along/)
+    expect(handed(true, true)).toMatch(/has cut it off, paste it/)
+  })
+  it("is to add the guests when they were too many", () => {
+    expect(handed(true, false, true)).toMatch(/^The guests are too many/)
+    expect(handed(false, true, true)).toMatch(/paste it into the mail\. The guests are too many/)
   })
 })
 

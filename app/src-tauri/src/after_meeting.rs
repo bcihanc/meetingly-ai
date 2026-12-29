@@ -8,7 +8,7 @@ use crate::desktop::Desktop;
 use crate::disk;
 use crate::evidence;
 use crate::i18n::{locale, t};
-use crate::mail_draft::{self, mailto, recipients, Draft, MailLink};
+use crate::mail_draft::{self, addressed, mailto, recipients, Draft, MailLink};
 use crate::meetings::{Meeting, MeetingStore};
 use crate::reminders::{self, Reminder, Reminders};
 use crate::report_pdf::{self, Printer};
@@ -29,6 +29,8 @@ pub struct AfterMeeting {
     pub reminders: Arc<dyn Reminders>,
     /// Held while tasks are added, so that a second press finds the marks of the first.
     pub adding: tokio::sync::Mutex<()>,
+    /// Held while the dialog is open and the PDF is made.
+    pub saving: tokio::sync::Mutex<()>,
 }
 
 impl AfterMeeting {
@@ -40,8 +42,9 @@ impl AfterMeeting {
             Some(folder) => (Arc::new(crate::desktop::Folder(folder)), Arc::new(reminders::NoReminders)),
             None => (Arc::new(crate::desktop::mac::MacDesktop::new(app.clone(), settings.clone())), reminders::of_this_computer()),
         };
-        let printer = Arc::new(report_pdf::web_view::WebPrinter::new(app.clone()));
-        Some(Arc::new(AfterMeeting { meetings: meetings.clone(), settings: settings.clone(), reports: reports.clone(), desktop, printer, reminders, adding: Default::default() }))
+        report_pdf::web_view::remove_left_behind(&std::env::temp_dir());
+        let printer = Arc::new(report_pdf::web_view::WebPrinter);
+        Some(Arc::new(AfterMeeting { meetings: meetings.clone(), settings: settings.clone(), reports: reports.clone(), desktop, printer, reminders, adding: Default::default(), saving: Default::default() }))
     }
 
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -66,7 +69,9 @@ impl AfterMeeting {
     /// Asks where the PDF goes, and puts it there. False when the user has changed their mind.
     pub async fn save_pdf(&self, id: &str) -> Result<bool, String> {
         let name = report_pdf::file_name(&self.reported(id)?);
-        let Some(file) = self.desktop.place_for_pdf(&name).await else { return Ok(false) };
+        let _one_dialog = self.saving.try_lock().map_err(|_| t("A PDF is being saved already. Finish that first."))?;
+        let place = self.desktop.place_for_pdf(&name).await.ok_or_else(|| t("The save dialog could not be shown. Try again."))?;
+        let Some(file) = place else { return Ok(false) };
         // Read again: the dialog can stay open for a long time.
         let meeting = self.reported(id)?;
         let html = report_pdf::html(&meeting, &self.settings.get().user_name);
@@ -88,45 +93,57 @@ impl AfterMeeting {
         let report = meeting.summary.as_ref().unwrap_or(&Value::Null);
         let (subject, body) = mail_draft::write(&writer, report, meeting.start_time, &settings.output_language, &settings.user_name).await?;
         crate::info!("mail", "a draft of {} characters", body.chars().count());
-        // Of now: somebody can have been named meanwhile.
-        let meeting = self.reported(id)?;
-        let is_guess = |name: &&String| meeting.people.iter().any(|p| p.name.as_ref() == Some(name) && !p.confirmed);
-        let guesses: Vec<&String> = meeting.reported.iter().flat_map(|reported| &reported.names).filter(is_guess).collect();
-        Ok(json!({ "subject": subject, "body": body, "to": recipients(&meeting), "guesses": guesses }))
+        // Of the report that it was written from. The page says which of them nobody has confirmed by now.
+        let names: Vec<&String> = meeting.reported.iter().flat_map(|reported| &reported.names).collect();
+        Ok(json!({ "subject": subject, "body": body, "to": recipients(&self.reported(id)?), "names": names }))
     }
 
     /// Hands the draft to the mail program, as the user has changed it. The recipients are the guests of the meeting, and
-    /// nobody else can put one in. True when the text is on the clipboard, because it is too long to go along.
-    pub fn open_mail(&self, id: &str, subject: &str, body: &str) -> Result<bool, String> {
+    /// nobody else can put one in. The answer is `MailHandover` in shared/types.ts.
+    pub async fn open_mail(&self, id: &str, subject: &str, body: &str) -> Result<Value, String> {
         let to = recipients(&self.reported(id)?);
-        self.open(&Draft { subject: subject.into(), body: body.into(), to })
+        self.open(&Draft { subject: subject.into(), body: body.into(), to }).await
     }
 
-    fn open(&self, draft: &Draft) -> Result<bool, String> {
-        let (link, is_whole) = match mailto(draft) {
-            MailLink::Whole(link) => (link, true),
-            MailLink::OnlySubject(link) => (link, false),
+    async fn open(&self, draft: &Draft) -> Result<Value, String> {
+        let (link, is_whole, may_be_cut) = match mailto(draft) {
+            MailLink::Whole(link) => (link, true, false),
+            MailLink::WholeAndCopied(link) => (link, true, true),
+            MailLink::OnlySubject(link) => (link, false, true),
         };
         // Before the mail program comes, so that its window is not without a text.
-        if !is_whole && !self.desktop.copy(&draft.body) {
+        let is_copied = may_be_cut && self.desktop.copy(&draft.body);
+        if !is_whole && !is_copied {
             return Err(t("The mail is too long to hand over, and it could not be copied either. Select its text and copy it."));
         }
-        if !self.desktop.open(&link) {
-            return Err(t("The mail program could not be opened. Copy the text and paste it there."));
+        if !self.desktop.open(&link).await {
+            return Err(t("No mail program has opened it. Copy the text and paste it where you write your mails."));
         }
-        crate::info!("mail", "handed over, {}", if is_whole { "whole" } else { "with the text on the clipboard" });
-        Ok(!is_whole)
+        let is_without_guests = addressed(&draft.to).is_none();
+        crate::info!("mail", "handed over: whole={is_whole} copied={is_copied} without guests={is_without_guests}");
+        Ok(json!({ "whole": is_whole, "copied": is_copied, "withoutGuests": is_without_guests }))
     }
 
-    /// Adds these tasks of the report, by their places in it, and marks them in the meeting. Those that are marked already
-    /// are left out. How many were added.
-    pub async fn add_reminders(&self, id: &str, items: &[usize]) -> Result<usize, String> {
+    /// Also for a dialog that is open.
+    pub fn set_stealth(&self, is_on: bool) {
+        self.desktop.set_stealth(is_on);
+    }
+
+    /// Adds these tasks of the report and marks them in the meeting. Those that are marked already are left out. How many were
+    /// added. They come as their texts: a report that was written again has other tasks in the same places.
+    pub async fn add_reminders(&self, id: &str, wanted: &[String]) -> Result<usize, String> {
         let _one_at_a_time = self.adding.lock().await;
         let meeting = self.reported(id)?;
         let report = meeting.summary.clone().unwrap_or_default();
         let owners = evidence::stored(&report).1;
         let tasks: Vec<&str> = report["actionItems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let chosen: Vec<usize> = (0..tasks.len()).filter(|i| items.contains(i) && !meeting.reminded.contains(i)).collect();
+        if !wanted.iter().all(|task| tasks.contains(&task.as_str())) {
+            return Err(t("The report has been written again meanwhile. Look at its tasks and choose once more."));
+        }
+        // Of two with the same text each one counts for itself.
+        let mut left: Vec<&str> = wanted.iter().map(String::as_str).collect();
+        let mut is_wanted = |i: &usize| left.iter().position(|task| *task == tasks[*i]).map(|at| left.swap_remove(at)).is_some();
+        let chosen: Vec<usize> = (0..tasks.len()).filter(|i| !meeting.reminded.contains(i) && is_wanted(i)).collect();
         if chosen.is_empty() {
             return Ok(0);
         }

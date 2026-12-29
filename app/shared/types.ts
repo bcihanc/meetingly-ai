@@ -773,8 +773,18 @@ export interface MailDraft {
   body: string
   /** The mail addresses of the guests. */
   to: string[]
-  /** The names in the report that nobody had confirmed when the draft was written. */
-  guesses: string[]
+  /** The names that the report was written with, confirmed or not. */
+  names: string[]
+}
+
+/** What of a mail has reached the mail program. */
+export interface MailHandover {
+  /** Its text stands in the new mail. Otherwise only the subject does. */
+  whole: boolean
+  /** Its text is on the clipboard: it does not go along, or some mail programs cut it off. */
+  copied: boolean
+  /** The guests are too many to go along. */
+  withoutGuests: boolean
 }
 
 /** Somebody on the other side of a meeting. */

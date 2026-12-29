@@ -12,7 +12,9 @@
 //! IGPT_SMOKE=play instead opens each stored meeting that has a sound or a picture, and prints SMOKE_PLAY {json} with what the page can do
 //! with it (see `play`). Nothing is heard.
 //! IGPT_SMOKE=pdf saves the report of each stored meeting as a PDF in IGPT_SMOKE_PDF, a new temporary folder without it, and
-//! prints SMOKE_PDF {json}. No dialog appears.
+//! prints SMOKE_PDF {json}. No dialog appears. IGPT_SMOKE_PDF_KILL=<ms> ends the web view's process so long after the
+//! printing has begun, as macOS may do at any time, and with IGPT_SMOKE_PDF_WAIT=<ms> the app waits only so long for the
+//! PDF. Both cost PDFs, and never the app: a last line has `"ended": true`.
 
 use crate::app::App;
 use crate::archive;
@@ -70,7 +72,16 @@ fn end_by(way: &str) {
 /// Where the PDFs of a smoke run go. None in a run that is none.
 pub fn pdf_folder() -> Option<PathBuf> {
     std::env::var("IGPT_SMOKE").ok()?;
-    Some(std::env::var("IGPT_SMOKE_PDF").map_or_else(|_| std::env::temp_dir().join(format!("meetingly-pdf-smoke-{}", std::process::id())), PathBuf::from))
+    Some(std::env::var("IGPT_SMOKE_PDF").map_or_else(|_| std::env::temp_dir().join(format!("meetingly-smoke-pdf-{}", std::process::id())), PathBuf::from))
+}
+
+/// So many milliseconds from the environment of a run with IGPT_SMOKE=pdf.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn pdf_ms(name: &str) -> Option<Duration> {
+    if std::env::var("IGPT_SMOKE").as_deref() != Ok("pdf") {
+        return None;
+    }
+    std::env::var(name).ok()?.parse().ok().map(Duration::from_millis)
 }
 
 /// The reports of the profile's stored meetings, as the button on the page saves them.
@@ -84,6 +95,9 @@ fn pdfs(app: Arc<App>) {
             let bytes = file.as_ref().and_then(|file| std::fs::metadata(file).ok()).map(|found| found.len());
             println!("SMOKE_PDF {}", json!({ "id": meeting.id, "saved": saved, "ms": t0.elapsed().as_millis() as u64, "file": file, "bytes": bytes }));
         }
+        // Something that was given up can still go wrong.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        println!("SMOKE_PDF {}", json!({ "ended": true }));
         app.quit();
     });
 }

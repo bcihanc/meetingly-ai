@@ -9,7 +9,7 @@ import { meetingDuration, reportSections, reportText, transcriptText, type Repor
 import { lineOf, placeKey, placeTime, playable, playedLine, playedOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
-import { AfterMeeting, type Mails } from "./AfterMeeting"
+import { AfterMeeting, type AfterMeetings } from "./AfterMeeting"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
 import { DeleteButton, DeleteChoices, useDeleting } from "./DeleteMeeting"
 import { Player, usePlayer } from "./Player"
@@ -26,12 +26,12 @@ export interface Place {
  * top. An answer about this meeting takes the place of the report and the transcript. A practice has its feedback in
  * the report's place; `notice` says why it ended early.
  */
-export function MeetingView({ id, place, notice, asking, mails, onBack, onDeleted }: {
+export function MeetingView({ id, place, notice, asking, after, onBack, onDeleted }: {
   id: string
   place: Place
   notice?: string | null
   asking: Asking
-  mails: Mails
+  after: AfterMeetings
   onBack: () => void
   /** `stays` is a line for the user when something of it stays. */
   onDeleted: (stays: string | null) => void
@@ -202,7 +202,7 @@ export function MeetingView({ id, place, notice, asking, mails, onBack, onDelete
               setOpened(({ fromAnswer }) => ({ at, play: true, fromAnswer }))
             }}
           />
-          <AfterMeeting meeting={meeting} mails={mails} />
+          <AfterMeeting meeting={meeting} after={after} />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>

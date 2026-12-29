@@ -6,7 +6,7 @@ use crate::meetings::{Meeting, Person, Segment};
 use crate::owners::as_read;
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
-use crate::speakers::{has_speakers, label, who, Reader, Who};
+use crate::speakers::{has_speakers, is_same_name, label, who, Reader, Who};
 use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
@@ -253,6 +253,14 @@ pub fn item(m: &Meeting) -> Value {
 fn names_open(m: &Meeting) -> bool {
     let in_report = |name: &String| m.reported.as_ref().is_some_and(|reported| reported.names.contains(name));
     has_report(m) && m.people.iter().any(|p| !p.confirmed && p.name.as_ref().is_some_and(in_report))
+}
+
+/// The names in the report that nobody confirmed in this meeting has now: a guess, one that the user has called wrong since,
+/// and one from before another name. Only a new report is without them.
+pub fn unconfirmed_names(m: &Meeting) -> Vec<&str> {
+    let is_confirmed = |name: &str| m.people.iter().any(|p| p.confirmed && p.name.as_ref().is_some_and(|now| is_same_name(now, name)));
+    let names = m.reported.iter().flat_map(|reported| &reported.names).map(String::as_str);
+    names.filter(|name| !is_confirmed(name)).collect()
 }
 
 /// Whether the transcript says something else by now than the one that the report was written from.

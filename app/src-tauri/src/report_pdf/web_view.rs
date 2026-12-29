@@ -1,27 +1,28 @@
-//! The printer of a Mac. A web view of our own, in a window that is never shown, lays the HTML out, and AppKit prints it into
-//! a file on A4. It loads nothing from the net and runs no script. No printer is needed, and macOS asks for no permission.
+//! The printer of a Mac. A web view lays the HTML out, in a window that is never shown, and AppKit prints it into a file on A4.
+//! It loads nothing from the net and runs no script. No printer is needed, and macOS asks for no permission.
 //!
-//! Everything here belongs to the main thread, but the printing itself runs on a thread that AppKit makes, and says there
-//! when it is done.
+//! This happens in a process of its own, the same executable started with `--print-pdf`. When macOS ends the process of a web
+//! view while it is printed, WebKit reads a page that is gone, and AppKit can wait for it for good. The first ends the
+//! process that prints, and nothing can catch it. Here it costs one PDF, and not the meeting that is being recorded.
 
 use super::page_numbers::numbered;
 use super::Printer;
-use crate::objc::careful;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSBackingStoreType, NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintSaveJob, NSPrintingPaginationMode, NSWindow, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSPrintInfo, NSPrintJobSavingURL, NSPrintSaveJob, NSPrintingPaginationMode, NSWindow, NSWindowStyleMask,
+};
 use objc2_foundation::{NSError, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_web_kit::{WKNavigation, WKNavigationDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::process::Stdio;
 use std::time::Duration;
-use tauri::AppHandle;
-use tokio::sync::oneshot;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 /// A long report takes a second.
 const DONE_WITHIN: Duration = Duration::from_secs(60);
@@ -30,70 +31,129 @@ const PAPER: NSSize = NSSize { width: 595.28, height: 841.89 };
 /// Left and right, top, and bottom, where the number of the page stands.
 const MARGINS: (f64, f64, f64) = (57.0, 54.0, 60.0);
 
-pub struct WebPrinter {
-    app: AppHandle,
+/// With what the process ends that prints, for the log of the app. 0 is a whole PDF.
+mod code {
+    pub const NO_INPUT: i32 = 2;
+    pub const NOT_LAID_OUT: i32 = 3;
+    pub const WEB_VIEW_DIED: i32 = 4;
+    pub const NOT_PRINTED: i32 = 5;
+    pub const TOO_LONG: i32 = 6;
 }
 
-impl WebPrinter {
-    pub fn new(app: AppHandle) -> WebPrinter {
-        WebPrinter { app }
-    }
-}
+pub struct WebPrinter;
 
 #[async_trait::async_trait]
 impl Printer for WebPrinter {
     async fn pdf(&self, title: &str, html: String) -> Option<Vec<u8>> {
-        static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        // Closed to others. The text of a private meeting stands in it for a moment.
-        let folder = std::env::temp_dir().join(format!("meetingly-pdf-{}", uuid::Uuid::new_v4().simple()));
-        crate::disk::close_dir(&folder).inspect_err(|e| crate::warn!("pdf", "no folder for it: {e}")).ok()?;
-        let file = folder.join("report.pdf");
-
-        let (done, is_done) = oneshot::channel();
-        let (title, target) = (title.to_string(), file.clone());
-        let begin = move || {
-            careful("pdf", "the web view", || begin(number, &title, &html, target, Done(Mutex::new(Some(done)))));
-        };
-        let _ = self.app.run_on_main_thread(begin);
-        let is_done = tokio::time::timeout(DONE_WITHIN, is_done).await;
-        let _ = self.app.run_on_main_thread(move || {
-            careful("pdf", "the end of the web view", || JOBS.with_borrow_mut(|jobs| jobs.remove(&number)));
-        });
-        let pdf = match is_done {
-            Ok(Ok(true)) => std::fs::read(&file).inspect_err(|e| crate::warn!("pdf", "it is not there: {e}")).ok(),
-            Ok(_) => None,
-            Err(_) => {
-                crate::warn!("pdf", "not done within {} s", DONE_WITHIN.as_secs());
-                None
-            }
-        };
-        let _ = std::fs::remove_dir_all(&folder);
-        Some(numbered(pdf?))
+        let app = std::env::current_exe().ok()?;
+        let folder = PrintFolder::new(&std::env::temp_dir()).inspect_err(|e| crate::warn!("pdf", "no folder for it: {e}")).ok()?;
+        let file = folder.0.join("report.pdf");
+        let input = serde_json::to_vec(&(title, html)).ok()?;
+        let within = crate::smoke::pdf_ms("IGPT_SMOKE_PDF_WAIT").unwrap_or(DONE_WITHIN);
+        print_apart(worker_command(&app, &file), input, within).await.inspect_err(|why| crate::warn!("pdf", "not printed: {why}")).ok()?;
+        let pdf = std::fs::read(&file).inspect_err(|e| crate::warn!("pdf", "it is not there: {e}")).ok()?;
+        Some(numbered(pdf))
     }
 }
 
-/// Tells once whether it has worked.
-struct Done(Mutex<Option<oneshot::Sender<bool>>>);
+/// The report goes over stdin: other users of the computer can read a command line.
+fn worker_command(app: &Path, file: &Path) -> Command {
+    let mut command = Command::new(app);
+    command.arg("--print-pdf").arg(file);
+    command
+}
 
-impl Done {
-    fn tell(&self, worked: bool) {
-        if let Some(done) = self.0.lock().unwrap().take() {
-            let _ = done.send(worked);
+/// Whether the process has done it, or how it has ended. It is killed when it takes too long.
+async fn print_apart(mut command: Command, input: Vec<u8>, within: Duration) -> Result<(), String> {
+    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let work = async {
+        let mut child = command.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // One that ends before it has read everything says why with its code.
+            let _ = stdin.write_all(&input).await;
+        }
+        child.wait().await
+    };
+    match tokio::time::timeout(within, work).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(status.to_string()),
+        Ok(Err(e)) => Err(format!("no process for it: {e}")),
+        Err(_) => Err("it took too long".into()),
+    }
+}
+
+/// Where the document is written. It is closed to others, because the text of a private meeting stands in it for a moment, and
+/// it goes with this.
+struct PrintFolder(PathBuf);
+
+/// What its name begins with.
+const FOLDER: &str = "meetingly-pdf-";
+
+impl PrintFolder {
+    fn new(dir: &Path) -> std::io::Result<PrintFolder> {
+        let folder = PrintFolder(dir.join(format!("{FOLDER}{}", uuid::Uuid::new_v4().simple())));
+        crate::disk::close_dir(&folder.0)?;
+        Ok(folder)
+    }
+}
+
+impl Drop for PrintFolder {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            crate::warn!("pdf", "its folder could not be removed: {e}");
         }
     }
 }
 
-/// What has to stay until the document is printed.
-struct Job {
-    _window: Retained<NSWindow>,
-    /// The web view does not keep it.
-    _page: Retained<Page>,
+/// Removes what a run of the app has left in this folder when it was killed while it printed. Only one runs at a time.
+pub fn remove_left_behind(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(FOLDER) {
+            drop(PrintFolder(entry.path()));
+        }
+    }
 }
 
-thread_local! {
-    /// On the main thread.
-    static JOBS: RefCell<HashMap<u64, Job>> = RefCell::default();
+/// The `--print-pdf <file>` process: title and HTML on stdin, the PDF in the file. Nothing of the app is started. AppKit keeps
+/// neither the window nor whom it tells, so nothing here is ever freed: the end of the process does that.
+pub fn worker(file: &str) -> ! {
+    let Ok((title, html)) = serde_json::from_reader::<_, (String, String)>(std::io::stdin().lock()) else { end(code::NO_INPUT) };
+    // Also when the app has gone meanwhile.
+    std::thread::spawn(|| {
+        std::thread::sleep(DONE_WITHIN);
+        end(code::TOO_LONG)
+    });
+    let Some(mtm) = MainThreadMarker::new() else { end(code::NOT_LAID_OUT) };
+    let app = NSApplication::sharedApplication(mtm);
+    // Not in the Dock, and never in front.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), PAPER);
+    let page = Page::new(Target { title, file: file.into(), is_printing: Cell::new(false) }, mtm);
+    // SAFETY: the methods with the arguments that they declare, on the main thread. The delegate, the window and with it the
+    // web view stay until the process ends.
+    let window = unsafe {
+        let configuration = WKWebViewConfiguration::new(mtm);
+        configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+        configuration.defaultWebpagePreferences().setAllowsContentJavaScript(false);
+        let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration);
+        web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*page)));
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), frame, NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, true);
+        window.setContentView(Some(&web));
+        web.loadHTMLString_baseURL(&NSString::from_str(&html), None);
+        window
+    };
+    std::mem::forget((page, window));
+    app.run();
+    end(code::NOT_PRINTED)
+}
+
+/// At once, without what `exit` still takes down while the threads of AppKit and WebKit run.
+fn end(code: i32) -> ! {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: a number.
+    unsafe { _exit(code) }
 }
 
 define_class!(
@@ -101,32 +161,22 @@ define_class!(
     // SAFETY: NSObject asks nothing of a class under it, and this one has no Drop.
     #[unsafe(super(NSObject))]
     #[name = "MeetinglyPrintingEnd"]
-    #[ivars = Done]
     struct End;
 
     impl End {
         #[unsafe(method(printOperation:didRun:context:))]
-        fn did_run(&self, _operation: &AnyObject, worked: Bool, _context: *mut c_void) {
-            if !worked.as_bool() {
-                crate::warn!("pdf", "AppKit has not printed it");
-            }
-            self.ivars().tell(worked.as_bool());
+        fn did_run(&self, _operation: &AnyObject, has_worked: Bool, _context: *mut c_void) {
+            let code = if has_worked.as_bool() { 0 } else { code::NOT_PRINTED };
+            // Behind the news that the process of the web view has died, if there is any: then pages can be empty.
+            DispatchQueue::main().exec_async(move || end(code));
         }
     }
 );
 
-impl End {
-    fn new(done: Done) -> Retained<End> {
-        let this = End::alloc().set_ivars(done);
-        // SAFETY: the initialiser of NSObject.
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
 struct Target {
     title: String,
     file: PathBuf,
-    end: Retained<End>,
+    is_printing: Cell<bool>,
 }
 
 define_class!(
@@ -143,24 +193,24 @@ define_class!(
     unsafe impl WKNavigationDelegate for Page {
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, web: &WKWebView, _navigation: Option<&WKNavigation>) {
-            if careful("pdf", "printing", || print(web, self.ivars())).is_none() {
-                self.ivars().end.ivars().tell(false);
+            if !self.ivars().is_printing.replace(true) {
+                print(web, self.ivars());
             }
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
-        fn did_fail(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
-            self.failed(error.code());
+        fn did_fail(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>, _error: &NSError) {
+            end(code::NOT_LAID_OUT)
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-        fn did_not_begin(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
-            self.failed(error.code());
+        fn did_not_begin(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>, _error: &NSError) {
+            end(code::NOT_LAID_OUT)
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-        fn has_crashed(&self, _web: &WKWebView) {
-            self.failed(0);
+        fn has_died(&self, _web: &WKWebView) {
+            end(code::WEB_VIEW_DIED)
         }
     }
 );
@@ -171,39 +221,11 @@ impl Page {
         // SAFETY: the initialiser of NSObject.
         unsafe { msg_send![super(this), init] }
     }
-
-    fn failed(&self, code: isize) {
-        crate::warn!("pdf", "the page was not laid out: error {code}");
-        self.ivars().end.ivars().tell(false);
-    }
-}
-
-/// Loads the page into a new web view. It is printed when it is there.
-fn begin(number: u64, title: &str, html: &str, file: PathBuf, done: Done) {
-    // Only ever called through `run_on_main_thread`.
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), PAPER);
-    let page = Page::new(Target { title: title.into(), file, end: End::new(done) }, mtm);
-    // SAFETY: the methods with the arguments that they declare, on the main thread. The delegate stays as long as the window.
-    let window = unsafe {
-        let configuration = WKWebViewConfiguration::new(mtm);
-        configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
-        configuration.defaultWebpagePreferences().setAllowsContentJavaScript(false);
-        let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration);
-        web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*page)));
-        let window = NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), frame, NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, true);
-        // Its owner here lets go of it, and not AppKit once more.
-        window.setReleasedWhenClosed(false);
-        window.setContentView(Some(&web));
-        web.loadHTMLString_baseURL(&NSString::from_str(html), None);
-        window
-    };
-    JOBS.with_borrow_mut(|jobs| jobs.insert(number, Job { _window: window, _page: page }));
 }
 
 /// Prints what the web view shows into a file. No dialog appears.
 fn print(web: &WKWebView, target: &Target) {
-    let Some(window) = web.window() else { return target.end.ivars().tell(false) };
+    let Some(window) = web.window() else { end(code::NOT_LAID_OUT) };
     let info = NSPrintInfo::new();
     info.setPaperSize(PAPER);
     let (side, top, bottom) = MARGINS;
@@ -215,21 +237,87 @@ fn print(web: &WKWebView, target: &Target) {
     info.setVerticallyCentered(false);
     info.setHorizontalPagination(NSPrintingPaginationMode::Automatic);
     info.setVerticalPagination(NSPrintingPaginationMode::Automatic);
-    // SAFETY: as above. AppKit has these two names, and the second one takes a URL. The selector is the one of `End`, which
-    // `Page` keeps until the job is taken away.
+    // SAFETY: as above. AppKit has these two names, and the second one takes a URL. The selector is the one of `End`, which is
+    // never freed.
     unsafe {
         info.setJobDisposition(NSPrintSaveJob);
         info.dictionary().setObject_forKey(&url(&target.file), ProtocolObject::from_ref(NSPrintJobSavingURL));
-        let operation: Retained<NSPrintOperation> = web.printOperationWithPrintInfo(&info);
+        let operation = web.printOperationWithPrintInfo(&info);
         operation.setShowsPrintPanel(false);
         operation.setShowsProgressPanel(false);
         // The web view answers on the main thread while it is printed.
         operation.setCanSpawnSeparateThread(true);
         operation.setJobTitle(Some(&NSString::from_str(&target.title)));
-        operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&window, Some(&target.end), Some(sel!(printOperation:didRun:context:)), std::ptr::null_mut());
+        let told: Retained<End> = msg_send![super(End::alloc().set_ivars(())), init];
+        let told = &*Retained::into_raw(told);
+        operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&window, Some(told), Some(sel!(printOperation:didRun:context:)), std::ptr::null_mut());
+    }
+    if let Some(after) = crate::smoke::pdf_ms("IGPT_SMOKE_PDF_KILL") {
+        kill_page(web, after);
     }
 }
 
 fn url(file: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()))
+}
+
+/// Ends the process that lays the page out, as macOS may do at any time. Only for a smoke run.
+fn kill_page(web: &WKWebView, after: Duration) {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    // SAFETY: a method of WebKit's own tests without arguments, which gives the number of the process.
+    let pid: i32 = unsafe { msg_send![web, _webProcessIdentifier] };
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        if pid > 1 {
+            // SAFETY: a number and a signal.
+            unsafe { kill(pid, 9) };
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn shell(script: &str, within: u64) -> Result<(), String> {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        print_apart(command, vec![b'x'; 300_000], Duration::from_millis(within)).await
+    }
+
+    /// WebKit and AppKit can crash or hang while they print. The app goes on, whatever becomes of their process.
+    #[tokio::test]
+    async fn a_printer_that_crashes_or_hangs_costs_only_its_pdf() {
+        assert_eq!(shell("cat > /dev/null", 5000).await, Ok(()));
+        assert!(shell("kill -SEGV $$", 5000).await.unwrap_err().contains("signal"));
+        assert!(shell("exit 4", 5000).await.unwrap_err().contains('4'), "also without reading what it gets");
+        let began = std::time::Instant::now();
+        assert_eq!(shell("cat > /dev/null; sleep 20", 100).await, Err("it took too long".into()));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(print_apart(Command::new("/gone"), vec![], DONE_WITHIN).await.is_err());
+    }
+
+    #[test]
+    fn the_command_line_has_no_word_of_the_report() {
+        let command = worker_command(Path::new("meetingly"), Path::new("/tmp/meetingly-pdf-1/report.pdf"));
+        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), ["--print-pdf", "/tmp/meetingly-pdf-1/report.pdf"]);
+    }
+
+    #[test]
+    fn what_a_killed_run_has_left_goes_at_the_next_start() {
+        let dir = crate::test_dir::test_dir("print");
+        std::fs::create_dir_all(dir.join("meetingly-smoke-pdf-1")).unwrap();
+        let left = std::mem::ManuallyDrop::new(PrintFolder::new(&dir).unwrap());
+        std::fs::write(left.0.join("report.pdf"), "private").unwrap();
+        {
+            let folder = PrintFolder::new(&dir).unwrap();
+            assert!(folder.0.exists());
+        }
+        remove_left_behind(&dir);
+        let there: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(there, ["meetingly-smoke-pdf-1"], "nothing but its own");
+        remove_left_behind(&dir.join("gone"));
+    }
 }

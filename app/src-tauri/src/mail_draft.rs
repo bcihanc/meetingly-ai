@@ -15,8 +15,11 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
-/// A link of this length arrives whole. Some mail programs cut a longer one off without a word.
+/// A link of this length arrives whole everywhere. Outlook cuts a longer one off at about 2000 characters, without a word.
+/// A Turkish letter takes six of them, so many a mail is longer.
 const WHOLE_LINK: usize = 1800;
+/// Apple's Mail and others take far longer ones. Up to here the text goes along, and onto the clipboard as well.
+const LONG_LINK: usize = 8000;
 const SUBJECT_CHARS: usize = 200;
 /// What the mail is made of: the lists of the report that can hold a promise, as the request calls them.
 const LISTS: [(&str, &str); 3] = [("decisions", "Decisions"), ("actionItems", "Tasks"), ("nextSteps", "Next steps")];
@@ -31,6 +34,8 @@ pub struct Draft {
 #[derive(Debug, PartialEq)]
 pub enum MailLink {
     Whole(String),
+    /// Everything is in it, but not every mail program takes all of it.
+    WholeAndCopied(String),
     /// Subject and recipients. The text is too long for a link.
     OnlySubject(String),
 }
@@ -69,7 +74,7 @@ fn build_prompt(source: &str, start_time: f64, user: &str) -> String {
         |name| format!("End with a closing line and my name under it, {name}."),
     );
     format!(
-        "Write the mail that I send to the others after this meeting. It was on {}.\n\nREPORT:\n\"\"\"\n{source}\n\"\"\"\n\nThank them in one sentence, say what the meeting was about, then what was decided, then who does what, then what comes next. Leave out what the report does not have. Use only what is in the report: add no date, no name, no number and no promise. A task with \"You:\" in front is mine, so write it in the first person. \"Them\" and \"Speaker 2\" stand for people whose names nobody knows: say what will be done, and name nobody. Address the readers in the polite form, in Turkish with \"siz\". Begin with a greeting that names nobody. {end} Write at most 200 words of plain text without markdown, with \"- \" in front of the points of a list.\n\nReply using exactly these two headers, each on its own line. Keep them in English, letter by letter, whatever language the text under them is in: a program reads them.\n\n**SUBJECT:**\n(one line)\n\n**MAIL:**\n(the text)",
+        "Write the mail that I send to the others after this meeting. It was on {}.\n\nREPORT:\n\"\"\"\n{source}\n\"\"\"\n\nThank them in one sentence, say what the meeting was about, then what was decided, then who does what, then what comes next. Leave out what the report does not have. Use only what is in the report: add no date, no name, no number and no promise. A task with \"You:\" in front is mine, so write it in the first person. \"Them\" and \"Speaker 2\" stand for people whose names nobody knows: say what will be done, and name nobody. Address the readers in the polite form, in Turkish with \"siz\". Begin with a greeting that names nobody. {end} Write at most 180 words of plain text without markdown, with \"- \" in front of the points of a list.\n\nReply using exactly these two headers, each on its own line. Keep them in English, letter by letter, whatever language the text under them is in: a program reads them.\n\n**SUBJECT:**\n(one line)\n\n**MAIL:**\n(the text)",
         date(start_time)
     )
 }
@@ -98,28 +103,30 @@ pub(crate) async fn write(writer: &Writer, report: &Value, start_time: f64, lang
     })
 }
 
-/// Subject and text of a reply, also when the model has left the headers out or translated them. `title` is the subject when
-/// it gives none. None without a text.
+/// Subject and text of a reply, also when the model has left the headers out or translated them. Such words can stand in the
+/// mail itself, too ("E-posta: …"). So a header counts only where the reply begins and behind the subject, and a subject
+/// further down only with the other header behind it. `title` is the subject when there is none. None without a text.
 fn read(reply: &str, title: &str, user: &str) -> Option<(String, String)> {
     static HEADER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^[\s*#_>]*(?:(?P<subject>subject|konu)|mail|e-?mail|e-?posta|body|metin)[\s*_]*(?:[:：][\s*_]*(?P<rest>.*))?$").unwrap());
     let lines: Vec<&str> = reply.lines().filter(|line| !line.trim_start().starts_with("```")).collect();
     let header = |line: &&str| HEADER.captures(line).map(|found| (found.name("subject").is_some(), found.name("rest").map_or("", |rest| rest.as_str()).to_string()));
-    let find = |is_subject: bool, from: usize| (from..lines.len()).find_map(|i| header(&lines[i]).filter(|(subject, _)| *subject == is_subject).map(|(_, rest)| (i, rest)));
-
-    let subject_header = find(true, 0);
-    let (mut subject, mut from) = match &subject_header {
-        Some((i, rest)) => (rest.clone(), i + 1),
-        None => (String::new(), 0),
-    };
-    if subject_header.is_some() && plain_line(&subject).is_empty() {
-        // On a line of its own, unless the text begins there already.
-        let next = (from..lines.len()).find(|&i| !lines[i].trim().is_empty());
-        if let Some(i) = next.filter(|&i| header(&lines[i]).is_none()) {
-            (subject, from) = (lines[i].into(), i + 1);
+    let next = |from: usize| (from..lines.len()).find(|&i| !lines[i].trim().is_empty());
+    let text_header = |from: usize| next(from).and_then(|i| header(&lines[i]).filter(|(is_subject, _)| !is_subject).map(|(_, rest)| (i, rest)));
+    // The subject whose header stands in this line, and the line behind it.
+    let subject_at = |at: usize| {
+        let (_, rest) = header(&lines[at]).filter(|(is_subject, _)| *is_subject)?;
+        if !plain_line(&rest).is_empty() {
+            return Some((rest, at + 1));
         }
-    }
-    let text_header = find(false, from);
+        // On a line of its own, unless the text begins there already.
+        let own = next(at + 1).filter(|&i| header(&lines[i]).is_none());
+        Some(own.map_or((rest, at + 1), |i| (lines[i].to_string(), i + 1)))
+    };
+    let mut subjects = (0..lines.len()).filter_map(|at| Some((at, subject_at(at)?)));
+    let found = subjects.find(|(at, (_, from))| next(0) == Some(*at) || text_header(*from).is_some());
+    let (subject, from) = found.map_or((String::new(), 0), |(_, subject)| subject);
+    let text_header = text_header(from);
     let body = match &text_header {
         Some((i, rest)) => [&[rest.as_str()], &lines[i + 1..]].concat(),
         None => lines[from..].to_vec(),
@@ -165,18 +172,33 @@ fn signed(body: &str, user: &str) -> String {
     if is_signed { body.into() } else { format!("{body}\n{user}") }
 }
 
+/// What stands for itself in a link.
+const TEXT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+fn encoded(text: &str, set: &'static AsciiSet) -> String {
+    utf8_percent_encode(text, set).to_string()
+}
+
+/// The recipients as they stand in a link. None when they alone are too long for one: they are left out then, because a mail
+/// program that cuts the link off would make another address of the last one.
+pub fn addressed(to: &[String]) -> Option<String> {
+    const ADDRESS: &AsciiSet = &TEXT.remove(b'@');
+    let to = to.iter().map(|address| encoded(address.trim(), ADDRESS)).collect::<Vec<_>>().join(",");
+    ("mailto:".len() + to.len() <= WHOLE_LINK).then_some(to)
+}
+
 /// The link that hands a draft to the mail program.
 pub fn mailto(draft: &Draft) -> MailLink {
-    const TEXT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
-    const ADDRESS: &AsciiSet = &TEXT.remove(b'@');
-    let encoded = |text: &str, set| utf8_percent_encode(text, set).to_string();
-    let to: Vec<String> = draft.to.iter().map(|address| encoded(address.trim(), ADDRESS)).collect();
-    let subject = draft.subject.split_whitespace().collect::<Vec<_>>().join(" ");
-    let head = format!("mailto:{}?subject={}", to.join(","), encoded(&subject, TEXT));
+    let subject: String = draft.subject.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(SUBJECT_CHARS).collect();
+    let head = format!("mailto:{}?subject={}", addressed(&draft.to).unwrap_or_default(), encoded(&subject, TEXT));
     // A mail ends its lines like this (RFC 6068).
     let body = draft.body.replace("\r\n", "\n").replace('\n', "\r\n");
     let whole = format!("{head}&body={}", encoded(&body, TEXT));
-    if whole.len() <= WHOLE_LINK { MailLink::Whole(whole) } else { MailLink::OnlySubject(head) }
+    match whole.len() {
+        ..=WHOLE_LINK => MailLink::Whole(whole),
+        ..=LONG_LINK => MailLink::WholeAndCopied(whole),
+        _ => MailLink::OnlySubject(head),
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +247,7 @@ mod tests {
     #[test]
     fn the_prompt_leaves_room_for_the_mail_in_a_small_context() {
         let prompt = build_prompt("", 1_798_538_400_000.0, "Cihan Cengiz");
-        let mail = 500; // 200 words of Turkish
+        let mail = 500; // 180 words of Turkish, and a subject
         let taken = estimate_tokens(&prompt) + estimate_tokens(&system("tr")) + mail;
         assert!(taken <= crate::fit::RESERVED_TOKENS, "{taken}");
     }
@@ -256,6 +278,22 @@ mod tests {
             assert_eq!(read(nothing, "Bütçe", "Cihan"), None, "{nothing:?}");
         }
         assert_eq!(read(&format!("SUBJECT: {}\nMAIL: Merhaba", "ş".repeat(500)), "", "").unwrap().0.chars().count(), SUBJECT_CHARS);
+    }
+
+    /// Such words stand in a mail, too. They are headers only where the reply begins, or behind the subject.
+    #[test]
+    fn a_word_in_the_mail_that_looks_like_a_header_is_none() {
+        let mail = |body: &str| Some(("Bütçe".to_string(), body.to_string()));
+        for body in [
+            "Merhaba,\n\nBütçe onaylandı.\n\nE-posta: ayse@example.com",
+            "Merhaba,\n\nKonu: bütçe\n\nBütçe onaylandı.",
+            "Merhaba,\n\nMail: gönderildi\nKonu: kapandı",
+        ] {
+            assert_eq!(read(&format!("SUBJECT: Bütçe\n\n{body}"), "Başlık", ""), mail(body), "without the second header");
+            assert_eq!(read(body, "Bütçe", ""), mail(body), "without any");
+            assert_eq!(read(&format!("MAIL:\n{body}"), "Bütçe", ""), mail(body), "without a subject");
+            assert_eq!(read(&format!("İşte e-posta:\n\nSUBJECT: Bütçe\n\nMAIL:\n{body}"), "Başlık", ""), mail(body), "behind a line that only announces it");
+        }
     }
 
     #[test]
@@ -299,24 +337,44 @@ mod tests {
     }
 
     #[test]
-    fn a_link_is_whole_up_to_its_limit() {
+    fn a_link_has_the_text_up_to_a_limit_and_is_copied_as_well_from_a_lower_one() {
         let head = match mailto(&draft("")) {
             MailLink::Whole(link) => link.len(),
             _ => panic!("it is short"),
         };
-        let fits = "a".repeat(WHOLE_LINK - head);
-        assert!(matches!(mailto(&draft(&fits)), MailLink::Whole(link) if link.len() == WHOLE_LINK));
-        let MailLink::OnlySubject(link) = mailto(&draft(&(fits + "a"))) else { panic!("it is too long") };
+        let long = |link: usize| draft(&"a".repeat(link - head));
+        assert!(matches!(mailto(&long(WHOLE_LINK)), MailLink::Whole(link) if link.len() == WHOLE_LINK));
+        for length in [WHOLE_LINK + 1, LONG_LINK] {
+            assert!(matches!(mailto(&long(length)), MailLink::WholeAndCopied(link) if link.len() == length));
+        }
+        let MailLink::OnlySubject(link) = mailto(&long(LONG_LINK + 1)) else { panic!("it is too long") };
         assert_eq!(arrives(&link), [("subject".to_string(), "Bütçe & ofis: ne kaldı?".to_string())]);
         // ş takes six characters of a link.
-        assert!(matches!(mailto(&draft(&"ş".repeat(400))), MailLink::OnlySubject(_)));
+        assert!(matches!(mailto(&draft(&"ş".repeat(400))), MailLink::WholeAndCopied(_)));
+    }
+
+    #[test]
+    fn neither_a_long_subject_nor_many_guests_make_a_link_that_is_cut_off() {
+        let subject = "ş".repeat(5000);
+        let MailLink::Whole(link) = mailto(&Draft { subject, body: "Merhaba".into(), to: vec![] }) else { panic!("the subject is cut") };
+        assert_eq!(arrives(&link)[0].1, "ş".repeat(SUBJECT_CHARS));
+
+        let guests = |count: usize| (0..count).map(|i| format!("guest{i:03}@example.com")).collect::<Vec<_>>();
+        // As many as there is room for behind "mailto:".
+        let most = (WHOLE_LINK - "mailto:".len() + 1) / "guest000@example.com,".len();
+        let link = |to: Vec<String>| match mailto(&Draft { to, ..draft("Merhaba") }) {
+            MailLink::Whole(link) | MailLink::WholeAndCopied(link) | MailLink::OnlySubject(link) => link,
+        };
+        assert!(addressed(&guests(most)).is_some() && link(guests(most)).contains(&format!("guest{:03}@example.com?subject=", most - 1)));
+        assert_eq!(addressed(&guests(most + 1)), None);
+        assert!(link(guests(most + 1)).starts_with("mailto:?subject="), "all or none, and the page says so");
     }
 
     #[test]
     fn the_recipients_are_in_the_link_and_nothing_of_them_is_read_as_something_else() {
         let to = ["ayse@example.com", "a+b?bcc=x&y@example.com"].map(String::from).to_vec();
-        for (body, name) in [("Merhaba", "whole"), (&*"ş".repeat(400), "only the subject")] {
-            let (MailLink::Whole(link) | MailLink::OnlySubject(link)) = mailto(&Draft { to: to.clone(), ..draft(body) });
+        for (body, name) in [("Merhaba", "whole"), (&*"ş".repeat(400), "whole and copied"), (&*"ş".repeat(4000), "only the subject")] {
+            let (MailLink::Whole(link) | MailLink::WholeAndCopied(link) | MailLink::OnlySubject(link)) = mailto(&Draft { to: to.clone(), ..draft(body) });
             assert!(link.starts_with("mailto:ayse@example.com,a%2Bb%3Fbcc%3Dx%26y@example.com?subject="), "{name}: {link}");
         }
     }

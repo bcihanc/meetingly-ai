@@ -10,11 +10,14 @@ use std::path::PathBuf;
 #[async_trait::async_trait]
 pub trait Desktop: Send + Sync {
     /// False when no program has taken the link. It is never logged: it can hold a whole mail.
-    fn open(&self, link: &str) -> bool;
+    async fn open(&self, link: &str) -> bool;
     /// False when the clipboard did not take the text.
     fn copy(&self, text: &str) -> bool;
-    /// Where the user wants a new PDF, which would be called `name`. None when they have changed their mind.
-    async fn place_for_pdf(&self, name: &str) -> Option<PathBuf>;
+    /// Where the user wants a new PDF, which would be called `name`. `Some(None)` when they have changed their mind, and None
+    /// when they could not be asked.
+    async fn place_for_pdf(&self, name: &str) -> Option<Option<PathBuf>>;
+    /// Stealth mode was switched on or off, also for a dialog that is open.
+    fn set_stealth(&self, is_on: bool);
 }
 
 /// The desktop of a smoke run: links and texts go nowhere, and files into a folder.
@@ -22,7 +25,7 @@ pub struct Folder(pub PathBuf);
 
 #[async_trait::async_trait]
 impl Desktop for Folder {
-    fn open(&self, _link: &str) -> bool {
+    async fn open(&self, _link: &str) -> bool {
         true
     }
 
@@ -30,10 +33,12 @@ impl Desktop for Folder {
         true
     }
 
-    async fn place_for_pdf(&self, name: &str) -> Option<PathBuf> {
+    async fn place_for_pdf(&self, name: &str) -> Option<Option<PathBuf>> {
         std::fs::create_dir_all(&self.0).ok()?;
-        Some(self.0.join(name))
+        Some(Some(self.0.join(name)))
     }
+
+    fn set_stealth(&self, _is_on: bool) {}
 }
 
 #[cfg(test)]
@@ -58,7 +63,7 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl Desktop for MadeUp {
-        fn open(&self, link: &str) -> bool {
+        async fn open(&self, link: &str) -> bool {
             self.done.lock().unwrap().push(format!("open {link}"));
             !self.is_broken
         }
@@ -68,9 +73,14 @@ pub(crate) mod tests {
             !self.is_broken
         }
 
-        async fn place_for_pdf(&self, name: &str) -> Option<PathBuf> {
+        async fn place_for_pdf(&self, name: &str) -> Option<Option<PathBuf>> {
             self.done.lock().unwrap().push(format!("ask {name}"));
-            self.place.clone()
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            (!self.is_broken).then(|| self.place.clone())
+        }
+
+        fn set_stealth(&self, is_on: bool) {
+            self.done.lock().unwrap().push(format!("stealth {is_on}"));
         }
     }
 }

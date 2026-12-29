@@ -208,6 +208,7 @@ async fn the_mail_about_a_private_meeting_reaches_the_private_model_only() {
         printer: Arc::new(MadeUpPrinter::default()),
         reminders: Arc::new(MadeUpReminders::with(Access::Connected)),
         adding: Default::default(),
+        saving: Default::default(),
     };
 
     assert_eq!(after.write_mail(&id).await.unwrap()["body"], "Hello,\n\nThe tusk budget was agreed.");
@@ -220,7 +221,7 @@ async fn the_mail_about_a_private_meeting_reaches_the_private_model_only() {
     assert_eq!(private.requests().len(), 5);
     w.settings.update(&json!({ "privateModel": null }), Origin::Local);
     assert_eq!(after.write_mail(&id).await.unwrap_err(), "Set a private model in Settings first.");
-    after.open_mail(&id, "Walrus", "The tusk budget was agreed.").unwrap();
+    after.open_mail(&id, "Walrus", "The tusk budget was agreed.").await.unwrap();
     let _ = after.save_pdf(&id).await;
 
     assert_eq!((main.requests().len(), private.requests().len()), (before, 5));

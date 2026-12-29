@@ -756,6 +756,9 @@ impl App {
         let s = self.settings.get();
         i18n::set_locale(&self.settings.ui_locale());
         self.windows.set_stealth(s.stealth);
+        if let Some(after) = &self.after_meeting {
+            after.set_stealth(s.stealth);
+        }
         if !cfg!(debug_assertions) {
             let auto = self.handle.autolaunch();
             let _ = if s.auto_launch { auto.enable() } else { auto.disable() };
@@ -1545,10 +1548,10 @@ impl App {
                 match channel {
                     "after:pdf" => Ok(json!(after.save_pdf(&s(0)).await?)),
                     "after:mail" => after.write_mail(&s(0)).await,
-                    "after:open-mail" => Ok(json!(after.open_mail(&s(0), arg(1)["subject"].as_str().unwrap_or(""), arg(1)["body"].as_str().unwrap_or(""))?)),
+                    "after:open-mail" => Ok(json!(after.open_mail(&s(0), arg(1)["subject"].as_str().unwrap_or(""), arg(1)["body"].as_str().unwrap_or("")).await?)),
                     _ => {
-                        let items: Vec<usize> = serde_json::from_value(arg(1)).map_err(|e| e.to_string())?;
-                        Ok(json!(after.add_reminders(&s(0), &items).await?))
+                        let tasks: Vec<String> = arg(1).as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+                        Ok(json!(after.add_reminders(&s(0), &tasks).await?))
                     }
                 }
             }

@@ -80,7 +80,7 @@ speakrs = { version = "=0.8.1", default-features = false, features = ["coreml"] 
 objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKReminder", "EKSource", "EKTypes", "block2", "objc2-core-graphics"] }
 # The PDF of a report (report_pdf/), and the save dialog and the clipboard (desktop/mac.rs). tauri brings the first two along
 # anyway, and pdf-extract the last.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSPanel", "NSPasteboard", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSPanel", "NSPasteboard", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKNavigation", "WKNavigationDelegate", "WKWebView", "WKWebViewConfiguration", "WKWebpagePreferences", "WKWebsiteDataStore", "objc2-app-kit", "objc2-core-foundation"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
 lopdf = { version = "0.42", default-features = false }

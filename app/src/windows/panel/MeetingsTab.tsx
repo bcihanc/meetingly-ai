@@ -8,7 +8,7 @@ import { groupByDay, meetingDuration, meetingStatus } from "@/lib/meetings"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Toggle } from "@/components/ui/fields"
-import { useMails } from "./AfterMeeting"
+import { useAfterMeetings } from "./AfterMeeting"
 import { AskBox, Answers, useAsking } from "./AskMeetings"
 import { MeetingView, type Place } from "./MeetingView"
 import { PracticeView, usePractice } from "./Practice"
@@ -31,8 +31,8 @@ export const MeetingsTab = memo(function MeetingsTab() {
   useEvent("meetings:changed", () => setChanges((n) => n + 1))
 
   const asking = useAsking()
-  // Here, and not in the meeting, so that what is typed is still there when the meeting is opened again.
-  const mails = useMails()
+  // Here, and not in the meeting, so that what is typed and what has happened is still there when it is opened again.
+  const after = useAfterMeetings()
   const [settings] = useSettings()
   const privateModel = settings?.privateModel ?? null
   const [include, setInclude] = useState(false)
@@ -61,7 +61,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const deleted = (id: string, stays: string | null) => {
     // Their answers can repeat what the deleted meeting said.
     if (asking.shows(id) || asking.shows("")) asking.clear()
-    mails.forget(id)
+    after.forget(id)
     setStays(stays)
     setOpen(null)
   }
@@ -119,7 +119,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
 
   return (
     <>
-      {open && <MeetingView key={open.times} id={open.id} place={open.place} notice={open.notice} asking={asking} mails={mails} onBack={() => setOpen(null)} onDeleted={(stays) => deleted(open.id, stays)} />}
+      {open && <MeetingView key={open.times} id={open.id} place={open.place} notice={open.notice} asking={asking} after={after} onBack={() => setOpen(null)} onDeleted={(stays) => deleted(open.id, stays)} />}
       {/* Stays mounted under an opened meeting, so Back returns to the same place, the same search and the same answer. */}
       {!open && practice.shown && <PracticeView practice={practice} settings={settings} />}
       <div className={cn("min-h-0 flex-1 flex-col", open || practice.shown ? "hidden" : "flex")}>

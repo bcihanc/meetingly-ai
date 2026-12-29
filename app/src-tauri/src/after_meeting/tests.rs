@@ -41,7 +41,7 @@ fn world_with(desktop: MadeUpDesktop, reminders: MadeUpReminders, pdf: Option<&'
     let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
     let reports = ReportGenerator::new(Arc::new(Llm::new(settings.clone())), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
     let (desktop, printer, reminders) = (Arc::new(desktop), Arc::new(MadeUpPrinter { printed: Default::default(), gives: pdf }), Arc::new(reminders));
-    let after = AfterMeeting { meetings, settings, reports, desktop: desktop.clone(), printer: printer.clone(), reminders: reminders.clone(), adding: Default::default() };
+    let after = AfterMeeting { meetings, settings, reports, desktop: desktop.clone(), printer: printer.clone(), reminders: reminders.clone(), adding: Default::default(), saving: Default::default() };
     after.meetings.save(meeting("m"), false);
     World { after, desktop, printer, reminders }
 }
@@ -58,6 +58,11 @@ fn report() -> Value {
         "actionItems": ["You: teklifi gönder", "Ayşe: sözleşmeyi hazırlar", "sunumu güncelle"], "owners": ["You", "Ayşe Yılmaz", null],
         "evidence": { "keyPoints": [], "decisions": [proof, null], "nextSteps": [], "followUpQuestions": [], "topics": [], "actionItems": [proof, proof, proof] }
     })
+}
+
+/// The texts of these tasks in it, as the page sends them.
+fn tasks(places: &[usize]) -> Vec<String> {
+    places.iter().map(|&i| report()["actionItems"][i].as_str().unwrap().into()).collect()
 }
 
 /// Its transcript, its text file and its guests all have the word DÖKÜM.
@@ -88,6 +93,11 @@ impl World {
         self.after.meetings.update("m", true, f);
     }
 
+    /// These tasks of `report`.
+    async fn add(&self, places: &[usize]) -> Result<usize, String> {
+        self.after.add_reminders("m", &tasks(places)).await
+    }
+
     fn reminded(&self) -> Vec<usize> {
         self.after.meetings.get("m").unwrap().reminded
     }
@@ -99,7 +109,7 @@ async fn the_model_gets_the_report_and_nothing_else_of_the_meeting() {
     let w = world();
     w.set("ownKey", &main);
     let draft = w.after.write_mail("m").await.unwrap();
-    assert_eq!(draft, json!({ "subject": "Bütçe kararı", "body": "Merhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,\nCihan Cengiz", "to": [], "guesses": ["Ayşe Yılmaz"] }));
+    assert_eq!(draft, json!({ "subject": "Bütçe kararı", "body": "Merhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,\nCihan Cengiz", "to": [], "names": ["Ayşe Yılmaz"] }));
     let request = main.requests().remove(0);
     for text in ["Yeni yılın bütçesi konuşuldu.", "Bütçe onaylandı", "You: teklifi gönder", "Cihan Cengiz", "Respond in Turkish"] {
         assert!(request.contains(text), "{text}: {request}");
@@ -108,10 +118,19 @@ async fn the_model_gets_the_report_and_nothing_else_of_the_meeting() {
         assert!(!request.contains(text), "{text}: {request}");
     }
     assert!(w.desktop.done().is_empty(), "writing a draft opens nothing");
+}
 
-    // A name that the user has confirmed is no guess any more.
-    w.change(|m| m.people[0].confirmed = true);
-    assert_eq!(w.after.write_mail("m").await.unwrap()["guesses"], json!([]));
+/// The mail is written from the texts of the report. So the page gets every name in them, and warns about those that no
+/// confirmed person has: also after a "No", and after another name.
+#[tokio::test]
+async fn a_draft_comes_with_every_name_of_its_report_whatever_was_said_since() {
+    let main = TestServer::start(vec![Reply::Text(MAIL)]);
+    let w = world();
+    w.set("ownKey", &main);
+    for name in [None, Some("Elif Kaya"), Some("Ayşe Yılmaz")] {
+        w.change(|m| m.people[0] = Person { speaker: 0, name: name.map(String::from), confirmed: name.is_some(), person_id: None });
+        assert_eq!(w.after.write_mail("m").await.unwrap()["names"], json!(["Ayşe Yılmaz"]));
+    }
 }
 
 #[tokio::test]
@@ -150,30 +169,40 @@ async fn a_draft_that_fails_says_why() {
     assert!(!error.contains("Bütçe"), "{error}");
 }
 
-#[test]
-fn a_mail_is_handed_over_whole_or_with_its_text_on_the_clipboard() {
-    let w = world();
-    assert_eq!(w.after.open_mail("m", "Bütçe", "Merhaba"), Ok(false));
-    assert_eq!(w.desktop.done(), ["open mailto:?subject=B%C3%BCt%C3%A7e&body=Merhaba"], "the clipboard of the user stays");
-    let long = "Merhaba, uzun bir metin.\n".repeat(100);
-    assert_eq!(w.after.open_mail("m", "Bütçe", &long), Ok(true));
-    assert_eq!(w.desktop.done(), [format!("copy {long}"), "open mailto:?subject=B%C3%BCt%C3%A7e".into()], "first the clipboard");
+fn handed(whole: bool, copied: bool, without_guests: bool) -> Result<Value, String> {
+    Ok(json!({ "whole": whole, "copied": copied, "withoutGuests": without_guests }))
+}
 
-    // The guests, once a meeting has any.
-    let draft = |body: &str| Draft { subject: "Bütçe".into(), body: body.into(), to: vec!["ayse@example.com".into(), "mehmet@example.com".into()] };
-    for body in ["Merhaba", &long] {
-        w.after.open(&draft(body)).unwrap();
-        assert!(w.desktop.done().pop().unwrap().starts_with("open mailto:ayse@example.com,mehmet@example.com?subject="));
+#[tokio::test]
+async fn a_mail_goes_along_whole_and_a_long_one_onto_the_clipboard_as_well() {
+    let w = world();
+    assert_eq!(w.after.open_mail("m", "Bütçe", "Merhaba").await, handed(true, false, false));
+    assert_eq!(w.desktop.done(), ["open mailto:?subject=B%C3%BCt%C3%A7e&body=Merhaba"], "the clipboard of the user stays");
+    let long = "Merhaba uzun metin ".repeat(100);
+    assert_eq!(w.after.open_mail("m", "Bütçe", &long).await, handed(true, true, false));
+    let done = w.desktop.done();
+    assert!(done[0] == format!("copy {long}") && done[1].starts_with("open mailto:?subject=B%C3%BCt%C3%A7e&body=Merhaba%20uzun"), "first the clipboard: {done:?}");
+    let very_long = long.repeat(5);
+    assert_eq!(w.after.open_mail("m", "Bütçe", &very_long).await, handed(false, true, false));
+    assert_eq!(w.desktop.done(), [format!("copy {very_long}"), "open mailto:?subject=B%C3%BCt%C3%A7e".into()]);
+
+    // The guests, once a meeting has any. Too many for a link are left out, and the page says so.
+    let draft = |body: &str, guests: usize| Draft { subject: "Bütçe".into(), body: body.into(), to: (0..guests).map(|i| format!("guest{i}@example.com")).collect() };
+    for body in ["Merhaba", &long, &very_long] {
+        assert_eq!(w.after.open(&draft(body, 2)).await.unwrap()["withoutGuests"], false);
+        assert!(w.desktop.done().pop().unwrap().starts_with("open mailto:guest0@example.com,guest1@example.com?subject="));
+        assert_eq!(w.after.open(&draft(body, 200)).await.unwrap()["withoutGuests"], true);
+        assert!(w.desktop.done().pop().unwrap().starts_with("open mailto:?subject="));
     }
 }
 
-#[test]
-fn a_text_that_could_not_be_copied_opens_no_empty_mail() {
+#[tokio::test]
+async fn a_text_that_could_not_be_copied_opens_no_empty_mail() {
     let w = world_with(MadeUpDesktop { is_broken: true, ..Default::default() }, MadeUpReminders::with(Access::Connected), None);
-    assert!(w.after.open_mail("m", "Bütçe", "Merhaba").unwrap_err().contains("mail program could not be opened"));
+    assert!(w.after.open_mail("m", "Bütçe", "Merhaba").await.unwrap_err().contains("No mail program has opened it"));
     w.desktop.done();
-    let long = "a".repeat(2000);
-    assert!(w.after.open_mail("m", "Bütçe", &long).unwrap_err().contains("could not be copied"));
+    let long = "a".repeat(9000);
+    assert!(w.after.open_mail("m", "Bütçe", &long).await.unwrap_err().contains("could not be copied"));
     assert_eq!(w.desktop.done(), [format!("copy {long}")]);
 }
 
@@ -181,26 +210,26 @@ fn a_text_that_could_not_be_copied_opens_no_empty_mail() {
 async fn tasks_are_added_once_and_marked() {
     let w = world_with(MadeUpDesktop::default(), MadeUpReminders::with(Access::NotAsked), None);
     // Two presses, the second one while macOS still asks.
-    let (first, second) = tokio::join!(w.after.add_reminders("m", &[0, 2, 7]), w.after.add_reminders("m", &[0, 1]));
+    let (first, second) = tokio::join!(w.add(&[0, 2]), w.add(&[0, 1]));
     assert_eq!((first, second), (Ok(2), Ok(1)));
     assert_eq!(w.reminders.titles(), ["teklifi gönder", "sunumu güncelle", "Ayşe: sözleşmeyi hazırlar"]);
     let (list, one) = w.reminders.added.lock().unwrap()[0].clone();
     assert!(list == "new 1" && one.note.starts_with("Bütçe görüşmesi\nDecember 29, 2026 at "), "{list} {one:?}");
     assert_eq!((w.reminded(), w.reminders.asked.load(SeqCst)), (vec![0, 1, 2], 1));
-    assert_eq!(w.after.add_reminders("m", &[0, 1, 2]).await, Ok(0));
+    assert_eq!(w.add(&[0, 1, 2]).await, Ok(0));
     assert_eq!(w.reminders.titles().len(), 3);
 }
 
 #[tokio::test]
 async fn what_was_not_added_is_not_marked() {
     let w = world_with(MadeUpDesktop::default(), MadeUpReminders { says: Some(Access::Refused), ..MadeUpReminders::with(Access::NotAsked) }, None);
-    assert!(w.after.add_reminders("m", &[0]).await.unwrap_err().contains("Privacy & Security → Reminders"));
+    assert!(w.add(&[0]).await.unwrap_err().contains("Privacy & Security → Reminders"));
     *w.reminders.access.lock().unwrap() = Access::Connected;
     *w.reminders.fails.lock().unwrap() = true;
-    assert!(w.after.add_reminders("m", &[0]).await.is_err());
+    assert!(w.add(&[0]).await.is_err());
     assert!(w.reminded().is_empty());
     *w.reminders.fails.lock().unwrap() = false;
-    assert_eq!(w.after.add_reminders("m", &[0]).await, Ok(1));
+    assert_eq!(w.add(&[0]).await, Ok(1));
 }
 
 #[tokio::test]
@@ -209,7 +238,7 @@ async fn the_marks_follow_a_report_that_is_written_again() {
     let main = TestServer::start(vec![Reply::Text(AGAIN)]);
     let w = world();
     w.set("ownKey", &main);
-    w.after.add_reminders("m", &[0, 2]).await.unwrap();
+    w.add(&[0, 2]).await.unwrap();
     w.after.reports.make("m", true).unwrap();
     let written = || w.after.meetings.get("m").unwrap().summary.unwrap()["actionItems"][0] == "salonu ayırt";
     crate::session::tests::until("the new report", written).await;
@@ -221,8 +250,45 @@ async fn the_marks_follow_a_report_that_is_written_again() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         w.change(|m| m.summary.as_mut().unwrap()["actionItems"] = json!(["x", "y", "You: teklifi gönder"]));
     };
-    let (added, ()) = tokio::join!(w.after.add_reminders("m", &[0]), write);
+    let (added, ()) = tokio::join!(w.add(&[0]), write);
     assert_eq!((added, w.reminded()), (Ok(1), vec![2]));
+}
+
+/// The same place is another task then, which nobody has chosen.
+#[tokio::test]
+async fn a_press_that_waits_adds_nothing_of_a_report_that_has_come_meanwhile() {
+    let w = world_with(MadeUpDesktop::default(), MadeUpReminders::with(Access::NotAsked), None);
+    let write = async {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        w.change(|m| m.summary.as_mut().unwrap()["actionItems"] = json!(["You: teklifi gönder", "Ayşe: kirayı öder", "x"]));
+    };
+    let (first, second, ()) = tokio::join!(w.add(&[0]), w.add(&[0, 1]), write);
+    assert_eq!(first, Ok(1));
+    assert!(second.unwrap_err().contains("written again meanwhile"));
+    assert_eq!((w.reminders.titles(), w.reminded()), (vec!["teklifi gönder".to_string()], vec![0]));
+}
+
+#[tokio::test]
+async fn of_two_tasks_with_the_same_text_each_is_added_by_its_own_box() {
+    let w = world();
+    w.change(|m| m.summary.as_mut().unwrap()["actionItems"] = json!(["ofisi ara", "ofisi ara", "x"]));
+    let one = || ["ofisi ara".to_string()];
+    assert_eq!((w.after.add_reminders("m", &one()).await, w.reminded()), (Ok(1), vec![0]));
+    assert_eq!((w.after.add_reminders("m", &one()).await, w.reminded()), (Ok(1), vec![0, 1]));
+    assert_eq!(w.after.add_reminders("m", &one()).await, Ok(0));
+}
+
+#[tokio::test]
+async fn only_one_dialog_is_open_and_one_that_cannot_be_shown_says_so() {
+    let w = world();
+    let (first, second) = tokio::join!(w.after.save_pdf("m"), w.after.save_pdf("m"));
+    assert_eq!(first, Ok(false));
+    assert!(second.unwrap_err().contains("being saved already"));
+    assert_eq!(w.desktop.done().len(), 1);
+    assert_eq!(w.after.save_pdf("m").await, Ok(false), "and then the next one");
+
+    let w = world_with(MadeUpDesktop { is_broken: true, ..Default::default() }, MadeUpReminders::with(Access::Connected), Some(b"%PDF"));
+    assert!(w.after.save_pdf("m").await.unwrap_err().contains("could not be shown"));
 }
 
 #[tokio::test]
@@ -260,8 +326,8 @@ async fn a_practice_and_a_meeting_without_a_report_have_none_of_it() {
     for id in ["practice", "no report", "gone"] {
         assert!(w.after.save_pdf(id).await.is_err());
         assert!(w.after.write_mail(id).await.is_err());
-        assert!(w.after.open_mail(id, "a", "b").is_err());
-        assert!(w.after.add_reminders(id, &[0]).await.is_err());
+        assert!(w.after.open_mail(id, "a", "b").await.is_err());
+        assert!(w.after.add_reminders(id, &tasks(&[0])).await.is_err());
     }
     assert!(w.desktop.done().is_empty() && w.reminders.titles().is_empty() && main.requests().is_empty());
 }
@@ -295,14 +361,17 @@ async fn the_log_holds_no_word_of_a_report_a_mail_or_a_file() {
     assert_eq!(draft["subject"], "PEKMEZ");
     failed("after:mail", w.after.write_mail("m").await.unwrap_err());
     failed("after:mail", w.after.write_mail("m").await.unwrap_err());
-    w.after.open_mail("m", "PEKMEZ", "PEKMEZ geliyor").unwrap();
-    w.after.open_mail("m", "PEKMEZ", &"PEKMEZ geliyor ".repeat(200)).unwrap();
-    w.after.add_reminders("m", &[0, 1]).await.unwrap();
+    for times in [1, 200, 2000] {
+        w.after.open_mail("m", "PEKMEZ", &"PEKMEZ geliyor ".repeat(times)).await.unwrap();
+    }
+    let tasks = ["You: PEKMEZ al", "Ayşe: PEKMEZ satar", "PEKMEZ"].map(String::from);
+    w.after.add_reminders("m", &tasks[..2]).await.unwrap();
     *w.reminders.fails.lock().unwrap() = true;
-    failed("after:reminders", w.after.add_reminders("m", &[2]).await.unwrap_err());
+    failed("after:reminders", w.after.add_reminders("m", &tasks[2..]).await.unwrap_err());
+    failed("after:reminders", w.after.add_reminders("m", &["PEKMEZ iç".into()]).await.unwrap_err());
 
     let lines = crate::logger::lines();
-    for (scope, about) in [("[pdf]", "saved, 4 bytes"), ("[pdf]", "could not be saved"), ("[mail]", "a draft of"), ("[mail]", "no draft: HTTP 400"), ("[mail]", "wrote no text"), ("[mail]", "handed over, whole"), ("[mail]", "on the clipboard"), ("[reminders]", "2 task(s) added"), ("[ipc]", "after:reminders")] {
+    for (scope, about) in [("[pdf]", "saved, 4 bytes"), ("[pdf]", "could not be saved"), ("[mail]", "a draft of"), ("[mail]", "no draft: HTTP 400"), ("[mail]", "wrote no text"), ("[mail]", "whole=true copied=false"), ("[mail]", "whole=true copied=true"), ("[mail]", "whole=false copied=true"), ("[reminders]", "2 task(s) added"), ("[ipc]", "after:reminders")] {
         assert!(lines.iter().any(|l| l.contains(scope) && l.contains(about)), "nothing was logged about {scope} {about}");
     }
     let told: Vec<_> = lines.iter().filter(|l| l.to_lowercase().contains("pekmez")).collect();
