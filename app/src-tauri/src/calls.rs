@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// The bundle ids of each program. What begins with one and a dot is a helper of it: browsers and the programs that are
 /// made like one record in a helper. Checked in December 2026, in the installed programs and in the casks of Homebrew.
-const PROGRAMS: [(&str, &[&str]); 16] = [
+const PROGRAMS: [(&str, &[&str]); 18] = [
     ("zoom", &["us.zoom"]),
     // The new one and the classic one.
     ("teams", &["com.microsoft.teams2", "com.microsoft.teams"]),
@@ -26,15 +26,19 @@ const PROGRAMS: [(&str, &[&str]); 16] = [
     ("whatsapp", &["net.whatsapp.WhatsApp"]),
     ("telegram", &["ru.keepcoder.Telegram", "com.tdesktop.Telegram", "org.telegram.desktop"]),
     // Every program with a page of WebKit in it records in WebKit's process, and nothing public says for which one that is.
-    // Safari is by far the likeliest.
+    // Safari is by far the likeliest. Orion is one of the others.
     ("safari", &["com.apple.Safari", "com.apple.WebKit.GPU"]),
     ("chrome", &["com.google.Chrome"]),
+    // The helpers of Dia have the ids of Arc's, so a call in Dia has Arc's name.
     ("arc", &["company.thebrowser.Browser"]),
     ("edge", &["com.microsoft.edgemac"]),
     ("brave", &["com.brave.Browser"]),
     ("firefox", &["org.mozilla.firefox", "org.mozilla.plugincontainer"]),
     ("opera", &["com.operasoftware.Opera", "com.operasoftware.OperaGX"]),
     ("vivaldi", &["com.vivaldi.Vivaldi"]),
+    ("comet", &["ai.perplexity.comet"]),
+    // The program is com.citrolabs.ego.lite, and its helpers are com.citrolabs.ego.helper.
+    ("ego", &["com.citrolabs.ego"]),
 ];
 
 /// It has the microphone for so long before it is a call. A page that only asks for it, or a voice message, is shorter.
@@ -52,7 +56,8 @@ pub struct Program {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CallEvent {
     Began(Program),
-    Ended(Program),
+    /// With the moment when it took the microphone.
+    Ended(Program, Instant),
 }
 
 /// The program that this bundle id belongs to, or its helper. None for all others: dictation, Siri, a recorder, this app
@@ -100,17 +105,17 @@ impl Calls {
         // What lets go of it before it is a call begins again from nothing.
         self.held.retain(|held| held.is_call || held.last == now);
         if let Some(over) = self.held.iter().position(|held| held.is_call && now - held.last >= OVER_AFTER) {
-            return Some(CallEvent::Ended(self.held.remove(over).program));
+            let over = self.held.remove(over);
+            return Some(CallEvent::Ended(over.program, over.since));
         }
         let begun = self.held.iter_mut().find(|held| !held.is_call && now - held.since >= CALL_AFTER)?;
         begun.is_call = true;
         Some(CallEvent::Began(begun.program))
     }
 
-    /// The call that has the microphone now and had it at this time already. Of several the one that began last.
-    pub fn since(&self, then: Instant) -> Option<Program> {
-        let calls = self.held.iter().filter(|held| held.is_call && Some(held.last) == self.looked && held.since <= then);
-        calls.max_by_key(|held| held.since).map(|held| held.program)
+    /// The calls that had the microphone at the last look, each with the moment when it took it. The first one first.
+    pub fn going_on(&self) -> impl Iterator<Item = (Program, Instant)> + '_ {
+        self.held.iter().filter(|held| held.is_call && Some(held.last) == self.looked).map(|held| (held.program, held.since))
     }
 }
 
@@ -175,7 +180,7 @@ mod tests {
             let holders: Vec<String> = holders.iter().map(|id| id.to_string()).collect();
             self.calls.look(self.at(second), &holders).map(|event| match event {
                 CallEvent::Began(program) => format!("{} began", program.id),
-                CallEvent::Ended(program) => format!("{} ended", program.id),
+                CallEvent::Ended(program, _) => format!("{} ended", program.id),
             })
         }
 
@@ -228,6 +233,9 @@ mod tests {
             ("Cisco-Systems.Spark", "Webex"),
             // Arc writes its own name in two ways.
             ("company.thebrowser.browser.helper", "Arc"),
+            ("ai.perplexity.comet.helper", "Comet"),
+            ("com.citrolabs.ego.lite", "ego lite"),
+            ("com.citrolabs.ego.helper", "ego lite"),
         ] {
             assert_eq!(is(id), Some(name), "{id}");
         }
@@ -259,20 +267,19 @@ mod tests {
     }
 
     #[test]
-    fn the_call_that_somebody_is_in_is_the_one_that_began_last() {
+    fn a_call_goes_on_while_its_program_has_the_microphone_and_began_when_it_took_it() {
         let mut t = Trial::new();
-        let is = |t: &Trial, then: u64| t.calls.since(t.at(then)).map(|p| p.id);
+        let going_on = |t: &Trial| t.calls.going_on().map(|(program, since)| (program.id, (since - t.start).as_secs())).collect::<Vec<_>>();
         t.over([0, 5], &["com.hnc.Discord"]);
         t.over([100, 104], &["com.hnc.Discord", ZOOM]);
-        assert_eq!(is(&t, 104), Some("discord"), "the other one is no call yet");
+        assert_eq!(going_on(&t), [("discord", 0)], "the other one is no call yet");
         t.look(106, &["com.hnc.Discord", ZOOM]);
-        assert_eq!(is(&t, 106), Some("zoom"));
-        assert_eq!((is(&t, 101), is(&t, 99)), (Some("zoom"), Some("discord")), "it had the microphone before it was a call");
+        assert_eq!(going_on(&t), [("discord", 0), ("zoom", 100)], "it had the microphone before it was a call");
         // Whoever has let go of it is not in a call any more, also while nobody knows whether it comes back.
         t.look(108, &["com.hnc.Discord"]);
-        assert_eq!(is(&t, 108), Some("discord"));
+        assert_eq!(going_on(&t), [("discord", 0)]);
         t.look(110, &[]);
-        assert_eq!(is(&t, 110), None);
+        assert_eq!(going_on(&t), []);
     }
 
     #[test]

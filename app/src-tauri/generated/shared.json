@@ -385,7 +385,9 @@
     "brave": "Brave",
     "firefox": "Firefox",
     "opera": "Opera",
-    "vivaldi": "Vivaldi"
+    "vivaldi": "Vivaldi",
+    "comet": "Comet",
+    "ego": "ego lite"
   },
   "cloudUrl": "https://account.meetinglyai.com",
   "cloudSettingKeys": [

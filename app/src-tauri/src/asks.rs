@@ -4,8 +4,9 @@
 //! Nothing in here records or saves anything. What the user answers comes back as an `Order`, and App carries it out like
 //! the press of a button. A question that nobody answers goes away, and nothing has happened.
 //!
-//! A thread of its own looks every two seconds, because Core Audio can hang. The calendar is read ahead of time, because
-//! it can take seconds, and the question must not wait for the title. Nothing of an event goes into the log.
+//! One thread looks at the microphones every two seconds, and another at the clock: Core Audio can hang, and questions must
+//! go away all the same. The calendar is read ahead of time, because it can take seconds, and the question must not wait
+//! for the title. Nothing of an event goes into the log.
 //! Event: "changed", when there is another question, or none any more.
 
 use crate::calendar::{self, Access, Calendar, Event, BEGINS_WITHIN};
@@ -27,6 +28,10 @@ const REMIND_BEFORE: f64 = 60_000.0;
 const READ_EVERY: Duration = Duration::from_secs(60);
 /// What was read longer ago, in ms, is not believed: the computer has slept, or the calendar does not answer.
 const TOO_OLD: f64 = 3.0 * 60_000.0;
+/// A session that was begun without a call takes the first one that has the microphone within this time.
+const TAKES_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// A call that was shorter, and ends while another one goes on, has only moved to that program.
+const MOVES_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
@@ -41,6 +46,8 @@ struct Question {
     id: u64,
     ask: Ask,
     since: Instant,
+    /// The same moment in the calendar's time, which goes on while the computer sleeps.
+    wall: f64,
 }
 
 /// `AskAnswer` in shared/types.ts.
@@ -70,17 +77,30 @@ pub enum Order {
 struct Session {
     number: u64,
     began: Instant,
-    practice: bool,
     /// It is being saved.
     ending: bool,
-    /// The call that it was begun in. Only the end of this one is asked about.
-    call: Option<Program>,
+    call: Recorded,
+}
+
+/// The call that a session records. Only the end of this one is asked about.
+#[derive(Clone, Copy, PartialEq)]
+enum Recorded {
+    NoneYet,
+    Call(Program),
+    /// The user went on after its end, or this is a practice.
+    NoneAnyMore,
 }
 
 /// The calendar as it was read, without the calendars that are left out.
 struct Reading {
     at: f64,
     events: Vec<Event>,
+}
+
+impl Reading {
+    fn is_fresh(&self, wall: f64) -> bool {
+        (0.0..TOO_OLD).contains(&(wall - self.at))
+    }
 }
 
 #[derive(Default)]
@@ -90,30 +110,35 @@ struct State {
     /// The id of the newest question.
     asked: u64,
     session: Option<Session>,
-    /// A call that is not part of the session, and waits for its end.
-    next: Option<Program>,
+    /// The calls that nobody was asked about, because a session or another question was there. The one that began last is
+    /// at the end.
+    waiting: Vec<Program>,
+    /// The call that the user wants recorded, until the session for it is there.
+    wanted: Option<Program>,
     reading: Option<Reading>,
-    /// The events that the user was asked about.
+    /// The events that the user needs no reminder of any more.
     reminded: Vec<String>,
 }
 
 impl State {
-    fn ask(&mut self, ask: Ask, now: Instant) {
-        if let Ask::Call { event: Some(event), .. } | Ask::Event(event) = &ask {
-            // The answer to a call is one to its event too.
-            self.reminded.push(event.id.clone());
-        }
+    fn ask(&mut self, ask: Ask, now: Instant, wall: f64) {
         self.asked += 1;
-        self.question = Some(Question { id: self.asked, ask, since: now });
+        self.question = Some(Question { id: self.asked, ask, since: now, wall });
     }
 
-    fn ask_about_call(&mut self, program: Program, now: Instant, wall: f64) {
-        let event = calendar::pick(self.events(wall), wall, &[]).cloned();
-        self.ask(Ask::Call { program, event }, now);
+    /// One question at a time. A reminder gives way to a call, which is perhaps the one that it is about.
+    fn ask_about_the_next_call(&mut self, now: Instant, wall: f64) {
+        if self.session.is_some() || matches!(self.question, Some(Question { ask: Ask::Call { .. }, .. })) {
+            return;
+        }
+        if let Some(program) = self.waiting.pop() {
+            let event = calendar::pick(self.events(wall), wall, &[]).cloned();
+            self.ask(Ask::Call { program, event }, now, wall);
+        }
     }
 
     fn events(&self, wall: f64) -> &[Event] {
-        self.reading.as_ref().filter(|reading| (0.0..TOO_OLD).contains(&(wall - reading.at))).map_or(&[], |reading| &reading.events)
+        self.reading.as_ref().filter(|reading| reading.is_fresh(wall)).map_or(&[], |reading| &reading.events)
     }
 
     fn asks_about_the_end(&self) -> bool {
@@ -121,12 +146,19 @@ impl State {
     }
 
     /// The session as it is now, however many have begun and ended since the last look.
-    fn follow(&mut self, going_on: Option<GoingOn>, now: Instant, wall: f64) {
+    fn follow(&mut self, going_on: Option<GoingOn>, ignored: &[String], now: Instant, wall: f64) {
         match going_on {
             Some(session) if self.session.as_ref().is_none_or(|known| known.number != session.number) => {
-                (self.question, self.next) = (None, None);
-                let call = self.calls.since(now).filter(|_| !session.practice);
-                self.session = Some(Session { number: session.number, began: now, practice: session.practice, ending: session.ending, call });
+                let asked = match self.question.take().map(|question| question.ask) {
+                    Some(Ask::Call { program, .. }) => Some(program),
+                    _ => None,
+                };
+                let wanted = self.wanted.take().or(asked).or_else(|| self.newest_call(ignored));
+                let call = if session.practice { Recorded::NoneAnyMore } else { wanted.map_or(Recorded::NoneYet, Recorded::Call) };
+                self.session = Some(Session { number: session.number, began: now, ending: session.ending, call });
+                // A question that has to go without an answer comes again, unless this is its call.
+                self.waiting.extend(asked);
+                self.record(call);
             }
             Some(session) => {
                 if let Some(known) = self.session.as_mut().filter(|_| session.ending) {
@@ -138,63 +170,94 @@ impl State {
             None => {
                 if self.session.take().is_some() {
                     self.question = None;
-                    if let Some(program) = self.next.take() {
-                        self.ask_about_call(program, now, wall);
-                    }
                 }
+                self.ask_about_the_next_call(now, wall);
             }
         }
+    }
+
+    /// The call that somebody is in: of several the one that began last.
+    fn newest_call(&self, ignored: &[String]) -> Option<Program> {
+        self.calls.going_on().map(|(program, _)| program).filter(|program| !is_ignored(ignored, *program)).last()
+    }
+
+    /// This is the session's call from now on, and nobody has to be asked about it.
+    fn record(&mut self, call: Recorded) {
+        if let Some(session) = &mut self.session {
+            session.call = call;
+        }
+        self.waiting.retain(|program| Recorded::Call(*program) != call);
     }
 
     fn notice(&mut self, holders: &[String], ignored: &[String], now: Instant, wall: f64) {
         match self.calls.look(now, holders) {
             Some(CallEvent::Began(program)) => {
                 crate::info!("calls", "a call began: {}", program.id);
-                if !ignored.iter().any(|id| id == program.id) {
-                    self.has_begun(program, now, wall);
+                if !is_ignored(ignored, program) {
+                    self.has_begun(program);
                 }
             }
-            Some(CallEvent::Ended(program)) => {
+            Some(CallEvent::Ended(program, since)) => {
                 crate::info!("calls", "a call ended: {}", program.id);
-                self.has_ended(program, !ignored.iter().any(|id| id == program.id), now);
+                self.has_ended(program, since, !is_ignored(ignored, program), now, wall);
             }
             None => {}
         }
+        // Not only when one begins: a call that was there before the session can have been without the microphone then.
+        if let Some(began) = self.began_with(Recorded::NoneYet) {
+            let first = self.calls.going_on().find(|(program, since)| *since <= began + TAKES_WITHIN && !is_ignored(ignored, *program));
+            if let Some((program, _)) = first {
+                self.record(Recorded::Call(program));
+            }
+        }
+        self.ask_about_the_next_call(now, wall);
     }
 
-    fn has_begun(&mut self, program: Program, now: Instant, wall: f64) {
-        let is_another = self.asks_about_the_end();
-        let Some(session) = &mut self.session else { return self.ask_about_call(program, now, wall) };
-        if session.practice || session.ending || is_another {
-            self.next = Some(program);
-        } else if session.call.is_none() && self.calls.since(session.began) == Some(program) {
-            // It had the microphone when the session began, and only now it is clear that this is a call.
-            session.call = Some(program);
+    /// When the session began, if this is its call and it is not being saved.
+    fn began_with(&self, call: Recorded) -> Option<Instant> {
+        self.session.as_ref().filter(|session| session.call == call && !session.ending).map(|session| session.began)
+    }
+
+    fn has_begun(&mut self, program: Program) {
+        // The session's own call comes back, for example after a long mute. After the question about its end it is the next
+        // one, and a session that is being saved does not hear it.
+        if self.asks_about_the_end() || self.began_with(Recorded::Call(program)).is_none() {
+            self.waiting.push(program);
         }
     }
 
-    fn has_ended(&mut self, program: Program, asks: bool, now: Instant) {
-        self.next = self.next.filter(|next| *next != program);
+    fn has_ended(&mut self, program: Program, since: Instant, asks: bool, now: Instant, wall: f64) {
+        self.waiting.retain(|waiting| *waiting != program);
+        self.wanted = self.wanted.filter(|wanted| *wanted != program);
         if matches!(&self.question, Some(Question { ask: Ask::Call { program: asked, .. }, .. }) if *asked == program) {
             self.question = None;
         }
-        if asks && self.session.as_ref().is_some_and(|session| session.call == Some(program) && !session.ending) {
-            self.ask(Ask::Over { program }, now);
+        if self.began_with(Recorded::Call(program)).is_none() {
+            return;
+        }
+        // The link of a call opens a page in the browser, which can have the microphone before the call's own program has it.
+        if let Some(next) = self.waiting.last().copied().filter(|_| now - since < MOVES_WITHIN) {
+            self.record(Recorded::Call(next));
+        } else if asks {
+            self.ask(Ask::Over { program }, now, wall);
         }
     }
 
     /// Nobody looks any more. A call that is going on then has no end.
     fn forget_calls(&mut self) {
-        (self.calls, self.next) = (Calls::default(), None);
+        (self.calls, self.waiting, self.wanted) = (Calls::default(), vec![], None);
         if matches!(&self.question, Some(Question { ask: Ask::Call { .. } | Ask::Over { .. }, .. })) {
             self.question = None;
         }
     }
 
-    fn expire(&mut self, now: Instant) {
-        if self.question.as_ref().is_some_and(|question| now - question.since >= GONE_AFTER) {
-            // Without an answer a session goes on, also into the next call.
-            (self.question, self.next) = (None, None);
+    fn expire(&mut self, now: Instant, wall: f64) {
+        let is_gone = |question: &mut Question| now - question.since >= GONE_AFTER || wall - question.wall >= GONE_AFTER.as_millis() as f64;
+        if let Some(Question { ask: Ask::Over { .. }, .. }) = self.question.take_if(is_gone) {
+            // Without an answer the session goes on, also into the next call.
+            if let Some(next) = self.waiting.pop() {
+                self.record(Recorded::Call(next));
+            }
         }
     }
 
@@ -202,33 +265,51 @@ impl State {
         if self.question.is_some() || self.session.is_some() {
             return;
         }
-        let is_due = |event: &&Event| event.link.is_some() && event.start - REMIND_BEFORE <= wall && wall < event.start && !self.reminded.contains(&event.id);
+        let is_due = |event: &&Event| event.link.is_some() && is_near(event, wall) && wall < event.start && !self.reminded.contains(&event.id);
         let due: Vec<Event> = self.events(wall).iter().filter(is_due).cloned().collect();
         if let Some(event) = calendar::pick(&due, wall, &[]) {
-            self.ask(Ask::Event(event.clone()), now);
+            self.reminded.push(event.id.clone());
+            self.ask(Ask::Event(event.clone()), now, wall);
         }
     }
 
     /// What is to be done now, and the program that the user does not want to be asked about again.
-    fn answer(&mut self, Answer { id, say }: Answer) -> (Option<Order>, Option<Program>) {
+    fn answer(&mut self, Answer { id, say }: Answer, wall: f64) -> (Option<Order>, Option<Program>) {
         if self.question.as_ref().is_none_or(|question| question.id != id) {
             return (None, None);
         }
         match (self.question.take().map(|question| question.ask), say) {
-            (Some(Ask::Call { event, .. }), Say::Yes) => (Some(Order::Listen { event, join: None }), None),
+            (Some(Ask::Call { program, event }), Say::Yes) => {
+                self.wanted = Some(program);
+                self.reminded.extend(event.iter().map(|event| event.id.clone()));
+                (Some(Order::Listen { event, join: None }), None)
+            }
+            (Some(Ask::Call { event, .. }), Say::No) => {
+                // It showed the title at the time of the reminder. Earlier it was only about the call.
+                self.reminded.extend(event.filter(|event| is_near(event, wall)).map(|event| event.id));
+                (None, None)
+            }
+            (Some(Ask::Call { program, .. }), Say::Never) => (None, Some(program)),
             (Some(Ask::Event(event)), Say::Yes) => (Some(Order::Listen { join: event.link.clone(), event: Some(event) }), None),
             (Some(Ask::Over { .. }), Say::Yes) => (Some(Order::Finish), None),
-            (Some(Ask::Call { program, .. }), Say::Never) => (None, Some(program)),
             (Some(Ask::Over { .. }), _) => {
-                self.next = None;
-                if let Some(session) = &mut self.session {
-                    session.call = None;
-                }
+                // The user goes on, also into the next call.
+                self.waiting.clear();
+                self.record(Recorded::NoneAnyMore);
                 (None, None)
             }
             _ => (None, None),
         }
     }
+}
+
+fn is_ignored(ignored: &[String], program: Program) -> bool {
+    ignored.iter().any(|id| id == program.id)
+}
+
+/// It begins within the time of its reminder, or has begun.
+fn is_near(event: &Event, wall: f64) -> bool {
+    event.start - REMIND_BEFORE <= wall
 }
 
 pub struct Asks {
@@ -249,14 +330,8 @@ impl Asks {
 
     /// From now on, for as long as the app runs.
     pub fn start(self: &Arc<Self>) {
-        let me = self.clone();
-        let looks = std::thread::Builder::new().name("calls".into()).spawn(move || loop {
-            std::thread::sleep(LOOK_EVERY);
-            me.look(Instant::now(), now_ms());
-        });
-        if let Err(e) = looks {
-            crate::warn!("calls", "nobody looks for calls: {e}");
-        }
+        self.look_again_and_again("microphones", Asks::look_at_the_microphones);
+        self.look_again_and_again("clock", Asks::look_at_the_clock);
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             loop {
@@ -264,6 +339,17 @@ impl Asks {
                 let _ = tokio::time::timeout(READ_EVERY, me.read_again.notified()).await;
             }
         });
+    }
+
+    fn look_again_and_again(self: &Arc<Self>, what: &str, look: fn(&Asks, Instant, f64)) {
+        let me = self.clone();
+        let looks = std::thread::Builder::new().name(what.into()).spawn(move || loop {
+            std::thread::sleep(LOOK_EVERY);
+            look(&me, Instant::now(), now_ms());
+        });
+        if let Err(e) = looks {
+            crate::warn!("calls", "nobody looks at the {what}: {e}");
+        }
     }
 
     /// `Ask` in shared/types.ts, or null. The link stays here: the page has no use for it.
@@ -276,9 +362,14 @@ impl Asks {
         }
     }
 
-    /// The program that the user has a call with now. None while calls are not noticed.
+    /// The program that the user has a call with now: the one that is recorded, else the one that began last. None while
+    /// calls are not noticed.
     pub fn call(&self) -> Option<Program> {
-        self.state.lock().unwrap().calls.since(Instant::now())
+        let state = self.state.lock().unwrap();
+        match state.session {
+            Some(Session { call: Recorded::Call(program), .. }) => Some(program),
+            _ => state.newest_call(&[]),
+        }
     }
 
     /// Changes the state, and tells when the question is another one.
@@ -296,18 +387,29 @@ impl Asks {
     }
 
     /// `wall` is the time of the calendar, in ms since 1970. `now` stands still while the computer sleeps.
-    fn look(&self, now: Instant, wall: f64) {
+    fn look_at_the_microphones(&self, now: Instant, wall: f64) {
         let settings = self.settings.get();
+        if !settings.notice_calls {
+            return self.change(State::forget_calls);
+        }
         // Before the lock, because it can hang.
-        let holders = if settings.notice_calls { self.microphones.holders() } else { vec![] };
+        let holders = self.microphones.holders();
         self.change(|state| {
-            state.follow((self.session)(), now, wall);
-            if settings.notice_calls {
-                state.notice(&holders, &settings.ignored_programs, now, wall);
-            } else {
-                state.forget_calls();
+            state.follow((self.session)(), &settings.ignored_programs, now, wall);
+            state.notice(&holders, &settings.ignored_programs, now, wall);
+        });
+    }
+
+    fn look_at_the_clock(&self, now: Instant, wall: f64) {
+        let settings = self.settings.get();
+        self.change(|state| {
+            state.follow((self.session)(), &settings.ignored_programs, now, wall);
+            state.expire(now, wall);
+            state.ask_about_the_next_call(now, wall);
+            if state.reading.take_if(|reading| !reading.is_fresh(wall)).is_some() {
+                // The computer has slept: the title and the reminder are wanted now, and not in a minute.
+                self.read_again.notify_one();
             }
-            state.expire(now);
             if settings.remind_events {
                 state.remind(now, wall);
             }
@@ -320,7 +422,8 @@ impl Asks {
     }
 
     fn session_changed_at(&self, now: Instant, wall: f64) {
-        self.change(|state| state.follow((self.session)(), now, wall));
+        let settings = self.settings.get();
+        self.change(|state| state.follow((self.session)(), &settings.ignored_programs, now, wall));
     }
 
     /// Another calendar may be left out now.
@@ -344,7 +447,11 @@ impl Asks {
 
     /// The user has pressed a button. Nothing when that question has gone: then the press came too late.
     pub fn answer(&self, answer: Answer) -> Option<Order> {
-        let (order, never) = self.change(|state| state.answer(answer));
+        self.answer_at(answer, now_ms())
+    }
+
+    fn answer_at(&self, answer: Answer, wall: f64) -> Option<Order> {
+        let (order, never) = self.change(|state| state.answer(answer, wall));
         if let Some(program) = never {
             let mut ignored = self.settings.get().ignored_programs;
             if !ignored.iter().any(|id| id == program.id) {
@@ -386,12 +493,14 @@ mod tests {
         session: Arc<Mutex<Option<GoingOn>>>,
         sessions: AtomicU64,
         start: Instant,
+        second: AtomicU64,
         /// How often the window was told.
         told: Arc<AtomicUsize>,
     }
 
     const ZOOM: &str = "us.zoom.xos";
     const DISCORD: &str = "com.hnc.Discord";
+    const CHROME: &str = "com.google.Chrome.helper";
 
     fn with_calendar(diary: MadeUp) -> World {
         let settings = Arc::new(SettingsStore::new(crate::test_dir::test_dir("asks").join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
@@ -404,7 +513,7 @@ mod tests {
         asks.events.on("changed", move |_| {
             count.fetch_add(1, SeqCst);
         });
-        World { asks, microphones, diary, settings, session, sessions: AtomicU64::new(0), start: Instant::now(), told }
+        World { asks, microphones, diary, settings, session, sessions: AtomicU64::new(0), start: Instant::now(), second: AtomicU64::new(0), told }
     }
 
     fn world() -> World {
@@ -423,6 +532,7 @@ mod tests {
 
     impl World {
         fn time(&self, second: u64) -> (Instant, f64) {
+            self.second.store(second, SeqCst);
             (self.start + Duration::from_secs(second), NOW + second as f64 * 1000.0)
         }
 
@@ -430,7 +540,8 @@ mod tests {
         fn look(&self, second: u64, holders: &[&str]) -> String {
             *self.microphones.holders.lock().unwrap() = holders.iter().map(|id| id.to_string()).collect();
             let (now, wall) = self.time(second);
-            self.asks.look(now, wall);
+            self.asks.look_at_the_microphones(now, wall);
+            self.asks.look_at_the_clock(now, wall);
             self.question()
         }
 
@@ -454,7 +565,7 @@ mod tests {
 
         fn say(&self, say: Say) -> Option<Order> {
             let id = self.asks.state()["id"].as_u64().expect("a question");
-            self.asks.answer(Answer { id, say })
+            self.asks.answer_at(Answer { id, say }, self.time(self.second.load(SeqCst)).1)
         }
 
         fn session(&self, second: u64, going_on: Option<GoingOn>) {
@@ -591,6 +702,10 @@ mod tests {
         // The program comes back and leaves again, for example after a long mute.
         w.quiet(600..700, &[ZOOM]);
         assert_eq!(w.pass(700..712, &[]), "over zoom");
+        // It is still the session's own call, so nobody asks whether to record it when the session is over.
+        w.quiet(742..800, &[ZOOM]);
+        w.ends(800);
+        w.quiet(800..900, &[ZOOM]);
     }
 
     #[test]
@@ -627,13 +742,10 @@ mod tests {
             assert_eq!(w.question(), "");
             assert_eq!(w.look(21, &[]), "over zoom", "pressed at {pressed}");
         }
-        // It was begun before the call, or when the microphone was free again.
-        let w = world();
-        w.begins(0);
-        w.pass(1..60, &[ZOOM]);
-        w.quiet(60..100, &[]);
+        // It was begun when the microphone was free again.
         let w = world();
         w.pass(0..10, &[ZOOM]);
+        w.say(Say::No);
         w.look(10, &[]);
         w.begins(11);
         w.quiet(12..60, &[]);
@@ -690,6 +802,275 @@ mod tests {
         w.say(Say::No);
         w.ends(32);
         assert_eq!(w.question(), "", "the user went on into it");
+    }
+
+    #[tokio::test]
+    async fn a_short_call_minutes_before_an_event_leaves_its_reminder_alone() {
+        // Nine minutes before, eight seconds of WhatsApp: a voice message, or a call that nobody took.
+        for says in [None, Some(Say::No), Some(Say::Never)] {
+            let weekly = with_link(event("weekly", 9.0));
+            let w = with_events(vec![weekly]).await;
+            assert_eq!(w.pass(0..8, &["net.whatsapp.WhatsApp"]), "call whatsapp weekly");
+            if let Some(says) = says {
+                w.say(says);
+            }
+            w.pass(8..30, &[]);
+            w.read(470).await;
+            assert_eq!(w.look(478, &[]), "", "{says:?}");
+            assert_eq!(w.look(480, &[]), "event weekly", "{says:?}");
+        }
+        // Whoever records the call has begun the meeting of that event.
+        let w = with_events(vec![with_link(event("weekly", 3.0))]).await;
+        w.pass(0..8, &[ZOOM]);
+        w.say(Say::Yes);
+        w.begins(8);
+        w.pass(8..100, &[ZOOM]);
+        w.ends(100);
+        w.read(110).await;
+        w.pass(110..120, &[]);
+        w.quiet(120..180, &[]);
+    }
+
+    #[test]
+    fn a_call_that_began_before_the_end_of_the_recorded_one_is_asked_about_too() {
+        // The user joins the next meeting before leaving this one, or within a second after it.
+        for left in [410, 402, 400, 398] {
+            let w = world();
+            w.pass(0..8, &[CHROME]);
+            w.say(Say::Yes);
+            w.begins(9);
+            w.quiet(10..400, &[CHROME]);
+            let mut asked = String::new();
+            for second in (400..430).step_by(2) {
+                let holders = if second < left { &[CHROME, ZOOM][..] } else { &[ZOOM][..] };
+                asked = w.look(second, holders);
+            }
+            assert_eq!(asked, "over chrome", "left at {left}");
+            assert_eq!(w.say(Say::Yes), Some(Order::Finish));
+            w.is_ending(430);
+            w.quiet(430..434, &[ZOOM]);
+            w.session(434, None);
+            assert_eq!(w.question(), "call zoom", "left at {left}");
+        }
+        // Finish was pressed in the toolbar, while both were still going on.
+        let w = world();
+        w.pass(0..8, &[CHROME]);
+        w.begins(9);
+        w.quiet(10..400, &[CHROME]);
+        w.quiet(400..410, &[CHROME, ZOOM]);
+        w.ends(410);
+        assert_eq!(w.question(), "call zoom");
+        // Not when it is over by then.
+        let w = world();
+        w.pass(0..8, &[CHROME]);
+        w.begins(9);
+        w.quiet(10..400, &[CHROME]);
+        w.quiet(400..410, &[CHROME, ZOOM]);
+        w.quiet(410..430, &[CHROME]);
+        w.ends(430);
+        w.quiet(430..500, &[CHROME]);
+    }
+
+    #[test]
+    fn a_call_waits_while_another_one_is_asked_about() {
+        let w = world();
+        w.look(0, &[ZOOM]);
+        assert_eq!(w.look(5, &[ZOOM, DISCORD]), "call zoom");
+        assert_eq!(w.pass(7..15, &[ZOOM, DISCORD]), "call zoom", "no other question comes under the pointer");
+        w.say(Say::No);
+        assert_eq!(w.look(16, &[ZOOM, DISCORD]), "call discord");
+        w.say(Say::Yes);
+        w.begins(17);
+        w.quiet(18..100, &[ZOOM, DISCORD]);
+        w.ends(100);
+        w.quiet(100..200, &[ZOOM, DISCORD]); // each was asked about once
+        // The one that was asked about is the one that the user begins to record, however they begin.
+        let w = world();
+        w.look(0, &[ZOOM]);
+        w.pass(5..15, &[ZOOM, DISCORD]);
+        w.begins(15);
+        w.quiet(16..400, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(400..412, &[DISCORD]), "over zoom");
+        // Without a question it is the one that began last.
+        let w = world();
+        w.look(0, &[ZOOM]);
+        w.pass(5..15, &[ZOOM, DISCORD]);
+        w.say(Say::No);
+        w.look(15, &[ZOOM, DISCORD]);
+        w.say(Say::No);
+        w.begins(16);
+        w.quiet(17..400, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(400..412, &[ZOOM]), "over discord");
+    }
+
+    #[test]
+    fn a_session_without_a_call_takes_the_first_one_that_begins_within_five_minutes() {
+        // "Join and record" and Listen alike. The microphone counts, and not the moment when it is clear that it is a call.
+        for (taken, holds) in [(20, true), (298, true), (300, true), (302, false), (900, false)] {
+            let w = world();
+            w.begins(0);
+            w.quiet(0..taken, &[]);
+            w.quiet(taken..taken + 60, &[ZOOM]);
+            let after = w.pass(taken + 60..taken + 72, &[]);
+            assert_eq!(after, if holds { "over zoom" } else { "" }, "taken at {taken}");
+        }
+        // The first one, and the other is another matter.
+        let w = world();
+        w.begins(0);
+        w.quiet(0..20, &[]);
+        w.quiet(20..40, &[ZOOM]);
+        w.quiet(40..400, &[ZOOM, DISCORD]);
+        w.quiet(400..420, &[ZOOM]);
+        assert_eq!(w.pass(420..432, &[]), "over zoom");
+        // It is the session's own, so nobody asks about it when that is over.
+        let w = world();
+        w.begins(0);
+        w.quiet(0..60, &[ZOOM]);
+        w.ends(60);
+        w.quiet(60..100, &[ZOOM]);
+        // One that comes later is not part of it.
+        let w = world();
+        w.begins(0);
+        w.quiet(0..400, &[]);
+        w.quiet(400..500, &[ZOOM]);
+        w.ends(500);
+        assert_eq!(w.question(), "call zoom");
+    }
+
+    #[test]
+    fn a_session_takes_a_call_that_was_there_before_it_and_only_lacked_the_microphone() {
+        let w = world();
+        w.pass(0..10, &[ZOOM]);
+        w.say(Say::No);
+        w.look(10, &[]);
+        w.begins(11);
+        w.quiet(12..60, &[ZOOM]);
+        assert_eq!(w.pass(60..72, &[]), "over zoom");
+        // The answer names the program, also when that has no microphone at this moment.
+        let w = world();
+        w.pass(0..8, &[ZOOM]);
+        w.look(8, &[]);
+        w.say(Say::Yes);
+        w.begins(9);
+        w.quiet(10..16, &[]);
+        assert_eq!(w.look(16, &[]), "over zoom");
+    }
+
+    #[test]
+    fn the_yes_to_a_call_is_for_the_next_session_only_while_that_call_goes_on() {
+        // Another question comes before the session is there.
+        let w = world();
+        w.look(0, &[ZOOM]);
+        w.pass(5..15, &[ZOOM, DISCORD]);
+        w.say(Say::Yes);
+        assert_eq!(w.look(15, &[ZOOM, DISCORD]), "call discord");
+        w.begins(16);
+        w.quiet(16..400, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(400..412, &[DISCORD]), "over zoom");
+        w.ends(412);
+        assert_eq!(w.question(), "call discord", "nobody has answered it");
+        // The start was refused, and the call is over. The next session is for another one.
+        let w = world();
+        w.pass(0..8, &[ZOOM]);
+        w.say(Say::Yes);
+        w.quiet(8..30, &[]);
+        w.begins(30);
+        w.quiet(30..60, &[DISCORD]);
+        assert_eq!(w.pass(60..72, &[]), "over discord");
+    }
+
+    #[test]
+    fn an_ignored_program_is_not_taken_and_does_not_take_the_place_of_another() {
+        let w = world();
+        w.settings.update(&json!({ "ignoredPrograms": ["discord"] }), Origin::Local);
+        w.pass(0..8, &[ZOOM]);
+        w.say(Say::No);
+        w.pass(8..16, &[ZOOM, DISCORD]);
+        w.begins(16);
+        w.quiet(16..40, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(40..52, &[DISCORD]), "over zoom");
+        let w = world();
+        w.settings.update(&json!({ "ignoredPrograms": ["discord"] }), Origin::Local);
+        w.begins(0);
+        w.quiet(0..20, &[DISCORD]);
+        w.quiet(20..60, &[DISCORD, ZOOM]);
+        assert_eq!(w.pass(60..72, &[DISCORD]), "over zoom");
+    }
+
+    #[test]
+    fn a_call_that_moves_from_the_page_of_its_link_to_its_program_stays_the_same_call() {
+        // The user opens the link, the page has the microphone, and then Zoom takes over.
+        let w = world();
+        w.begins(0);
+        w.quiet(4..20, &[CHROME]);
+        w.quiet(20..28, &[CHROME, ZOOM]);
+        w.quiet(28..600, &[ZOOM]);
+        assert_eq!(w.pass(600..612, &[]), "over zoom", "and nobody asked about the page");
+        w.ends(612);
+        w.quiet(612..640, &[]);
+        // The same when the user begins to record on the page.
+        let w = world();
+        assert_eq!(w.pass(0..8, &[CHROME]), "call chrome");
+        w.say(Say::Yes);
+        w.begins(8);
+        w.quiet(8..16, &[CHROME, ZOOM]);
+        w.quiet(16..600, &[ZOOM]);
+        assert_eq!(w.pass(600..612, &[]), "over zoom");
+        // A long call has not moved, also when the user began to record it only at its end.
+        let w = world();
+        w.pass(0..600, &[CHROME]);
+        w.begins(600);
+        w.quiet(600..620, &[CHROME]);
+        w.quiet(620..630, &[CHROME, ZOOM]);
+        assert_eq!(w.pass(630..642, &[ZOOM]), "over chrome");
+    }
+
+    #[test]
+    fn without_an_answer_the_session_goes_on_into_the_next_call_and_its_end_is_asked_about() {
+        let w = world();
+        w.pass(0..8, &[CHROME]);
+        w.begins(9);
+        w.quiet(10..400, &[CHROME]);
+        w.quiet(400..408, &[CHROME, ZOOM]);
+        assert_eq!(w.pass(408..420, &[ZOOM]), "over chrome");
+        w.pass(420..450, &[ZOOM]);
+        w.quiet(450..600, &[ZOOM]);
+        assert_eq!(w.pass(600..612, &[]), "over zoom");
+    }
+
+    #[tokio::test]
+    async fn after_the_sleep_of_the_computer_an_old_question_goes_and_the_calendar_is_read_at_once() {
+        let w = with_events(vec![with_link(event("weekly", 1.0))]).await;
+        assert_eq!(w.look(0, &[]), "event weekly");
+        let is_asked_to_read = || async { tokio::time::timeout(Duration::from_millis(1), w.asks.read_again.notified()).await.is_ok() };
+        assert!(!is_asked_to_read().await);
+        // The lid was closed for an hour. Only the calendar's time has gone on.
+        let (now, wall) = w.time(2);
+        w.asks.look_at_the_clock(now, wall + 3_600_000.0);
+        assert_eq!(w.question(), "");
+        assert!(is_asked_to_read().await);
+        // Once. A calendar that does not answer then is not asked every two seconds.
+        w.asks.look_at_the_clock(now, wall + 3_602_000.0);
+        assert!(!is_asked_to_read().await);
+    }
+
+    #[tokio::test]
+    async fn while_nobody_says_who_has_the_microphone_questions_still_come_and_go() {
+        // Core Audio hangs, so only the clock is looked at.
+        let w = with_events(vec![with_link(event("weekly", 1.5))]).await;
+        assert_eq!(w.pass(0..8, &[ZOOM]), "call zoom weekly");
+        for (second, question) in [(30, "call zoom weekly"), (37, "event weekly"), (66, "event weekly"), (67, "")] {
+            let (now, wall) = w.time(second);
+            w.asks.look_at_the_clock(now, wall);
+            assert_eq!(w.question(), question, "at {second}");
+        }
+        // A call that waits goes before the event.
+        let w = with_events(vec![with_link(event("weekly", 1.5))]).await;
+        w.look(0, &[ZOOM]);
+        assert_eq!(w.pass(5..15, &[ZOOM, DISCORD]), "call zoom weekly");
+        let (now, wall) = w.time(35);
+        w.asks.look_at_the_clock(now, wall);
+        assert_eq!(w.question(), "call discord weekly");
     }
 
     #[test]

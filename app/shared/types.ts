@@ -420,7 +420,9 @@ export const CALL_PROGRAMS: Record<string, string> = {
   brave: "Brave",
   firefox: "Firefox",
   opera: "Opera",
-  vivaldi: "Vivaldi"
+  vivaldi: "Vivaldi",
+  comet: "Comet",
+  ego: "ego lite"
 }
 
 /**
