@@ -4,7 +4,7 @@ import type { MeetingPerson } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { useNotices } from "@/lib/hooks"
-import { becomesOneWith, cleanName, nameOffers, personLabel, type OfferGroup } from "@/lib/people"
+import { becomesOneWith, cleanName, nameOffers, personLabel, whereIs, type OfferGroup } from "@/lib/people"
 import { cn } from "@/lib/utils"
 import { Popover } from "./Popover"
 
@@ -40,13 +40,18 @@ export function NameField({ person, view, known, refused, onName, onLeave }: {
 }) {
   const { speaker } = person
   const before = person.name ?? ""
+  // The field with its button: a press there does not close the list.
+  const box = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const id = useId()
   const [typed, setTyped] = useState(before)
   const [open, setOpen] = useState(false)
-  // Which of `choices` the keys are at, by its key, because more names can come. None is what is typed.
+  // The suggestion that the keys are at. None is what is typed.
   const [at, setAt] = useState<string | null>(null)
+  // Names that arrive meanwhile wait: they could push it out of the first ones.
+  const shown = useRef(known)
+  if (at === null) shown.current = known
 
   useEffect(() => {
     if (!onLeave) return
@@ -59,12 +64,12 @@ export function NameField({ person, view, known, refused, onName, onLeave }: {
 
   const isTyped = typed !== before
   const own = isTyped ? cleanName(typed) : ""
-  const groups = nameOffers(view, known.saved, known.earlier, speaker, isTyped ? typed : "", refused)
+  const groups = nameOffers(view, shown.current.saved, shown.current.earlier, speaker, isTyped ? typed : "", refused)
   const joins = becomesOneWith(view.people, speaker, own)
-  const names = groups.flatMap(({ group, names }) => names.map((name) => ({ key: `${group} ${name}`, name })))
-  const choices = own ? [{ key: "own", name: own }, ...names] : names
-  const kept = choices.findIndex(({ key }) => key === at)
-  const chosen = kept >= 0 ? kept : own ? 0 : null
+  const names = groups.flatMap((group) => group.names)
+  const choices = own ? [own, ...names] : names
+  const kept = at === null ? -1 : whereIs(names, at)
+  const chosen = kept >= 0 ? kept + (choices.length - names.length) : own ? 0 : null
 
   const take = (name: string) => {
     setOpen(false)
@@ -83,7 +88,7 @@ export function NameField({ person, view, known, refused, onName, onLeave }: {
     if (e.nativeEvent.isComposing) return
     if (e.key === "Enter") {
       e.preventDefault()
-      if (open && chosen !== null) take(choices[chosen].name)
+      if (open && chosen !== null) take(choices[chosen])
       else save()
     } else if (e.key === "Escape") {
       if (!open && !isTyped && !onLeave) return
@@ -98,7 +103,8 @@ export function NameField({ person, view, known, refused, onName, onLeave }: {
       if (!open) return setOpen(true)
       if (!choices.length) return
       const step = e.key === "ArrowDown" ? 1 : -1
-      setAt(choices[chosen === null ? (step > 0 ? 0 : choices.length - 1) : (chosen + step + choices.length) % choices.length].key)
+      const next = chosen === null ? (step > 0 ? 0 : choices.length - 1) : (chosen + step + choices.length) % choices.length
+      setAt(own && next === 0 ? null : choices[next])
     }
   }
 
@@ -117,7 +123,7 @@ export function NameField({ person, view, known, refused, onName, onLeave }: {
   const oneOfTwo = <span className="shrink-0 text-[10.5px] text-amber-200">{t("the two become one")}</span>
   let next = own ? 1 : 0
   return (
-    <div className="relative">
+    <div ref={box} className="relative">
       <input
         ref={input}
         data-next
@@ -145,14 +151,14 @@ export function NameField({ person, view, known, refused, onName, onLeave }: {
           setAt(null)
         }}
         onKeyDown={key}
-        className={cn("h-6 w-full min-w-0 rounded border border-white/[0.12] bg-white/5 pl-2 text-[11.5px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none", isTyped ? "pr-6" : "pr-2")}
+        className={cn("block h-6 w-full min-w-0 rounded border border-white/[0.12] bg-white/5 pl-2 text-[11.5px] text-white placeholder:text-white/35 focus:border-white/35 focus:outline-none", isTyped ? "pr-6" : "pr-2")}
       />
       {/* What is typed is not saved until the user says so, which also shows here. */}
       {isTyped && (
         <SaveName title={joins ? `${t("Save")}. ${t("The two people with this name become one.")}` : t("Save")} onSave={save} />
       )}
       {open && choices.length > 0 && (
-        <Popover anchor={input} onClose={() => setOpen(false)} id={id} role="listbox" aria-label={t("Names")} onMouseDown={(e) => e.preventDefault()}>
+        <Popover anchor={box} onClose={() => setOpen(false)} id={id} role="listbox" aria-label={t("Names")} onMouseDown={(e) => e.preventDefault()}>
           <div ref={list}>
             {own &&
               option(own, 0, joins

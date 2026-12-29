@@ -215,8 +215,9 @@ function Row({ meeting, person, known, player, remember, consent, told, place, r
 
   // A second press while something runs does nothing. The buttons stay as they are, because one that is off loses the focus.
   // Only a name does not wait for the voice: the app gives up a voice whose person changes meanwhile, and so it listens again.
+  // It does that also when it has asked something about the voice: the user has answered with a name.
   const setName = (next: string) => {
-    if (busy !== "change") void giveName(next, busy === "voice" && next !== "")
+    if (busy !== "change") void giveName(next, next !== "" && (busy === "voice" || same !== null))
   }
   const answer = (yes: boolean) => {
     if (busy) return
@@ -251,10 +252,7 @@ function Row({ meeting, person, known, player, remember, consent, told, place, r
       data-next={confirmed && !remember ? "" : undefined}
       title={name ? t("Change the name") : t("Somebody else")}
       aria-label={`${name ? t("Change the name") : t("Somebody else")}: ${label}`}
-      onClick={() => {
-        setEditing(true)
-        if (!busy) onSeen()
-      }}
+      onClick={() => setEditing(true)}
     >
       <Pencil className="h-3 w-3" />
     </Button>

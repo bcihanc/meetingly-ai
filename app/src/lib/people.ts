@@ -78,6 +78,11 @@ export function nameOffers(view: { people: MeetingPerson[]; guests?: string[] },
     .filter(({ names }) => names.length)
 }
 
+/** Where a name is among those of `nameOffers`, or -1. They can have come in another order or spelling since it was chosen. */
+export function whereIs(names: string[], name: string): number {
+  return names.findIndex((other) => plain(other) === plain(name))
+}
+
 /**
  * Whether the user can say who said this line: one of the other side, in a meeting with segments. The speakers that the cloud
  * told apart have no side, and such a meeting has no people.

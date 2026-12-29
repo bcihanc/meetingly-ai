@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { setLocale } from "../shared/i18n"
 import type { MeetingLine, MeetingPerson } from "../shared/types"
-import { becomesOneWith, canBeGiven, cleanName, isNamed, isSameName, nameOffers, personLabel, withName } from "../src/lib/people"
+import { becomesOneWith, canBeGiven, cleanName, isNamed, isSameName, nameOffers, personLabel, withName, whereIs } from "../src/lib/people"
 
 /** Somebody on the other side. "Ayşe?" is a guess, "Ayşe" is certain. */
 const person = (speaker: number, name: string | null = null): MeetingPerson => ({
@@ -47,6 +47,12 @@ describe("nameOffers", () => {
     const groups = (typed: string) => nameOffers({ people: [person(0)] }, ["Ayşe", "Mehmet"], [], 0, typed, "Ayşe").map(({ names }) => names)
     expect(groups("")).toEqual([["Mehmet"]])
     expect(groups("ay")).toEqual([["Ayşe"]])
+  })
+  it("keeps a chosen name when more names arrive before it, also in the spelling that the list has by then", () => {
+    const names = (saved: string[]) => nameOffers({ people: [person(0)] }, saved, ["Mehmet", "Zeynep"], 0, "").flatMap((group) => group.names)
+    expect(whereIs(names([]), "Mehmet")).toBe(0)
+    expect(whereIs(names(["Ayşe", "Elif", "mehmet"]), "Mehmet")).toBe(2)
+    expect(whereIs(names([]), "Ayşe")).toBe(-1)
   })
   it("shows only the first saved and earlier names until something is typed, and says how many more there are", () => {
     const many = Array.from({ length: 12 }, (_, i) => `Name ${i}`)

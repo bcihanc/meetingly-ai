@@ -1,4 +1,4 @@
-import { isMeant, standing, type Stood } from "@/lib/press"
+import { begin, clicked, counts, goesOn, standing, type Press, type Pressing, type Stood } from "@/lib/press"
 
 const CONTROLS = "button, input, [role=option]"
 
@@ -25,45 +25,50 @@ function look(box: HTMLElement) {
   boxes.set(box, standing(boxes.get(box) ?? new Map(), controls, performance.now()))
 }
 
-/** What the last press began on, and when. Null when it has clicked. */
-let began: { on: HTMLElement | null; time: number } | null = null
-/** The same of the first click of a double click, or of a key that is held down. When that was in a box, the rest does nothing anywhere. */
-let first: { on: HTMLElement | null; inBox: boolean } = { on: null, inBox: false }
+let last: Press<HTMLElement> | null = null
 
+const pressing = (e: MouseEvent | KeyboardEvent): Pressing<HTMLElement> => {
+  // On the screen, where the system counts the clicks.
+  const [x, y] = e instanceof MouseEvent ? [e.screenX, e.screenY] : [0, 0]
+  return { on: controlOf(e.target), inBox: boxOf(e.target) !== undefined, detail: e.detail, time: e.timeStamp, x, y }
+}
+/** Since when the control that this has hit has stood there. */
+const since = (e: Event) => {
+  const [on, box] = [controlOf(e.target), boxOf(e.target)]
+  return on && box ? boxes.get(box)?.get(on)?.since : undefined
+}
 const swallow = (e: Event) => {
   e.preventDefault()
   e.stopPropagation()
 }
+
 const mouse = (e: MouseEvent) => {
-  const [on, box] = [controlOf(e.target), boxOf(e.target)]
-  began = { on, time: e.timeStamp }
-  if (e.detail < 2) first = { on, inBox: Boolean(box) }
+  // The right button makes no click, and neither does this one with Ctrl on a Mac.
+  if (e.button !== 0 || e.ctrlKey) return
+  last = begin(last, pressing(e))
+  const { on, inBox, did } = last
   // A press that does nothing takes the focus nowhere either. Twice on the same field or text chooses a word.
-  const strayed = e.detail > 1 && first.inBox && first.on !== on
-  const isNew = box && on && !isField(on) && !isMeant(e, boxes.get(box)!.get(on)?.since, e.timeStamp)
-  if (strayed || isNew) e.preventDefault()
+  const strays = did && did.on !== on && (did.inBox || inBox)
+  if (strays || (on && !isField(on) && !counts(last, since(e)))) e.preventDefault()
 }
 const key = (e: KeyboardEvent) => {
-  const [on, box] = [controlOf(e.target), boxOf(e.target)]
-  if (!e.repeat) {
-    first = { on, inBox: Boolean(box) }
-    // Only these click, and in a field they do not.
-    if ((e.key === "Enter" || e.key === " ") && !isField(on)) began = { on, time: e.timeStamp }
+  if (e.repeat) {
+    // How long something has stood is asked at the click that Enter makes. In a field nobody has to wait with it.
+    if ((e.key === "Enter" || e.key === "Escape") && !goesOn(last, boxOf(e.target) !== undefined)) swallow(e)
+    return
   }
-  // How long something has stood is asked at the click that the key makes. In a field nobody has to wait with Enter.
-  if ((e.key === "Enter" || e.key === "Escape") && (box || first.inBox) && !isMeant(e, -Infinity, e.timeStamp)) swallow(e)
+  const now = pressing(e)
+  const clicks = now.on instanceof HTMLButtonElement ? ["Enter", " "] : now.on instanceof HTMLInputElement && !isField(now.on) ? [" "] : []
+  last = { ...begin(last, now), waits: clicks.includes(e.key) }
 }
 const click = (e: MouseEvent) => {
-  const [on, box] = [controlOf(e.target), boxOf(e.target)]
-  // Without a press before it: from an assistive program, or from the text of a check box.
-  const press = began ?? { on, time: e.timeStamp }
-  began = null
-  const counts = box ? !on || (press.on === on && isMeant(e, boxes.get(box)!.get(on)?.since, press.time)) : e.detail < 2 || !first.inBox
-  if (!counts) swallow(e)
+  const result = clicked(last, pressing(e), since(e))
+  last = result.last
+  if (!result.counts) swallow(e)
 }
 
 /**
- * From here on a press in this box does something only when the user has meant it (`isMeant`), because what stands there can
+ * From here on a press in this box does something only when the user has meant it (`counts`), because what stands there can
  * change between looking and pressing. Gives what ends it.
  */
 export function guard(box: HTMLElement): () => void {
