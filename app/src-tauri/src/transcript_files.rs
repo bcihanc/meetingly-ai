@@ -92,6 +92,9 @@ pub fn transcript_text(m: &Meeting) -> String {
 /// title is taken from the file: the report can have given the meeting another one since. Behind a longer one somebody
 /// has written.
 fn is_of(m: &Meeting, name: &str, text: &str) -> bool {
+    // It is from before a meeting had people. The user can have named somebody since.
+    let without_people = (!m.people.is_empty()).then(|| Meeting { people: vec![], ..m.clone() });
+    let m = without_people.as_ref().unwrap_or(m);
     let title = text.split("\r\n").next().unwrap_or_default();
     let is_written_in = |language: &str, interface: &str| text_in(m, title, language, interface) == text;
     title.chars().count() <= TITLE_CHARS
@@ -202,6 +205,8 @@ struct Files {
     failed: Option<String>,
     /// Finished meetings whose file could not be written: why, and the file of their last minute.
     unwritten: Vec<(Meeting, Option<PathBuf>, String)>,
+    /// Stored meetings whose file could not be written again, and why.
+    behind: Vec<(String, String)>,
     /// Files that should be gone and could not be deleted, and whether their text is private.
     left: Vec<(PathBuf, bool)>,
     /// Meetings whose file `delete_of` has deleted. They can still be there, when something else of them could not be.
@@ -213,6 +218,8 @@ pub struct TranscriptAutosave {
     private_dir: PathBuf,
     draft: Mutex<Option<Draft>>,
     on_written: Mutex<Option<OnWritten>>,
+    /// The archive, which has the finished meetings as they are now.
+    stored: Mutex<Option<Arc<MeetingStore>>>,
     state: Mutex<Files>,
     /// Held from the look at the file of a finished meeting until the archive has the print of the new one. In between the
     /// two do not belong together, and the file would pass for one that somebody has edited.
@@ -226,7 +233,7 @@ impl TranscriptAutosave {
     pub fn new(dir: PathBuf, private_dir: PathBuf) -> Arc<TranscriptAutosave> {
         // Not in Documents: macOS would ask for that folder at every first start. There it goes with the next write.
         remove_half_written(&private_dir);
-        Arc::new(TranscriptAutosave { dir, private_dir, draft: Mutex::default(), on_written: Mutex::default(), state: Mutex::default(), again: Mutex::default(), present: Mutex::default() })
+        Arc::new(TranscriptAutosave { dir, private_dir, draft: Mutex::default(), on_written: Mutex::default(), stored: Mutex::default(), state: Mutex::default(), again: Mutex::default(), present: Mutex::default() })
     }
 
     fn folder(&self, m: &Meeting) -> &Path {
@@ -262,6 +269,7 @@ impl TranscriptAutosave {
 
     /// The archive keeps where the text files of finished meetings are. The account need not know.
     pub fn follow(&self, meetings: &Arc<MeetingStore>) {
+        *self.stored.lock().unwrap() = Some(meetings.clone());
         let meetings = meetings.clone();
         self.on_written(move |id, file| drop(meetings.update(id, true, |m| m.text_file = Some(file))));
     }
@@ -287,6 +295,8 @@ impl TranscriptAutosave {
             self.save_draft(&mut st);
         }
         late.iter().for_each(|(id, written)| self.tell(id, written.text_file()));
+        let behind: Vec<String> = self.state.lock().unwrap().behind.iter().map(|(id, _)| id.clone()).collect();
+        behind.iter().for_each(|id| self.bring_up_to_date(id));
     }
 
     /// Never while `state` is locked: whoever hears it changes the archive, and that asks for `problem`.
@@ -344,33 +354,48 @@ impl TranscriptAutosave {
     }
 
     /// Who said what in a stored meeting has changed, so its text file is written again where it is. One that somebody has
-    /// edited, moved or deleted stays as it is.
-    pub fn write_again(&self, id: &str, meetings: &MeetingStore) {
+    /// edited, moved or deleted stays as it is. When it cannot be written, `save` tries it again.
+    pub fn write_again(&self, id: &str) {
         let _alone = self.again.lock().unwrap();
+        self.bring_up_to_date(id);
+    }
+
+    /// While `again` is held.
+    fn bring_up_to_date(&self, id: &str) {
+        let Some(meetings) = self.stored.lock().unwrap().clone() else { return };
         let written = {
             let mut st = self.state.lock().unwrap();
+            let is_first_try = !st.behind.iter().any(|(behind, _)| behind == id);
+            st.behind.retain(|(behind, _)| behind != id);
             let Some(m) = meetings.get(id) else { return };
             if let Some((waiting, ..)) = st.unwritten.iter_mut().find(|(waiting, ..)| waiting.id == id) {
                 *waiting = m; // `save` writes it as soon as the disk takes it
                 return;
             }
-            self.replace_text(&m)
+            match self.replace_text(&m) {
+                Ok(file) => file,
+                Err(e) => {
+                    if is_first_try {
+                        crate::warn!("session", "the text file of a meeting could not be written again: {e}");
+                    }
+                    st.behind.push((id.into(), disk::why(&e)));
+                    return;
+                }
+            }
         };
-        match written {
-            Ok(file) => self.tell(id, file),
-            Err(e) => crate::warn!("session", "the text file of a meeting could not be written again: {e}"),
-        }
+        self.tell(id, written);
     }
 
-    /// None when there is no file, or it is not as it was written.
+    /// None when there is no file, it is not as it was written, or it says the same already.
     fn replace_text(&self, m: &Meeting) -> std::io::Result<Option<TextFile>> {
         let Some(TextFile { path, print }) = &m.text_file else { return Ok(None) };
         let (file, text) = (PathBuf::from(path), transcript_text(m));
-        if self.is_as_written(&file, print)? != Some(true) {
+        let new_print = print_of(text.as_bytes());
+        if new_print == *print || self.is_as_written(&file, print)? != Some(true) {
             return Ok(None);
         }
         disk::replace(&file, text.as_bytes(), access(m))?;
-        Ok(Some(TextFile { path: path.clone(), print: print_of(text.as_bytes()) }))
+        Ok(Some(TextFile { path: path.clone(), print: new_print }))
     }
 
     pub fn discard(&self) {
@@ -439,6 +464,7 @@ impl TranscriptAutosave {
         }
         // Or the next minute would write it.
         st.unwritten.retain(|(waiting, ..)| waiting.id != m.id);
+        st.behind.retain(|(behind, _)| *behind != m.id);
         Ok(stays)
     }
 
@@ -501,7 +527,7 @@ impl TranscriptAutosave {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
             return Some(tv("The text file of a private or discarded meeting could not be deleted: {file}", &[("file", name)]));
         }
-        let why = st.unwritten.first().map(|(_, _, why)| why).or(st.failed.as_ref())?;
+        let why = st.unwritten.first().map(|(_, _, why)| why).or(st.behind.first().map(|(_, why)| why)).or(st.failed.as_ref())?;
         Some(format!("{} {why}", t("The meeting's text file could not be saved.")))
     }
 }
@@ -593,11 +619,11 @@ mod tests {
             assert!(read().ends_with("Them: Başlayalım mı? Evet. Peki.\r\n"));
 
             meetings.update("m", true, |m| m.people = with_people().people);
-            autosave.write_again("m", &meetings);
+            autosave.write_again("m");
             assert!(read().contains("Ayşe?: Başlayalım mı?\r\nSpeaker 2: Evet.\r\n"), "{}", read());
             // Once more, because the archive knows the new content. The account need not hear of any of it.
             meetings.update("m", true, |m| m.people[0].confirmed = true);
-            autosave.write_again("m", &meetings);
+            autosave.write_again("m");
             assert!(read().contains("Ayşe: Başlayalım mı?"), "{}", read());
             assert_eq!(meetings.get("m").unwrap().updated_at, changed_at);
             // It still goes with its meeting.
@@ -605,12 +631,12 @@ mod tests {
 
             std::fs::write(&file, "My notes").unwrap();
             meetings.update("m", true, |m| m.people[1].name = Some("Mehmet".into()));
-            autosave.write_again("m", &meetings);
+            autosave.write_again("m");
             assert_eq!(read(), "My notes");
             std::fs::remove_file(&file).unwrap();
-            autosave.write_again("m", &meetings);
+            autosave.write_again("m");
             assert!(!file.exists(), "and one that is gone does not come back");
-            autosave.write_again("nobody", &meetings);
+            autosave.write_again("nobody");
             let _ = std::fs::remove_dir_all(root);
         }
     }
@@ -626,11 +652,66 @@ mod tests {
         std::fs::write(root.join("documents"), "").unwrap(); // no folder can be made here
         assert!(autosave.finish(&before).is_err());
         meetings.update("m", true, |m| m.people = with_people().people);
-        autosave.write_again("m", &meetings);
+        autosave.write_again("m");
         std::fs::remove_file(root.join("documents")).unwrap();
         autosave.save();
         let file = PathBuf::from(meetings.get("m").unwrap().text_file.unwrap().path);
         assert!(std::fs::read_to_string(file).unwrap().contains("Ayşe?: Başlayalım mı?"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_the_disk_did_not_take_are_written_a_minute_later() {
+        let root = crate::test_dir::test_dir("tx-behind");
+        let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
+        let meetings = Arc::new(MeetingStore::new(root.join("meetings.json")));
+        autosave.follow(&meetings);
+        let rights = |mode| std::fs::set_permissions(&autosave.dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        // A finished meeting whose people have come, and the disk takes nothing.
+        let refused = |id: &str| {
+            let m = Meeting { id: id.into(), title: id.into(), people: vec![], ..with_people() };
+            meetings.save(m.clone(), false);
+            let file = autosave.finish(&m).unwrap();
+            let before = std::fs::read_to_string(&file).unwrap();
+            rights(0o500);
+            meetings.update(id, true, |m| m.people = with_people().people);
+            autosave.write_again(id);
+            autosave.save();
+            assert_eq!(autosave.problem().as_deref(), Some("The meeting's text file could not be saved. The system refused access."));
+            rights(0o700);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+            file
+        };
+        let file = refused("late");
+        autosave.save();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Ayşe?: Başlayalım mı?"));
+        assert_eq!(autosave.problem(), None);
+        assert!(autosave.fate_of(&meetings.get("late").unwrap(), &meetings).unwrap().goes(), "the archive knows the new content");
+
+        // Somebody has written into it meanwhile, or its meeting is deleted.
+        let file = refused("edited");
+        std::fs::write(&file, "My notes").unwrap();
+        autosave.save();
+        assert_eq!((std::fs::read_to_string(&file).unwrap(), autosave.problem()), ("My notes".into(), None));
+        let file = refused("deleted");
+        assert_eq!(autosave.delete_of(&meetings.get("deleted").unwrap(), &meetings), Ok(None));
+        assert_eq!(autosave.problem(), None);
+        autosave.save();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_older_meeting_knows_its_text_file_also_after_its_people_were_mended() {
+        let (root, autosave, _) = going_on("older-mended");
+        let mut m = older("old", 0, "The price is forty.");
+        write_transcript_file(&autosave.private_dir, &m, None).unwrap();
+        crate::who_spoke::assign(&mut m, 0, 0, crate::who_spoke::To::New).unwrap();
+        let speaker = m.people[0].speaker;
+        crate::who_spoke::name(&mut m, speaker, "Ayşe").unwrap();
+        assert!(transcript_text(&m).contains("Ayşe: The price is forty."));
+        assert_eq!(asked_and_deleted(&autosave, &m, &archive(&root, &[m.clone()])), (true, None));
         let _ = std::fs::remove_dir_all(root);
     }
 

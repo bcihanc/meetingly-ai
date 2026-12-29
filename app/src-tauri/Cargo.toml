@@ -30,6 +30,7 @@ aes-gcm = "0.10"
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 dirs = "6"
 tauri-plugin-global-shortcut = "2"

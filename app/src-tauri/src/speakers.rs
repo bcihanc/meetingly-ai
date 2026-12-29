@@ -8,6 +8,9 @@
 use crate::i18n::{lower, t, tv};
 use crate::meetings::{Meeting, Person, Segment};
 use crate::reports::SECTIONS;
+use regex::Regex;
+use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization;
 
 const NAME_CHARS: usize = 60;
 
@@ -121,13 +124,19 @@ impl Meeting {
     }
 }
 
+/// These two join letters or keep them apart, which some scripts need inside a word. Alone nobody sees them.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
 /// A name as it is stored: on one line, without colons, at most 60 characters. None when nothing is left of it.
 pub fn clean_name(typed: &str) -> Option<String> {
-    // Nobody sees these, and some of them turn the text around them.
-    let unseen = |c: &char| matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    let plain: String = typed.chars().filter(|c| !unseen(c)).map(|c| if c.is_control() || c == ':' || c == '：' { ' ' } else { c }).collect();
+    // Nobody sees these. Some turn the text around them, and a model could read others.
+    static UNSEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[[\p{Default_Ignorable_Code_Point}\p{Cf}]--[\u{200c}\u{200d}]]").unwrap());
+    // One form for ş, also when its mark is a sign of its own. Two forms would be two names.
+    let plain: String = UNSEEN.replace_all(typed, "").nfc().map(|c| if c.is_control() || c == ':' || c == '：' { ' ' } else { c }).collect();
     let name: String = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NAME_CHARS).collect();
-    Some(name.trim_end().to_string()).filter(|name| !name.is_empty())
+    Some(name.trim_matches(|c: char| c.is_whitespace() || is_joiner(c)).to_string()).filter(|name| !name.is_empty())
 }
 
 /// Lowercase, with one i for both Turkish ones: nobody can tell which of them an I is.
@@ -258,6 +267,27 @@ mod tests {
         ] {
             assert_eq!(clean_name(typed).as_deref(), stored, "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_name_has_no_signs_that_nobody_sees() {
+        // A direction, a soft hyphen, two joiners, Hangul fillers, a sign for how to draw one, and letters for machines.
+        for unseen in ["\u{61c}", "\u{ad}", "\u{200d}", "\u{200c}", "\u{3164}", "\u{ffa0}", "\u{fe0f}", "\u{e0041}\u{e0042}", "\u{200d} \u{200d}"] {
+            assert_eq!(clean_name(unseen), None, "{unseen:?}");
+            assert_eq!(clean_name(&format!("{unseen} Ayşe{unseen}")).as_deref(), Some("Ayşe"), "{unseen:?}");
+        }
+        assert_eq!(clean_name("Ay\u{e0041}\u{ad}şe").as_deref(), Some("Ayşe"));
+        // Persian names need one between two letters.
+        assert_eq!(clean_name("نیک\u{200c}زاد").as_deref(), Some("نیک\u{200c}زاد"));
+    }
+
+    #[test]
+    fn a_letter_with_its_mark_apart_is_the_same_letter() {
+        let apart = "Ays\u{327}e I\u{307}nci";
+        assert_eq!(clean_name(apart).as_deref(), Some("Ayşe İnci"));
+        let mut m = meeting(vec![person(0, Some("Ayşe İnci"), true), person(1, None, false)]);
+        crate::who_spoke::name(&mut m, 1, apart).unwrap();
+        assert_eq!(m.people.len(), 1);
     }
 
     #[test]

@@ -16,6 +16,11 @@ export function speakerText(label: string): string {
   return label && t(label)
 }
 
+/** Whether the user says a line. */
+export function isYou({ label, isName }: Pick<MeetingLine, "label" | "isName">): boolean {
+  return label === "You" && !isName
+}
+
 /** Who says a line of a stored meeting, as it is shown. */
 export function lineSpeaker({ label, isName }: Pick<MeetingLine, "label" | "isName">): string {
   return isName ? label : speakerText(label)

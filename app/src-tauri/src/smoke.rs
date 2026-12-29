@@ -25,6 +25,10 @@ fn leave() -> Option<String> {
     std::env::var("IGPT_SMOKE_LEAVE").ok()
 }
 
+fn finishes() -> bool {
+    std::env::var("IGPT_SMOKE_FINISH").as_deref() == Ok("1")
+}
+
 /// Whether Quit throws the session away: a smoke run leaves nothing behind, unless it tries just that.
 pub fn discards() -> bool {
     std::env::var("IGPT_SMOKE").is_ok() && leave().is_none()
@@ -220,7 +224,7 @@ pub fn start(app: Arc<App>) {
                 match app.session.start().await {
                     Ok(_) => {
                         report["listenStartMs"] = json!(t0.elapsed().as_millis() as u64);
-                        let finish = std::env::var("IGPT_SMOKE_FINISH").as_deref() == Ok("1");
+                        let finish = finishes();
                         let mut samples = speech;
                         if !finish {
                             samples.extend(std::iter::repeat([0, 0]).take(16_000 * 2));
@@ -268,8 +272,9 @@ pub fn start(app: Arc<App>) {
         report["plan"] = app.plan.state();
         report["cloud"] = app.cloud.state();
 
-        // A run that is about the stored meeting does not look at the screen, which a Mac would ask about.
-        if report["meeting"].is_null() {
+        // A run that is about the stored meeting does not look at the screen, which a Mac would ask about. Also when nothing
+        // was heard and there is no meeting.
+        if !finishes() {
             let t0 = Instant::now();
             report["screenshot"] = match tokio::task::spawn_blocking(crate::screen_capture::capture_screen).await {
                 Ok(Ok(c)) => json!({ "ms": t0.elapsed().as_millis() as u64, "size": format!("{}x{}", c.width, c.height), "jpegBytes": c.base64.len() * 3 / 4 }),

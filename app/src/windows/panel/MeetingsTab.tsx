@@ -1,6 +1,6 @@
 import { memo, useEffect, useState } from "react"
 import { Lock, Search, X } from "lucide-react"
-import type { MeetingHit, MeetingItem } from "@shared/types"
+import type { MarkedText, MeetingHit, MeetingItem, TranscriptPlace } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { useEvent, useSettings } from "@/lib/hooks"
@@ -22,7 +22,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const [found, setFound] = useState<MeetingHit[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
-  // `times` remounts the view on every open, so the same search result scrolls to its line again.
+  // `times` remounts the view on every open, so the same search result scrolls to its place again.
   const [open, setOpen] = useState<{ id: string; place: Place; times: number; notice?: string | null } | null>(null)
   // What has stayed of a deleted meeting.
   const [stays, setStays] = useState<string | null>(null)
@@ -50,9 +50,9 @@ export const MeetingsTab = memo(function MeetingsTab() {
     if (include && settings && !settings.privateModel) toggleInclude(false)
   })
 
-  const show = (id: string, line: number | null, notice?: string | null) => {
+  const show = (id: string, at: TranscriptPlace | null, notice?: string | null) => {
     setStays(null)
-    setOpen((last) => ({ id, place: { line }, notice, times: (last?.times ?? 0) + 1 }))
+    setOpen((last) => ({ id, place: { at }, notice, times: (last?.times ?? 0) + 1 }))
   }
   const practice = usePractice((id, notice) => show(id, null, notice))
   const deleted = (id: string, stays: string | null) => {
@@ -142,7 +142,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
           </div>
         )}
         {[listError, searchError].map((error, i) => error && <p key={i} className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>)}
-        <Answers asking={asking} hidden={!answering} onSource={(source) => show(source.meetingId, source.line)} />
+        <Answers asking={asking} hidden={!answering} onSource={(source) => show(source.meetingId, source.place)} />
         <div className={cn("scroll min-h-0 flex-1 px-1 pb-1", answering && "hidden")}>
           {searching ? (
             found?.length === 0 ? (
@@ -152,16 +152,16 @@ export const MeetingsTab = memo(function MeetingsTab() {
                 const item = byId.get(hit.id)
                 if (!item) return null
                 return (
-                  <button key={hit.id} type="button" onClick={() => show(hit.id, hit.line)} className={cn(ROW, "mt-0.5 block")}>
+                  <button key={hit.id} type="button" onClick={() => show(hit.id, hit.place)} className={cn(ROW, "mt-0.5 block")}>
                     <span className="flex items-baseline gap-2">
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-white/90">{title(item)}</span>
                       {item.localOnly && <PrivateMark />}
                       <span className="shrink-0 text-[11px] text-white/40">{new Date(item.startTime).toLocaleDateString(getLocale(), { month: "short", day: "numeric" })}</span>
                     </span>
                     <span className="line-clamp-2 break-words text-[11.5px] leading-snug text-white/50">
-                      {hit.snippet.map((part, i) =>
-                        part.mark ? <mark key={i} className="rounded-sm bg-amber-300/25 text-amber-100">{part.text}</mark> : part.text
-                      )}
+                      {hit.who.length > 0 && <span className="text-white/70">{t("Speaker")}: <Marked text={hit.who} /></span>}
+                      {hit.who.length > 0 && hit.snippet.length > 0 && " · "}
+                      <Marked text={hit.snippet} />
                     </span>
                   </button>
                 )
@@ -224,6 +224,10 @@ function PrivateMark() {
       <Lock className="h-3 w-3" />
     </span>
   )
+}
+
+function Marked({ text }: { text: MarkedText }) {
+  return text.map((part, i) => (part.mark ? <mark key={i} className="rounded-sm bg-amber-300/25 text-amber-100">{part.text}</mark> : part.text))
 }
 
 function Empty({ text }: { text: string }) {

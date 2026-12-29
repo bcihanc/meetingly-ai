@@ -53,9 +53,10 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     label: i === 2 ? "" : ["Them", "You", "Speaker 2", "Unknown"][i === 3 ? n % 4 : n % 2],
     text: i === 3 ? `${n}. ${SAID.join(" ")}`.repeat(1 + (n % 3)) : SAID[n % SAID.length],
     at: startTime + n * 20_000,
-    seg: n,
-    lastSeg: n,
-    from: i === 2 ? null : n * SECONDS_A_LINE * 1000
+    // The imported one has only a text.
+    ...(i === 2
+      ? { seg: null, lastSeg: null, from: null, parts: [] }
+      : { seg: n, lastSeg: n, from: n * SECONDS_A_LINE * 1000, parts: [{ seg: n, from: n * SECONDS_A_LINE * 1000, to: n * SECONDS_A_LINE * 1000 + 3500 }] })
   }))
   return {
     id: `m${i}`,
@@ -147,7 +148,7 @@ for (const [i, more] of [
     id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
     status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null,
     people: [], findingPeople: false, namesOpen: false, reportOutdated: false,
-    lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, isName: false, speaker: null, ...line }))),
+    lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, parts: [{ seg: 2 * n + i, from: null, to: null }], isName: false, speaker: null, ...line }))),
     ...more
   })
 }
@@ -182,7 +183,8 @@ HTMLMediaElement.prototype.setAttribute = function (name, value) {
   Element.prototype.setAttribute.call(this, name, name === "src" && value.startsWith("recording:") ? toneOf(value) : value)
 }
 // A question with "slow" in it takes 8 seconds, one with "fail" is rejected. The sources' numbers have a gap.
-const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, line })
+const placeOf = ({ n, seg, from, label }) => ({ n, seg, from, you: label === "You" })
+const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, place: placeOf(stored(id).lines[line]) })
 const answerFor = ({ meetingId, includePrivate }) => ({
   text: [
     meetingId ? "**The offer goes out on Friday** [1]." : "**The offer goes out on Friday** [1], and the release moved [3].",
@@ -238,8 +240,11 @@ const answers = {
     }
     return meetings.flatMap((m) => {
       const line = m.lines.find((l) => l.text.toLowerCase().includes(word))
-      if (line) return [{ id: m.id, line: line.n, snippet: parts(line.text) }]
-      return m.title.toLowerCase().includes(word) ? [{ id: m.id, line: null, snippet: parts(m.title) }] : []
+      const person = m.people.find((p) => p.name?.toLowerCase().includes(word))
+      const hit = { id: m.id, place: null, who: person ? parts(person.name + (person.confirmed ? "" : "?")) : [], snippet: [] }
+      if (line) return [{ ...hit, place: placeOf(line), snippet: parts(line.text) }]
+      if (m.title.toLowerCase().includes(word)) return [{ ...hit, snippet: parts(m.title) }]
+      return person ? [hit] : []
     })
   },
   // A copy each time, as over the real bridge.

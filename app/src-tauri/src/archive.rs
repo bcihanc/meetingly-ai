@@ -9,6 +9,7 @@ use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Longest transcript line, in characters.
@@ -17,13 +18,13 @@ const SNIPPET_CHARS: usize = 160;
 /// Characters of the snippet that come before the match.
 const SNIPPET_LEAD: usize = 60;
 
-/// One line of a transcript. `n` is its place in the list: search results and citations point to it.
+/// One line of a transcript. `n` is its place in the list, which changes when people are found, named or mended: whatever
+/// is kept about a line has a `Place`.
 #[derive(serde::Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Line {
     pub n: usize,
-    /// The places of its first and its last segment in `Meeting::transcript`. Lines can be put together in another way
-    /// later, and these stay, so whatever is kept about a line points to them. None in a meeting without segments.
+    /// The places of its first and its last segment in `Meeting::transcript`. None in a meeting without segments.
     pub seg: Option<usize>,
     pub last_seg: Option<usize>,
     /// "You", "Them", "Speaker 2" or empty; the page translates it, unless it is a name.
@@ -36,6 +37,50 @@ pub struct Line {
     pub at: f64,
     /// Where it begins in the recording, in ms: the beginning of its first segment that has one.
     pub from: Option<f64>,
+    /// What it is put together from. Empty in a meeting without segments.
+    pub parts: Vec<Part>,
+}
+
+/// A segment in a line, or the piece of a long one, and where it was heard, in ms.
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Part {
+    pub seg: usize,
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+    /// Where its words begin in the text of the line, in bytes.
+    #[serde(skip)]
+    pub start: usize,
+}
+
+/// A sentence of a stored transcript, for whatever points to it from outside: a source, a search result. The page finds
+/// the line that has it now (`lineOf` in src/lib/player.ts). What was heard at a moment stays the same when lines are put
+/// together in another way and when a sentence is cut, so `from` decides, on the side that it is on. Meetings without such
+/// moments keep their segments, and those without segments their lines.
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub n: usize,
+    pub seg: Option<usize>,
+    pub from: Option<f64>,
+    pub you: bool,
+}
+
+impl Line {
+    /// The words of each part.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
+        let ends = self.parts.iter().skip(1).map(|part| part.start).chain([self.text.len()]);
+        self.parts.iter().zip(ends).map(|(part, end)| self.text[part.start..end].trim_end())
+    }
+
+    /// Of the part that holds this byte of the text.
+    pub(crate) fn place(&self, at: usize) -> Place {
+        let part = self.parts.iter().rev().find(|part| part.start <= at);
+        Place { n: self.n, seg: part.map(|part| part.seg), from: part.and_then(|part| part.from), you: self.label == "You" && !self.is_name }
+    }
+
+    /// The text that a question is compared with: the name of who says a line counts like a word of it.
+    pub(crate) fn with_name(&self) -> Cow<'_, str> {
+        if self.is_name { format!("{} {}", self.label, self.text).into() } else { self.text.as_str().into() }
+    }
 }
 
 /// The text cut into stretches of at most LINE_CHARS characters, at a space where there is one.
@@ -89,12 +134,16 @@ pub fn lines(m: &Meeting, reader: Reader) -> Vec<Line> {
     for (seg, segment) in m.transcript.iter().enumerate() {
         let now = has_speakers.then(|| who(m, segment));
         let mut before = 0;
-        for piece in pieces(&segment.text) {
+        let mut pieces = pieces(&segment.text).peekable();
+        while let Some(piece) = pieces.next() {
             let (chars, from) = (piece.chars().count(), begins(segment, before));
             before += chars;
+            let to = if pieces.peek().is_some() { begins(segment, before) } else { segment.to };
+            let part = |start: usize| Part { seg, from, to, start };
             match out.last_mut() {
                 Some(line) if last == now && length + 1 + chars <= LINE_CHARS => {
                     line.text.push(' ');
+                    line.parts.push(part(line.text.len()));
                     line.text.push_str(piece);
                     line.last_seg = Some(seg);
                     line.from = line.from.or(from);
@@ -106,7 +155,7 @@ pub fn lines(m: &Meeting, reader: Reader) -> Vec<Line> {
                         Some(Who::Speaker(n) | Who::Named(n)) => m.people.iter().find(|p| p.speaker == n).map(|p| p.speaker),
                         _ => None,
                     };
-                    out.push(Line { seg: Some(seg), last_seg: Some(seg), label: label.text, is_name: label.is_name, speaker, text: piece.into(), at: segment.timestamp, from, ..Default::default() });
+                    out.push(Line { seg: Some(seg), last_seg: Some(seg), label: label.text, is_name: label.is_name, speaker, text: piece.into(), at: segment.timestamp, from, parts: vec![part(0)], ..Default::default() });
                     (last, length) = (now, chars);
                 }
             }
@@ -198,7 +247,12 @@ fn names_open(m: &Meeting) -> bool {
 
 /// Whether the transcript says something else by now than the one that the report was written from.
 fn report_outdated(m: &Meeting) -> bool {
-    has_report(m) && m.reported.as_ref().is_some_and(|reported| reported.print != print_of(m.text(Reader::Model).as_bytes()))
+    has_report(m)
+        && match &m.reported {
+            Some(reported) => reported.print != print_of(m.text(Reader::Model).as_bytes()),
+            // From before a report could know who spoke. One person without a name is "Them", as before.
+            None => m.people.len() > 1 || m.people.iter().any(|p| p.name.is_some()),
+        }
 }
 
 /// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, the people on the other
@@ -288,28 +342,38 @@ fn hit(m: &Meeting, query: &mut Query) -> Option<(Fit, Value)> {
             }
         }
     }
-    let mut said: Option<(Fit, usize, String)> = None;
+    // The people whose names the query has, as the page writes them.
+    let mut who: Vec<(Fit, String)> = vec![];
+    for name in m.people.iter().map(|p| label(m, Who::Named(p.speaker), Reader::Page)).filter(|name| name.is_name) {
+        who.extend(matches.scan(&name.text, said_in_turkish).map(|(fit, _)| (fit, name.text)));
+    }
+    let is_named = who.iter().any(|(fit, _)| *fit > Fit::Beginning);
+    who.retain(|(fit, _)| *fit > Fit::Beginning || !is_named);
+
+    let mut said: Option<(Fit, Place, String)> = None;
     for line in lines(m, Reader::Page) {
         if said.as_ref().is_some_and(|(fit, ..)| *fit == Fit::Word) && matches.perfect() {
             break;
         }
         if let Some((fit, at)) = matches.scan(&line.text, said_in_turkish) {
             if said.as_ref().is_none_or(|(before, ..)| fit > *before) {
-                said = Some((fit, line.n, snippet(&line.text, at)));
+                said = Some((fit, line.place(at), snippet(&line.text, at)));
             }
         }
     }
     let whole = |fit: Fit| if fit == Fit::Unfinished { Fit::Word } else { fit };
     let worst = matches.best.iter().map(|fit| fit.map(whole)).collect::<Option<Vec<Fit>>>()?.into_iter().min()?;
     let better_outside = matches!((&outside, &said), (Some((fit, _)), Some((line, ..))) if fit > line);
-    let (line, snippet, turkish) = match said {
-        Some((_, n, text)) if !better_outside => (json!(n), text, said_in_turkish),
-        _ => (Value::Null, outside?.1, reported_in_turkish),
+    let (place, snippet, turkish) = match said {
+        Some((_, place, text)) if !better_outside => (json!(place), text, said_in_turkish),
+        // Nothing, when the query is only a name.
+        _ => (Value::Null, outside.map(|(_, text)| text).unwrap_or_default(), reported_in_turkish),
     };
-    Some((worst, json!({ "id": m.id, "line": line, "snippet": parts(&snippet, turkish, matches.query) })))
+    let who = who.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(", ");
+    Some((worst, json!({ "id": m.id, "place": place, "who": parts(&who, said_in_turkish, matches.query), "snippet": parts(&snippet, turkish, matches.query) })))
 }
 
-/// One hit per meeting that holds every word of the query (in its title, report and transcript together). Those that
+/// One hit per meeting that holds every word of the query (in its title, report, transcript and names together). Those that
 /// hold the words as they were typed come first (Fit in search.rs), and equal ones from the newest on. The last word
 /// may still be being typed.
 pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
@@ -373,7 +437,7 @@ mod tests {
         // Nothing was heard in an empty segment, but it has its place.
         m.transcript[1].text = " ".into();
         assert_eq!(places(&m)[0], (Some(0), Some(2), Some(4000.0)));
-        assert_eq!(view(&m)["lines"][1], json!({ "n": 1, "seg": 3, "lastSeg": 3, "label": "You", "isName": false, "speaker": null, "text": "Hi", "at": 1.0, "from": 5500.0 }));
+        assert_eq!(view(&m)["lines"][1], json!({ "n": 1, "seg": 3, "lastSeg": 3, "label": "You", "isName": false, "speaker": null, "text": "Hi", "at": 1.0, "from": 5500.0, "parts": [{ "seg": 3, "from": 5500.0, "to": 6500.0 }] }));
         assert_eq!(places(&imported("Them: hi")), [(None, None, None)]);
     }
 
@@ -459,7 +523,10 @@ mod tests {
         let (yes, no) = (json!(true), json!(false));
         assert_eq!(told(&m), (no.clone(), no.clone()), "without a report");
         m.summary = Some(json!({ "overview": "Ayşe'nin planı" }));
-        assert_eq!(told(&m), (no.clone(), no.clone()), "one from before this was kept");
+        assert_eq!(told(&m), (no.clone(), yes.clone()), "one from before this was kept knows nobody");
+        let one = Meeting { people: vec![Person::default()], ..m.clone() };
+        assert_eq!(told(&one), (no.clone(), no.clone()), "and one person without a name changes nothing");
+        assert_eq!(told(&Meeting { people: vec![], ..m.clone() }), (no.clone(), no.clone()));
         m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], print: print_of(m.text(Reader::Model).as_bytes()) });
         assert_eq!(told(&m), (yes.clone(), no.clone()));
         // Confirming changes nothing in what the report says.
@@ -472,9 +539,59 @@ mod tests {
     }
 
     #[test]
-    fn a_label_is_not_searched_and_neither_is_a_name() {
-        assert_eq!(find(&[with_people()], "them").len() + find(&[with_people()], "ayse").len(), 0);
-        assert_eq!(find(&[with_people()], "everybody")[0]["line"], 0);
+    fn a_search_result_points_to_the_segment_with_the_word() {
+        let place = |m: &Meeting, query: &str| find(&[m.clone()], query)[0]["place"].clone();
+        let m = with_people();
+        assert_eq!(place(&m, "hello"), json!({ "n": 0, "seg": 0, "from": 0.0, "you": false }));
+        assert_eq!(place(&m, "everybody"), json!({ "n": 0, "seg": 1, "from": 5000.0, "you": false }), "in the middle of a line");
+        assert_eq!(place(&m, "fine"), json!({ "n": 3, "seg": 4, "from": null, "you": true }));
+        // A long segment has two lines, and the word is in the second one.
+        let long = Segment { from: Some(10_000.0), to: Some(38_000.0), ..said("them", &format!("{} needle", words(140)), 1.0) };
+        let m = meeting("a", 0.0, vec![long]);
+        assert_eq!((place(&m, "needle")["seg"].clone(), &place(&m, "needle")["from"]), (json!(0), &json!(lines(&m, Reader::Page)[1].from)));
+        assert_eq!(place(&imported("Them: hi\nYou: hello"), "hello"), json!({ "n": 1, "seg": null, "from": null, "you": true }));
+    }
+
+    #[test]
+    fn a_line_says_where_each_of_its_parts_was_heard() {
+        let v = view(&with_people());
+        assert_eq!(v["lines"][0]["parts"], json!([{ "seg": 0, "from": 0.0, "to": 4000.0 }, { "seg": 1, "from": 5000.0, "to": 9000.0 }]));
+        assert_eq!(v["lines"][3]["parts"], json!([{ "seg": 4, "from": null, "to": null }]));
+        // The two parts of a long segment lie side by side, up to its end.
+        let long = Segment { from: Some(10_000.0), to: Some(38_000.0), ..said("them", &words(140), 1.0) };
+        let all = lines(&meeting("a", 0.0, vec![long]), Reader::Page);
+        assert_eq!((all[0].parts[0].to, all[1].parts[0].to), (all[1].from, Some(38_000.0)));
+        assert_eq!(view(&imported("Them: hi"))["lines"][0]["parts"], json!([]));
+    }
+
+    /// What a hit says of the people whose names were found, with the marked letters in brackets.
+    fn who_was_found(hit: &Value) -> String {
+        let part = |part: &Value| if part["mark"] == true { format!("[{}]", part["text"].as_str().unwrap()) } else { part["text"].as_str().unwrap().into() };
+        hit["who"].as_array().unwrap().iter().map(part).collect()
+    }
+
+    #[test]
+    fn a_meeting_is_found_by_the_name_of_somebody_who_spoke_in_it() {
+        let mut m = Meeting { language: "tr".into(), ..with_people() };
+        let hit = |m: &Meeting, query: &str| find(&[m.clone()], query).pop();
+        // Once for the meeting, although she has two sentences, and as the page shows a guess.
+        for query in ["Ayşe", "ayse", "Ayşe'nin", "ay"] {
+            let hit = hit(&m, query).unwrap_or_else(|| panic!("{query}"));
+            assert_eq!((hit["place"].clone(), hit["snippet"].clone()), (Value::Null, json!([])), "{query}");
+            assert_eq!(who_was_found(&hit), if query == "ay" { "[Ay]şe?" } else { "[Ayşe]?" });
+        }
+        // With a word that was said, the hit has both.
+        let both = hit(&m, "ayşe everybody").unwrap();
+        assert_eq!((both["place"]["seg"].clone(), plain(&both), who_was_found(&both).as_str()), (json!(1), "Hello everybody".into(), "[Ayşe]?"));
+        assert_eq!(who_was_found(&hit(&m, "everybody").unwrap()), "", "nobody asked for her");
+        (m.people[0].confirmed, m.people[1].name) = (true, Some("Mehmet".into()));
+        assert_eq!(who_was_found(&hit(&m, "ayşe mehmet").unwrap()), "[Ayşe], [Mehmet]?");
+        assert_eq!(who_was_found(&hit(&m, "mehmet").unwrap()), "[Mehmet]?");
+        // The words that the transcript has for people without a name are no names.
+        m.people[1].name = None;
+        for query in ["them", "you", "speaker", "fatma"] {
+            assert!(hit(&m, query).is_none(), "{query}");
+        }
     }
 
     #[test]
@@ -499,7 +616,7 @@ mod tests {
     }
 
     fn found(query: &str) -> Vec<(String, Value)> {
-        find(&all(), query).into_iter().map(|h| (h["id"].as_str().unwrap().to_string(), h["line"].clone())).collect()
+        find(&all(), query).into_iter().map(|h| (h["id"].as_str().unwrap().to_string(), h["place"]["n"].clone())).collect()
     }
 
     fn expected(list: &[(&str, Value)]) -> Vec<(String, Value)> {
@@ -509,7 +626,7 @@ mod tests {
     #[test]
     fn every_word_must_be_somewhere_in_the_meeting_and_the_last_may_be_unfinished() {
         let all = all();
-        assert_eq!(find(&all[..1], "pric")[0]["line"], 3);
+        assert_eq!(find(&all[..1], "pric")[0]["place"]["n"], 3);
         assert_eq!(find(&all, "   ").len(), 0);
         // Newest first; "b" matched in the title only.
         assert_eq!(found("pric"), expected(&[("b", Value::Null), ("a", json!(3))]));
@@ -547,7 +664,7 @@ mod tests {
             assert_eq!(hits.len(), 1, "{query}");
             let parts = hits[0]["snippet"].as_array().unwrap();
             let on: Vec<&str> = parts.iter().filter(|p| p["mark"] == true).map(|p| p["text"].as_str().unwrap()).collect();
-            assert_eq!((hits[0]["line"].as_u64(), on), (Some(1), vec![marked]), "{query}");
+            assert_eq!((hits[0]["place"]["n"].as_u64(), on), (Some(1), vec![marked]), "{query}");
             assert_eq!(plain(&hits[0]), "Kitabı ve yeni ürünlerimizi Şubat'ta tanıttık");
         }
         assert!(find(&[m], "karar").is_empty());
@@ -596,7 +713,7 @@ mod tests {
 
     #[test]
     fn the_best_line_is_shown() {
-        let line = |m: &Meeting, query: &str| find(&[m.clone()], query)[0]["line"].clone();
+        let line = |m: &Meeting, query: &str| find(&[m.clone()], query)[0]["place"]["n"].clone();
         let m = turkish("a", 1.0, &["Bir işaret koyalım", "İyi olur", "Bu işler yarına kalsın", "İş bitti"]);
         assert_eq!(line(&m, "iş"), 2);
         assert_eq!(line(&m, "işa"), 0);
@@ -628,8 +745,8 @@ mod tests {
         assert_eq!(item(&old), json!({ "id": "x", "title": "", "startTime": 0.0, "duration": 0.0, "status": "", "hasReport": false, "localOnly": false, "kind": null }));
         let v = view(&old);
         assert_eq!((v["summary"].clone(), v["reportError"].clone()), (Value::Null, Value::Null));
-        assert_eq!(v["lines"], json!([{ "n": 0, "seg": null, "lastSeg": null, "label": "Them", "isName": false, "speaker": null, "text": "hi", "at": 0.0, "from": null }]));
-        assert_eq!(find(&[old], "hi")[0]["line"], 0);
+        assert_eq!(v["lines"], json!([{ "n": 0, "seg": null, "lastSeg": null, "label": "Them", "isName": false, "speaker": null, "text": "hi", "at": 0.0, "from": null, "parts": [] }]));
+        assert_eq!(find(&[old], "hi")[0]["place"]["n"], 0);
     }
 
     #[test]
@@ -712,21 +829,27 @@ mod tests {
                     let word = |k: usize| format!("{}{}", VOCABULARY[(k + k / 11) % VOCABULARY.len()], ENDINGS[(k * 13 + k / 7) % ENDINGS.len()]);
                     let text = (0..9).map(|_| { k += 7; word(k) }).collect::<Vec<_>>().join(" ");
                     chars += text.chars().count() + 1;
-                    segments.push(said(if segments.len() % 3 == 0 { "you" } else { "them" }, &text, segments.len() as f64));
+                    let n = segments.len();
+                    let from = n as f64 * 4000.0;
+                    let speaker = (n % 3 != 0).then_some((n / 6 % 4) as i64);
+                    segments.push(Segment { speaker, from: Some(from), to: Some(from + 3500.0), ..said(if speaker.is_none() { "you" } else { "them" }, &text, n as f64) });
                 }
-                Meeting { language: "tr".into(), ..meeting(&format!("m{i}"), i as f64, segments) }
+                let named = |(speaker, name): (usize, &str)| Person { speaker: speaker as i64, name: Some(name.into()), ..Default::default() };
+                let people = ["Ayşe Yılmaz", "Mehmet", "Elif Şahin", "Ali"].into_iter().enumerate().map(named).collect();
+                Meeting { language: "tr".into(), people, ..meeting(&format!("m{i}"), i as f64, segments) }
             })
             .collect();
         // Not there at all, in the text only without its letters, and as the user begins to type.
-        for query in ["zzzz", "budget zzzz", "budget release", "musteriler", "toplantı fiyatı teklifi", "t"] {
+        for query in ["zzzz", "budget zzzz", "budget release", "musteriler", "toplantı fiyatı teklifi", "t", "ayşe", "ayşe bütçe"] {
             let started = std::time::Instant::now();
             let hits = find(&meetings, query).len();
             println!("SEARCH_SPEED {query:?}: {hits} hits in {:?}", started.elapsed());
         }
         let lines: Vec<Line> = meetings.iter().flat_map(|m| lines(m, Reader::Page)).collect();
-        let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), true)).collect();
         let started = std::time::Instant::now();
-        let found = crate::search::rank("Geçen hafta müşteriyle yaptığımız toplantıda ürünlerin fiyatı ve teklif için ne karar verdik?", &texts).len();
+        let said: Vec<_> = lines.iter().map(Line::with_name).collect();
+        let texts: Vec<(&str, bool)> = said.iter().map(|text| (&**text, true)).collect();
+        let found = crate::search::rank("Geçen hafta Ayşe'nin müşteriyle yaptığı toplantıda ürünlerin fiyatı ve teklif için ne karar verdik?", &texts).len();
         println!("SEARCH_SPEED a question: {found} of {} lines in {:?}", texts.len(), started.elapsed());
     }
 }

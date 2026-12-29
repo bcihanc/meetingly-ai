@@ -81,8 +81,10 @@ pub fn tell_apart(m: &mut Meeting, voices: &Voices) -> Vec<Option<i64>> {
         s.one_voice = found.is_some_and(|(_, alone)| alone);
     }
     m.people = numbers.iter().flatten().map(|number| somebody(*number)).collect();
-    if m.people.is_empty() {
-        // Somebody was there, too quiet for the model.
+    let has_voice = |s: &Segment| s.from.zip(s.to).is_some_and(|(from, to)| !voices.speaking(from, to).is_empty());
+    if m.people.is_empty() && !m.transcript.iter().any(|s| is_other_side(s) && has_voice(s)) {
+        // Somebody was there, too quiet for the model. When it heard voices and no sentence is one person's, a name would
+        // stand on the words of two.
         as_one_person(m);
     }
     numbers
@@ -250,13 +252,21 @@ mod tests {
 
     #[test]
     fn a_meeting_in_which_the_model_hears_nobody_has_one_person_who_can_be_named() {
-        for heard in [voices(&[]), voices(&[(3.0, 4.0, 0), (4.0, 5.0, 1)])] {
+        // The second time it hears two, but in no sentence.
+        for heard in [voices(&[]), voices(&[(20.0, 24.0, 0), (24.0, 28.0, 1)])] {
             let mut m = meeting(vec![them(0.0, 10.0), you(10.0, 12.0), Segment { from: None, to: None, ..them(12.0, 13.0) }]);
             tell_apart(&mut m, &heard);
             assert_eq!((numbers(&m), labels(&m)), (vec![0], vec!["Them".to_string(), "You".into(), "Them".into()]));
             name(&mut m, 0, "Ayşe").unwrap();
             assert_eq!(labels(&m), ["Ayşe", "You", "Ayşe"]);
         }
+    }
+
+    #[test]
+    fn when_no_sentence_is_one_persons_nobody_gets_the_words_of_two() {
+        let mut m = meeting(vec![them(0.0, 10.0), you(10.0, 12.0), them(12.0, 16.0)]);
+        tell_apart(&mut m, &voices(&[(0.0, 5.0, 0), (5.0, 10.0, 1), (12.0, 14.0, 1), (14.0, 16.0, 0)]));
+        assert_eq!((numbers(&m), speakers(&m), labels(&m)), (vec![], vec![None; 3], ["Them", "You", "Them"].map(String::from).to_vec()));
     }
 
     #[test]

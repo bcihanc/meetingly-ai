@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest"
-import type { MeetingLine, MeetingView, TextFate } from "../shared/types"
+import type { MeetingLine, MeetingView, TextFate, TranscriptPlace } from "../shared/types"
 import { deletions } from "../src/lib/deletion"
 import { clock, lineOf, playable, playedLine, recordingAddress } from "../src/lib/player"
 
 /** Lines that begin at these places in the recording, in ms. */
 const beginning = (...from: (number | null)[]): MeetingLine[] =>
-  from.map((from, n) => ({ n, seg: n, lastSeg: n, label: "Them", isName: false, speaker: null, text: `t${n}`, at: 0, from }))
+  from.map((from, n) => ({ n, seg: n, lastSeg: n, label: "Them", isName: false, speaker: null, text: `t${n}`, at: 0, from, parts: [{ seg: n, from, to: from === null ? null : from + 900 }] }))
 
 describe("playedLine", () => {
   it("is the last line that has begun", () => {
@@ -32,15 +32,48 @@ describe("playedLine", () => {
 })
 
 describe("lineOf", () => {
-  it("finds the line that a segment is in, whatever the lines are put together from", () => {
-    const lines = [
-      { ...beginning(0)[0], seg: 0, lastSeg: 2 },
-      { ...beginning(0)[0], n: 1, seg: 3, lastSeg: 3 },
-      // A long segment is in two lines, and begins in the first.
-      { ...beginning(0)[0], n: 2, seg: 3, lastSeg: 5 }
-    ]
-    expect([0, 1, 2, 3, 4, 5, 6].map((seg) => lineOf(lines, seg))).toEqual([0, 0, 0, 1, 2, 2, null])
-    expect(lineOf([{ ...lines[0], seg: null, lastSeg: null }], 0)).toBeNull()
+  type Part = MeetingLine["parts"][number]
+  const part = (seg: number, from: number | null, to: number | null = from === null ? null : from + 900): Part => ({ seg, from, to })
+  /** The lines of a transcript, each with its speaker and its parts. */
+  const transcript = (...lines: [string, ...Part[]][]): MeetingLine[] =>
+    lines.map(([label, ...parts], n) => ({ ...beginning(null)[0], n, label, seg: parts[0]?.seg ?? null, lastSeg: parts.at(-1)?.seg ?? null, from: parts[0]?.from ?? null, parts }))
+  const place = (n: number, seg: number | null, from: number | null, you = false): TranscriptPlace => ({ n, seg, from, you })
+
+  // "Them: [0] [1]", "You: [2]", "Them: [3]", as it was when the answer came.
+  const before = transcript(["Them", part(0, 0), part(1, 1000)], ["You", part(2, 2000)], ["Them", part(3, 3000)])
+  const places = [place(0, 0, 0), place(0, 1, 1000), place(1, 2, 2000, true), place(2, 3, 3000)]
+  const found = (lines: MeetingLine[]) => places.map((place) => lineOf(lines, place))
+
+  it("finds the line as long as nothing has changed", () => {
+    expect(found(before)).toEqual([0, 0, 1, 2])
+  })
+  it("finds the same sentences after people were found, and after two of them became one", () => {
+    expect(found(transcript(["Speaker 1", part(0, 0)], ["Speaker 2", part(1, 1000)], ["You", part(2, 2000)], ["Speaker 1", part(3, 3000)]))).toEqual([0, 1, 2, 3])
+    expect(found(before.map((line) => (line.label === "Them" ? { ...line, label: "Ayşe", isName: true } : line)))).toEqual([0, 0, 1, 2])
+  })
+  it("finds them by the sound when a sentence was cut, which gives all later ones another number", () => {
+    const cut = transcript(["Speaker 1", part(0, 0, 400)], ["Speaker 2", part(1, 400, 900), part(2, 1000)], ["You", part(3, 2000)], ["Speaker 1", part(4, 3000)])
+    expect(found(cut)).toEqual([0, 1, 2, 3])
+    // A place in the middle of the sentence, as the second line of a long one has it.
+    expect(lineOf(cut, place(1, 0, 600))).toBe(1)
+  })
+  it("knows the sides apart when both speak, and takes the sentence that began last when those of one side overlap", () => {
+    const both = transcript(["Speaker 1", part(0, 0, 5000)], ["You", part(1, 1000, 2000)], ["Speaker 2", part(2, 4900, 6000)])
+    expect([place(0, 0, 0), place(0, 1, 1000, true), place(0, 0, 1000), place(0, 2, 4900)].map((place) => lineOf(both, place))).toEqual([0, 1, 0, 2])
+    // Somebody whom the user calls like that is not the user.
+    expect(lineOf([{ ...both[0], label: "You", isName: true }], place(0, 0, 0))).toBe(0)
+  })
+  it("goes by the segment in a meeting without places in the sound, and by the line in one without segments", () => {
+    const old = transcript(["Them", part(0, null), part(1, null)], ["You", part(2, null)])
+    expect([place(9, 0, null), place(9, 1, null), place(9, 2, null, true)].map((place) => lineOf(old, place))).toEqual([0, 0, 1])
+    expect(lineOf(transcript(["Them"], ["You"]), place(1, null, null, true))).toBe(1)
+  })
+  it("is none when the sentence is gone", () => {
+    const gone = transcript(["Them", part(0, 0)], ["Them", part(1, 3000)])
+    expect(found(gone)).toEqual([0, null, null, 1])
+    expect(lineOf(transcript(["Them", part(0, null)]), place(3, 3, null))).toBeNull()
+    expect(lineOf(gone, place(0, null, null))).toBeNull()
+    expect(lineOf([], places[0])).toBeNull()
   })
 })
 

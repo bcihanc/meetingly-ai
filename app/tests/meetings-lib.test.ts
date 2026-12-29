@@ -73,7 +73,7 @@ describe("reportText", () => {
   })
 })
 
-const line = (n: number, label: string, isName = false): MeetingLine => ({ n, seg: n, lastSeg: n, label, isName, speaker: null, text: `t${n}`, at: 0, from: null })
+const line = (n: number, label: string, isName = false): MeetingLine => ({ n, seg: n, lastSeg: n, label, isName, speaker: null, text: `t${n}`, at: 0, from: null, parts: [] })
 
 describe("transcriptText", () => {
   it("writes one plain line each, with the speaker where the meeting has one", () => {

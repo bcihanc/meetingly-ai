@@ -1062,6 +1062,7 @@ impl App {
     fn stay(self: &Arc<Self>) {
         crate::warn!("app", "not quitting: the archive is not on the disk");
         self.windows.set_quitting(false);
+        self.people.stay();
         self.register_shortcuts(None);
         let why = self.meetings.unsaved().unwrap_or_default();
         let what_now = if why == disk::full() { t("Free some space and quit again. If you quit now, the last meeting is lost.") } else { t("Quit again if you want to leave anyway. The last meeting is then lost.") };

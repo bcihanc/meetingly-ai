@@ -639,8 +639,8 @@ export interface MeetingView extends MeetingItem {
   summary: MeetingSummary | null
   feedback: PracticeFeedback | null
   /**
-   * Why the last report failed; null when it did not, or when nobody knows. A practice whose feedback could not be
-   * written again keeps the old one: then `status` is "completed", and this says why nothing changed.
+   * Why the last report failed; null when it did not, or when nobody knows. A report, or the feedback of a practice, that
+   * could not be written again keeps the old one: then `status` is "completed", and this says why nothing changed.
    */
   reportError: string | null
   /** The app ended while it was going on, so its end can be missing. */
@@ -676,11 +676,26 @@ export interface TextFate {
   stays: string | null
 }
 
+/**
+ * A sentence of a stored transcript, for whatever points to it from outside. `lineOf` in src/lib/player.ts finds the line
+ * that has it: people who are found, named or mended put the lines together in another way, and a sentence can be cut.
+ */
+export interface TranscriptPlace {
+  /** The line it was in. That stays the same only in a meeting without segments. */
+  n: number
+  /** Its segment. Null in a meeting without them. */
+  seg: number | null
+  /** Where it was heard, in ms. Null in a meeting without such places. */
+  from: number | null
+  /** The user said it. Both sides can speak at the same moment. */
+  you: boolean
+}
+
 /** One line of an opened meeting's transcript. */
 export interface MeetingLine {
-  /** Its place in the list. Lines can be put together in another way later. */
+  /** Its place in the list. Lines can be put together in another way later, so nothing keeps it (`TranscriptPlace`). */
   n: number
-  /** The places of its first and its last segment in the stored transcript, which never change. Null in old meetings. */
+  /** The places of its first and its last segment in the stored transcript. Null in old meetings. */
   seg: number | null
   lastSeg: number | null
   /** "You", "Them", "Speaker 2", empty, or somebody's name. */
@@ -693,6 +708,8 @@ export interface MeetingLine {
   at: number
   /** Where it begins in the recording, in ms. Null when nobody knows. */
   from: number | null
+  /** The segments that it is put together from, or the piece of a long one, with where they were heard, in ms. */
+  parts: { seg: number; from: number | null; to: number | null }[]
 }
 
 /** What the model says about a practice, in the answer language. Only `better` is in the language that was spoken. */
@@ -736,12 +753,18 @@ export interface PracticeState {
   error: string | null
 }
 
-/** A search result: at most one for each meeting. `line` is null when only the title or the report matched. */
+/** A text in parts: those with `mark` are what was found. */
+export type MarkedText = { text: string; mark: boolean }[]
+
+/** A search result: at most one for each meeting. */
 export interface MeetingHit {
   id: string
-  line: number | null
-  /** The text around it, in parts: those with `mark` are what was found. */
-  snippet: { text: string; mark: boolean }[]
+  /** Null when no line has what was found, or the title or the report has it better. */
+  place: TranscriptPlace | null
+  /** The names of people on the other side that were found, a guess with its question mark. Empty when there are none. */
+  who: MarkedText
+  /** The text around the place. Empty when only names were found. */
+  snippet: MarkedText
 }
 
 /** A question about one meeting, or about all of them when `meetingId` is null. */
@@ -755,8 +778,8 @@ export interface MeetingAsk {
 export interface MeetingAnswer {
   /** Cites its sources as [1] or [2][3]: one number in each pair of brackets, and each is the `n` of a source. */
   text: string
-  /** The passages that the text cites; `line` is the line to open the meeting at (`n` in MeetingView). */
-  sources: { n: number; meetingId: string; title: string; startTime: number; line: number }[]
+  /** The passages that the text cites; `place` is where to open the meeting. */
+  sources: { n: number; meetingId: string; title: string; startTime: number; place: TranscriptPlace }[]
   /** Private meetings that were not looked at, because includePrivate was off. */
   leftOut: number
 }

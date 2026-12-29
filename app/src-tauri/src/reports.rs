@@ -284,9 +284,11 @@ impl ReportGenerator {
         let id = claim.id.as_str();
         let Some(meeting) = self.recorded(id) else { return };
         let others = self.others.lock().unwrap().clone().and_then(|others| others(id));
+        let mut waited = false;
         if let (Some(others), Ok(_)) = (others, self.writer_for(&meeting)) {
             self.begins(id);
             others.await;
+            waited = true;
         }
         // Read, and its model picked, only now.
         let Some(meeting) = self.recorded(id) else { return };
@@ -295,10 +297,12 @@ impl ReportGenerator {
                 self.begins(id);
                 self.write(meeting, writer).await;
             }
-            // The meeting and transcript are saved without a report. A private meeting was saved like that at once.
             Err(why) => {
                 crate::info!("reports", "no report: {why}");
-                if meeting.status == "processing" {
+                if waited {
+                    self.failed(id, why); // the page has said that the report is being made
+                } else if meeting.status == "processing" {
+                    // The meeting and transcript are saved without a report. A private meeting was saved like that at once.
                     self.meetings.update(id, false, |m| m.status = "completed".into());
                 }
             }
@@ -347,7 +351,11 @@ impl ReportGenerator {
             Err(err) if REPORT_LIMIT_CODES.contains(&err.code()) => {
                 // The plan's reports for today are used up: the meeting and transcript are saved without a new report.
                 crate::info!("reports", "no report: {}", err.for_log());
-                self.meetings.update(id, false, |m| m.status = "completed".into());
+                self.meetings.update(id, false, |m| {
+                    m.status = "completed".into();
+                    // Somebody has asked for another one.
+                    m.report_error = has_report(m).then(|| describe_without_quotes(&err));
+                });
             }
             Err(err) => {
                 crate::error!("reports", "generation failed: {}", err.for_log());
@@ -1008,8 +1016,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_that_was_taken_away_while_the_report_waited_gets_nothing() {
-        for private in [false, true] {
+    async fn a_model_that_was_taken_away_while_the_report_waited_gets_nothing_and_the_page_hears_why() {
+        for (private, why) in [(false, "Add your API key"), (true, "Set a private model")] {
             let server = TestServer::start(vec![Reply::Text("**TITLE:**\nLeaked")]);
             let (settings, meetings, reports) = services("taken-away");
             for slot in ["ownKey", "privateModel"] {
@@ -1021,9 +1029,46 @@ mod tests {
                 let s = s.clone();
                 Some(Box::pin(async move { drop(s.update(&json!({ "ownKey": null, "privateModel": null }), Origin::Local)) }))
             });
-            reports.make("m1", false).unwrap();
+            for (old, status) in [(None, "failed"), (Some(json!({ "overview": "We met." })), "completed")] {
+                settings.update(&json!({ if private { "privateModel" } else { "ownKey" }: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+                meetings.update("m1", true, |m| m.summary = old.clone());
+                reports.make("m1", true).unwrap();
+                over(&reports).await;
+                let m = meetings.get("m1").unwrap();
+                assert_eq!((m.status.as_str(), &m.summary, server.requests().len()), (status, &old, 0), "{private}");
+                assert!(m.report_error.as_ref().is_some_and(|told| told.starts_with(why)), "{:?}", m.report_error);
+            }
+        }
+    }
+
+    /// The relay, when the plan has no more reports for today.
+    struct NoMoreToday;
+
+    #[async_trait::async_trait]
+    impl Chat for NoMoreToday {
+        async fn chat(&self, _: Vec<Message>, _: Option<crate::llm::OnChunk>, _: Task, _: Option<tokio_util::sync::CancellationToken>) -> Result<crate::llm::LlmResult, LlmError> {
+            let relay = crate::llm::RelayError { code: "reports_limit".into(), message: "english".into(), plan: None, limit: Some(3.0), hours: None };
+            Err(LlmError { status: Some(429), relay: Some(relay), message: "english".into(), ..Default::default() })
+        }
+        async fn vision(&self, _: &str, _: &str, _: Option<&str>) -> Result<crate::llm::LlmResult, LlmError> {
+            Err(LlmError::message("no"))
+        }
+        fn language_instruction(&self, _: Option<&str>) -> String {
+            String::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_report_left_for_today_a_meeting_is_saved_without_one_and_a_second_try_says_so() {
+        let (settings, meetings, _) = services("no-more");
+        save_endpoint(&settings, &TestServer::start(vec![Reply::Text("x")]));
+        let reports = ReportGenerator::new(Arc::new(NoMoreToday), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
+        for (old, tells) in [(None, false), (Some(json!({ "overview": "We met." })), true)] {
+            meetings.update("m1", true, |m| m.summary = old.clone());
+            reports.make("m1", true).unwrap();
             over(&reports).await;
-            assert_eq!((meetings.get("m1").unwrap().status.as_str(), server.requests().len()), ("completed", 0), "{private}");
+            let m = meetings.get("m1").unwrap();
+            assert_eq!((m.status.as_str(), &m.summary, m.report_error.is_some()), ("completed", &old, tells), "{:?}", m.report_error);
         }
     }
 
