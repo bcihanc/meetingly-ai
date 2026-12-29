@@ -12,7 +12,7 @@ use crate::who_spoke::is_other_side;
 
 /// There is so much speech of one person on both sides of a cut, in ms.
 const LEAST: f64 = 1000.0;
-/// So close to the change, in ms of speech, the end of a written sentence is where the text is cut.
+/// The text is cut at most so far from the change, in ms of speech.
 const CLOSE: f64 = 1000.0;
 
 /// The moments at which a sentence is cut: where somebody else goes on, and both have spoken for LEAST. What anybody says
@@ -41,16 +41,22 @@ pub fn cuts(turns: &[Turn], from: f64, to: f64) -> Vec<f64> {
     changes.map(|pair| ((runs[pair[1] - 1].to + runs[pair[1]].from) / 2.0).round()).collect()
 }
 
-/// Cuts the sentences of a meeting in which the person changes.
-pub fn cut(m: &mut Meeting, turns: &[Turn]) {
-    // Whatever points to a sentence without a place knows only its number, so nothing before it becomes two.
-    let from_here = m.transcript.iter().rposition(|s| s.from.is_none()).map_or(0, |last| last + 1);
-    let whole = std::mem::take(&mut m.transcript).into_iter().enumerate();
-    m.transcript = whole.flat_map(|(i, s)| if i < from_here { None } else { parts(&s, turns) }.unwrap_or_else(|| vec![s])).collect();
+/// Cuts the sentences of a meeting in which the person changes, and puts all of them in the order in which they begin. The
+/// session stores a sentence when it ends, so what is said in between came before the sentence that it interrupts.
+///
+/// Whatever points to a sentence without a place knows only its number. So nothing up to the last one of them changes. The
+/// answer is how many sentences that are.
+pub fn cut(m: &mut Meeting, turns: &[Turn]) -> usize {
+    let as_they_are = m.transcript.iter().rposition(|s| s.from.is_none()).map_or(0, |last| last + 1);
+    let rest = m.transcript.split_off(as_they_are);
+    let mut rest: Vec<Segment> = rest.into_iter().flat_map(|s| parts(&s, turns).unwrap_or_else(|| vec![s])).collect();
+    rest.sort_by(|a, b| a.from.unwrap_or(0.0).total_cmp(&b.from.unwrap_or(0.0)));
+    m.transcript.append(&mut rest);
+    as_they_are
 }
 
-/// A sentence of the other side in parts of one person each. None when it stays whole, because nobody changes in it or one
-/// part would have no words.
+/// A sentence of the other side in parts of one person each. None when it stays whole, because nobody changes in it or the
+/// text has no place for a cut.
 fn parts(s: &Segment, turns: &[Turn]) -> Option<Vec<Segment>> {
     let (from, to) = (s.from?, s.to?);
     let changes = if is_other_side(s) { cuts(turns, from, to) } else { vec![] };
@@ -59,28 +65,28 @@ fn parts(s: &Segment, turns: &[Turn]) -> Option<Vec<Segment>> {
     }
     let speech_until = |end: f64| turns.iter().map(|turn| (turn.to.min(end) - turn.from.max(from)).max(0.0)).sum::<f64>();
     let words: Vec<&str> = s.text.split_whitespace().collect();
-    let begins = changes.iter().map(|change| goes_on_with(&words, speech_until(*change), speech_until(to)));
-    let begins: Vec<usize> = std::iter::once(0).chain(begins).chain([words.len()]).collect();
-    if begins.windows(2).any(|part| part[0] >= part[1]) {
-        return None;
+    let mut begins = vec![0];
+    for change in &changes {
+        begins.push(goes_on_with(&words, begins[begins.len() - 1], speech_until(*change), speech_until(to))?);
     }
+    begins.push(words.len());
     let edges = [vec![from], changes, vec![to]].concat();
     Some(begins.windows(2).zip(edges.windows(2)).map(|(part, at)| Segment { text: words[part[0]..part[1]].join(" "), from: Some(at[0]), to: Some(at[1]), ..s.clone() }).collect())
 }
 
-/// The number of the word with which the next person begins, after `before` ms of the sentence's `speech`. A longer word
-/// takes longer to say. Nobody speaks evenly, so the end of a written sentence close by is a better place than the middle
-/// of one.
-fn goes_on_with(words: &[&str], before: f64, speech: f64) -> usize {
+/// The number of the word with which the next person begins, after `before` ms of the sentence's `speech`. The one before
+/// began with the word `last`. A longer word takes longer to say. Nobody speaks evenly, so the end of a written sentence
+/// close by is a better place than the middle of one. None when no word begins close by, as in a text with few spaces.
+fn goes_on_with(words: &[&str], last: usize, before: f64, speech: f64) -> Option<usize> {
     let letters = |words: &[&str]| words.iter().map(|word| word.chars().count() + 1).sum::<usize>() as f64;
     let away = |word: usize| (letters(&words[..word]) / letters(words) * speech - before).abs();
-    let nearest = |all: Vec<usize>| all.into_iter().min_by(|a, b| away(*a).total_cmp(&away(*b)));
-    let ends = (1..words.len()).filter(|word| ends_sentence(words[word - 1]) && away(*word) <= CLOSE).collect();
-    nearest(ends).or_else(|| nearest((1..words.len()).collect())).unwrap_or(0)
+    let in_the_middle = |word: usize| !ends_sentence(words[word - 1]);
+    let close = (last + 1..words.len()).filter(|word| away(*word) <= CLOSE);
+    close.min_by(|a, b| in_the_middle(*a).cmp(&in_the_middle(*b)).then(away(*a).total_cmp(&away(*b))))
 }
 
 fn ends_sentence(word: &str) -> bool {
-    word.trim_end_matches(['"', '\'', '”', '’', '»', ')']).ends_with(['.', '?', '!', '…'])
+    word.trim_end_matches(['"', '\'', '”', '’', '»', ')']).ends_with(['.', '?', '!', '…', '؟', '।', '。', '？', '！'])
 }
 
 #[cfg(test)]
@@ -226,12 +232,50 @@ mod tests {
         let text = "a b c d. e f g h i j";
         assert_eq!([13.4, 14.3, 15.2].map(|change| talk(text, change)), [13.4, 14.3, 15.2].map(|change| line("a b c d.", 10.0, change)));
         assert_eq!([talk(text, 13.0).0, talk(text, 15.5).0], ["a b c", "a b c d. e"], "too far away");
-        for sign in ["?", "!", "…", ".\"", "?”"] {
+        for sign in ["?", "!", "…", ".\"", "?”", "؟", "।", "。", "？"] {
             assert_eq!(talk(&format!("a b c d{sign} e f g h i j"), 15.1).0, format!("a b c d{sign}"));
         }
         assert_eq!(talk("a b c d, e f g h i j", 15.1).0, "a b c d, e", "a comma ends nothing");
         // Of two close by, after about 3.2 and 4.5 s, the nearer one.
         assert_eq!([13.7, 14.0].map(|change| talk("a b c. d. e f g h i j", change).0), ["a b c.", "a b c. d."]);
+    }
+
+    /// Otherwise one person would get what another one said.
+    #[test]
+    fn a_sentence_with_no_place_for_the_cut_close_by_stays_whole() {
+        let who = [(10.0, 15.0, 0), (15.0, 20.0, 1)];
+        let texts = |text: &str| lines(vec![them(10.0, 20.0, text)], &who).into_iter().map(|line| line.0).collect::<Vec<_>>();
+        for text in ["我们的部署上个星期已经完成了但是测试环境还有一些问题", "我们 Kubernetes的部署上个星期已经完成了但是测试环境还有一些问题", "明日までに終わりますか。はい、大丈夫です。 では"] {
+            assert_eq!(texts(text), [text]);
+        }
+        assert_eq!(texts("这个功能什么时候可以上线呢 下个星期五之前一定可以完成"), ["这个功能什么时候可以上线呢", "下个星期五之前一定可以完成"]);
+    }
+
+    #[test]
+    fn the_next_change_goes_on_behind_the_one_before() {
+        // Both are close to the only full stop, at about 4.3 s.
+        let who = [(10.0, 13.6, 0), (13.6, 15.1, 1), (15.1, 20.0, 0)];
+        assert_eq!(lines(vec![them(10.0, 20.0, "a b c d. e f g h i j")], &who), [line("a b c d.", 10.0, 13.6), line("e", 13.6, 15.1), line("f g h i j", 15.1, 20.0)]);
+    }
+
+    /// The session stores a sentence when it ends, so a short answer comes before the long question in which it was given.
+    #[test]
+    fn what_is_said_in_between_stands_behind_what_began_before_it() {
+        let you = |from: f64, to: f64, text: &str| Segment { channel: Some("you".into()), ..them(from, to, text) };
+        let (answer, question) = (you(13.05, 13.7, "Yetişir."), them(10.0, 17.0, "Teklif cumaya yetişir mi? Tamam, o zaman mayısta karar veririz."));
+        let texts = |transcript: Vec<Segment>, who: &[(f64, f64, usize)]| lines(transcript, who).into_iter().map(|line| line.0).collect::<Vec<_>>();
+        let two = [(10.0, 13.2, 0), (13.4, 17.0, 1)];
+        assert_eq!(texts(vec![answer.clone(), question.clone()], &two), ["Teklif cumaya yetişir mi?", "Yetişir.", "Tamam, o zaman mayısta karar veririz."]);
+        // Also when nothing is cut, and when the model hears nobody.
+        for who in [&[(10.0, 17.0, 0)][..], &[]] {
+            assert_eq!(texts(vec![answer.clone(), question.clone()], who), [question.text.as_str(), "Yetişir."]);
+        }
+        // Two that begin at once stay as they are.
+        assert_eq!(texts(vec![you(10.0, 11.0, "Alo?"), question.clone()], &[]), ["Alo?", question.text.as_str()]);
+        // What has no place cannot be put anywhere, and what is before it keeps its number.
+        let nowhere = Segment { text: "Bunun yeri yok.".into(), from: None, to: None, ..answer.clone() };
+        let (later, long) = (you(33.0, 33.5, "Evet."), them(30.0, 37.0, "Bütçe hazır mı acaba?"));
+        assert_eq!(texts(vec![answer.clone(), question.clone(), nowhere, later, long], &[]), ["Yetişir.", question.text.as_str(), "Bunun yeri yok.", "Bütçe hazır mı acaba?", "Evet."]);
     }
 
     #[test]
@@ -267,7 +311,8 @@ mod tests {
         assert_eq!(lines(vec![first.clone(), second.clone()], &who).len(), 4);
         let texts: Vec<String> = lines(vec![first.clone(), nowhere.clone(), second.clone()], &who).into_iter().map(|line| line.0).collect();
         assert_eq!(texts, ["Ne zaman biter? Cuma günü biter.", "Bunun yeri yok.", "Bütçe ne kadar?", "Kırk bin lira."]);
-        assert_eq!(lines(vec![first, second, nowhere], &who).len(), 3);
+        let mut m = meeting(vec![first, second, nowhere]);
+        assert_eq!((cut(&mut m, &turns(&who)), m.transcript.len()), (3, 3), "how many it leaves as they are");
     }
 
     #[test]
@@ -285,6 +330,11 @@ mod tests {
                 at += 0.2 + f64::from(next(200)) / 10.0;
                 let text = (0..1 + next(35)).map(|_| ["evet", "a", "görüşürüz.", "ne?", "tamam"][next(5) as usize]).collect::<Vec<_>>().join(" ");
                 transcript.push(Segment { channel: Some(if i % 4 == 3 { "you" } else { "them" }.into()), ..them(from, at, &text) });
+                if i % 4 == 1 {
+                    // It ends first.
+                    let answer = Segment { channel: Some("you".into()), ..them(from + 0.05, from + 0.15, "peki") };
+                    transcript.insert(transcript.len() - 1, answer);
+                }
                 at += f64::from(next(30)) / 10.0;
             }
             let mut t = 0.0;
@@ -296,8 +346,11 @@ mod tests {
             let mut m = meeting(transcript.clone());
             cut(&mut m, &turns(&who));
             were_cut += m.transcript.len() - transcript.len();
-            let words = |all: &[Segment]| all.iter().flat_map(|s| s.text.split_whitespace().map(|word| (s.channel.clone(), word.to_string()))).collect::<Vec<_>>();
-            assert_eq!(words(&m.transcript), words(&transcript));
+            let words = |all: &[Segment], side: &str| all.iter().filter(|s| s.channel.as_deref() == Some(side)).map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+            for side in ["you", "them"] {
+                assert_eq!(words(&m.transcript, side), words(&transcript, side));
+            }
+            assert!(m.transcript.windows(2).all(|pair| pair[0].from <= pair[1].from));
             for old in &transcript {
                 let parts: Vec<&Segment> = m.transcript.iter().filter(|s| s.channel == old.channel && s.from >= old.from && s.to <= old.to).collect();
                 assert_eq!((parts[0].from, parts.last().unwrap().to), (old.from, old.to));
