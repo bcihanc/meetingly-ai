@@ -103,10 +103,22 @@ struct State {
 }
 
 /// Whether the panel takes the keyboard when it comes.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Eq, Ord)]
 enum Keyboard {
-    Takes,
     Leaves,
+    Takes,
+}
+
+impl Keyboard {
+    /// What the app shows by itself never takes it: the user is perhaps typing in the call.
+    fn of(background: bool) -> Keyboard {
+        if background { Keyboard::Leaves } else { Keyboard::Takes }
+    }
+
+    /// Of two requests that wait for the same page, the one of the user counts.
+    fn and(self, waiting: Option<Keyboard>) -> Keyboard {
+        waiting.map_or(self, |waiting| waiting.max(self))
+    }
 }
 
 pub struct WindowManager {
@@ -221,8 +233,9 @@ impl WindowManager {
         }
     }
 
+    /// `background`: the app shows it by itself, see `show`.
     pub fn show_panel(&self, tab: &str, background: bool) {
-        self.show_tab(tab, background, Keyboard::Takes);
+        self.show_tab(tab, background, Keyboard::of(background));
     }
 
     /// After an answer to a question: the user is in a call, and goes on typing there.
@@ -300,9 +313,10 @@ impl WindowManager {
     }
 
     /// While everything is hidden, a background request (an auto-answer) never pops a lone window back: it is
-    /// queued for when the user unhides. An explicit request brings the whole set back first.
+    /// queued for when the user unhides. An explicit request brings the whole set back first. Only that one takes the
+    /// keyboard.
     pub fn show(&self, kind: &str, background: bool) {
-        self.bring(kind, background, Keyboard::Takes);
+        self.bring(kind, background, Keyboard::of(background));
     }
 
     fn bring(&self, kind: &str, background: bool, keyboard: Keyboard) {
@@ -567,7 +581,7 @@ impl WindowManager {
         {
             let mut st = self.state.lock().unwrap();
             if let Some(waiting) = st.loading.get_mut(kind) {
-                if waiting.replace(keyboard).is_none() {
+                if waiting.replace(keyboard.and(*waiting)).is_none() {
                     let app = self.app.clone();
                     let k = kind.to_string();
                     std::thread::spawn(move || {
@@ -673,6 +687,15 @@ mod tests {
     use super::*;
 
     const SCREEN: Rect = (0.0, 25.0, 1440.0, 875.0);
+
+    #[test]
+    fn what_the_app_shows_by_itself_leaves_the_keyboard_with_the_call() {
+        assert_eq!((Keyboard::of(true), Keyboard::of(false)), (Keyboard::Leaves, Keyboard::Takes));
+        // An automatic answer comes while the panel that the user has just opened still loads, or the other way round.
+        assert_eq!(Keyboard::Leaves.and(Some(Keyboard::Takes)), Keyboard::Takes);
+        assert_eq!(Keyboard::Takes.and(Some(Keyboard::Leaves)), Keyboard::Takes);
+        assert_eq!(Keyboard::Leaves.and(None), Keyboard::Leaves);
+    }
 
     /// The toolbar on a screen: (x, y, width, height), and what `fit` remembers.
     struct Bar(Rect, Option<Place>, Rect);

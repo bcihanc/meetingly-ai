@@ -932,7 +932,7 @@ impl App {
                 plan.refresh_soon(Duration::from_secs(2));
             }
         });
-        // A hands-free answer is useless if the panel is hidden; never un-hides the app on its own.
+        // A hands-free answer is useless if the panel is hidden; never un-hides the app on its own, nor takes the keyboard.
         let w4 = w.clone();
         self.chat.events.on("auto-answer", move |_| w4.show_panel("answers", true));
         let w5 = w.clone();
