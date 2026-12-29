@@ -295,7 +295,7 @@ Whisper can say when it heard each phrase. The app does not ask for it. The conv
 | Conversation, clean | 19.8 (18.1 to 21.7) | 19.8 (18.1 to 21.8) | +0.0 (-0.9 to +1.0) |
 | Conversation, call | 41.8 (38.4 to 45.2) | 46.7 (42.2 to 51.9) | **+4.9 (+1.9 to +8.4)** |
 
-On a bad line it then writes nonsense more often, or one phrase again and again. Read speech and clips without speech were not compared, because this was enough. What the times were wanted for is in [The words of a cut sentence](turkish-speakers.md#the-words-of-a-cut-sentence).
+On a bad line it then writes nonsense more often, or one phrase again and again. Read speech and clips without speech were not compared, because this was enough. The version of the app that asked for the times is not in the repository, so the column "With" cannot be repeated from it. What the times were wanted for is in [The words of a cut sentence](turkish-speakers.md#the-words-of-a-cut-sentence).
 
 ### Other computers
 
