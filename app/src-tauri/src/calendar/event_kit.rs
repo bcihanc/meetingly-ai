@@ -13,20 +13,22 @@
 use super::guests::{self, Invited};
 use super::{links, Access, Answer, CalendarInfo, Diary, Event};
 use block2::RcBlock;
+use objc2::exception::{self, Exception};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::Bool;
 use objc2::msg_send;
 use objc2_core_graphics::{kCGColorSpaceSRGB, CGColor, CGColorRenderingIntent, CGColorSpace};
 use objc2_event_kit::{EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStatus, EKEventStore, EKParticipant, EKParticipantStatus, EKParticipantType};
-use objc2_foundation::{NSArray, NSDate, NSError, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDate, NSError, NSException, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-/// Reading a few hours takes far less. Whoever asks has something else to do when it takes longer.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+/// A reading takes far less when all is well. But a late answer is no use to the next question, which reads again, so a
+/// slow calendar gets its time. Whoever cannot wait so long puts a limit of their own around the question.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 /// For the user, who may be away while macOS asks.
 const USER_ANSWERS_WITHIN: Duration = Duration::from_secs(300);
 /// So much earlier than asked for. Apple does not say whether an event that began before the time is among those that
@@ -35,6 +37,25 @@ const EARLIER: f64 = 24.0 * 3_600_000.0;
 
 pub fn is_possible() -> bool {
     NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 14, minorVersion: 0, patchVersion: 0 })
+}
+
+/// What `read` gives. None when it fails: EventKit throws exceptions of Objective-C, which would end the whole app, and
+/// the bindings panic over a nil that Apple's headers rule out. So it stands around everything that can fail alone.
+fn careful<A>(what: &str, read: impl FnOnce() -> A) -> Option<A> {
+    match catch_unwind(AssertUnwindSafe(|| exception::catch(AssertUnwindSafe(read)))) {
+        Ok(Ok(answer)) => Some(answer),
+        Ok(Err(exception)) => {
+            crate::warn!("calendar", "{what} failed: {}", kind(exception.as_deref()));
+            None
+        }
+        // A panic writes its own line.
+        Err(_) => None,
+    }
+}
+
+/// The name of an exception. Its reason can quote what is in the calendar, so the log does not get that.
+fn kind(exception: Option<&Exception>) -> String {
+    exception.and_then(|e| e.downcast_ref::<NSException>()).map_or_else(|| "unknown exception".into(), |e| e.name().to_string())
 }
 
 type Question<T> = Box<dyn FnOnce(&T) + Send>;
@@ -60,21 +81,31 @@ impl<T: 'static> Desk<T> {
             }
         });
         let _ = self.questions.get_or_init(|| self.begin()).send(asked);
-        let answered = timeout(within, answered).await.ok().and_then(Result::ok);
-        if answered.is_none() {
-            crate::warn!("calendar", "no answer within {} s", within.as_secs());
+        match timeout(within, answered).await {
+            // Without an answer the question has failed, and `careful` has said why.
+            Ok(answer) => answer.ok(),
+            Err(_) => {
+                crate::warn!("calendar", "no answer within {} s", within.as_secs());
+                None
+            }
         }
-        answered
     }
 
     fn begin(&self) -> mpsc::Sender<Question<T>> {
         let (send, questions) = mpsc::channel::<Question<T>>();
         let make = self.make;
         let work = move || {
-            let thing = make();
+            let mut thing = None;
             for question in questions {
-                // One that fails costs its own answer only. The pool frees what EventKit handed out for it.
-                let _ = catch_unwind(AssertUnwindSafe(|| autoreleasepool(|_| question(&thing))));
+                // The pool frees what EventKit handed out for this question.
+                autoreleasepool(|_| {
+                    if thing.is_none() {
+                        thing = careful("opening it", make);
+                    }
+                    if let Some(thing) = &thing {
+                        careful("a question", || question(thing));
+                    }
+                });
             }
         };
         if let Err(e) = std::thread::Builder::new().name("calendar".into()).spawn(work) {
@@ -130,7 +161,7 @@ impl Diary for MacDiary {
             // Safety: nothing from before is kept.
             unsafe { store.reset() };
             let all = unsafe { store.calendarsForEntityType(EKEntityType::Event) };
-            all.iter().map(|calendar| calendar_info(&calendar)).collect()
+            all.iter().filter_map(|calendar| careful("a calendar", || calendar_info(&calendar))).collect()
         }).await
     }
 
@@ -146,7 +177,7 @@ impl Diary for MacDiary {
                 let time = store.predicateForEventsWithStartDate_endDate_calendars(&date(from - EARLIER), &date(to), None);
                 msg_send![&**store, eventsMatchingPredicate: &*time]
             };
-            let events = found.iter().flat_map(|all| all.iter()).filter_map(|one| event(&one));
+            let events = found.iter().flat_map(|all| all.iter()).filter_map(|one| careful("an event", || event(&one)).flatten());
             events.filter(|e| e.start <= to && e.end >= from).collect()
         }).await
     }
@@ -187,7 +218,10 @@ fn event(event: &EKEvent) -> Option<Event> {
         let (start, end) = (ms(&*start?), ms(&*end?));
         let link = event.URL().and_then(|url| url.absoluteString());
         let texts = [link, event.location(), event.notes()].map(text);
-        let invited: Vec<Invited> = event.attendees().iter().flat_map(|all| all.iter()).map(|one| person(&one)).collect();
+        // An event whose guests cannot be read still has a title and a time.
+        let attendees = careful("the guests", || event.attendees()).flatten();
+        let invited: Vec<Invited> = attendees.iter().flat_map(|all| all.iter()).filter_map(|one| careful("a guest", || person(&one))).collect();
+        let organizer = careful("the organizer", || event.organizer().map(|one| person(&one))).flatten();
         Some(Event {
             // All dates of a repeated event share one identifier.
             id: format!("{}@{start}", text(event.eventIdentifier())),
@@ -197,7 +231,7 @@ fn event(event: &EKEvent) -> Option<Event> {
             all_day: event.isAllDay(),
             cancelled: event.status() == EKEventStatus::Canceled,
             answer: guests::answer(&invited),
-            guests: guests::guests(event.organizer().map(|one| person(&one)), invited),
+            guests: guests::guests(organizer, invited),
             link: links::call_link(texts.iter().map(String::as_str)),
             calendar: event.calendar().map(|calendar| calendar.calendarIdentifier().to_string()).unwrap_or_default(),
         })
@@ -254,6 +288,7 @@ fn hex(color: &CGColor) -> Option<String> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     use std::time::Instant;
 
     #[test]
@@ -315,9 +350,41 @@ mod tests {
         assert_eq!(desk.ask(LONG, |n| n.get()).await, Some(0), "it answers again, and the question given up was left out");
     }
 
+    /// EventKit reports some faults like this. It is no panic, and Rust alone cannot catch it. Its reason says what was
+    /// asked for.
+    fn objective_c_exception() -> u32 {
+        let _ = NSArray::<NSString>::new().objectAtIndex(7);
+        0
+    }
+
+    #[test]
+    fn what_cannot_be_read_costs_only_itself() {
+        let read = |n: u32| careful("a number", || if n == 2 { objective_c_exception() } else { n });
+        assert_eq!([1, 2, 3].into_iter().filter_map(read).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(careful("a list", || careful("a part of it", objective_c_exception)), Some(None));
+    }
+
+    #[test]
+    fn an_exception_is_told_by_its_name_alone() {
+        let exception = exception::catch(objective_c_exception).unwrap_err().unwrap();
+        assert!(exception.to_string().contains("index 7"), "its reason is about the content: {exception}");
+        assert_eq!(kind(Some(&exception)), "NSRangeException");
+        assert_eq!(kind(None), "unknown exception");
+    }
+
+    #[tokio::test]
+    async fn what_could_not_be_opened_is_opened_with_the_next_question() {
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        let desk = Desk::new(|| if TRIES.fetch_add(1, SeqCst) == 0 { objective_c_exception() } else { 5 });
+        assert_eq!(desk.ask(LONG, |n| *n).await, None);
+        assert_eq!((desk.ask(LONG, |n| *n).await, desk.ask(LONG, |n| *n).await), (Some(5), Some(5)));
+        assert_eq!(TRIES.load(SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn a_question_that_fails_costs_only_its_own_answer() {
         let desk = desk();
+        assert_eq!(desk.ask(LONG, |_| objective_c_exception()).await, None);
         assert_eq!(desk.ask(LONG, |_| -> u32 { panic!("a nil where none should be") }).await, None);
         assert_eq!(desk.ask(LONG, |n| n.get()).await, Some(0));
     }
