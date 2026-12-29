@@ -13,5 +13,8 @@
   <true/>
   <key>com.apple.security.device.microphone</key>
   <true/>
+  <!-- Without it macOS does not even ask the user for the calendar, because the app is signed with the hardened runtime. -->
+  <key>com.apple.security.personal-information.calendars</key>
+  <true/>
 </dict>
 </plist>

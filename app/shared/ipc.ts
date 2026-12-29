@@ -3,6 +3,7 @@
 
 import type { CloudState } from "./cloud"
 import type {
+  CalendarState,
   ChatChunk,
   ChatMessage,
   DocumentInfo,
@@ -59,6 +60,12 @@ export interface InvokeMap {
   "app:quit": () => void
   /** Rust app only: what it can do on this computer. */
   "app:features": () => Feature[]
+  /** Rust app only: the Mac's calendar. Asks the user nothing. */
+  "calendar:state": () => CalendarState
+  /** Asks for the permission and returns with the answer. After a no it opens the place in System Settings instead. */
+  "calendar:connect": () => CalendarState
+  /** Whether the events of this calendar are meetings. */
+  "calendar:set": (id: string, used: boolean) => CalendarState
   /** Rust app only. */
   "app:notices": () => Notices
   /** The user has read the line about a damaged file. */
@@ -228,6 +235,9 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "transcripts:reveal",
   "app:quit",
   "app:features",
+  "calendar:state",
+  "calendar:connect",
+  "calendar:set",
   "app:notices",
   "app:notice-seen",
   "app:open-logs",

@@ -4,6 +4,7 @@
 use crate::archive;
 use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, SetModel, ASR_MODEL, PEOPLE_MODEL};
 use crate::audio_capture::{self, CurrentCapture, Listeners};
+use crate::calendar::{self, Calendar};
 use crate::chat::{ChatDeps, ChatService};
 use crate::disk;
 use crate::documents::{self, DocumentStore};
@@ -56,6 +57,7 @@ pub struct App {
     pub meeting_questions: Arc<MeetingQuestions>,
     pub practice: Arc<PracticeService>,
     documents: Arc<DocumentStore>,
+    pub calendar: Arc<Calendar>,
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
@@ -114,7 +116,7 @@ const CAN_REMOVE_ECHO: bool = cfg!(all(target_os = "macos", target_arch = "aarch
 
 /// What this app can do only on some computers. The interface shows the controls of these (`Feature` in shared/types.ts).
 fn features(people: &PeopleWorker) -> Vec<&'static str> {
-    [("echo", CAN_REMOVE_ECHO), ("people", people.is_ready())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
+    [("echo", CAN_REMOVE_ECHO), ("people", people.is_ready()), ("calendar", calendar::is_possible())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
 }
 
 /// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
@@ -430,6 +432,10 @@ impl App {
             }),
         );
         let own_key = Arc::new(OwnKeyService::new(settings.clone()));
+        let opener = handle.clone();
+        let calendar = Arc::new(Calendar::new(calendar::of_this_computer(), settings.clone(), move || {
+            let _ = opener.opener().open_url(calendar::SYSTEM_SETTINGS, None::<&str>);
+        }));
 
         let app = Arc::new(App {
             handle: handle.clone(),
@@ -447,6 +453,7 @@ impl App {
             meeting_questions,
             practice,
             documents,
+            calendar,
             windows,
             asr_model,
             refine,
@@ -1097,6 +1104,9 @@ impl App {
                 ok
             }
             "app:features" => Ok(json!(features(&self.people))),
+            "calendar:state" => Ok(self.calendar.state().await),
+            "calendar:connect" => self.calendar.connect().await,
+            "calendar:set" => self.calendar.choose(&s(0), arg(1) == true).await,
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
                 if s(0) == "sound" {
@@ -1335,14 +1345,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_interface_hears_what_this_computer_can_do_and_again_when_a_model_has_come() {
-        let echo = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec!["echo"] } else { vec![] };
-        let and_people = [echo.clone(), vec!["people"]].concat();
+        let (without_people, and_people) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { (vec!["echo", "calendar"], vec!["echo", "people", "calendar"]) } else { (vec![], vec!["people"]) };
         // On a computer that cannot run the model it does not count that the files are there.
-        assert_eq!(features(&with_its_model(false)), echo);
+        assert_eq!(features(&with_its_model(false)), without_people);
         assert_eq!(features(&with_its_model(true)), and_people);
 
         let (people, _) = without_its_model();
-        assert_eq!(features(&people), echo);
+        assert_eq!(features(&people), without_people);
         let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
         let this = Arc::downgrade(&people);
         people.events.on("ready", move |_| drop(tell.send(features(&this.upgrade().unwrap()))));

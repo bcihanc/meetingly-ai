@@ -8,6 +8,10 @@
   <string>Meetingly can transcribe the other side of the call from system audio.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Meetingly can analyze what is on your screen when you ask it to.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Meetingly takes the title and the guests of a meeting from your calendar. It changes nothing in it.</string>
+  <key>NSRemindersFullAccessUsageDescription</key>
+  <string>Meetingly can add the tasks of a meeting to your reminders when you ask it to.</string>
   <key>LSUIElement</key>
   <true/>
 </dict>

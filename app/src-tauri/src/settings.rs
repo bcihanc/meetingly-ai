@@ -73,6 +73,8 @@ pub struct Settings {
     pub suggestions: bool,
     pub keep_meetings_local: bool,
     pub remove_echo: bool,
+    /// The ids of the calendars whose events are no meetings (calendar.rs).
+    pub calendars_left_out: Vec<String>,
     pub stealth: bool,
     pub auto_launch: bool,
     pub prompts: Vec<Prompt>,
@@ -172,6 +174,12 @@ pub fn normalize(s: &Value) -> Settings {
         let context_tokens = k.get("contextTokens").and_then(Value::as_f64).unwrap_or(4096.0).clamp(2048.0, 1_000_000.0) as u32;
         Some(PrivateModelSetting { base_url: base.into(), model: model.into(), key: k.get("key").and_then(Value::as_str).unwrap_or("").into(), context_tokens })
     });
+    let mut calendars_left_out: Vec<String> = vec![];
+    for id in s.get("calendarsLeftOut").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if !id.is_empty() && !calendars_left_out.iter().any(|other| other == id) {
+            calendars_left_out.push(id.into());
+        }
+    }
     let lang = |key: &str| {
         let v = string_or(s, key, "en");
         if shared::is_language(&v) {
@@ -185,6 +193,7 @@ pub fn normalize(s: &Value) -> Settings {
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
         "suggestions", "keepMeetingsLocal", "removeEcho", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
+        "calendarsLeftOut",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
@@ -206,6 +215,7 @@ pub fn normalize(s: &Value) -> Settings {
         suggestions: !matches!(s.get("suggestions"), Some(Value::Bool(false))),
         keep_meetings_local: matches!(s.get("keepMeetingsLocal"), Some(Value::Bool(true))),
         remove_echo: !matches!(s.get("removeEcho"), Some(Value::Bool(false))),
+        calendars_left_out,
         stealth: !matches!(s.get("stealth"), Some(Value::Bool(false))),
         auto_launch: matches!(s.get("autoLaunch"), Some(Value::Bool(true))),
         prompts,
@@ -678,5 +688,16 @@ mod tests {
         store.update(&json!({ "removeEcho": false }), Origin::Local);
         assert!(!store.remove_echo() && !SettingsStore::new(file, meta()).get().remove_echo);
         assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "removeEcho"), "it is about this computer, so it is not synced");
+    }
+
+    #[test]
+    fn the_calendars_that_are_left_out_are_kept_on_this_computer() {
+        let file = tmp("calendars");
+        let store = SettingsStore::new(file.clone(), meta());
+        assert!(store.get().calendars_left_out.is_empty());
+        store.update(&json!({ "calendarsLeftOut": ["a", 7, "b", "a", ""] }), Origin::Local);
+        assert_eq!(SettingsStore::new(file, meta()).get().calendars_left_out, ["a", "b"]);
+        assert!(normalize(&json!({ "calendarsLeftOut": "a" })).calendars_left_out.is_empty());
+        assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "calendarsLeftOut"), "its ids mean nothing on another one");
     }
 }

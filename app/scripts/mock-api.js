@@ -116,6 +116,16 @@ const extract = (name, base64) =>
       name.includes("slow") ? 3000 : 400
     )
   })
+// The calendar is not asked for yet. Connect takes 1.5 seconds, as if the user had said yes. For the other states:
+// window.mock.set("calendar:state", { access: "refused", calendars: [] }), or "restricted", or connected with null for a
+// calendar that does not answer. Then window.dispatchEvent(new Event("focus")).
+let calendar = { access: "not-asked", calendars: [] }
+const CALENDARS = [
+  { id: "c1", title: "Work", account: "Microsoft 365", color: "#1badf8", leftOut: false },
+  { id: "c2", title: "Home", account: "iCloud", color: "#63da38", leftOut: false },
+  { id: "c3", title: "Birthdays and anniversaries of everybody in the family", account: "iCloud", color: "#cc73e1", leftOut: true },
+  { id: "c4", title: "Team", account: "Google", color: null, leftOut: false }
+]
 const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
@@ -234,8 +244,11 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "people"]).
-  "app:features": ["echo"],
+  // been downloaded: window.mock.emit("app:features", ["echo", "people", "calendar"]).
+  "app:features": ["echo", "calendar"],
+  "calendar:state": () => calendar,
+  "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
+  "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),
   "app:notices": {},
   "app:notice-seen": (cause) => {
     const { [cause]: seen, ...others } = answers["app:notices"]

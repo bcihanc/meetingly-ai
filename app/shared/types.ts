@@ -213,6 +213,8 @@ export interface Settings {
   keepMeetingsLocal: boolean
   /** Take the other side's voice out of the microphone, for calls without headphones; Rust app only. Not synced. */
   removeEcho: boolean
+  /** The ids of the calendars whose events are no meetings; calendar:set changes them. Rust app only. Not synced. */
+  calendarsLeftOut: string[]
   stealth: boolean
   autoLaunch: boolean
   prompts: Prompt[]
@@ -365,6 +367,7 @@ export const DEFAULT_SETTINGS: Settings = {
   suggestions: false,
   keepMeetingsLocal: false,
   removeEcho: true,
+  calendarsLeftOut: [],
   stealth: true,
   autoLaunch: false,
   prompts: [DEFAULT_PROMPT],
@@ -378,6 +381,26 @@ export const DEFAULT_SETTINGS: Settings = {
 
 /** What the app can do only on some computers. The interface shows the controls of those that app:features names. */
 export type Feature = "echo" | "recordings" | "people" | "calendar" | "calls" | "screen"
+
+/** "refused" also when the app may only add events, "restricted" when the administrator of the Mac decides. */
+export type CalendarAccess = "not-asked" | "connected" | "refused" | "restricted" | "absent"
+
+/** One calendar of the Mac's Calendar app. */
+export interface CalendarItem {
+  id: string
+  title: string
+  /** The account that it belongs to. */
+  account: string
+  /** "#rrggbb" */
+  color: string | null
+  leftOut: boolean
+}
+
+export interface CalendarState {
+  access: CalendarAccess
+  /** In no order. Null when the calendar did not answer in time. */
+  calendars: CalendarItem[] | null
+}
 
 /** Settings as seen by the renderer, plus resolved facts about the environment. */
 export interface SettingsView extends Omit<Settings, "ownKey" | "privateModel"> {

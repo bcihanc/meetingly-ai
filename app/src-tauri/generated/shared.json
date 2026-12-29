@@ -317,6 +317,7 @@
     "suggestions": false,
     "keepMeetingsLocal": false,
     "removeEcho": true,
+    "calendarsLeftOut": [],
     "stealth": true,
     "autoLaunch": false,
     "prompts": [
@@ -394,6 +395,9 @@
     "transcripts:reveal",
     "app:quit",
     "app:features",
+    "calendar:state",
+    "calendar:connect",
+    "calendar:set",
     "app:notices",
     "app:notice-seen",
     "app:open-logs",

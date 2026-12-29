@@ -36,9 +36,11 @@ import { Button } from "@/components/ui/button"
 import { Select, Toggle } from "@/components/ui/fields"
 import { Markdown } from "@/components/Markdown"
 import { AboutMe, useAboutPage } from "./panel/AboutMe"
+import { CalendarSettings } from "./panel/CalendarSettings"
 import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
+import { SettingRow } from "./panel/SettingRow"
 import { ShortcutList } from "./panel/Shortcuts"
 
 /**
@@ -684,6 +686,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
           <Toggle checked={settings.keepMeetingsLocal} onChange={(on) => void update({ keepMeetingsLocal: on })} label={t("Keep meetings on this computer")} />
         </SettingRow>
         <PrivateModelRow current={settings.privateModel} />
+        {features.includes("calendar") && <CalendarSettings />}
         <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Try it before you rely on it.")}>
           <Toggle checked={settings.stealth} onChange={(on) => void update({ stealth: on })} label={t("Stealth mode")} />
         </SettingRow>
@@ -771,19 +774,6 @@ function PrivateModelRow({ current }: { current: PrivateModelView | null }) {
 }
 
 const OLLAMA_URL = OWN_KEY_PRESETS.find((p) => p.label === "Ollama")!.baseUrl
-
-function SettingRow({ label, hint, detail, children }: { label: string; hint?: string; detail?: string; children: React.ReactNode }) {
-  return (
-    <div className="flex min-h-[40px] items-center gap-3 py-1.5">
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[12px] font-medium text-white/90" title={label}>{label}</div>
-        {hint && <p className="line-clamp-6 text-[10.5px] leading-snug text-white/40">{hint}</p>}
-        {detail && <p className="line-clamp-3 break-words text-[11px] text-sky-200/70" title={detail}>{detail}</p>}
-      </div>
-      {children}
-    </div>
-  )
-}
 
 /** The microphone to listen with; the list is read again whenever it is opened, so new devices show up. */
 function MicPicker({ value, onChange, className }: { value: string; onChange: (id: string) => void; className?: string }) {
