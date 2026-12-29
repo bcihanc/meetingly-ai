@@ -2,9 +2,11 @@
 //! renderer's invoke channels (shared/ipc.ts), and the events pushed to the windows.
 
 use crate::archive;
+use crate::asks::{Answer, Asks, Order};
 use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, SetModel, ASR_MODEL, PEOPLE_MODEL};
 use crate::audio_capture::{self, CurrentCapture, Listeners};
-use crate::calendar::{self, Calendar};
+use crate::calendar::{self, Calendar, Event};
+use crate::calls;
 use crate::chat::{ChatDeps, ChatService};
 use crate::deletion::Deletion;
 use crate::disk;
@@ -62,6 +64,11 @@ pub struct App {
     pub practice: Arc<PracticeService>,
     documents: Arc<DocumentStore>,
     pub calendar: Arc<Calendar>,
+    pub asks: Arc<Asks>,
+    /// Held while the window of the question follows, so that it shows the newest one last.
+    showing_ask: Mutex<()>,
+    /// The event that the newest order to listen was about, see `listen`.
+    begins_with: Mutex<Option<Event>>,
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
@@ -114,10 +121,11 @@ pub fn user_data_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Meetingly")
 }
 
-const EDITABLE: [&str; 17] = [
+const EDITABLE: [&str; 20] = [
     "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "answerMemoryMinutes",
     "suggestions",
     "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
+    "noticeCalls", "ignoredPrograms", "remindEvents",
 ];
 
 const CAN_REMOVE_ECHO: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
@@ -126,7 +134,7 @@ const CAN_RECORD: bool = CAN_REMOVE_ECHO;
 
 /// What this app can do only on some computers. The interface shows the controls of these (`Feature` in shared/types.ts).
 fn features(people: &PeopleWorker) -> Vec<&'static str> {
-    [("echo", CAN_REMOVE_ECHO), ("recordings", CAN_RECORD), ("people", people.is_ready()), ("calendar", calendar::is_possible())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
+    [("echo", CAN_REMOVE_ECHO), ("recordings", CAN_RECORD), ("people", people.is_ready()), ("calendar", calendar::is_possible()), ("calls", calls::is_possible())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
 }
 
 /// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
@@ -141,7 +149,7 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
         if !EDITABLE.contains(&k.as_str()) {
             continue;
         }
-        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings"].contains(&k.as_str()) && !v.is_boolean() {
+        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "noticeCalls", "remindEvents"].contains(&k.as_str()) && !v.is_boolean() {
             return Err(format!("Invalid {k}: expected a boolean"));
         }
         out.insert(k.clone(), v.clone());
@@ -462,6 +470,8 @@ impl App {
         let calendar = Arc::new(Calendar::new(calendar::of_this_computer(), settings.clone(), move || {
             let _ = opener.opener().open_url(calendar::SYSTEM_SETTINGS, None::<&str>);
         }));
+        let runs = session.clone();
+        let asks = Asks::new(calls::of_this_computer(), calendar.clone(), settings.clone(), move || runs.going_on());
 
         let app = Arc::new(App {
             handle: handle.clone(),
@@ -480,6 +490,9 @@ impl App {
             practice,
             documents,
             calendar,
+            asks,
+            showing_ask: Default::default(),
+            begins_with: Default::default(),
             windows,
             asr_model,
             refine,
@@ -535,6 +548,9 @@ impl App {
         });
         let me = self.clone();
         tauri::async_runtime::spawn(async move { me.recordings.tidy(&me.meetings, &me.unfinished).await });
+        if !smoke && (calls::is_possible() || calendar::is_possible()) {
+            self.asks.start();
+        }
         if hosted_enabled() {
             // Reconnect to the linked account, if any. Never blocks startup.
             let cloud = self.cloud.clone();
@@ -787,19 +803,14 @@ impl App {
                 });
             }
             "listen" if self.session.state()["finishing"] == true => {
-                self.notices.set(Cause::Shortcut, Some(t("The last meeting is still being saved. Try again in a moment.")));
-                let notices = self.notices.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
-                    notices.set(Cause::Shortcut, None);
-                });
+                self.tell_for_a_moment(t("The last meeting is still being saved. Try again in a moment."));
             }
             "listen" => match self.session.status().as_str() {
                 "idle" => {
                     w.show_panel("transcript", false);
-                    let s = self.session.clone();
+                    let me = self.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = s.start().await;
+                        let _ = me.listen(None).await;
                     });
                 }
                 "recording" => {
@@ -815,6 +826,78 @@ impl App {
             "moveUp" => w.move_main(0.0, -1.0),
             "moveDown" => w.move_main(0.0, 1.0),
             _ => {}
+        }
+    }
+
+    fn tell_for_a_moment(&self, line: String) {
+        self.notices.set(Cause::Shortcut, Some(line));
+        let notices = self.notices.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            notices.set(Cause::Shortcut, None);
+        });
+    }
+
+    /// The one way to begin a meeting: the Listen button, the shortcut and the answer to a question all come here. The
+    /// panel then opens the devices, as soon as it hears of the session. `event` is the one of the calendar that the
+    /// question was about. Whoever hears "started" finds it in `begins_with`. Nobody gives a meeting its title and guests
+    /// yet.
+    async fn listen(&self, event: Option<Event>) -> Result<Value, String> {
+        // A start while a session goes on changes nothing.
+        if self.session.going_on().is_none() {
+            *self.begins_with.lock().unwrap() = event;
+        }
+        let started = self.session.start().await;
+        // Neither a practice nor the next meeting has to do with it.
+        *self.begins_with.lock().unwrap() = None;
+        started
+    }
+
+    async fn finish(&self) -> Option<Meeting> {
+        self.audio.finish().await;
+        let meeting = self.session.finish().await;
+        self.check_storage();
+        meeting
+    }
+
+    /// Does what the user has answered to a question, like the buttons of the toolbar.
+    async fn carry_out(&self, order: Order) {
+        match order {
+            Order::Listen { event, join } => {
+                self.windows.show_panel_quietly("transcript");
+                if let Some(link) = join {
+                    let _ = self.handle.opener().open_url(link, None::<&str>);
+                }
+                // The toolbar says why when it fails.
+                let _ = self.listen(event).await;
+            }
+            Order::Finish => match self.finish().await {
+                Some(meeting) => {
+                    self.open_meeting(meeting.id);
+                    self.windows.show_panel_quietly("meetings");
+                }
+                None if self.session.state()["heard"] == false => self.tell_for_a_moment(t("Nothing was heard, so no meeting was saved.")),
+                None => {}
+            },
+        }
+    }
+
+    /// The window of the question follows the question that there is now.
+    fn show_question(&self) {
+        let _in_order = self.showing_ask.lock().unwrap();
+        if self.windows.is_quitting() {
+            return;
+        }
+        let ask = self.asks.state();
+        self.windows.send("ask", "ask:changed", ask.clone());
+        self.windows.show_ask(!ask.is_null());
+    }
+
+    /// Lets go of its page when there has been no question for a while.
+    fn close_question(&self) {
+        let _in_order = self.showing_ask.lock().unwrap();
+        if self.asks.state().is_null() {
+            self.windows.close_ask();
         }
     }
 
@@ -843,6 +926,18 @@ impl App {
             a.forget_old_model();
             a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
         });
+        let asks = self.asks.clone();
+        self.session.events.on("state", move |_| asks.session_changed());
+        let me = Arc::downgrade(self);
+        self.asks.events.on("changed", move |_| {
+            let Some(a) = me.upgrade() else { return };
+            // Whoever told it can be the thread of the windows, which must not wait for itself.
+            tauri::async_runtime::spawn(async move {
+                a.show_question();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                a.close_question();
+            });
+        });
         let w1 = w.clone();
         self.session.events.on("transcript", move |e| w1.broadcast("session:transcript", e.clone()));
         let me = Arc::downgrade(self);
@@ -864,7 +959,7 @@ impl App {
                 plan.refresh_soon(Duration::from_secs(2));
             }
         });
-        // A hands-free answer is useless if the panel is hidden; never un-hides the app on its own.
+        // A hands-free answer is useless if the panel is hidden; never un-hides the app on its own, nor takes the keyboard.
         let w4 = w.clone();
         self.chat.events.on("auto-answer", move |_| w4.show_panel("answers", true));
         let w5 = w.clone();
@@ -936,6 +1031,7 @@ impl App {
                     a.plan.refresh_soon(Duration::from_millis(500));
                 }
             }
+            a.asks.settings_changed();
             a.fit_panel();
             // Turned on mid-session: start from what was said so far.
             if suggestions_visible(s, &a.session.status(), a.session.is_practice()) {
@@ -1032,8 +1128,12 @@ impl App {
 
     /// The panel on the Meetings tab with this meeting open.
     pub fn show_meeting(&self, id: String) {
-        *self.meeting_pending.lock().unwrap() = Some(id.clone());
+        self.open_meeting(id);
         self.windows.show_panel("meetings", false);
+    }
+
+    fn open_meeting(&self, id: String) {
+        *self.meeting_pending.lock().unwrap() = Some(id.clone());
         self.windows.send("chat", "meetings:open", json!(id));
     }
 
@@ -1178,6 +1278,14 @@ impl App {
             "calendar:state" => Ok(self.calendar.state().await),
             "calendar:connect" => self.calendar.connect().await,
             "calendar:set" => self.calendar.choose(&s(0), arg(1) == true),
+            "ask:state" => Ok(self.asks.state()),
+            "ask:answer" => {
+                let answer: Answer = serde_json::from_value(arg(0)).map_err(|e| e.to_string())?;
+                if let Some(order) = self.asks.answer(answer) {
+                    self.carry_out(order).await;
+                }
+                ok
+            }
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
                 match s(0).as_str() {
@@ -1210,15 +1318,10 @@ impl App {
                 ok
             }
             "session:state" => Ok(self.session.state()),
-            "session:start" => self.session.start().await,
+            "session:start" => self.listen(None).await,
             "session:pause" => Ok(self.session.pause()),
             "session:resume" => Ok(self.session.resume()),
-            "session:finish" => {
-                self.audio.finish().await;
-                let meeting = self.session.finish().await;
-                self.check_storage();
-                Ok(serde_json::to_value(meeting).unwrap_or(Value::Null))
-            }
+            "session:finish" => Ok(serde_json::to_value(self.finish().await).unwrap_or(Value::Null)),
             "session:cancel" => Ok(self.session.cancel()),
             "session:audio" => ok, // the Rust app captures audio itself (audio:start)
             "session:transcript" => Ok(json!(self.session.transcript())),
@@ -1455,7 +1558,7 @@ mod tests {
         let patch = renderer_settings_patch(&json!({ "answerLength": "short", "cloud": { "token": "x" }, "ownKey": {}, "privateModel": {}, "deviceId": "abc" })).unwrap();
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
-        for ours in ["removeEcho", "keepRecordings"] {
+        for ours in ["removeEcho", "keepRecordings", "noticeCalls", "remindEvents"] {
             assert_eq!(renderer_settings_patch(&json!({ ours: false })).unwrap(), json!({ ours: false }));
             assert!(renderer_settings_patch(&json!({ ours: "no" })).is_err());
         }
@@ -1464,7 +1567,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_interface_hears_what_this_computer_can_do_and_again_when_a_model_has_come() {
-        let (without, and_people) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { (vec!["echo", "recordings", "calendar"], vec!["echo", "recordings", "people", "calendar"]) } else { (vec![], vec!["people"]) };
+        let (without, and_people) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { (vec!["echo", "recordings", "calendar", "calls"], vec!["echo", "recordings", "people", "calendar", "calls"]) } else { (vec![], vec!["people"]) };
         // On a computer that cannot run the model it does not count that the files are there.
         assert_eq!(features(&with_its_model(false)), without);
         assert_eq!(features(&with_its_model(true)), and_people);

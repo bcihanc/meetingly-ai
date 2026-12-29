@@ -34,9 +34,11 @@ import { cn, copyText } from "@/lib/utils"
 import { markdownToPlain } from "@/lib/plain-text"
 import { Button } from "@/components/ui/button"
 import { Select, Toggle } from "@/components/ui/fields"
+import { CopyNotice } from "@/components/CopyNotice"
 import { Markdown } from "@/components/Markdown"
 import { AboutMe, useAboutPage } from "./panel/AboutMe"
 import { CalendarSettings } from "./panel/CalendarSettings"
+import { CallSettings } from "./panel/CallSettings"
 import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
@@ -55,6 +57,7 @@ export function PanelWindow() {
   const [tab, setTab] = useState<PanelTab>("answers")
   const capture = useAudioCapture(session)
   const notices = useNotices()
+  const features = useFeatures()
   const transcript = useLiveTranscript(session)
   const suggestions = useSuggestions()
 
@@ -180,6 +183,7 @@ export function PanelWindow() {
                 onDevice={(id) => void update({ audioDeviceId: id })}
                 suggestions={settings?.suggestions ?? false}
                 onSuggestions={(on) => void update({ suggestions: on })}
+                tellsOthers={settings && !session.practice && features.includes("calls") ? settings.audioLanguage : null}
               />
             </div>
             <div className={cn("min-h-0 flex-1 flex-col", tab === "meetings" ? "flex" : "hidden")}>
@@ -555,8 +559,10 @@ function Transcript(props: {
   /** Suggested questions while listening; off sends nothing to the AI for them. */
   suggestions: boolean
   onSuggestions: (on: boolean) => void
+  /** The language of the sentence for the chat of the call. Null without a call. */
+  tellsOthers: LanguageCode | null
 }) {
-  const { status, connected, source, notice, lines, interim, onSource, deviceId, onDevice, suggestions, onSuggestions } = props
+  const { status, connected, source, notice, lines, interim, onSource, deviceId, onDevice, suggestions, onSuggestions, tellsOthers } = props
   const ref = useRef<HTMLDivElement>(null)
   const [copied, setCopied] = useState(false)
   const live = [interim.them, interim.you, interim.other].filter(Boolean).join(" ")
@@ -576,6 +582,7 @@ function Transcript(props: {
   return (
     <>
       {notice && <div className="mx-2 mt-1.5 rounded-md border border-amber-400/25 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">{notice}</div>}
+      {status !== "idle" && tellsOthers && <CopyNotice language={tellsOthers} className="mx-auto mt-1 flex shrink-0" />}
       {status === "idle" ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
           <p className="text-[11.5px] text-white/50">{t("The live transcript shows here while listening.")}</p>
@@ -693,7 +700,8 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
         )}
         {features.includes("recordings") && <RecordingSettings />}
         <PrivateModelRow current={settings.privateModel} />
-        {features.includes("calendar") && <CalendarSettings />}
+        {features.includes("calls") && <CallSettings settings={settings} update={update} />}
+        {features.includes("calendar") && <CalendarSettings reminds={settings.remindEvents} onReminds={(on) => void update({ remindEvents: on })} />}
         <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Try it before you rely on it.")}>
           <Toggle checked={settings.stealth} onChange={(on) => void update({ stealth: on })} label={t("Stealth mode")} />
         </SettingRow>

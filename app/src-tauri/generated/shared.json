@@ -319,6 +319,9 @@
     "removeEcho": true,
     "keepRecordings": true,
     "calendarsLeftOut": [],
+    "noticeCalls": true,
+    "ignoredPrograms": [],
+    "remindEvents": true,
     "stealth": true,
     "autoLaunch": false,
     "prompts": [
@@ -366,6 +369,26 @@
       "baseUrl": "http://localhost:11434/v1"
     }
   ],
+  "callPrograms": {
+    "zoom": "Zoom",
+    "teams": "Teams",
+    "facetime": "FaceTime",
+    "slack": "Slack",
+    "webex": "Webex",
+    "discord": "Discord",
+    "whatsapp": "WhatsApp",
+    "telegram": "Telegram",
+    "safari": "Safari",
+    "chrome": "Chrome",
+    "arc": "Arc",
+    "edge": "Edge",
+    "brave": "Brave",
+    "firefox": "Firefox",
+    "opera": "Opera",
+    "vivaldi": "Vivaldi",
+    "comet": "Comet",
+    "ego": "ego lite"
+  },
   "cloudUrl": "https://account.meetinglyai.com",
   "cloudSettingKeys": [
     "outputLanguage",
@@ -399,6 +422,8 @@
     "calendar:state",
     "calendar:connect",
     "calendar:set",
+    "ask:state",
+    "ask:answer",
     "app:notices",
     "app:notice-seen",
     "app:open-logs",
@@ -488,6 +513,7 @@
     "update:state",
     "app:notices",
     "app:features",
+    "ask:changed",
     "ownkey:open"
   ]
 }

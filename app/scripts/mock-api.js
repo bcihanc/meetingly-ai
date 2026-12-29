@@ -9,6 +9,7 @@ const listeners = {}
 const calls = []
 const emit = (channel, payload) => {
   if (channel === "practice:state") sessionStorage.setItem("practice", JSON.stringify(payload))
+  if (channel === "ask:changed") ask = payload
   listeners[channel]?.forEach((listener) => listener(payload))
 }
 
@@ -221,6 +222,9 @@ const CALENDARS = [
   { id: "c3", title: "Birthdays and anniversaries of everybody in the family", account: "iCloud", color: "#cc73e1", leftOut: true },
   { id: "c4", title: "Team", account: "Google", color: null, leftOut: false }
 ]
+// The question of #/ask. The others: window.mock.emit("ask:changed", { id: 2, kind: "over", program: "zoom" }), or
+// { id: 3, kind: "event", title: "Weekly sync" }, or null. An answer takes it away, and "never" goes into the settings.
+let ask = { id: 1, kind: "call", program: "zoom", title: "Weekly sync" }
 const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
@@ -391,11 +395,16 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar"]).
-  "app:features": ["echo", "recordings", "calendar"],
+  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar", "calls"]).
+  "app:features": ["echo", "recordings", "calendar", "calls"],
   "calendar:state": () => calendar,
   "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
   "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),
+  "ask:state": () => ask,
+  "ask:answer": ({ say }) => {
+    if (say === "never") answers["settings:update"]({ ignoredPrograms: [...settings.ignoredPrograms, ask.program] })
+    emit("ask:changed", null)
+  },
   "app:notices": {},
   "app:notice-seen": (cause) => {
     const { [cause]: seen, ...others } = answers["app:notices"]

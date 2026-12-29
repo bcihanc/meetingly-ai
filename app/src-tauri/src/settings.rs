@@ -86,6 +86,9 @@ pub struct Settings {
     pub remove_echo: bool,
     pub keep_recordings: bool,
     pub calendars_left_out: Vec<LeftOutCalendar>,
+    pub notice_calls: bool,
+    pub ignored_programs: Vec<String>,
+    pub remind_events: bool,
     pub stealth: bool,
     pub auto_launch: bool,
     pub prompts: Vec<Prompt>,
@@ -199,7 +202,7 @@ pub fn normalize(s: &Value) -> Settings {
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
         "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
-        "calendarsLeftOut",
+        "calendarsLeftOut", "noticeCalls", "ignoredPrograms", "remindEvents",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
@@ -223,6 +226,9 @@ pub fn normalize(s: &Value) -> Settings {
         remove_echo: !matches!(s.get("removeEcho"), Some(Value::Bool(false))),
         keep_recordings: !matches!(s.get("keepRecordings"), Some(Value::Bool(false))),
         calendars_left_out,
+        notice_calls: !matches!(s.get("noticeCalls"), Some(Value::Bool(false))),
+        ignored_programs: s.get("ignoredPrograms").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
+        remind_events: !matches!(s.get("remindEvents"), Some(Value::Bool(false))),
         stealth: !matches!(s.get("stealth"), Some(Value::Bool(false))),
         auto_launch: matches!(s.get("autoLaunch"), Some(Value::Bool(true))),
         prompts,
@@ -699,6 +705,20 @@ mod tests {
         assert!(again.remove_echo && !again.keep_recordings);
         for ours in ["removeEcho", "keepRecordings"] {
             assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == ours), "{ours} is about this computer, so it is not synced");
+        }
+    }
+
+    #[test]
+    fn calls_and_events_are_noticed_until_the_user_switches_that_off() {
+        let file = tmp("calls");
+        std::fs::write(&file, r#"{"__v":4,"answerLength":"short"}"#).unwrap();
+        let store = SettingsStore::new(file.clone(), meta());
+        let is = |s: Settings| (s.notice_calls, s.remind_events, s.ignored_programs);
+        assert_eq!(is(store.get()), (true, true, vec![]));
+        store.update(&json!({ "noticeCalls": false, "remindEvents": false, "ignoredPrograms": ["zoom", 7, "discord"] }), Origin::Local);
+        assert_eq!(is(SettingsStore::new(file, meta()).get()), (false, false, vec!["zoom".into(), "discord".into()]));
+        for ours in ["noticeCalls", "remindEvents", "ignoredPrograms"] {
+            assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == ours), "another computer has other programs and calendars");
         }
     }
 

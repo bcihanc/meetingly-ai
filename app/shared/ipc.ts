@@ -3,6 +3,8 @@
 
 import type { CloudState } from "./cloud"
 import type {
+  Ask,
+  AskAnswer,
   CalendarState,
   ChatChunk,
   ChatMessage,
@@ -67,6 +69,10 @@ export interface InvokeMap {
   "calendar:connect": () => CalendarState
   /** Whether the events of this calendar are meetings. */
   "calendar:set": (id: string, used: boolean) => CalendarState
+  /** Rust app only: the question that is on the screen. */
+  "ask:state": () => Ask | null
+  /** Does nothing when that question has gone. */
+  "ask:answer": (answer: AskAnswer) => void
   /** Rust app only. */
   "app:notices": () => Notices
   /** The user has closed this line. */
@@ -240,6 +246,8 @@ export interface EventMap {
   "app:notices": Notices
   /** Rust app only: a model has been downloaded, so there is more that it can do now. */
   "app:features": Feature[]
+  /** Rust app only: another question, or none any more. Only for its own window. */
+  "ask:changed": Ask | null
   /** The tray asked for the own-key form. */
   "ownkey:open": undefined
   /** Rust app only: input levels while capturing, 0..1, null for a side not captured. */
@@ -269,6 +277,8 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "calendar:state",
   "calendar:connect",
   "calendar:set",
+  "ask:state",
+  "ask:answer",
   "app:notices",
   "app:notice-seen",
   "app:open-logs",
@@ -359,6 +369,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "update:state",
   "app:notices",
   "app:features",
+  "ask:changed",
   "ownkey:open"
 ]
 

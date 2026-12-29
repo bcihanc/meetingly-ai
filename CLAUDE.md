@@ -37,7 +37,7 @@ npx install-electron --no                       # once, before the first npm tes
 npm run fetch:asr                               # speech libraries into vendor/transcribe (all platforms)
 npx vite build --config vite.tauri.config.mts   # interface into dist-tauri; rebuild after changing src/ or shared/
 npx vite --config vite.tauri.config.mts         # hot reload: keep it running, then `cargo run --no-default-features` in src-tauri/
-npx vite --config vite.mock.config.mts          # interface in a browser, without the app: http://localhost:5177/#/chat (panel), #/main (toolbar)
+npx vite --config vite.mock.config.mts          # interface in a browser, without the app: http://localhost:5177/#/chat (panel), #/main (toolbar), #/ask (the question about a call)
 npm run typecheck                               # both tsconfigs: src + electron/tests/scripts
 npm test                                        # vitest
 npx vitest run tests/chat.test.ts               # one file; add -t "<name>" for one test
@@ -78,6 +78,7 @@ CI runs the typecheck, vitest and relay tests on pull requests. The Rust tests r
 - `IGPT_SMOKE_FINISH=1` with a WAV finishes the session at the file's last sample instead and reports the stored `meeting` and how long Finish took (`finishMs`), with its report when the profile has a model for it and that answers within 30 seconds. Use a profile with `"keepMeetingsLocal": true`, or the .txt goes to the real `Documents/Meetingly`.
 - `IGPT_SMOKE_LEAVE=menu`, `system` or `wait` with a WAV leaves the app in the middle of the meeting (macOS): through the menu's Quit, as a log out does, or not at all, for a `kill` from outside. The profile then shows what was saved, and after a `kill` what the next start brings back.
 - `MEETINGLY_MODEL_DIR` points a throwaway profile at speech models that are already downloaded (over 1 GB). Without models the app downloads them at start (with `IGPT_SMOKE`, when it listens), from Hugging Face first and from the original project's server when that fails.
+- `MEETINGLY_MICROPHONES=<file>` takes the place of the programs that use the microphone: one bundle id in each line (`us.zoom.xos`), read every 2 seconds. So the question about a call can be tried without one: it comes 5 seconds after the line, and goes 10 seconds after the line has gone.
 - `app/scripts/publish-release.sh`, `app/scripts/publish-rust.sh` and `relay/deploy.sh` write to the live server over ssh.
 
 ## Generated files
@@ -102,6 +103,8 @@ The interface talks to the app only through `window.api` (`invoke`, `on`, `platf
 Rust does not check channels or payloads against the TypeScript contract.
 
 The toolbar window keeps its middle when its content gets wider or narrower (`fit` in `windows.rs`), so another button can land under a resting pointer. Keep the buttons in place while something runs, and see `src/lib/toolbar.ts` for presses that come too soon.
+
+The question window (`ask`) is not in `KINDS` of `windows.rs`: hiding, showing and restoring the windows leaves it alone. It never gets the keyboard, exists only while there is a question, and is gone 30 seconds later. What is for every window, such as the protection in stealth mode or the capture of the screen, must name it as well. A click on it must leave the program of the call active: `stay_inactive` sees to that with a method of AppKit that is not public, because the style mask for it works only in a panel that is made with it, and to change the class of tao's window crashes when WebKit takes its observers away. An answer opens the panel with `show_panel_quietly`. `show_panel` takes the keyboard for what the user asks for, and not in the background (`true`), which is for what the app shows by itself, such as an automatic answer.
 
 - A new invoke channel needs its `InvokeMap` and `INVOKE_CHANNELS` entries in `shared/ipc.ts` and a `match` arm in `app.rs`.
 - A new event needs its `EventMap` and `EVENT_CHANNELS` entries and an emit, normally in `wire_events` (`app.rs`).
@@ -158,6 +161,8 @@ The interface is in `src/windows/panel/`, its helpers without React in `src/lib/
 | `documents.rs` | the text of PDF, DOCX, TXT and MD files, kept in `documents.json` as background for answers. A file is read in a child process (`--extract-text`), because a damaged PDF can overflow the stack |
 | `people_worker.rs` | who speaks when on the other side, and a voice print for each voice: a child process (`--people-worker`) with the framing of `asr/mod.rs`, only on Apple chips with macOS 15. A voice print never goes into a log line or a file. A crash is an error for that one sound. The files of `PEOPLE_MODEL` (`asr_model.rs`) belong to exactly the pinned `speakrs` version, and a change of either is measured again (`docs/turkish-speakers.md`) |
 | `calendar.rs`, `calendar/` | the events of the Mac's Calendar app, read and never changed, on Apple chips with macOS 14. The rest of the app sees only the trait `Diary`, and the tests have a made-up one: none may read a real calendar. Only `connect` asks for the permission. EventKit throws exceptions of Objective-C, which end the whole app, so `careful` (`calendar/event_kit.rs`) stands around everything that reads. Two files must allow that: `Info.plist` has the text, and `build/entitlements.mac.plist` the entitlement, without which macOS says no and shows the user nothing |
+| `calls.rs`, `calls/core_audio.rs` | which program is in a call: Core Audio's list of the programs that use the microphone, on Apple chips with macOS 14.4. It is only read, so macOS asks for no permission. A new program needs its bundle ids in `PROGRAMS` and its name in `CALL_PROGRAMS` (`shared/types.ts`), and a test holds the two together |
+| `asks.rs` | the one question on the screen: a call has begun, the recorded one has ended, or an event with a link begins. It decides nothing by itself: a yes comes back as an `Order`, which `carry_out` in `app.rs` does like the toolbar's buttons. Every meeting begins in `App::listen`, also from the Listen button and the shortcut. Only the end of the call that the session records is asked about, and the rules for which one that is stand at the head of `asks/recorded_call.rs`. A call that begins during a session and is not its own waits (`waiting`) and is asked about afterwards |
 | `practice.rs`, `practice_text.rs`, `speech_out.rs` | a spoken practice: the conversation, its prompts and parsing, the system's voice. It is stored as a meeting with `kind: "practice"`, which reports and questions about all meetings leave out |
 | `test_server.rs`, `privacy_tests.rs` | tests only: a local AI endpoint that records every request, and the proof that text of a finished private meeting reaches the private model and nothing else |
 
