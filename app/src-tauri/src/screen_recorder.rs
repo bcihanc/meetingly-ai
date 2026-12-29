@@ -43,8 +43,9 @@ const PATIENCE: u32 = 10;
 
 /// A window that was not there at so many looks was closed.
 const GONE: u32 = 2;
-/// The first picture comes within a moment. After so many looks without one there will be none.
-const FIRST_WITHIN: u32 = 5;
+/// The first picture comes within a moment, on a busy computer within some seconds. After so many looks without one there
+/// will be none.
+const FIRST_WITHIN: u32 = 10;
 
 /// So much of the meeting must have been heard. The parts are beside its sound, and another thread makes that folder.
 const FIRST_MS: u64 = 500;

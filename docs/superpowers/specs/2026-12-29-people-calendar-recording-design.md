@@ -156,7 +156,7 @@ Without headphones the microphone hears the other side, and their words are writ
 - The picture ends when less than 1 GB is free on the disk. The sound goes on until 200 MB.
 - In every meeting: the app looks for the window as soon as a program of a call has the microphone, and shows the choice of macOS once when the window is still not certain after 10 seconds. The next call in the same meeting gets a picture too, unless the user has ended one.
 - After Finish, when the people and the report no longer need the sound, the parts and the sound become one `meeting.mp4` in the background, without encoding the picture again. When recordings are not kept, the picture stays without the sound. `sound.m4a` stays beside it, so that the large picture can be deleted alone. It plays in the opened meeting in place of the sound, and "Show in Finder" gives a file that plays anywhere. A film that the page cannot play gives way to the sound, at the same place. If joining fails, the parts stay and the next start tries again, three times in all. Joining needs room for the film twice and leaves 1 GB free, so it never ends the sound of another meeting. In these folders the app deletes only what it has made.
-- A red mark on the toolbar while the picture is recorded, from the first picture on. When none has come after 5 seconds, it ends with a notice.
+- A red mark on the toolbar while the picture is recorded, from the first picture on. When none has come after 10 seconds, it ends with a notice.
 - The picture never goes to a model. The screen analysis stays what it is.
 - macOS asks for the permission for screen recording, and again every month.
 - From macOS 15.2. Older ones do not say which window or screen the user has chosen.
