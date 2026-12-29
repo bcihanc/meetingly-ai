@@ -23,7 +23,7 @@ pub(crate) struct World {
     pub asks: Arc<Asks>,
     microphones: Arc<MadeUpMicrophones>,
     diary: Arc<MadeUp>,
-    settings: Arc<SettingsStore>,
+    pub settings: Arc<SettingsStore>,
     session: Arc<Mutex<Option<GoingOn>>>,
     sessions: AtomicU64,
     start: Instant,

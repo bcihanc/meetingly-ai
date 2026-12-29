@@ -11,9 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 const ZOOM: &str = "us.zoom.xos";
 const CHROME: &str = "com.google.Chrome";
 const WHATSAPP: &str = "net.whatsapp.WhatsApp";
+const FACETIME: &str = "com.apple.FaceTime";
+
+const COMES_BACK: &str = "The picture has stopped, and comes back by itself with the call. The sound goes on.";
 
 fn window(id: u32, bundle: &str, title: &str) -> WindowInfo {
-    WindowInfo { id, bundle: bundle.into(), title: title.into(), width: 1200.0, height: 800.0 }
+    WindowInfo { id, bundle: bundle.into(), title: title.into(), width: 1200.0, height: 800.0, is_on_screen: true }
 }
 
 #[test]
@@ -224,15 +227,42 @@ impl World {
     }
     /// The app looks this often, which is once a second.
     async fn look(&self, times: u32) {
-        for _ in 0..times {
-            self.recorder.look().await;
-        }
+        let looks = async {
+            for _ in 0..times {
+                self.recorder.look().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), looks).await.expect("a choice of windows that no test has asked for");
     }
     fn records_by_itself(&self, on: bool) {
         self.settings.update(&json!({ "recordScreen": on }), crate::settings::Origin::Local);
     }
     fn problem(&self) -> String {
         self.recorder.problem().unwrap_or_default()
+    }
+    fn has_windows(&self, windows: &[WindowInfo]) {
+        *self.screen.windows.lock().unwrap() = windows.to_vec();
+    }
+    /// The next choice of the user.
+    fn chooses(&self, what: &'static str) {
+        *self.screen.chosen.lock().unwrap() = Some(Some(Source::Chosen(Arc::new(what))));
+    }
+    /// The picture has begun by a press, or by itself because of the setting.
+    async fn begins(&self, by_itself: bool) {
+        self.records_by_itself(by_itself);
+        self.recorder.settled().await;
+        if by_itself { self.look(1).await } else { self.recorder.start().await }
+    }
+    /// The picture has stopped and comes back by itself. Until then a press leaves it, as while a window is looked for.
+    #[track_caller]
+    fn waits(&self) {
+        assert_eq!((self.recorder.state(), self.problem().as_str()), ("starting", COMES_BACK));
+    }
+    /// The newest part is a picture of this, and no line speaks of an older one.
+    #[track_caller]
+    fn records(&self, source: &str) {
+        let newest = self.parts().last().map(|part| part.0.clone()).unwrap_or_default();
+        assert_eq!((self.recorder.state(), newest.as_str(), self.problem()), ("on", source, String::new()));
     }
 }
 
@@ -315,35 +345,139 @@ async fn a_pause_ends_a_part_and_resume_goes_on_with_the_same_window() {
 }
 
 #[tokio::test]
-async fn a_window_that_closes_ends_the_picture_and_a_line_says_so() {
+async fn a_chosen_window_that_closes_ends_the_picture_and_only_the_button_chooses_again() {
+    for records_all in [false, true] {
+        let w = world();
+        w.records_by_itself(records_all);
+        w.calls.is(Some(WHATSAPP));
+        w.session(2).await;
+        w.chooses("window 3");
+        w.recorder.start().await;
+        w.records("chosen window 3");
+        w.hear(2).await;
+        // The call goes on, and by now there is a window that would do. The user wanted another one.
+        w.calls.is(Some(ZOOM));
+        w.stops(0, Why::Closed);
+        assert_eq!(w.recorder.state(), "off");
+        until("the end of the part", || w.ended() == [(0, true)]).await;
+        w.look(PATIENCE * 2).await;
+        assert_eq!((w.recorder.state(), w.parts().len(), w.screen.choices.load(SeqCst)), ("off", 1, 0));
+        assert!(w.problem().starts_with("The recorded window was closed") && w.problem().contains("“Record the call’s window”"), "{}", w.problem());
+        // The meeting goes on, and so does its sound.
+        w.hear(1).await;
+        w.recorder.start().await;
+        w.records("window 7");
+        // A late word from the first part is not about this one.
+        w.stops(0, Why::Closed);
+        w.records("window 7");
+        // Ended by the user in macOS: that needs no words, and it is the same as a press.
+        w.hear(1).await;
+        w.stops(1, Why::ByUser);
+        w.recorder.settled().await;
+        w.look(3).await;
+        assert_eq!((w.recorder.state(), w.problem(), w.parts().len()), ("off", String::new(), 2));
+        // Ended by itself does, and it is not tried again and again.
+        w.recorder.start().await;
+        w.hear(1).await;
+        w.stops(2, Why::Failed);
+        w.recorder.settled().await;
+        w.look(3).await;
+        assert_eq!((w.recorder.state(), w.problem().as_str(), w.parts().len()), ("off", "The picture is not being recorded any more. The sound goes on.", 3));
+        w.recorder.problem_seen();
+        assert_eq!(w.problem(), "");
+        // After the user's own press nothing that the stream still says is a problem.
+        w.recorder.start().await;
+        w.recorder.stop().await;
+        w.stops(3, Why::Failed);
+        assert_eq!(w.problem(), "");
+    }
+}
+
+/// As for a breakout room, or while the screen is shared.
+#[tokio::test]
+async fn the_window_that_a_call_opens_anew_is_found_again() {
+    for by_itself in [false, true] {
+        let w = world();
+        w.session(2).await;
+        w.begins(by_itself).await;
+        w.records("window 7");
+        w.hear(1).await;
+        // The only window that is left has the chats.
+        w.has_windows(&[window(8, ZOOM, "Zoom Workplace")]);
+        w.stops(0, Why::Closed);
+        w.recorder.settled().await;
+        w.waits();
+        w.look(5).await;
+        w.waits();
+        assert_eq!((w.parts().len(), w.ended()), (1, vec![(0, true)]));
+        w.has_windows(&[window(8, ZOOM, "Zoom Workplace"), window(9, ZOOM, "Zoom Meeting")]);
+        w.look(1).await;
+        w.records("window 9");
+        assert_eq!(w.parts()[1].1, "picture-000003000.mp4", "where the last part has ended");
+        // It closes in a pause, and its follower is there when the meeting goes on.
+        w.hear(1).await;
+        w.d.session.pause();
+        until("the end of the part", || w.ended().len() == 2).await;
+        w.has_windows(&[window(10, ZOOM, "Zoom Meeting")]);
+        *w.screen.fails.lock().unwrap() = Some(Why::Closed);
+        w.d.session.resume();
+        until("the end of the picture", || w.problem() == COMES_BACK).await;
+        w.recorder.settled().await;
+        *w.screen.fails.lock().unwrap() = None;
+        w.look(1).await;
+        w.records("window 10");
+        assert_eq!(w.screen.choices.load(SeqCst), 0);
+    }
+}
+
+/// A program can put a window away and keep it. Then macOS says that it was closed, and lists it all the same.
+#[tokio::test]
+async fn a_window_that_was_closed_is_not_taken_again_before_it_is_back_on_the_screen() {
     let w = world();
+    let hidden = WindowInfo { is_on_screen: false, ..window(7, ZOOM, "Zoom Meeting") };
     w.session(2).await;
     w.recorder.start().await;
-    w.hear(2).await;
+    w.has_windows(&[hidden.clone(), window(8, ZOOM, "Zoom")]);
     w.stops(0, Why::Closed);
-    assert_eq!(w.recorder.state(), "off");
-    until("the end of the part", || w.ended() == [(0, true)]).await;
-    assert!(w.problem().starts_with("The recorded window was closed") && w.problem().contains("“Record the call’s window”"), "{}", w.problem());
-    // The meeting goes on, and so does its sound. Another window can be chosen.
+    w.recorder.settled().await;
+    w.look(5).await;
+    w.waits();
+    assert_eq!(w.parts().len(), 1);
+    w.has_windows(&[window(7, ZOOM, "Zoom Meeting")]);
+    w.look(1).await;
+    w.records("window 7");
+    // And it does not stand in the way of a new one.
     w.hear(1).await;
-    w.recorder.start().await;
-    assert_eq!((w.recorder.state(), w.problem()), ("on", String::new()));
-    // A late word from the first part is not about this one.
-    w.stops(0, Why::Closed);
-    assert_eq!((w.recorder.state(), w.problem()), ("on", String::new()));
-    // Ended by the user in macOS: that needs no words. Ended by itself does.
-    w.stops(1, Why::ByUser);
-    assert_eq!((w.recorder.state(), w.problem()), ("off", String::new()));
-    w.recorder.start().await;
-    w.stops(2, Why::Failed);
-    assert_eq!(w.problem(), "The picture is not being recorded any more. The sound goes on.");
-    w.recorder.problem_seen();
-    assert_eq!(w.problem(), "");
-    // After the user's own press nothing that the stream still says is a problem.
-    w.recorder.start().await;
+    w.has_windows(&[hidden.clone(), window(9, ZOOM, "Zoom Meeting")]);
+    w.stops(1, Why::Closed);
+    w.recorder.settled().await;
+    w.look(1).await;
+    w.records("window 9");
+    // One that nobody has closed is taken wherever it is, on another space or minimized.
+    w.hear(1).await;
     w.recorder.stop().await;
-    w.stops(3, Why::Failed);
-    assert_eq!(w.problem(), "");
+    w.has_windows(&[hidden]);
+    w.recorder.start().await;
+    w.records("window 7");
+}
+
+/// FaceTime's window is known only because there is no other. What is left when it closes has the list of the last calls.
+#[tokio::test]
+async fn a_window_that_was_known_only_as_the_last_one_is_not_replaced() {
+    for by_itself in [false, true] {
+        let w = world();
+        w.calls.is(Some(FACETIME));
+        w.has_windows(&[window(1, FACETIME, "Ann")]);
+        w.session(2).await;
+        w.begins(by_itself).await;
+        w.records("window 1");
+        w.has_windows(&[window(2, FACETIME, "FaceTime")]);
+        w.stops(0, Why::Closed);
+        w.recorder.settled().await;
+        w.look(PATIENCE * 2).await;
+        assert_eq!((w.recorder.state(), w.parts().len(), w.screen.choices.load(SeqCst)), ("off", 1, 0));
+        assert!(w.problem().starts_with("The recorded window was closed"), "{}", w.problem());
+    }
 }
 
 #[tokio::test]
@@ -359,14 +493,18 @@ async fn a_window_that_goes_without_a_word_of_macos_is_missed() {
     w.recorder.look().await;
     w.screen.closed.store(true, SeqCst);
     w.recorder.look().await;
-    assert_eq!((w.recorder.state(), w.problem()), ("on", String::new()));
+    w.records("window 7");
+    w.has_windows(&[]);
     w.recorder.look().await;
-    assert_eq!((w.recorder.state(), w.ended()), ("off", vec![(0, true)]));
-    assert!(w.problem().starts_with("The recorded window was closed"));
+    w.waits();
+    assert_eq!(w.ended(), [(0, true)]);
 
     // macOS ends the stream because of it, or because the display sleeps. It uses the same words for both.
     for (closed, line) in [(true, "The recorded window was closed"), (false, "The picture is not being recorded any more.")] {
+        w.hear(1).await;
+        w.recorder.stop().await;
         w.screen.closed.store(false, SeqCst);
+        w.chooses("window 3");
         w.recorder.start().await;
         w.screen.closed.store(closed, SeqCst);
         w.stops(w.parts().len() - 1, Why::Failed);
@@ -432,10 +570,14 @@ async fn when_macos_refuses_a_line_says_what_to_do() {
     assert!(w.problem().contains("System Settings → Privacy & Security → Screen & System Audio Recording"), "{}", w.problem());
     // Also when it comes only with the first picture, as after a month.
     *w.screen.refused.lock().unwrap() = false;
-    for (why, line) in [(Why::Denied, "macOS does not let"), (Why::Failed, "The picture could not be recorded."), (Why::Closed, "The recorded window was closed")] {
+    for (why, line) in [(Why::Denied, "macOS does not let"), (Why::Failed, "The picture could not be recorded.")] {
         *w.screen.fails.lock().unwrap() = Some(why);
         w.recorder.start().await;
         assert_eq!((w.recorder.state(), w.problem().starts_with(line)), ("off", true), "{why:?}: {}", w.problem());
+        // It would be the same every second.
+        let looks = w.screen.looks.load(SeqCst);
+        w.look(3).await;
+        assert_eq!(w.screen.looks.load(SeqCst), looks);
     }
     // It is about this meeting only.
     w.d.finish().await;
@@ -552,70 +694,158 @@ async fn without_a_picture_it_ends_and_a_line_says_so() {
     assert_eq!((w.recorder.state(), &w.parts()[1]), ("on", &part("window 7", "picture-000000000.mp4")));
 }
 
+/// A press wants the picture of this meeting, and the setting that of every one. Once it has begun, both are the same.
 #[tokio::test]
-async fn the_picture_of_a_call_ends_with_it() {
+async fn the_picture_stops_with_its_call_and_comes_back_when_a_call_goes_on() {
+    for by_itself in [false, true] {
+        let w = world();
+        w.has_windows(&[window(1, CHROME, "Meet - abc-defg-hij"), window(7, ZOOM, "Zoom Meeting")]);
+        w.session(2).await;
+        w.begins(by_itself).await;
+        w.hear(1).await;
+        w.look(3).await;
+        w.records("window 7");
+        // Somebody mutes, and the program lets go of the microphone. Nobody knows whether the call has ended.
+        w.calls.is(None);
+        w.look(1).await;
+        w.waits();
+        assert_eq!(w.ended(), [(0, true)]);
+        let looks = w.screen.looks.load(SeqCst);
+        w.look(60).await;
+        w.waits();
+        assert_eq!(w.screen.looks.load(SeqCst), looks, "without a call macOS is not asked for windows");
+        w.calls.is(Some(ZOOM));
+        w.look(1).await;
+        w.records("window 7");
+        assert_eq!(w.parts()[1].1, "picture-000003000.mp4");
+        // The call goes on in another program, and in a pause nothing begins.
+        w.hear(1).await;
+        w.calls.is(None);
+        w.look(1).await;
+        w.d.session.pause();
+        w.calls.is(Some(CHROME));
+        w.look(3).await;
+        w.waits();
+        w.d.session.resume();
+        w.look(1).await;
+        w.records("window 1");
+
+        // Until the user presses again, also while there is no picture.
+        w.hear(1).await;
+        w.calls.is(None);
+        w.look(1).await;
+        w.waits();
+        w.recorder.stop().await;
+        assert_eq!((w.recorder.state(), w.problem()), ("off", String::new()));
+        w.calls.is(Some(ZOOM));
+        w.look(PATIENCE * 2).await;
+        assert_eq!((w.recorder.state(), w.parts().len(), w.screen.choices.load(SeqCst)), ("off", 3, 0));
+        // Or until the meeting ends. The next one has a picture only because of the setting.
+        w.recorder.start().await;
+        w.records("window 7");
+        w.d.finish().await;
+        w.session(1).await;
+        w.recorder.settled().await;
+        w.look(3).await;
+        assert_eq!((w.recorder.state(), w.parts().len()), if by_itself { ("on", 5) } else { ("off", 4) });
+    }
+}
+
+#[tokio::test]
+async fn what_the_user_has_chosen_belongs_to_no_call_and_stays_until_finish() {
     let w = world();
-    w.session(2).await;
-    w.recorder.start().await;
-    w.hear(1).await;
-    w.look(3).await;
-    assert_eq!(w.recorder.state(), "on");
-    w.calls.is(None);
-    w.look(1).await;
-    assert_eq!((w.recorder.state(), w.ended()), ("off", vec![(0, true)]));
-    assert_eq!(w.problem(), "The call has ended, and with it the recording of its window. The sound goes on.");
-    w.look(3).await;
-    assert_eq!(w.parts().len(), 1);
-
-    // Pressed in the first seconds of a call. It ends in a pause, so nothing begins after that.
-    *w.calls.other.lock().unwrap() = Some(ZOOM);
-    w.recorder.start().await;
-    w.look(3).await;
-    assert_eq!((w.recorder.state(), w.problem()), ("on", String::new()));
-    w.d.session.pause();
-    until("the end of the part", || w.ended().len() == 2).await;
-    *w.calls.other.lock().unwrap() = None;
-    w.look(1).await;
-    assert_eq!((w.recorder.state(), w.problem().starts_with("The call has ended")), ("off", true));
-    w.d.session.resume();
-    w.is("off").await;
-    assert_eq!(w.parts().len(), 2);
-
-    // What the user has chosen has nothing to do with a call. It stays until Finish.
     w.calls.is(Some(WHATSAPP));
-    *w.screen.chosen.lock().unwrap() = Some(Some(Source::Chosen(Arc::new("window 3"))));
+    w.session(2).await;
+    w.chooses("window 3");
     w.recorder.start().await;
     w.calls.is(None);
     w.look(60).await;
-    assert_eq!((w.recorder.state(), &w.parts()[2].0[..], w.problem()), ("on", "chosen window 3", String::new()));
+    w.records("chosen window 3");
+    w.calls.is(Some(ZOOM));
+    w.look(3).await;
+    assert_eq!(w.parts().len(), 1, "a certain window does not take its place");
     w.d.finish().await;
     w.is("off").await;
 }
 
-/// The page behind a link has the microphone first, and then the program.
+/// The choice of macOS in the middle of a call would be in the user's way, so a line leads to the button.
 #[tokio::test]
-async fn in_every_meeting_the_picture_follows_from_one_call_to_the_next() {
+async fn a_picture_that_comes_back_never_brings_up_the_choice() {
+    for by_itself in [false, true] {
+        let w = world();
+        w.session(2).await;
+        w.begins(by_itself).await;
+        w.calls.is(None);
+        w.look(1).await;
+        // The call goes on in a program whose windows say nothing.
+        w.has_windows(&[window(1, WHATSAPP, "WhatsApp"), window(7, ZOOM, "Zoom Meeting")]);
+        w.calls.is(Some(WHATSAPP));
+        w.look(TELLS - 1).await;
+        w.waits();
+        w.look(1).await;
+        let line = "It is not certain which window has the call, so there is no picture. The sound goes on. To choose the window, press “Record the call’s window” on the toolbar.";
+        assert_eq!((w.recorder.state(), w.problem().as_str()), ("off", line), "so that a press on the button chooses");
+        w.recorder.problem_seen();
+        // An hour of it: said once, and macOS is not asked every second.
+        let looks = w.screen.looks.load(SeqCst);
+        w.look(3600).await;
+        assert_eq!((w.problem(), w.screen.choices.load(SeqCst), w.parts().len()), (String::new(), 0, 1));
+        let looks = w.screen.looks.load(SeqCst) - looks;
+        assert!((300..=900).contains(&looks), "{looks}");
+        // A certain window is taken all the same, some seconds later.
+        w.calls.is(Some(ZOOM));
+        w.look(NOW_AND_THEN).await;
+        w.records("window 7");
+
+        // And the button chooses.
+        w.hear(1).await;
+        w.calls.is(Some(WHATSAPP));
+        w.look(TELLS + 1).await;
+        assert_eq!(w.recorder.state(), "off");
+        w.chooses("window 1");
+        w.recorder.start().await;
+        w.records("chosen window 1");
+    }
+}
+
+/// The page behind a link has the microphone first, and then the program. The choice for the page goes with it, and does not
+/// come a second time in this meeting.
+#[tokio::test]
+async fn in_every_meeting_the_choice_comes_by_itself_only_once() {
     let w = world();
     w.records_by_itself(true);
-    *w.screen.windows.lock().unwrap() = vec![window(1, CHROME, "Join - Zoom"), window(2, ZOOM, "Zoom Workplace"), window(3, ZOOM, "Zoom Meeting")];
+    w.has_windows(&[window(1, CHROME, "Join - Zoom"), window(2, ZOOM, "Zoom Workplace"), window(3, ZOOM, "Zoom Meeting")]);
     w.calls.is(Some(CHROME));
-    w.session(2).await;
-    w.recorder.settled().await;
-    w.look(1).await;
-    assert_eq!(w.parts()[0].0, "window 1");
+    let choice = || async {
+        w.session(1).await;
+        w.recorder.settled().await;
+        w.look(PATIENCE - 1).await;
+        let look = tokio::spawn({ let r = w.recorder.clone(); async move { r.look().await } });
+        until("the choice", || w.screen.choices.load(SeqCst) == 1).await;
+        look
+    };
+    let look = choice().await;
     w.calls.is(None);
-    w.look(1).await;
-    assert!(w.problem().starts_with("The call has ended"));
+    look.await.unwrap();
+    assert_eq!((w.recorder.state(), w.problem(), w.screen.choices.load(SeqCst)), ("off", String::new(), 0));
     w.calls.is(Some(ZOOM));
     w.look(1).await;
-    assert_eq!((w.recorder.state(), &w.parts()[1].0[..], w.problem()), ("on", "window 3", String::new()));
-    // What the user ends stays ended, also in the next call.
-    w.recorder.stop().await;
+    w.records("window 3");
     w.calls.is(None);
     w.look(1).await;
     w.calls.is(Some(CHROME));
+    w.look(TELLS + 5).await;
+    assert_eq!((w.recorder.state(), w.screen.choices.load(SeqCst)), ("off", 0));
+    assert!(w.problem().starts_with("It is not certain which window has the call"));
+    w.d.finish().await;
+
+    // The next meeting is another one. Whoever leaves the choice wants no picture of it.
+    let look = choice().await;
+    *w.screen.chosen.lock().unwrap() = Some(None);
+    look.await.unwrap();
+    w.calls.is(Some(ZOOM));
     w.look(3).await;
-    assert_eq!((w.recorder.state(), w.parts().len()), ("off", 2));
+    assert_eq!((w.recorder.state(), w.parts().len()), ("off", 1));
 }
 
 #[tokio::test]
@@ -660,7 +890,34 @@ async fn a_voice_message_during_a_meeting_in_a_room_has_no_picture() {
     assert_eq!(w.recorder.state(), "on");
     talk.look(56, &[]);
     w.look(1).await;
-    assert_eq!((w.recorder.state(), w.problem().starts_with("The call has ended")), ("off", true));
+    w.waits();
+}
+
+/// The same also with a program that the user has told the app to ignore: whoever presses knows better.
+#[tokio::test]
+async fn after_a_press_the_picture_comes_back_after_a_long_mute() {
+    for ignored in [json!([]), json!(["zoom"])] {
+        let talk = crate::asks::tests::world();
+        talk.settings.update(&json!({ "ignoredPrograms": ignored }), crate::settings::Origin::Local);
+        let w = world_with(talk.asks.clone(), Arc::default());
+        w.session(2).await;
+        talk.begins(0);
+        talk.pass(0..20, &[ZOOM]);
+        w.look(3).await;
+        assert_eq!(w.parts().len(), 0);
+        w.recorder.start().await;
+        w.records("window 7");
+        talk.pass(20..34, &[]);
+        w.look(3).await;
+        w.waits();
+        // A moment with the microphone is no call.
+        talk.pass(34..38, &[ZOOM]);
+        w.look(1).await;
+        w.waits();
+        talk.pass(38..44, &[ZOOM]);
+        w.look(1).await;
+        w.records("window 7");
+    }
 }
 
 #[tokio::test]
@@ -674,6 +931,20 @@ async fn switching_the_setting_off_ends_what_has_begun_because_of_it() {
     w.records_by_itself(false);
     w.look(1).await;
     assert_eq!((w.recorder.state(), w.ended(), w.problem()), ("off", vec![(0, true)], String::new()));
+    // It is the same with a picture that would come back. Switched on again, it is as before.
+    w.hear(1).await;
+    w.records_by_itself(true);
+    w.look(1).await;
+    w.records("window 7");
+    w.calls.is(None);
+    w.look(1).await;
+    w.waits();
+    w.records_by_itself(false);
+    w.look(1).await;
+    assert_eq!((w.recorder.state(), w.problem()), ("off", String::new()));
+    w.calls.is(Some(ZOOM));
+    w.look(3).await;
+    assert_eq!((w.recorder.state(), w.parts().len()), ("off", 2));
     // The press on the button is another matter.
     w.recorder.start().await;
     w.look(2).await;
@@ -702,7 +973,6 @@ async fn switching_the_setting_off_ends_what_has_begun_because_of_it() {
 #[tokio::test]
 async fn no_title_of_a_window_comes_into_the_log() {
     let w = world();
-    const FACETIME: &str = "com.apple.FaceTime";
     w.calls.is(Some(FACETIME));
     *w.screen.windows.lock().unwrap() = vec![window(7, FACETIME, "WALNUTSON")];
     w.session(2).await;
@@ -746,6 +1016,12 @@ async fn a_disk_that_is_nearly_full_ends_the_picture_and_not_the_sound() {
     assert!(w.problem().contains("less than 1 GB is free"), "{}", w.problem());
     w.recorder.start().await;
     assert_eq!((w.recorder.state(), w.parts().len(), w.problem().contains("less than 1 GB is free")), ("off", 1, true));
+    // It does not come and go with every file that somebody deletes. The button begins it again.
+    let looks = w.screen.looks.load(SeqCst);
+    w.look(3).await;
+    w.free.store(GB, SeqCst);
+    w.look(3).await;
+    assert_eq!((w.recorder.state(), w.screen.looks.load(SeqCst)), ("off", looks));
     w.hear(3).await;
     let id = w.d.finish().await;
     assert_eq!((w.d.recordings.problem(), std::fs::metadata(w.d.recordings.files(&id).sound.unwrap()).unwrap().len()), (None, 44 + 5 * 64_000));

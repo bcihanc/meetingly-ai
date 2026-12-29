@@ -1,7 +1,9 @@
 //! Which window has the call, by its program, its title and its size. Only a window for which that is certain is recorded
 //! without asking. In every other case the user chooses.
 //!
-//! - A title that is the call window's own: the one that Zoom gives it, or a browser's page of a service with calls.
+//! - A title that is the call window's own: the one that Zoom gives it, or the page of a running meeting of Google Meet,
+//!   "Meet - abc-defg-hij". The pages of Teams, Zoom and Webex have the same words in their titles when they show chats and
+//!   lists. And "Meet - Weekly", for a meeting from the calendar, looks like any page about meeting somebody.
 //! - The only large window of FaceTime, which has no chats. In all others the only one can be where the chats are: that is
 //!   so in Zoom when the window of its call is not there. Nobody knows for certain what Webex calls its window.
 //!
@@ -26,12 +28,6 @@ const ZOOM_CALLS: [&str; 28] = [
 
 const BROWSERS: [&str; 10] = ["safari", "chrome", "arc", "edge", "brave", "firefox", "opera", "vivaldi", "comet", "ego"];
 
-/// How these services end the titles of their pages.
-const SERVICES: [&str; 6] = ["Google Meet", "Microsoft Teams", "Zoom", "Webex", "Webex Meetings", "Cisco Webex Meetings"];
-
-/// Meet begins with its name, and so does a search for the word, or an article about it. Those end like this.
-const NOT_MEET: [&str; 12] = ["google", "bing", "yahoo", "yandex", "ecosia", "search", "wikipedia", "vikipedi", "youtube", "mail", "outlook", "docs"];
-
 /// The window in which this program has its call. None when that is not certain.
 pub fn call_window(windows: &[WindowInfo], program: Program) -> Option<&WindowInfo> {
     let is_large = |window: &&WindowInfo| window.width >= SMALLEST.0 && window.height >= SMALLEST.1;
@@ -40,28 +36,28 @@ pub fn call_window(windows: &[WindowInfo], program: Program) -> Option<&WindowIn
     calls.next().filter(|_| calls.next().is_none())
 }
 
+/// Whether the window that a call of this program opens anew can be told by its title. What is left of FaceTime when the
+/// window of its call has closed is the list of the last calls.
+pub fn is_known_by_title(program: Program) -> bool {
+    program.id != "facetime"
+}
+
 /// Whether a window with this title is the call, when no other large one of the program can be it.
 fn can_be_its_call(title: &str, program: Program) -> bool {
     match program.id {
         "facetime" => true,
         "zoom" => ZOOM_CALLS.contains(&title.trim()),
-        id => BROWSERS.contains(&id) && is_page_of_a_call(title),
+        id => BROWSERS.contains(&id) && is_meeting_of_meet(title),
     }
 }
 
-/// Sites have their own name at the end of a title, so a search for a service, or a mail about it, ends in another one.
-fn is_page_of_a_call(title: &str) -> bool {
+/// "Meet - abc-defg-hij": the name, and the code that every meeting has in its address.
+fn is_meeting_of_meet(title: &str) -> bool {
     // Chrome and its kin add a loudspeaker while something in the window can be heard.
     let title = title.trim_end_matches(|c: char| c.is_whitespace() || c == '🔊' || c == '🔇');
-    let title = [" – ", " — ", " | "].into_iter().fold(title.to_string(), |title, line| title.replace(line, " - "));
-    let parts: Vec<&str> = title.split(" - ").map(str::trim).collect();
-    let last = parts[parts.len() - 1];
-    // "Meet - abc-defg-hij", or the name of the event in place of the code.
-    let is_meet = || {
-        let end = last.to_lowercase();
-        parts[0] == "Meet" && parts.len() > 1 && end != "ara" && end != "arama" && !NOT_MEET.iter().any(|word| end.contains(word))
-    };
-    SERVICES.contains(&last) || (parts.len() == 1 && ZOOM_CALLS.contains(&last)) || is_meet()
+    let code = title.strip_prefix("Meet - ").or_else(|| title.strip_prefix("Meet – ")).unwrap_or_default();
+    let is_letters = |part: &str| part.bytes().all(|letter| letter.is_ascii_lowercase());
+    code.split('-').all(is_letters) && code.split('-').map(str::len).eq([3, 4, 3])
 }
 
 #[cfg(test)]
@@ -72,7 +68,7 @@ mod tests {
     const CHROME: &str = "com.google.Chrome";
 
     fn window(id: u32, bundle: &str, title: &str) -> WindowInfo {
-        WindowInfo { id, bundle: bundle.into(), title: title.into(), width: 1200.0, height: 800.0 }
+        WindowInfo { id, bundle: bundle.into(), title: title.into(), width: 1200.0, height: 800.0, is_on_screen: true }
     }
 
     /// The number of the window that is recorded without asking, for the program with this bundle id.
@@ -130,44 +126,39 @@ mod tests {
     }
 
     #[test]
-    fn a_page_of_a_browser_is_the_call_when_its_title_is_that_of_a_service_with_calls() {
+    fn of_all_pages_in_a_browser_only_a_running_meeting_of_meet_is_the_call() {
         let page = |title: &str| found(&windows(CHROME, &["News", title]), CHROME) == Some(2);
-        for title in [
-            "Meet - abc-defg-hij",
-            "Meet – Haftalık toplantı",
-            "Google Meet",
-            "Proje durumu | Microsoft Teams",
-            "(2) Meeting | Ann | Microsoft Teams",
-            "Zoom Meeting",
-            "Zoom Toplantısı",
-            "Haftalık görüşme - Zoom",
-            "Webex",
-            "Weekly - Webex",
-            // While somebody is heard, Chrome and its kin say so in the title.
-            "Meet - abc-defg-hij 🔊",
-            "Proje durumu | Microsoft Teams 🔇",
-        ] {
+        // Chrome and its kin add a loudspeaker while somebody is heard.
+        for title in ["Meet - abc-defg-hij", "Meet – abc-defg-hij", "Meet - abc-defg-hij 🔊", "Meet - abc-defg-hij 🔇"] {
             assert!(page(title), "{title}");
         }
-        // Searches, mails, articles and documents about them, and everything else.
         for title in [
-            "meet - Google'da Ara",
-            "Meet - Google Search",
-            "Meet - Ara",
-            "Meet - Wikipedia",
-            "zoom toplantısı - Google'da Ara",
-            "Zoom Meeting - Google Search",
-            "Microsoft Teams - Vikipedi",
-            "Re: Zoom Meeting - ann@example.com - Gmail",
-            "Teams toplantısı | Outlook",
-            "How to use Zoom - YouTube",
-            "Zoom - 3 windows - Docs",
-            "Webex at DuckDuckGo",
-            "Meeting notes - Google Docs",
-            "Python arama",
-            "Meeting",
+            // Meet's start page, and a meeting with the name of its event, which looks like any page about meeting somebody.
+            "Google Meet",
             "Meet",
-            "Meet the team",
+            "Meet – Haftalık toplantı",
+            "Meet - Facebook",
+            "Meet - DuckDuckGo",
+            // Not the form of a code.
+            "Meet - abc-defg",
+            "Meet - abcd-efg-hij",
+            "Meet - ABC-DEFG-HIJ",
+            "Meet - abc-def1-hij",
+            "Meet - çok-uzun-söz",
+            "Meet - abc-defg-hij-klm",
+            // A search for the code, and a mail about it.
+            "abc-defg-hij",
+            "Meet - abc-defg-hij - Google Search",
+            "Re: Meet - abc-defg-hij - Gmail",
+            // The chats, the lists and the calls of these services end in the same words.
+            "Sohbet | Ann | Microsoft Teams",
+            "Proje durumu | Microsoft Teams",
+            "My Meetings - Zoom",
+            "Haftalık görüşme - Zoom",
+            "Zoom Meeting",
+            "Zoom Toplantısı",
+            "Webex",
+            "Weekly - Webex",
             "",
         ] {
             assert!(!page(title), "{title}");
@@ -176,6 +167,9 @@ mod tests {
         // The window belongs to the program that has the microphone, which can be a helper.
         assert_eq!(found(&windows(CHROME, &["Inbox", "Meet - abc-defg-hij"]), "com.google.Chrome.helper"), Some(2));
         assert_eq!(found(&windows("com.apple.Safari", &["Meet - abc-defg-hij"]), "com.apple.WebKit.GPU"), Some(1));
+        // The title is Meet's own only in a browser.
+        let slack = "com.tinyspeck.slackmacgap";
+        assert_eq!(found(&windows(slack, &["Meet - abc-defg-hij"]), slack), None);
     }
 
     /// What a rule about words and the only window on the screen once chose. None of these was the call.

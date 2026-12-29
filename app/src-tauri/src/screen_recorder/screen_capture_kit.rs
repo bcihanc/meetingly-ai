@@ -101,6 +101,7 @@ fn info(window: &SCWindow) -> Option<WindowInfo> {
             title: window.title().map(|title| title.to_string()).unwrap_or_default(),
             width: size.width,
             height: size.height,
+            is_on_screen: window.isOnScreen(),
         })
     }
 }

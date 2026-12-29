@@ -223,7 +223,7 @@ export interface Settings {
   keepRecordings: boolean
   /**
    * Record the window of the call in every meeting, as soon as a program has had the microphone for 5 seconds. Off, only
-   * after a press on the toolbar's button. Rust app only. Not synced.
+   * in a meeting in which the user has pressed the toolbar's button. Rust app only. Not synced.
    */
   recordScreen: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */
@@ -504,8 +504,9 @@ export interface SessionState {
   /** False until the first words of this session: then Discard loses nothing and need not ask. Rust app only. */
   heard?: boolean
   /**
-   * The picture of the call's window. "starting" while the user chooses a window, and until the first picture has come.
-   * "on" also in a pause, because the picture goes on after it. Only with the feature "screen".
+   * The picture of the call's window. "starting" while the user chooses a window, until the first picture has come, and
+   * after it has stopped with its call, as long as it is to come back by itself. "on" also in a pause, because the picture
+   * goes on after it. Only with the feature "screen".
    */
   screen?: "off" | "starting" | "on"
 }
@@ -526,8 +527,8 @@ export interface Notices {
   /** The sound of the meeting is no longer being recorded, and its transcript goes on. Until the meeting is over, or
    * app:notice-seen. */
   recording?: string
-  /** The same for the picture of the call: the call has ended, its window was closed, macOS does not allow it, or the disk
-   * is nearly full. */
+  /** The same for the picture of the call: it has stopped with its call and comes back, its window was closed or is not
+   * certain, macOS does not allow it, or the disk is nearly full. */
   screen?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
   model?: string

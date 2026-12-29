@@ -146,8 +146,13 @@ impl Recordings {
             }
             status.films.insert(id.into(), Film::Joining(tries(&folder)));
         }
-        if self.clear(&folder) || parts_in(&folder).is_empty() || is_waited_for(&folder) || tries(&folder) >= MOST_TRIES {
+        let (has_film, was_cleared) = self.clear(&folder);
+        if has_film || parts_in(&folder).is_empty() || is_waited_for(&folder) || tries(&folder) >= MOST_TRIES {
             self.shared.film(id, None);
+            if was_cleared {
+                // A page that is open asks for the size that the recording had.
+                self.shared.changed();
+            }
             return Ok(());
         }
         self.shared.changed();
@@ -162,15 +167,17 @@ impl Recordings {
     }
 
     /// Deletes what a run that was killed, or a deletion that failed, has left: beside a film everything, else half of one.
-    /// True when there is a film. Then nothing is to be made of a part that is still there.
-    fn clear(&self, folder: &Path) -> bool {
+    /// Says whether there is a film, because then nothing is to be made of a part that is still there, and whether something
+    /// was left.
+    fn clear(&self, folder: &Path) -> (bool, bool) {
         let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
         let has_film = is_there(&folder.join(VIDEO));
-        let cleared = if has_film { remove_pictures(folder, true) } else { remove_files(folder, |name| name.starts_with(HALF)) };
-        if let Err(e) = cleared {
+        let is_left = |name: &str| if has_film { is_of_picture(name) && name != VIDEO } else { name.starts_with(HALF) };
+        let was_left = fs::read_dir(folder).into_iter().flatten().flatten().any(|file| is_left(&file.file_name().to_string_lossy()));
+        if let Err(e) = remove_files(folder, is_left) {
             crate::warn!("recordings", "what is left of a picture could not be deleted: {e}");
         }
-        has_film
+        (has_film, was_left)
     }
 
     /// None when there is nothing left to do.
@@ -533,6 +540,37 @@ mod tests {
                 // No part of another film can come beside one that is complete.
                 assert!(d.recordings.new_part(&id, 3000).await.is_err());
             }
+        }
+    }
+
+    /// The address of a recording has its size in it. A page that was opened before the leftovers went would ask for the old
+    /// one, and get nothing.
+    #[tokio::test]
+    async fn a_page_hears_of_leftovers_that_were_deleted() {
+        // Beside a film every part is one, and beside the parts only half of a film.
+        for (left, tries_before) in [(ONE, 1), (JOINING, MOST_TRIES)] {
+            let (dir, id) = killed("pictures-cleared").await;
+            let place = dir.join("recordings").join(&id);
+            if left == ONE {
+                fs::write(place.join(VIDEO), "the whole film").unwrap();
+            }
+            fs::write(place.join(left), "a leftover").unwrap();
+            fs::write(place.join(TRIES), tries_before.to_string()).unwrap();
+            let table = Table::new();
+            let d = table.run(&dir);
+            // What the page of the meeting reads, and that of the settings.
+            let read = |recordings: &Recordings, id: &str| (recordings.of(id).unwrap(), recordings.bytes());
+            let before = read(&d.recordings, &id);
+            let heard = Arc::new(Mutex::new(vec![]));
+            let (log, recordings, its) = (heard.clone(), Arc::downgrade(&d.recordings), id.clone());
+            d.recordings.events.on("changed", move |_| log.lock().unwrap().push(read(&recordings.upgrade().unwrap(), &its)));
+            d.recordings.join(&id).await.unwrap();
+            let now = read(&d.recordings, &id);
+            assert!(!place.join(left).exists() && now.1 < before.1 && (left != ONE || now.0.bytes < before.0.bytes));
+            assert_eq!(*heard.lock().unwrap(), [now], "{left}");
+            // And only then: every page would read its recording again.
+            d.recordings.join(&id).await.unwrap();
+            assert_eq!((heard.lock().unwrap().len(), table.asked()), (1, 0), "{left}");
         }
     }
 
