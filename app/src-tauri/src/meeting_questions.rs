@@ -1113,7 +1113,8 @@ mod tests {
 
     fn assert_nothing_private(bodies: &[String]) {
         for body in bodies {
-            assert!(!body.contains("PRIVATE-") && !body.contains("December 3"), "{body}");
+            // With the comma: today can be December 30.
+            assert!(!body.contains("PRIVATE-") && !body.contains("December 3,"), "{body}");
         }
     }
 
