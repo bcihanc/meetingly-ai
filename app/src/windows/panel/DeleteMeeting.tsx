@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { Trash2 } from "lucide-react"
-import type { MeetingView } from "@shared/types"
+import type { MeetingView, TextFate } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { deletions, type Deletion } from "@/lib/deletion"
@@ -12,21 +12,39 @@ import { AskFirst } from "./AskFirst"
 export function useDeleting(meeting: MeetingView | null | undefined, answers: boolean, onDeleted: (stays: string | null) => void) {
   const [open, setOpen] = useState(false)
   const [chosen, setChosen] = useState<Deletion["what"] | null>(null)
+  const [textFile, setTextFile] = useState<TextFate | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const choices = meeting ? deletions(meeting, answers) : []
+  const choices = meeting ? deletions(meeting, answers, textFile) : []
   // By its name, so that the question says what is there now.
   const deletion = choices.find((choice) => choice.what === chosen)
   const close = () => {
     setOpen(false)
     setChosen(null)
   }
+  const choose = async (what: Deletion["what"]) => {
+    if (!meeting) return
+    if (what === "meeting") {
+      setBusy(true)
+      try {
+        // Asked only now, because macOS can want to know from the user whether the app may look into Documents.
+        setTextFile(await api.invoke("meetings:text-file", meeting.id))
+      } catch (err) {
+        setError((err as Error).message)
+        return close()
+      } finally {
+        setBusy(false)
+      }
+    }
+    setOpen(true)
+    setChosen(what)
+  }
   const press = () => {
     setError(null)
     if (open) return close()
+    if (choices.length === 1) return void choose(choices[0].what)
     setOpen(true)
-    if (choices.length === 1) setChosen(choices[0].what)
   }
   const run = async ({ what }: Deletion) => {
     if (!meeting) return
@@ -41,7 +59,7 @@ export function useDeleting(meeting: MeetingView | null | undefined, answers: bo
       close()
     }
   }
-  return { open, choices, deletion, busy, error, press, close, choose: setChosen, run }
+  return { open, choices, deletion, busy, error, press, close, choose, run }
 }
 
 type Deleting = ReturnType<typeof useDeleting>
@@ -64,9 +82,9 @@ export function DeleteChoices({ deleting }: { deleting: Deleting }) {
   return (
     <div role="group" aria-label={t("Delete…")} className="mt-1 flex flex-wrap gap-1 rounded-md border border-white/10 bg-white/5 p-1.5">
       {choices.map(({ what, label }) => (
-        <Button key={what} variant="secondary" size="sm" className="h-6 px-2 text-[11px]" onClick={() => choose(what)}>{label}</Button>
+        <Button key={what} variant="secondary" size="sm" className="h-6 px-2 text-[11px]" disabled={busy} onClick={() => void choose(what)}>{label}</Button>
       ))}
-      <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={close}>{t("Cancel")}</Button>
+      <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" disabled={busy} onClick={close}>{t("Cancel")}</Button>
     </div>
   )
 }

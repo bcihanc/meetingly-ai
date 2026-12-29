@@ -26,6 +26,7 @@ import type {
   PracticeInput,
   PracticeState,
   SuggestionsState,
+  TextFate,
   TranscriptEvent,
   UpdateState,
   Utterance,
@@ -140,8 +141,13 @@ export interface InvokeMap {
    */
   "meetings:report": (id: string) => void
   /**
+   * For the question before a meeting is deleted. It looks into Documents, and macOS can ask the user whether the app may,
+   * so it is not part of "meetings:get".
+   */
+  "meetings:text-file": (id: string) => TextFate
+  /**
    * Deletes a meeting for good, with its recording and its text file. The answer is a line for the user when something
-   * of it stays. It is refused while the report is being written, and without the feature "recordings", like the next one.
+   * of it stays. It is refused while the report is being written, and without the feature "recordings", like the ones around it.
    */
   "meetings:delete": (id: string) => string | null
   /** "all" is picture and sound. The meeting stays. */
@@ -290,6 +296,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:search",
   "meetings:get",
   "meetings:report",
+  "meetings:text-file",
   "meetings:delete",
   "meetings:delete-recording",
   "recordings:size",

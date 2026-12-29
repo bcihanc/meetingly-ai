@@ -208,7 +208,7 @@ mod tests {
         let next = world_in(&dir);
         assert!(next.meetings.get(&m.id).is_some(), "it is in the list, where the user can reach it");
         // The new run does not know who has deleted the text file, and says so.
-        assert!(next.delete(&m.id).await.unwrap().unwrap().contains("no longer where Meetingly wrote it"));
+        assert!(next.delete(&m.id).await.unwrap().unwrap().contains("not where Meetingly wrote it"));
         assert_eq!((next.meetings.get(&m.id), world_in(&dir).meetings.list().len()), (None, 0));
     }
 
@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_older_private_meeting_takes_its_file_along_and_one_from_documents_leaves_it() {
+    async fn an_older_meeting_takes_its_file_along_private_or_not() {
         let dir = new_folder();
         let w = world_in(&dir);
         for private in [true, false] {
@@ -330,7 +330,7 @@ mod tests {
             // As an earlier version has stored it, and its report has renamed it.
             w.meetings.update(&m.id, true, |m| (m.text_file, m.title) = (None, "Prices".into()));
             assert_eq!(w.delete(&m.id).await, Ok(None));
-            assert_eq!(Path::new(&path).exists(), !private);
+            assert!(!Path::new(&path).exists());
         }
     }
 

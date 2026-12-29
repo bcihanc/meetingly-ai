@@ -440,6 +440,7 @@
     "meetings:search",
     "meetings:get",
     "meetings:report",
+    "meetings:text-file",
     "meetings:delete",
     "meetings:delete-recording",
     "recordings:size",

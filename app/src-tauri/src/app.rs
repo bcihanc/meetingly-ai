@@ -1325,7 +1325,14 @@ impl App {
                 Ok(view)
             }
             // Deleting came with the recordings and was tried only where they are. The page does not show it elsewhere.
-            "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" if !CAN_RECORD => Err(format!("{channel} is not possible on this computer")),
+            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" if !CAN_RECORD => Err(format!("{channel} is not possible on this computer")),
+            "meetings:text-file" => {
+                let Some(m) = self.meetings.get(&s(0)) else { return Err(t("This meeting could not be found.")) };
+                let (autosave, meetings) = (self.autosave.clone(), self.meetings.clone());
+                // Apart, because it can wait for the user's answer to macOS.
+                let fate = tauri::async_runtime::spawn_blocking(move || autosave.fate_of(&m, &meetings)).await.map_err(|e| e.to_string())??;
+                Ok(json!({ "goes": fate.goes(), "stays": fate.stays }))
+            }
             "meetings:delete" => Ok(json!(self.delete_meeting(&s(0)).await?)),
             "meetings:delete-recording" => {
                 let what = match s(1).as_str() {

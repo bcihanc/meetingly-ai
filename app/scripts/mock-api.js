@@ -25,7 +25,7 @@ let settings = {
 // 200 stored meetings, newest first: meeting 0 has a full report, 1 is private, 2 is old (no speakers),
 // 3 is long, 4 has a report being made and 5 a failed one; after that the statuses repeat.
 // All have a sound, 1 also a picture, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
-// of 5 ended before the meeting did. The text file of 6 was edited, and nobody knows that of 2.
+// of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
 const SECONDS_A_LINE = 4
 const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
 const SAID = ["Shall we start with the pricing?", "I can send the offer on Friday.", "The release moves to next week.", "Who takes the follow-up?"]
@@ -65,7 +65,6 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     kind: null,
     unfinished: i === 6,
     recording: i === 2 || i === 7 ? null : { sound: true, video: i === 1, bytes: i === 1 ? 1_240_000_000 : 21_600_000 },
-    textFile: i === 2 ? "stays" : "goes",
     summary: hasReport ? REPORT : null,
     reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
     lines
@@ -89,13 +88,13 @@ for (const [i, more] of [
 ].entries()) {
   meetings.splice(i, 0, {
     id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
-    status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null, textFile: null,
+    status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null,
     lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, ...line }))),
     ...more
   })
 }
 const stored = (id) => meetings.find((m) => m.id === id)
-const item = ({ summary, feedback, reportError, lines, recording, textFile, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, recording, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
 // line. It is always muted. window.mock.failSound = true makes the next one fail.
 const tones = {}
@@ -195,13 +194,22 @@ const answers = {
     emit("meetings:changed")
     setTimeout(() => finishReport(m), 1500)
   },
+  "meetings:text-file": async (id) => {
+    if (id === "m8") throw new Error("The meeting's text file could not be read. The system refused access.")
+    const stays = {
+      m2: "Its text file was not found. It may still be in Documents/Meetingly.",
+      m6: "Its text file stays, because it is not as Meetingly wrote it: 2026-12-27 14-05 Design review.txt"
+    }[id]
+    return { goes: !stays && stored(id).kind !== "practice", stays: stays ?? null }
+  },
   "meetings:delete": async (id) => {
     const m = stored(id)
     if (!m) throw new Error("This meeting could not be found.")
     if (m.status === "processing") throw new Error("Meetingly is still writing the report or the feedback. Delete it when that is done.")
+    const { stays } = await answers["meetings:text-file"](id)
     meetings.splice(meetings.indexOf(m), 1)
     emit("meetings:changed")
-    return id === "m6" ? "It is deleted. Its text file stays, because it is not as Meetingly wrote it: 2026-12-27 14-05 Design review.txt" : null
+    return stays && `It is deleted. ${stays}`
   },
   "meetings:delete-recording": (id, what) => {
     const m = stored(id)

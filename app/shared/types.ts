@@ -638,12 +638,14 @@ export interface MeetingView extends MeetingItem {
   unfinished: boolean
   /** The files of its recording; `bytes` is the size of both. Null when there is none. */
   recording: { sound: boolean; video: boolean; bytes: number } | null
-  /**
-   * What becomes of its text file when the meeting is deleted: it "goes", unless the user has changed it, or it "stays",
-   * because the app does not know which one it is. Null for a practice, which has none.
-   */
-  textFile: "goes" | "stays" | null
   lines: MeetingLine[]
+}
+
+/** What deleting a meeting does to its text file. */
+export interface TextFate {
+  goes: boolean
+  /** For the user, when one stays or nobody knows. It is true before the deletion, and after it. */
+  stays: string | null
 }
 
 /** One line of an opened meeting's transcript. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { MeetingLine, MeetingView } from "../shared/types"
+import type { MeetingLine, MeetingView, TextFate } from "../shared/types"
 import { deletions } from "../src/lib/deletion"
 import { clock, lineOf, playable, playedLine, recordingAddress } from "../src/lib/player"
 
@@ -67,11 +67,13 @@ describe("clock", () => {
 
 const meeting = (more: Partial<MeetingView> = {}): MeetingView => ({
   id: "m", title: "Weekly", startTime: 0, duration: 0, status: "completed", hasReport: false, localOnly: false, kind: null,
-  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, textFile: "goes", lines: [], ...more
+  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, lines: [], ...more
 })
 const both = { sound: true, video: true, bytes: 1_200_000_000 }
-const choices = (more: Partial<MeetingView>, answers = false) => deletions(meeting(more), answers).map(({ what, label }) => [what, label])
-const question = (what: string, more: Partial<MeetingView>, answers = false) => deletions(meeting(more), answers).find((d) => d.what === what)!.question
+const choices = (more: Partial<MeetingView>, answers = false) => deletions(meeting(more), answers, null).map(({ what, label }) => [what, label])
+const goes: TextFate = { goes: true, stays: null }
+const question = (what: string, more: Partial<MeetingView>, textFile: TextFate | null = goes, answers = false) =>
+  deletions(meeting(more), answers, textFile).find((d) => d.what === what)!.question
 
 describe("deletions", () => {
   it("offers only what is there", () => {
@@ -85,16 +87,20 @@ describe("deletions", () => {
     expect(question("all", { recording: both })).toBe("The sound and the picture of this meeting will be deleted (1.2 GB). Everything else stays. This cannot be undone.")
     expect(question("all", { recording: { ...both, video: false, bytes: 21_600_000 } })).toContain("The sound of this meeting will be deleted (21.6 MB).")
     const whole = question("meeting", { recording: both, hasReport: true })
-    expect(whole).toBe("This meeting will be deleted, with its transcript and its report. Its recording goes too (1.2 GB). So does its text file, unless you have changed it. This cannot be undone.")
+    expect(whole).toBe("This meeting will be deleted, with its transcript and its report. Its recording goes too (1.2 GB). So does its text file. This cannot be undone.")
   })
-  it("promises nothing about a text file that the app does not know, and does not name what is not there", () => {
-    expect(question("meeting", { textFile: "stays" })).toBe("This meeting will be deleted, with its transcript. If it has a text file in Documents/Meetingly, that stays: Meetingly does not know which one it is. This cannot be undone.")
-    const practice = (hasReport: boolean) => question("meeting", { kind: "practice", textFile: null, hasReport })
+  it("says of the text file what the app has found out, and nothing when there is none", () => {
+    expect(question("meeting", {})).toBe("This meeting will be deleted, with its transcript. Its text file goes too. This cannot be undone.")
+    const stays = "Its text file stays: Weekly.txt"
+    expect(question("meeting", {}, { goes: false, stays })).toBe(`This meeting will be deleted, with its transcript.\n${stays}\nThis cannot be undone.`)
+    // Its own goes, and there is another one of which nobody can tell.
+    expect(question("meeting", {}, { goes: true, stays })).toBe(`This meeting will be deleted, with its transcript. Its text file goes too.\n${stays}\nThis cannot be undone.`)
+    const practice = (hasReport: boolean) => question("meeting", { kind: "practice", hasReport }, { goes: false, stays: null })
     expect(practice(true)).toBe("This practice will be deleted, with its transcript and its feedback. This cannot be undone.")
     expect(practice(false)).toBe("This practice will be deleted, with its transcript. This cannot be undone.")
   })
   it("says that a conversation about the meetings goes too", () => {
-    expect(question("meeting", {}, true)).toContain("The earlier answers will be deleted.")
-    expect(question("all", { recording: both }, true)).not.toContain("answers")
+    expect(question("meeting", {}, goes, true)).toContain("The earlier answers will be deleted.")
+    expect(question("all", { recording: both }, goes, true)).not.toContain("answers")
   })
 })

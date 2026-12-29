@@ -21,7 +21,7 @@ export function AskFirst({ question, busy, onYes, onNo }: { question: string; bu
         onNo()
       }}
     >
-      <p className="break-words text-[11px] leading-snug text-amber-100">{question}</p>
+      <p className="whitespace-pre-line break-words text-[11px] leading-snug text-amber-100">{question}</p>
       <div className="mt-1 flex justify-end gap-1">
         <Button variant="danger" size="sm" className="h-6 px-2 text-[11px]" disabled={busy} onClick={() => !tooSoon(shown.current, undefined, performance.now()) && onYes()}>{t("Delete")}</Button>
         <Button autoFocus variant="ghost" size="sm" className="h-6 px-2 text-[11px]" disabled={busy} onClick={onNo}>{t("Cancel")}</Button>

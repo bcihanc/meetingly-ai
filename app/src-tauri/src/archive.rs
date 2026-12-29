@@ -180,16 +180,6 @@ pub fn item(m: &Meeting) -> Value {
     })
 }
 
-/// What becomes of the text file when the meeting is deleted (`textFile` in shared/types.ts). That of an older meeting in
-/// Documents stays, because nobody wrote down which one it is.
-fn text_file(m: &Meeting) -> Value {
-    match m.text_file {
-        _ if m.is_practice() => Value::Null, // it has none
-        None if !m.is_local_only() => json!("stays"),
-        _ => json!("goes"),
-    }
-}
-
 /// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, and the numbered
 /// transcript.
 pub fn view(m: &Meeting) -> Value {
@@ -198,7 +188,6 @@ pub fn view(m: &Meeting) -> Value {
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["unfinished"] = json!(m.unfinished == Some(true));
-    out["textFile"] = text_file(m);
     out["recording"] = Value::Null; // whoever knows the files fills it in (app.rs)
     out["lines"] = json!(lines(m));
     out
@@ -373,14 +362,9 @@ mod tests {
     }
 
     #[test]
-    fn the_page_hears_what_deleting_does_to_the_text_file() {
-        let m = meeting("a", 1.0, vec![]);
+    fn the_page_does_not_hear_where_the_text_file_is() {
         let known = Some(crate::meetings::TextFile { path: "/x/a.txt".into(), print: "0".into() });
-        assert_eq!(view(&m)["textFile"], "stays", "nobody wrote down which one it is");
-        assert_eq!(view(&Meeting { text_file: known, ..m.clone() })["textFile"], "goes");
-        assert_eq!(view(&Meeting { local_only: Some(true), ..m.clone() })["textFile"], "goes", "it is in the app's own folder");
-        assert_eq!(view(&Meeting { kind: Some("practice".into()), ..m })["textFile"], Value::Null);
-        assert!(!view(&Meeting { text_file: Some(crate::meetings::TextFile { path: "/x/a.txt".into(), print: "0".into() }), ..meeting("a", 1.0, vec![]) }).to_string().contains("/x/a.txt"));
+        assert!(!view(&Meeting { text_file: known, ..meeting("a", 1.0, vec![]) }).to_string().contains("/x/a.txt"));
     }
 
     #[test]
