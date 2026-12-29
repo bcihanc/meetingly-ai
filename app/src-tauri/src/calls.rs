@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// made like one record in a helper. Checked in December 2026, in the installed programs and in the casks of Homebrew.
 const PROGRAMS: [(&str, &[&str]); 16] = [
     ("zoom", &["us.zoom"]),
-    // The new one and the classic one. The new one records in its ModuleHost.
+    // The new one and the classic one.
     ("teams", &["com.microsoft.teams2", "com.microsoft.teams"]),
     // macOS itself runs its calls, and those that an iPhone hands on, in avconferenced.
     ("facetime", &["com.apple.FaceTime", "com.apple.avconferenced"]),
