@@ -503,6 +503,22 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     entries.flat_map(|path| if path.is_dir() { files_in(&path) } else { vec![path] }).collect()
 }
 
+/// A voice print as somebody would write it down.
+#[cfg(unix)]
+const PRINT_DIGITS: [&str; 2] = ["0.123456", "0.12345"];
+
+#[cfg(unix)]
+fn no_file_has_a_voice_print(dir: &Path) {
+    let bytes = crate::people::tests::PRINT.to_le_bytes();
+    let files = files_in(dir);
+    assert!(files.iter().any(|file| file.ends_with("meetings.json")), "{files:?}");
+    for file in files {
+        let content = std::fs::read(&file).unwrap();
+        let text = String::from_utf8_lossy(&content);
+        assert!(!PRINT_DIGITS.iter().any(|digits| text.contains(digits)) && !content.windows(4).any(|four| four == bytes), "a voice print is in {file:?}");
+    }
+}
+
 /// The user calls both people on the other side MACADAMIA.
 #[cfg(unix)]
 #[tokio::test]
@@ -524,6 +540,7 @@ async fn a_name_goes_where_the_transcript_goes_and_a_voice_print_goes_nowhere() 
         let id = w.session.finish().await.unwrap().id;
         over(&id).await;
         assert_eq!(w.meetings.get(&id).unwrap().people.len(), 2);
+        no_file_has_a_voice_print(&dir); // a new name would take away what is kept with an old one
         w.people.name(&id, 0, "Ayşe MACADAMIA").unwrap();
         // The text file cannot be written, and that is in the log.
         let folder = dir.join(if is_private { "transcripts" } else { "Documents" });
@@ -549,20 +566,13 @@ async fn a_name_goes_where_the_transcript_goes_and_a_voice_print_goes_nowhere() 
     }
 
     assert_eq!(w.ear.asked.lock().unwrap().len(), 2, "there were voice prints");
-    let (numbers, bytes) = (["0.123456", "0.12345"], crate::people::tests::PRINT.to_le_bytes());
     for body in main.requests().iter().chain(&private.requests()) {
-        assert!(!numbers.iter().any(|number| body.contains(number)), "{body}");
+        assert!(!PRINT_DIGITS.iter().any(|digits| body.contains(digits)), "{body}");
     }
-    let files = files_in(&dir);
-    assert!(files.iter().any(|file| file.ends_with("meetings.json")) && files.len() > 5, "{files:?}");
-    for file in files {
-        let content = std::fs::read(&file).unwrap();
-        let text = String::from_utf8_lossy(&content);
-        assert!(!numbers.iter().any(|number| text.contains(number)) && !content.windows(4).any(|four| four == bytes), "a voice print is in {file:?}");
-    }
+    no_file_has_a_voice_print(&dir);
     let lines = crate::logger::lines();
     assert!(lines.iter().any(|l| l.contains("the text file of a meeting could not be written again")));
-    let told: Vec<_> = lines.iter().filter(|l| l.contains("MACADAMIA") || numbers.iter().any(|number| l.contains(number))).collect();
+    let told: Vec<_> = lines.iter().filter(|l| l.contains("MACADAMIA") || PRINT_DIGITS.iter().any(|digits| l.contains(digits))).collect();
     assert!(told.is_empty(), "{told:#?}");
 }
 
