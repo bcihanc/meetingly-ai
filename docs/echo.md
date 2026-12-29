@@ -94,10 +94,31 @@ How much is left of an echo after 15 s, with the mixer and the remover of the ap
 | System audio stalls for 1 s | -39 | -38 | -32 | -38 |
 | The microphone stalls for 1 s | -46 | -46 | -33 | -46 |
 
-**After a stall the echo is back for a while, and for longer when the sound comes unevenly.** One side lost 1 s, with echoes of 30 to 300 ms:
+**After a stall the echo is back for a while, and for longer when the sound comes unevenly.** One side loses 1 s of its sound. Seconds until the echo stays 20 dB softer, median of 8 runs (least to most), each followed for 87 s:
 
-- Even sound: 2 s after the stall the echo was at -32 dB or less again.
-- Both sides in pieces of 60 to 180 ms at random: that took 6 to 12 s, with next to nothing taken out in the first seconds. Where a side stands shows only when both have just brought something, and with such pieces that is seldom.
+| | The microphone loses it, echo after 30 ms | 200 ms | System audio loses it, 30 ms | 200 ms |
+|---|---|---|---|---|
+| Even sound | 2 (2 to 2) | 2 (1 to 2) | 2 (1 to 2) | 2 (1 to 2) |
+| Microphone in 60 ms, up to 120 ms late | 3 (1 to 6) | 3 (2 to 5) | 4 (3 to 5) | 4 (4 to 4) |
+| Microphone in 60 ms, up to 200 ms late | 6.5 (4 to 52) | 4.5 (3 to 26) | 5.5 (4 to 75) | 16 (6 to 74) |
+| System audio in 11 ms, up to 120 ms late | 3 (2 to 5) | 4.5 (1 to 6) | 3 (2 to 4) | 2 (1 to 12) |
+| System audio in 11 ms, up to 160 ms late | **7 of 8 never** | 3 (3 to 5) | 3 (2 to 19) | 2 (1 to 19) |
+| System audio in 60 ms, up to 120 ms late | **2 of 8 never** | 5 (3 to 7) | 3 (2 to 9) | 4 (2 to 9) |
+| System audio in 60 ms, up to 200 ms late | **7 of 8 never** | 4 (4 to 55) | 1 of 8 never | 1 of 8 never |
+| Both in 60 ms, up to 120 ms late | 16 (4 to 58) | 5.5 (4 to 84) | 6.5 (3 to 44) | 5 (3 to 44) |
+| Both in 60 ms, up to 200 ms late | 29 (6 to 72) | 8 (4 to 68) | 10 (7 to 24) | 10.5 (7 to 24) |
+
+- **A short echo can stay for the rest of the capture.** An echo of 30 ms is what built-in loudspeakers make. It takes system audio that comes about 120 ms late or more, and a microphone that loses sound. The least lack counts, and a late piece of the other side makes the microphone's lack look small. So the mixer does not notice that the microphone is too early.
+- Where a side stands shows only when both have just brought something. With large pieces on both sides that is seldom, and the watch takes longer.
+
+**The log shows whether real devices do any of this.** While the remover runs, `meetingly.log` gets a line every 10 seconds. This one is from made-up sound, the first 10 seconds, with system audio away for one of them:
+
+`[audio] microphone 0 to 440 ms behind system, silence put in: microphone 100 ms, system 880 ms`
+
+- About 100 ms and no silence is even sound. The first line can also have the 100 ms that put the microphone in its place.
+- A wide range without silence is sound that comes unevenly.
+- More than 400 ms, or less than -400, is a side that brought nothing for that long.
+- A microphone that stays far from 100 ms while no silence is put in was not corrected.
 
 What makes an echo hard, on 5 minutes of two calls, in dB while only the other side speaks:
 
