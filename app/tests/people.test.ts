@@ -54,6 +54,10 @@ describe("nameOffers", () => {
     expect(whereIs(names(["Ayşe", "Elif", "mehmet"]), "Mehmet")).toBe(2)
     expect(whereIs(names([]), "Ayşe")).toBe(-1)
   })
+  it("tells two people apart whose names differ only in a mark, so that the arrow keys get past them", () => {
+    const [same] = nameOffers({ people: [person(0), person(1, "Ayşe"), person(2, "Ayse")] }, [], [], 0)
+    expect(same.names.map((name) => whereIs(same.names, name))).toEqual([0, 1])
+  })
   it("shows only the first saved and earlier names until something is typed, and says how many more there are", () => {
     const many = Array.from({ length: 12 }, (_, i) => `Name ${i}`)
     const [saved, earlier] = nameOffers({ people: [person(0)] }, many, ["Elif"], 0)

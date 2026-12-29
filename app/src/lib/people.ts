@@ -80,7 +80,9 @@ export function nameOffers(view: { people: MeetingPerson[]; guests?: string[] },
 
 /** Where a name is among those of `nameOffers`, or -1. They can have come in another order or spelling since it was chosen. */
 export function whereIs(names: string[], name: string): number {
-  return names.findIndex((other) => plain(other) === plain(name))
+  // Two people of the meeting can have names that differ only in a mark.
+  const exact = names.indexOf(name)
+  return exact >= 0 ? exact : names.findIndex((other) => plain(other) === plain(name))
 }
 
 /**

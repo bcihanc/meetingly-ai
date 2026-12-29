@@ -69,7 +69,8 @@ const click = (e: MouseEvent) => {
 
 /**
  * From here on a press in this box does something only when the user has meant it (`counts`), because what stands there can
- * change between looking and pressing. Gives what ends it.
+ * change between looking and pressing. Gives what ends it. Nothing above such a box may animate its height: as long as
+ * something there grows, no press in the box counts.
  */
 export function guard(box: HTMLElement): () => void {
   // For all boxes: the same listener is there only once. They stay, because a box can go between the two halves of a double click.
@@ -79,13 +80,23 @@ export function guard(box: HTMLElement): () => void {
   const again = () => look(box)
   const changes = new MutationObserver(again)
   changes.observe(box, { subtree: true, childList: true, characterData: true, attributes: true })
-  // Something above it can come, go or grow.
-  if (box.parentElement) changes.observe(box.parentElement, { childList: true })
+  // What stands above it moves it, and so does the head of the page, which makes the part that scrolls smaller.
   const sizes = new ResizeObserver(again)
-  sizes.observe(box.closest(".scroll") ?? box)
+  const watchAbove = () => {
+    sizes.disconnect()
+    sizes.observe(box.closest(".scroll") ?? box)
+    for (let above = box.previousElementSibling; above; above = above.previousElementSibling) sizes.observe(above)
+  }
+  const siblings = new MutationObserver(() => {
+    look(box)
+    watchAbove()
+  })
+  if (box.parentElement) siblings.observe(box.parentElement, { childList: true })
   again()
+  watchAbove()
   return () => {
     changes.disconnect()
+    siblings.disconnect()
     sizes.disconnect()
     boxes.delete(box)
   }
