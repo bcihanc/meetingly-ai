@@ -100,8 +100,8 @@ fn shots(app: Arc<App>) {
 
 /// What the page does with the sound of the opened meeting, always muted. In seconds: its `length`, where a jump to nine
 /// tenths of it `lands`, how far it `runs` in one second, and the place `at` which it is after a click on a `line` of the
-/// transcript. Empty when the page has no such sound. While the screen is locked, the page is "hidden", and WebKit
-/// plays nothing at all: `runs` is 0 then.
+/// transcript. Or the `error` alone, when the page cannot load it. While the screen is locked, the page is "hidden" and no
+/// sound runs: `runs` is 0 then.
 const PLAY: &str = r#"
 window.smokePlay = null;
 (async () => {
@@ -113,10 +113,13 @@ window.smokePlay = null;
     }
   };
   const sound = await until(() => [...document.querySelectorAll("audio")].find((a) => a.src.includes(ID)));
-  if (!sound) return (window.smokePlay = {});
+  // As a text: a number that JSON does not have would end the app.
+  const tell = (out) => (window.smokePlay = JSON.stringify({ page: document.visibilityState, ...out }));
+  if (!sound) return tell({ error: "no such sound" });
   sound.muted = true;
   await until(() => sound.readyState || sound.error);
-  const out = { page: document.visibilityState, length: sound.duration, error: sound.error?.message };
+  if (!sound.readyState) return tell({ error: sound.error?.code ?? "not loaded" });
+  const out = { length: sound.duration };
   sound.currentTime = sound.duration * 0.9;
   await until(() => !sound.seeking && sound.readyState >= 2);
   out.lands = sound.currentTime;
@@ -130,7 +133,7 @@ window.smokePlay = null;
   await wait(1500);
   sound.pause();
   Object.assign(out, { lines: lines.length, line: line?.dataset.line, at: sound.currentTime, heard: document.querySelector("[aria-current]")?.dataset.line });
-  window.smokePlay = out;
+  tell(out);
 })();
 "#;
 
@@ -144,13 +147,14 @@ fn play(app: Arc<App>) {
             let _ = page.eval(PLAY.replace("ID", &json!(id).to_string()));
             let result = Arc::new(Mutex::new(String::new()));
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !result.lock().unwrap().starts_with('{') && Instant::now() < deadline {
+            while !result.lock().unwrap().contains('{') && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let result = result.clone();
                 let _ = page.eval_with_callback("window.smokePlay", move |value| *result.lock().unwrap() = value);
             }
+            let page = serde_json::from_str::<String>(&result.lock().unwrap()).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
             let bytes = app.recordings.of(&id).map(|r| r.bytes);
-            println!("SMOKE_PLAY {}", json!({ "id": id, "bytes": bytes, "page": serde_json::from_str::<Value>(&result.lock().unwrap()).ok() }));
+            println!("SMOKE_PLAY {}", json!({ "id": id, "bytes": bytes, "page": page }));
         }
         app.quit();
     });

@@ -1324,6 +1324,8 @@ impl App {
                 }
                 Ok(view)
             }
+            // Deleting came with the recordings and was tried only where they are. The page does not show it elsewhere.
+            "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" if !CAN_RECORD => Err(format!("{channel} is not possible on this computer")),
             "meetings:delete" => Ok(json!(self.delete_meeting(&s(0)).await?)),
             "meetings:delete-recording" => {
                 let what = match s(1).as_str() {

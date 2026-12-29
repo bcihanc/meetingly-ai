@@ -208,9 +208,10 @@ pub fn damaged(dir: &Path, begins: &str) -> Option<PathBuf> {
     unseen.max_by_key(|name| name.split(DAMAGED).last().map(String::from)).map(|name| dir.join(name))
 }
 
-/// Whether a file of this name was set aside here, also when the user has closed the line about it.
-pub fn was_set_aside(dir: &Path, name: &str) -> bool {
-    all_damaged(dir).iter().any(|aside| aside.starts_with(&format!("{name}{DAMAGED}")))
+/// The files of this name that were set aside here, also when the user has closed the line about them.
+pub fn copies_set_aside(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let begins = format!("{name}{DAMAGED}");
+    all_damaged(dir).into_iter().filter(|aside| aside.starts_with(&begins)).map(|aside| dir.join(aside)).collect()
 }
 
 /// The user has closed the line about them.

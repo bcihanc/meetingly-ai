@@ -201,7 +201,7 @@ const answers = {
     if (m.status === "processing") throw new Error("Meetingly is still writing the report or the feedback. Delete it when that is done.")
     meetings.splice(meetings.indexOf(m), 1)
     emit("meetings:changed")
-    return id === "m6" ? "The meeting is deleted. Its text file stays, because it is not as Meetingly wrote it: 2026-12-27 14-05 Design review.txt" : null
+    return id === "m6" ? "It is deleted. Its text file stays, because it is not as Meetingly wrote it: 2026-12-27 14-05 Design review.txt" : null
   },
   "meetings:delete-recording": (id, what) => {
     const m = stored(id)

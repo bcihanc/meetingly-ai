@@ -1,8 +1,10 @@
 //! recording://localhost/<meeting id>/sound and /video: how the page plays the recording of a stored meeting. Only the
 //! app's own windows get an answer, and only files of recordings/ are one.
 //!
-//! WebKit asks for a sound in parts, first for its bytes 0 and 1, and goes on where an answer ended. So an answer is
-//! never longer than PIECE, whatever was asked for: a video can have a gigabyte, and the whole answer is in the memory.
+//! WebKit asks for exact parts: the bytes 0 and 1, then each table at the beginning or the end of the file, and then
+//! packets of sound or single pictures. When an answer is shorter than its question, it asks once more and gives up. So a
+//! part is answered whole. Only one of more than MOST is cut, because the answer is in the memory and a video can have
+//! gigabytes.
 //!
 //! "?bytes=" says how large the recording was when the page opened it. After a meeting its sound is packed into a smaller
 //! file. The page may still be playing the old one then, and the places in that would be noise in the new one. It gets
@@ -20,7 +22,9 @@ use tauri::http::{header, Request, Response, StatusCode, Uri};
 use tauri::{Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 pub const SCHEME: &str = "recording";
-const PIECE: u64 = 1024 * 1024;
+/// The longest parts that WebKit was seen to ask for: 4.05 MB, a table of 18 hours of sound, and 2 MB, a picture 1920 wide
+/// that is nothing but noise.
+const MOST: u64 = 16 * 1024 * 1024;
 
 /// For Tauri's `register_asynchronous_uri_scheme_protocol`. It is called on the thread of the windows, and the disk can
 /// be slow.
@@ -101,10 +105,10 @@ fn answer(address: &Uri, range: Option<&str>, meetings: &MeetingStore, recording
     let Some((file, kind)) = file_at(address, meetings, recordings) else { return nothing(StatusCode::NOT_FOUND) };
     let length = file.metadata().map_or(0, |it| it.len());
     let (status, part) = match asked(range, length) {
-        Asked::Whole if length <= PIECE => (StatusCode::OK, 0..length),
+        Asked::Whole if length <= MOST => (StatusCode::OK, 0..length),
         // Too long for one answer, so it is answered like "bytes=0-".
-        Asked::Whole => (StatusCode::PARTIAL_CONTENT, 0..PIECE),
-        Asked::Part(part) => (StatusCode::PARTIAL_CONTENT, part.start..part.end.min(part.start + PIECE)),
+        Asked::Whole => (StatusCode::PARTIAL_CONTENT, 0..MOST),
+        Asked::Part(part) => (StatusCode::PARTIAL_CONTENT, part.start..part.end.min(part.start + MOST)),
         Asked::Beyond => {
             let refused = Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE, format!("bytes */{length}"));
             return refused.body(vec![]).unwrap_or_else(|_| nothing(StatusCode::RANGE_NOT_SATISFIABLE));
@@ -139,6 +143,7 @@ mod tests {
     use super::*;
     use crate::meetings::Meeting;
     use crate::settings::{Meta, SettingsStore};
+    use crate::sound_file::{LONGEST, SAMPLE};
     use crate::test_dir::test_dir;
     use std::path::PathBuf;
 
@@ -217,23 +222,27 @@ mod tests {
     }
 
     #[test]
-    fn a_large_file_comes_in_pieces() {
-        let file: Vec<u8> = (0..PIECE as usize * 2 + 500).map(|i| (i % 251) as u8).collect();
-        let d = desk(&[("meeting.mp4", &file)]);
-        let video = format!("recording://localhost/{ID}/video");
-        let (mut got, mut answers) = (vec![], 0);
-        while got.len() < file.len() {
-            let (status, range, kind, bytes) = d.get(&video, Some(&format!("bytes={}-", got.len())));
-            assert_eq!((status, kind.as_deref()), (206, Some("video/mp4")));
-            assert_eq!(range, Some(format!("bytes {}-{}/{}", got.len(), got.len() + bytes.len() - 1, file.len())));
-            assert!(bytes.len() as u64 <= PIECE);
-            got.extend(bytes);
-            answers += 1;
+    fn a_range_is_answered_whole_because_webkit_never_asks_for_the_rest_of_it() {
+        // The sizes of all packets, at which an m4a begins: 4 bytes for each 1024 samples of the longest sound there is.
+        let table = (LONGEST / SAMPLE).div_ceil(1024) * 4;
+        let file: Vec<u8> = (0..table + 5000).map(|i| (i % 251) as u8).collect();
+        let d = desk(&[("sound.m4a", &file)]);
+        let (from, to) = (588, 588 + table as usize - 1);
+        let (status, range, _, bytes) = d.get(&sound(), Some(&format!("bytes={from}-{to}")));
+        assert_eq!((status, range), (206, Some(format!("bytes {from}-{to}/{}", file.len()))));
+        assert!(table > 4_000_000 && bytes == file[from..=to]);
+    }
+
+    #[test]
+    fn a_film_of_gigabytes_is_never_in_the_memory() {
+        let d = desk(&[("meeting.mp4", b"")]);
+        let length = 5_000_000_000;
+        // It takes no room on the disk.
+        File::options().write(true).open(d.dir.join("recordings").join(ID).join("meeting.mp4")).unwrap().set_len(length).unwrap();
+        for (range, from) in [(None, 0), (Some("bytes=0-"), 0), (Some("bytes=0-4999999999"), 0), (Some("bytes=4000000000-"), 4_000_000_000)] {
+            let (status, answered, _, bytes) = d.get(&format!("recording://localhost/{ID}/video"), range);
+            assert_eq!((status, answered, bytes.len() as u64), (206, Some(format!("bytes {from}-{}/{length}", from + MOST - 1)), MOST), "{range:?}");
         }
-        assert!(got == file && answers == 3);
-        // Also when the whole of it was asked for.
-        let (status, range, _, bytes) = d.get(&video, None);
-        assert_eq!((status, range, bytes.len() as u64), (206, Some(format!("bytes 0-{}/{}", PIECE - 1, file.len())), PIECE));
     }
 
     #[test]

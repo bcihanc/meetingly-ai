@@ -197,7 +197,7 @@ impl Recordings {
     }
 
     /// The ids come from the app, and also back from the page.
-    fn folder(&self, id: &str) -> Result<PathBuf, String> {
+    pub(crate) fn folder(&self, id: &str) -> Result<PathBuf, String> {
         let plain = (1..=100).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         if plain { Ok(self.dir.join(id)) } else { Err(t("This meeting could not be found.")) }
     }

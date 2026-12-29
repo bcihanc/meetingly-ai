@@ -135,7 +135,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
         </div>
         {stays && (
           <div className="flex items-start gap-1 px-2.5 py-1">
-            <p role="status" className="selectable min-w-0 flex-1 break-words text-[11px] text-amber-200">{stays}</p>
+            <p role="status" className="selectable min-w-0 flex-1 whitespace-pre-line break-words text-[11px] text-amber-200">{stays}</p>
             <button type="button" title={t("Close")} onClick={() => setStays(null)} className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white">
               <X className="h-3 w-3" />
             </button>

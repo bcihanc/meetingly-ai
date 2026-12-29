@@ -4,7 +4,7 @@
 use crate::disk::{self, JsonFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -208,6 +208,20 @@ impl MeetingStore {
         self.with_all(|archive| archive.meetings.iter().any(|m| m.id == id) || archive.unreadable.iter().any(|record| record["id"] == id))
     }
 
+    /// The names of damaged archives that were set aside and can still have a meeting that began at this time. One that was
+    /// written last before that cannot.
+    pub fn damaged_with(&self, start_time: f64) -> Vec<String> {
+        let (Some(dir), Some(name)) = (self.file.parent(), self.file.file_name()) else { return vec![] };
+        let written = |file: &Path| Some(std::fs::metadata(file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as f64);
+        let mut names: Vec<String> = disk::copies_set_aside(dir, &name.to_string_lossy())
+            .iter()
+            .filter(|file| written(file).is_none_or(|at| at >= start_time))
+            .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
+    }
+
     /// `quiet` writes without bumping updatedAt and is ignored by sync (used by sync itself to avoid echo loops).
     pub fn save(&self, mut meeting: Meeting, quiet: bool) {
         self.with_all(|archive| {
@@ -369,6 +383,21 @@ mod tests {
             assert_eq!(MeetingStore::new(file).take_set_aside(), None);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_damaged_archive_can_have_the_meetings_that_were_there_before_it() {
+        let dir = folder("damaged-with");
+        let file = dir.join("meetings.json");
+        let before = now_ms() - 60_000.0;
+        std::fs::write(&file, "[{").unwrap();
+        std::fs::write(dir.join("documents.json.damaged-2026-12-28-101500"), "[{").unwrap();
+        let store = MeetingStore::new(file);
+        let name = store.take_set_aside().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        disk::damaged_seen(&dir).unwrap();
+        assert_eq!(store.damaged_with(before), [name], "also when the user has closed the line about it");
+        assert_eq!(store.damaged_with(now_ms() + 60_000.0), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

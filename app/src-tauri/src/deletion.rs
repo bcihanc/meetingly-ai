@@ -8,7 +8,7 @@
 use crate::app::session_started;
 use crate::chat::ChatService;
 use crate::disk;
-use crate::i18n::t;
+use crate::i18n::{t, tv};
 use crate::meeting_questions::MeetingQuestions;
 use crate::meetings::{Meeting, MeetingStore};
 use crate::practice::PracticeService;
@@ -51,7 +51,10 @@ impl Deletion<'_> {
             return Err(t("This meeting is in your account too, and would come back from there. Delete it in the web dashboard, and it goes here as well."));
         }
 
-        let stays = self.autosave.delete_of(&m)?;
+        // An id that no folder can have is refused here, before anything of the meeting is gone.
+        self.recordings.folder(id)?;
+
+        let text_file = self.autosave.delete_of(&m, self.meetings)?;
         self.recordings.delete(id, What::All).await?;
         self.unfinished.forget(id).map_err(|e| {
             crate::warn!("session", "the copy of a meeting could not be deleted: {e}");
@@ -64,7 +67,10 @@ impl Deletion<'_> {
         if self.session.forget(id) {
             session_started(self.chat, self.suggestions);
         }
-        Ok(stays)
+        let damaged = self.meetings.damaged_with(m.start_time);
+        let copy = (!damaged.is_empty()).then(|| tv("A damaged list of meetings in the app's own folder can still have its words: {file}", &[("file", damaged.join(", "))]));
+        let stays: Vec<String> = [text_file, copy].into_iter().flatten().collect();
+        Ok((!stays.is_empty()).then(|| format!("{} {}", t("It is deleted."), stays.join("\n"))))
     }
 }
 
@@ -201,7 +207,9 @@ mod tests {
         std::fs::remove_dir_all(dir.join("meetings.json.tmp")).unwrap();
         let next = world_in(&dir);
         assert!(next.meetings.get(&m.id).is_some(), "it is in the list, where the user can reach it");
-        assert_eq!((next.delete(&m.id).await, next.meetings.get(&m.id), world_in(&dir).meetings.list().len()), (Ok(None), None, 0));
+        // The new run does not know who has deleted the text file, and says so.
+        assert!(next.delete(&m.id).await.unwrap().unwrap().contains("no longer where Meetingly wrote it"));
+        assert_eq!((next.meetings.get(&m.id), world_in(&dir).meetings.list().len()), (None, 0));
     }
 
     #[tokio::test]
@@ -286,6 +294,29 @@ mod tests {
         w.delete(&other.id).await.unwrap();
         w.ask(&main, "What was the name again?").await;
         assert!(main.requests().last().unwrap().contains("HAZELNUT") && w.meetings.get(&last.id).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_answer_names_a_damaged_archive_that_can_still_have_the_words() {
+        let dir = new_folder();
+        let w = world_in(&dir);
+        let [first, second] = [w.meeting("The price is forty, and we have until May to say yes.").await, w.meeting("The weather is nice today, and it stays like that.").await];
+        assert_eq!(w.delete(&first.id).await, Ok(None));
+        let name = "meetings.json.damaged-2026-12-28-101500";
+        std::fs::write(dir.join(name), "[{").unwrap();
+        let line = w.delete(&second.id).await.unwrap().unwrap();
+        assert!(line.starts_with("It is deleted.") && line.contains(name), "{line}");
+        assert!(dir.join(name).exists(), "it has other meetings too");
+    }
+
+    #[tokio::test]
+    async fn a_meeting_with_an_id_that_no_folder_can_have_is_refused_before_anything_is_gone() {
+        let dir = new_folder();
+        let w = world_in(&dir);
+        let m = w.meeting("The price is forty, and we have until May to say yes.").await;
+        w.meetings.save(Meeting { id: "../odd".into(), ..m.clone() }, true);
+        assert!(w.delete("../odd").await.is_err());
+        assert!(w.meetings.get("../odd").is_some() && Path::new(&m.text_file.unwrap().path).exists());
     }
 
     #[tokio::test]

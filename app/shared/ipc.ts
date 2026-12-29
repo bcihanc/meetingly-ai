@@ -140,8 +140,8 @@ export interface InvokeMap {
    */
   "meetings:report": (id: string) => void
   /**
-   * Deletes a meeting for good, with its recording and its text file. The answer is a line for the user when the text
-   * file stays. It is refused while the report is being written.
+   * Deletes a meeting for good, with its recording and its text file. The answer is a line for the user when something
+   * of it stays. It is refused while the report is being written, and without the feature "recordings", like the next one.
    */
   "meetings:delete": (id: string) => string | null
   /** "all" is picture and sound. The meeting stays. */

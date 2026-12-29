@@ -4,7 +4,7 @@ import type { MeetingLine, MeetingView as Meeting, PracticeFeedback } from "@sha
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
-import { useEvent, useSettings } from "@/lib/hooks"
+import { useEvent, useFeatures, useSettings } from "@/lib/hooks"
 import { meetingDuration, reportSections, reportText, transcriptText } from "@/lib/meetings"
 import { playedLine, soundOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
@@ -108,6 +108,8 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
     return () => observer.disconnect()
   }, [loaded, at])
 
+  // Deleting came with the recordings, and the app refuses it where they are not possible.
+  const canDelete = useFeatures().includes("recordings")
   const deleting = useDeleting(meeting, asking.shows(id) || asking.shows(""), onDeleted)
   const conversation = asking.shows(id)
   // An opened line is read first, also when there is an answer.
@@ -130,7 +132,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
             <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
               {(meeting.summary || meeting.feedback) && <CopyButton label={meeting.feedback ? t("Copy feedback") : t("Copy report")} text={() => reportText(meeting)} />}
               {meeting.lines.length > 0 && <CopyButton label={t("Copy transcript")} text={() => transcriptText(meeting)} />}
-              <DeleteButton deleting={deleting} />
+              {canDelete && <DeleteButton deleting={deleting} />}
             </div>
             {!answering && <DeleteChoices deleting={deleting} />}
           </div>

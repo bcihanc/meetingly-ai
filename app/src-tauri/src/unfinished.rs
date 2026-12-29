@@ -50,7 +50,7 @@ impl Unfinished {
 
     /// Whether a copy of this meeting could not be read and was set aside, now or at an earlier start.
     pub fn was_set_aside(&self, id: &str) -> bool {
-        disk::was_set_aside(&self.dir, &format!("{NAME}{id}.json"))
+        !disk::copies_set_aside(&self.dir, &format!("{NAME}{id}.json")).is_empty()
     }
 
     /// The meeting is being deleted, and with it every copy, also one that cannot be read: it has its words.
