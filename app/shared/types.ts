@@ -781,7 +781,9 @@ export interface MailDraft {
 export interface MailHandover {
   /** Its text stands in the new mail. Otherwise only the subject does. */
   whole: boolean
-  /** Its text is on the clipboard: it does not go along, or some mail programs cut it off. */
+  /** It is so long that some mail programs cut it off. */
+  mayBeCut: boolean
+  /** Its text is on the clipboard. So it is when it does not go along, and when it may be cut unless the clipboard has failed. */
   copied: boolean
   /** The guests are too many to go along. */
   withoutGuests: boolean

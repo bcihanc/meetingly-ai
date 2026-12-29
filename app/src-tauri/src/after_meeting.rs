@@ -109,10 +109,10 @@ impl AfterMeeting {
         let (link, is_whole, may_be_cut) = match mailto(draft) {
             MailLink::Whole(link) => (link, true, false),
             MailLink::WholeAndCopied(link) => (link, true, true),
-            MailLink::OnlySubject(link) => (link, false, true),
+            MailLink::OnlySubject(link) => (link, false, false),
         };
         // Before the mail program comes, so that its window is not without a text.
-        let is_copied = may_be_cut && self.desktop.copy(&draft.body);
+        let is_copied = (may_be_cut || !is_whole) && self.desktop.copy(&draft.body);
         if !is_whole && !is_copied {
             return Err(t("The mail is too long to hand over, and it could not be copied either. Select its text and copy it."));
         }
@@ -120,8 +120,8 @@ impl AfterMeeting {
             return Err(t("No mail program has opened it. Copy the text and paste it where you write your mails."));
         }
         let is_without_guests = addressed(&draft.to).is_none();
-        crate::info!("mail", "handed over: whole={is_whole} copied={is_copied} without guests={is_without_guests}");
-        Ok(json!({ "whole": is_whole, "copied": is_copied, "withoutGuests": is_without_guests }))
+        crate::info!("mail", "handed over: whole={is_whole} may be cut={may_be_cut} copied={is_copied} without guests={is_without_guests}");
+        Ok(json!({ "whole": is_whole, "mayBeCut": may_be_cut, "copied": is_copied, "withoutGuests": is_without_guests }))
     }
 
     /// Also for a dialog that is open.

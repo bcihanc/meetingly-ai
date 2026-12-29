@@ -66,13 +66,16 @@ describe("names that nobody has confirmed", () => {
 })
 
 describe("what the user has to do in the mail program", () => {
-  const handed = (whole: boolean, copied: boolean, withoutGuests = false) => restOfMail({ whole, copied, withoutGuests })
+  const handed = (whole: boolean, copied: boolean, withoutGuests = false) => restOfMail({ whole, mayBeCut: whole && copied, copied, withoutGuests })
   it("is nothing when all has gone along", () => {
     expect(handed(true, false)).toBeNull()
   })
   it("is to paste a text that did not go along, and one that was cut off", () => {
     expect(handed(false, true)).toMatch(/too long to go along/)
     expect(handed(true, true)).toMatch(/has cut it off, paste it/)
+  })
+  it("is to look at the mail when a long one could not be copied", () => {
+    expect(restOfMail({ whole: true, mayBeCut: true, copied: false, withoutGuests: false })).toMatch(/could not be copied.*is complete/)
   })
   it("is to add the guests when they were too many", () => {
     expect(handed(true, false, true)).toMatch(/^The guests are too many/)

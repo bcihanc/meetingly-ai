@@ -456,6 +456,7 @@
  "The text does not fit the model's context size ({status}). Give the model a larger context size.": "Metin, modelin bağlam boyutuna sığmadı ({status}). Modelin bağlam boyutunu büyütün.",
  "The system refused access.": "Sistem erişime izin vermedi.",
  "The text file of a private or discarded meeting could not be deleted: {file}": "Özel veya sildiğiniz bir toplantının metin dosyası silinemedi: {file}",
+ "The text could not be copied onto the clipboard. Look whether the mail is complete.": "Metin panoya kopyalanamadı. E-postanın eksiksiz olup olmadığına bakın.",
  "The text is also on the clipboard. If your mail program has cut it off, paste it.": "Metin panoya da kopyalandı. E-posta uygulamanız metni yarıda kestiyse yapıştırın.",
  "The text is too long to go along. It is on the clipboard: paste it into the mail.": "Metin, e-posta uygulamasına aktarılamayacak kadar uzun. Panoya kopyalandı, açılan e-postaya yapıştırın.",
  "The text of this file is too long. Split it into smaller files.": "Bu dosyanın metni çok uzun. Daha küçük dosyalara bölün.",

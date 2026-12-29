@@ -252,7 +252,7 @@ let cancelAsk = null
 let pending = null
 // What is done with a report. A mail takes 1.5 seconds, and each one says how many there were before. For the other answers:
 // window.mock.set("after:mail", () => { throw new Error("…") }), and for a mail that is not sure
-// to go along whole, window.mock.set("after:open-mail", { whole: true, copied: true, withoutGuests: false }).
+// to go along whole, window.mock.set("after:open-mail", { whole: true, mayBeCut: true, copied: true, withoutGuests: false }).
 // window.mock.set("after:reminders", () => { throw new Error("…") }) for a permission that was refused, and
 // window.mock.set("after:pdf", false) for a dialog that was closed.
 let mailsWritten = 0
@@ -321,7 +321,7 @@ const answers = {
     }),
   "after:pdf": () => new Promise((resolve) => setTimeout(() => resolve(true), 1500)),
   "after:mail": (id) => new Promise((resolve) => setTimeout(() => resolve(mailAbout(stored(id))), 1500)),
-  "after:open-mail": { whole: true, copied: false, withoutGuests: false },
+  "after:open-mail": { whole: true, mayBeCut: false, copied: false, withoutGuests: false },
   "after:reminders": (id, tasks) => {
     const m = stored(id)
     const added = m.summary.actionItems.flatMap((task, i) => (tasks.includes(task) && !m.reminded.includes(i) ? [i] : []))

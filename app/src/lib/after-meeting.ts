@@ -59,10 +59,11 @@ export function unconfirmed({ draft }: Mail, people: MeetingPerson[]): string[] 
 }
 
 /** What the user has to do in the mail program themselves. Null when everything has gone along. */
-export function restOfMail({ whole, copied, withoutGuests }: MailHandover): string | null {
+export function restOfMail({ whole, mayBeCut, copied, withoutGuests }: MailHandover): string | null {
   const lines = [
     !whole && t("The text is too long to go along. It is on the clipboard: paste it into the mail."),
-    whole && copied && t("The text is also on the clipboard. If your mail program has cut it off, paste it."),
+    mayBeCut && copied && t("The text is also on the clipboard. If your mail program has cut it off, paste it."),
+    mayBeCut && !copied && t("The text could not be copied onto the clipboard. Look whether the mail is complete."),
     withoutGuests && t("The guests are too many to go along. Add them to the mail yourself.")
   ].filter(Boolean)
   return lines.join(" ") || null

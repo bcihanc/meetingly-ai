@@ -431,6 +431,7 @@
  "The system refused access.",
  "The tasks are in the list “Meetingly” of the Reminders app.",
  "The tasks could not be added to the Reminders app.",
+ "The text could not be copied onto the clipboard. Look whether the mail is complete.",
  "The text does not fit the model's context size ({status}). Give the model a larger context size.",
  "The text file of a private or discarded meeting could not be deleted: {file}",
  "The text is also on the clipboard. If your mail program has cut it off, paste it.",

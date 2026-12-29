@@ -169,8 +169,8 @@ async fn a_draft_that_fails_says_why() {
     assert!(!error.contains("Bütçe"), "{error}");
 }
 
-fn handed(whole: bool, copied: bool, without_guests: bool) -> Result<Value, String> {
-    Ok(json!({ "whole": whole, "copied": copied, "withoutGuests": without_guests }))
+fn handed(whole: bool, may_be_cut: bool, copied: bool) -> Result<Value, String> {
+    Ok(json!({ "whole": whole, "mayBeCut": may_be_cut, "copied": copied, "withoutGuests": false }))
 }
 
 #[tokio::test]
@@ -179,11 +179,11 @@ async fn a_mail_goes_along_whole_and_a_long_one_onto_the_clipboard_as_well() {
     assert_eq!(w.after.open_mail("m", "Bütçe", "Merhaba").await, handed(true, false, false));
     assert_eq!(w.desktop.done(), ["open mailto:?subject=B%C3%BCt%C3%A7e&body=Merhaba"], "the clipboard of the user stays");
     let long = "Merhaba uzun metin ".repeat(100);
-    assert_eq!(w.after.open_mail("m", "Bütçe", &long).await, handed(true, true, false));
+    assert_eq!(w.after.open_mail("m", "Bütçe", &long).await, handed(true, true, true));
     let done = w.desktop.done();
     assert!(done[0] == format!("copy {long}") && done[1].starts_with("open mailto:?subject=B%C3%BCt%C3%A7e&body=Merhaba%20uzun"), "first the clipboard: {done:?}");
     let very_long = long.repeat(5);
-    assert_eq!(w.after.open_mail("m", "Bütçe", &very_long).await, handed(false, true, false));
+    assert_eq!(w.after.open_mail("m", "Bütçe", &very_long).await, handed(false, false, true));
     assert_eq!(w.desktop.done(), [format!("copy {very_long}"), "open mailto:?subject=B%C3%BCt%C3%A7e".into()]);
 
     // The guests, once a meeting has any. Too many for a link are left out, and the page says so.
@@ -194,6 +194,14 @@ async fn a_mail_goes_along_whole_and_a_long_one_onto_the_clipboard_as_well() {
         assert_eq!(w.after.open(&draft(body, 200)).await.unwrap()["withoutGuests"], true);
         assert!(w.desktop.done().pop().unwrap().starts_with("open mailto:?subject="));
     }
+}
+
+/// The mail program can have cut it off, and then the user has the rest nowhere but in the draft.
+#[tokio::test]
+async fn a_long_mail_goes_along_without_the_clipboard_and_the_page_hears_of_it() {
+    let w = world_with(MadeUpDesktop { has_no_clipboard: true, ..Default::default() }, MadeUpReminders::with(Access::Connected), None);
+    assert_eq!(w.after.open_mail("m", "Bütçe", &"a".repeat(3000)).await, handed(true, true, false));
+    assert!(w.desktop.done()[1].starts_with("open mailto:"));
 }
 
 #[tokio::test]
@@ -371,7 +379,7 @@ async fn the_log_holds_no_word_of_a_report_a_mail_or_a_file() {
     failed("after:reminders", w.after.add_reminders("m", &["PEKMEZ iç".into()]).await.unwrap_err());
 
     let lines = crate::logger::lines();
-    for (scope, about) in [("[pdf]", "saved, 4 bytes"), ("[pdf]", "could not be saved"), ("[mail]", "a draft of"), ("[mail]", "no draft: HTTP 400"), ("[mail]", "wrote no text"), ("[mail]", "whole=true copied=false"), ("[mail]", "whole=true copied=true"), ("[mail]", "whole=false copied=true"), ("[reminders]", "2 task(s) added"), ("[ipc]", "after:reminders")] {
+    for (scope, about) in [("[pdf]", "saved, 4 bytes"), ("[pdf]", "could not be saved"), ("[mail]", "a draft of"), ("[mail]", "no draft: HTTP 400"), ("[mail]", "wrote no text"), ("[mail]", "whole=true may be cut=false"), ("[mail]", "whole=true may be cut=true copied=true"), ("[mail]", "whole=false may be cut=false copied=true"), ("[reminders]", "2 task(s) added"), ("[ipc]", "after:reminders")] {
         assert!(lines.iter().any(|l| l.contains(scope) && l.contains(about)), "nothing was logged about {scope} {about}");
     }
     let told: Vec<_> = lines.iter().filter(|l| l.to_lowercase().contains("pekmez")).collect();

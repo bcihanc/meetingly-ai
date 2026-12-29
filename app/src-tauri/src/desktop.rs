@@ -53,6 +53,7 @@ pub(crate) mod tests {
         /// Where the user wants the file. None: they press Cancel.
         pub place: Option<PathBuf>,
         pub is_broken: bool,
+        pub has_no_clipboard: bool,
     }
 
     impl MadeUp {
@@ -70,7 +71,7 @@ pub(crate) mod tests {
 
         fn copy(&self, text: &str) -> bool {
             self.done.lock().unwrap().push(format!("copy {text}"));
-            !self.is_broken
+            !self.is_broken && !self.has_no_clipboard
         }
 
         async fn place_for_pdf(&self, name: &str) -> Option<Option<PathBuf>> {

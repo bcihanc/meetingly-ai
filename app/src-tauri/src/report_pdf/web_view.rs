@@ -18,8 +18,10 @@ use objc2_foundation::{NSError, NSObject, NSPoint, NSRect, NSSize, NSString, NSU
 use objc2_web_kit::{WKNavigation, WKNavigationDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -38,6 +40,8 @@ mod code {
     pub const WEB_VIEW_DIED: i32 = 4;
     pub const NOT_PRINTED: i32 = 5;
     pub const TOO_LONG: i32 = 6;
+    /// The app has gone.
+    pub const NOBODY_WAITS: i32 = 7;
 }
 
 pub struct WebPrinter;
@@ -48,7 +52,8 @@ impl Printer for WebPrinter {
         let app = std::env::current_exe().ok()?;
         let folder = PrintFolder::new(&std::env::temp_dir()).inspect_err(|e| crate::warn!("pdf", "no folder for it: {e}")).ok()?;
         let file = folder.0.join("report.pdf");
-        let input = serde_json::to_vec(&(title, html)).ok()?;
+        // One line: JSON has no other line breaks than this.
+        let input = [&serde_json::to_vec(&(title, html)).ok()?[..], b"\n"].concat();
         let within = crate::smoke::pdf_ms("IGPT_SMOKE_PDF_WAIT").unwrap_or(DONE_WITHIN);
         print_apart(worker_command(&app, &file), input, within).await.inspect_err(|why| crate::warn!("pdf", "not printed: {why}")).ok()?;
         let pdf = std::fs::read(&file).inspect_err(|e| crate::warn!("pdf", "it is not there: {e}")).ok()?;
@@ -63,12 +68,15 @@ fn worker_command(app: &Path, file: &Path) -> Command {
     command
 }
 
-/// Whether the process has done it, or how it has ended. It is killed when it takes too long.
+/// Whether the process has done it, or how it has ended. It is killed when it takes too long. Its input stays open until then:
+/// the end of it tells the process that the app has gone.
 async fn print_apart(mut command: Command, input: Vec<u8>, within: Duration) -> Result<(), String> {
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     let work = async {
         let mut child = command.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
+        // `wait` would close it.
+        let mut stdin = child.stdin.take();
+        if let Some(stdin) = &mut stdin {
             // One that ends before it has read everything says why with its code.
             let _ = stdin.write_all(&input).await;
         }
@@ -114,11 +122,20 @@ pub fn remove_left_behind(dir: &Path) {
     }
 }
 
-/// The `--print-pdf <file>` process: title and HTML on stdin, the PDF in the file. Nothing of the app is started. AppKit keeps
-/// neither the window nor whom it tells, so nothing here is ever freed: the end of the process does that.
+/// The `--print-pdf <file>` process: title and HTML in one line on stdin, the PDF in the file. Nothing of the app is started.
+/// AppKit keeps neither the window nor whom it tells, so nothing here is ever freed: the end of the process does that.
 pub fn worker(file: &str) -> ! {
-    let Ok((title, html)) = serde_json::from_reader::<_, (String, String)>(std::io::stdin().lock()) else { end(code::NO_INPUT) };
-    // Also when the app has gone meanwhile.
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let Ok((title, html)) = serde_json::from_str::<(String, String)>(&line) else { end(code::NO_INPUT) };
+    // Nothing more comes. When the input ends, the app has quit or was killed, and nobody reads the file or takes it away.
+    let folder = Path::new(file).parent().map(Path::to_path_buf);
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().lock().read_to_end(&mut vec![]);
+        let _ending = ENDING.lock();
+        folder.iter().for_each(|folder| take_away(folder));
+        exit_now(code::NOBODY_WAITS)
+    });
     std::thread::spawn(|| {
         std::thread::sleep(DONE_WITHIN);
         end(code::TOO_LONG)
@@ -147,8 +164,27 @@ pub fn worker(file: &str) -> ! {
     end(code::NOT_PRINTED)
 }
 
-/// At once, without what `exit` still takes down while the threads of AppKit and WebKit run.
+/// Held by whoever ends the process, so that nobody else ends it before the file is away.
+static ENDING: Mutex<()> = Mutex::new(());
+
 fn end(code: i32) -> ! {
+    let _ending = ENDING.lock();
+    exit_now(code)
+}
+
+/// Removes the folder of a document that nobody waits for, while AppKit may still write into it. Only one that the app has made:
+/// somebody can start this process by hand, with a file of their own.
+fn take_away(folder: &Path) {
+    let is_ours = folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with(FOLDER));
+    for _ in 0..10 {
+        if !is_ours || std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            return;
+        }
+    }
+}
+
+/// At once, without what `exit` still takes down while the threads of AppKit and WebKit run.
+fn exit_now(code: i32) -> ! {
     unsafe extern "C" {
         fn _exit(code: i32) -> !;
     }
@@ -284,19 +320,40 @@ mod tests {
     async fn shell(script: &str, within: u64) -> Result<(), String> {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
-        print_apart(command, vec![b'x'; 300_000], Duration::from_millis(within)).await
+        let line = [&vec![b'x'; 300_000][..], b"\n"].concat();
+        print_apart(command, line, Duration::from_millis(within)).await
     }
 
     /// WebKit and AppKit can crash or hang while they print. The app goes on, whatever becomes of their process.
     #[tokio::test]
     async fn a_printer_that_crashes_or_hangs_costs_only_its_pdf() {
-        assert_eq!(shell("cat > /dev/null", 5000).await, Ok(()));
+        assert_eq!(shell("head -n 1 > /dev/null", 5000).await, Ok(()));
         assert!(shell("kill -SEGV $$", 5000).await.unwrap_err().contains("signal"));
         assert!(shell("exit 4", 5000).await.unwrap_err().contains('4'), "also without reading what it gets");
         let began = std::time::Instant::now();
-        assert_eq!(shell("cat > /dev/null; sleep 20", 100).await, Err("it took too long".into()));
+        assert_eq!(shell("head -n 1 > /dev/null; sleep 20", 100).await, Err("it took too long".into()));
         assert!(began.elapsed() < Duration::from_secs(2));
         assert!(print_apart(Command::new("/gone"), vec![], DONE_WITHIN).await.is_err());
+    }
+
+    /// The end of its input is how the process hears that the app has gone, so it must not end while the app waits.
+    #[tokio::test]
+    async fn the_input_of_the_printer_stays_open_while_somebody_waits() {
+        let still_reads = "exec 3<&0; cat <&3 > /dev/null & reader=$!; sleep 0.3; kill $reader";
+        assert_eq!(shell(still_reads, 5000).await, Ok(()));
+    }
+
+    #[test]
+    fn a_document_that_nobody_waits_for_goes_and_no_folder_of_somebody_else() {
+        let dir = crate::test_dir::test_dir("print-left");
+        let (ours, theirs) = (dir.join("meetingly-pdf-1"), dir.join("Documents"));
+        for folder in [&ours, &theirs] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("report.pdf"), "private").unwrap();
+            take_away(folder);
+        }
+        assert_eq!((ours.exists(), theirs.join("report.pdf").exists()), (false, true));
+        take_away(&ours);
     }
 
     #[test]
