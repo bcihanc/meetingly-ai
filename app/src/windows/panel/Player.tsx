@@ -13,8 +13,9 @@ const STEP = 5
 /**
  * The recording of an opened meeting at `src`, or null without one. It stops when the user goes to another tab or closes the
  * panel, and by itself when its page goes. While the app listens nothing plays, because the app would record it.
+ * `onBroken` is called when it cannot be played and there is another file to take its place.
  */
-export function usePlayer(src: string | null) {
+export function usePlayer(src: string | null, onBroken: (() => void) | null = null) {
   const element = useRef<HTMLVideoElement>(null)
   // Where to go as soon as the sound is there.
   const wanted = useRef<number | null>(null)
@@ -91,6 +92,8 @@ export function usePlayer(src: string | null) {
       if (wanted.current === null) setTime(e.currentTarget.currentTime)
     },
     onError: () => {
+      // The other one goes on where this one was, so it matters whether this one was playing.
+      if (onBroken) return onBroken()
       setFailed(true)
       setPlaying(false)
     }
@@ -115,10 +118,10 @@ export function usePlayer(src: string | null) {
 }
 
 /**
- * The controls, below the picture when there is one. `onMove` is called with the place where the user starts the recording,
- * or goes to in it.
+ * The controls, below the picture when there is one. `lost`: there is one, and it cannot be shown. `onMove` is called with
+ * the place where the user starts the recording, or goes to in it.
  */
-export function Player({ player, picture, onMove }: { player: ReturnType<typeof usePlayer>; picture: boolean; onMove: (seconds: number) => void }) {
+export function Player({ player, picture, lost, onMove }: { player: ReturnType<typeof usePlayer>; picture: boolean; lost: boolean; onMove: (seconds: number) => void }) {
   const { media, playing, time, length, speed, failed, listening } = player
   const end = length ?? 0
   const go = (seconds: number) => {
@@ -173,6 +176,7 @@ export function Player({ player, picture, onMove }: { player: ReturnType<typeof 
       ) : (
         failed && <p role="alert" className="text-[10.5px] leading-snug text-rose-300">{t("The recording could not be played.")}</p>
       )}
+      {lost && !failed && <p role="status" className="text-[10.5px] leading-snug text-amber-200">{t("The picture could not be shown. Only the sound can be played.")}</p>}
     </div>
   )
 }

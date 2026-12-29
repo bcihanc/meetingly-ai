@@ -74,12 +74,22 @@ const both = { sound: true, video: true, parts: false, notice: null, bytes: 1_20
 describe("playedOf", () => {
   const played = (more: object) => playedOf(meeting({ id: "m", recording: { ...both, ...more } }))
   it("is the picture when there is one, because the sound is in it", () => {
-    expect(played({})).toEqual({ src: "recording://localhost/m/video?bytes=1200000000", picture: true })
+    expect(played({})).toEqual({ src: "recording://localhost/m/video?bytes=1200000000", picture: true, lost: false })
     // Recordings are not kept, and the picture was asked for.
     expect(played({ sound: false })?.picture).toBe(true)
   })
   it("is the sound as long as the picture is not put together", () => {
-    expect(played({ video: false, parts: true })).toEqual({ src: "recording://localhost/m/sound?bytes=1200000000", picture: false })
+    expect(played({ video: false, parts: true })).toEqual({ src: "recording://localhost/m/sound?bytes=1200000000", picture: false, lost: false })
+  })
+  it("is the sound when the page could not play the film, and says that the picture is missing", () => {
+    const film = "recording://localhost/m/video?bytes=1200000000"
+    const sound = "recording://localhost/m/sound?bytes=1200000000"
+    expect(playedOf(meeting({ recording: both }), film)).toEqual({ src: sound, picture: false, lost: true })
+    // Recordings are not kept, so there is only the film. Its own error is told then.
+    expect(playedOf(meeting({ recording: { ...both, sound: false } }), film)).toEqual({ src: film, picture: true, lost: false })
+    // That was another film, or it has been deleted since.
+    expect(playedOf(meeting({ recording: both }), film.replace("/m/", "/other/"))?.src).toBe(film)
+    expect(playedOf(meeting({ recording: { ...both, video: false } }), film)).toEqual({ src: sound, picture: false, lost: false })
   })
   it("is nothing when nothing can be played", () => {
     expect(played({ video: false, sound: false, parts: true })).toBeNull()

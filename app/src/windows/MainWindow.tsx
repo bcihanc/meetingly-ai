@@ -7,7 +7,7 @@ import { useElapsed, useEvent, useFitWindow, useNotices, useSessionState, useSet
 import type { PanelTab, UpdateState } from "@shared/types"
 import { Button } from "@/components/ui/button"
 import { Dot } from "@/components/ui/badge"
-import { ASK_MS, pressDiscard, pressPicture, tooSoon, type Asking } from "@/lib/toolbar"
+import { ASK_MS, pressDiscard, pressPicture, tooSoon, toolbarLine, type Asking } from "@/lib/toolbar"
 import { cn } from "@/lib/utils"
 
 /** The always-on-top toolbar. Everything else hangs off it. */
@@ -98,12 +98,18 @@ export function MainWindow() {
 
   // Pictures of the call's window are only there where the app says how it stands with them.
   const picturePressed = useRef(0)
+  // From the press until there is a picture, or no session any more.
+  const [asksForPicture, setAsksForPicture] = useState(false)
   const picture = () => {
     const press = pressPicture(session.screen, picturePressed.current, performance.now())
     if (!press) return
     picturePressed.current = performance.now()
+    setAsksForPicture(press === "screen:start")
     void run(() => api.invoke(press))
   }
+  useEffect(() => {
+    if (session.screen === "on" || session.status === "idle") setAsksForPicture(false)
+  }, [session.screen, session.status])
   const pictureTitle = session.screen === "on" ? t("Stop recording the call’s window") : session.screen === "starting" ? t("Looking for the call’s window. Press to leave it.") : t("Record the call’s window")
 
   const finishing = Boolean(session.finishing)
@@ -111,8 +117,7 @@ export function MainWindow() {
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
 
-  // A meeting that nobody hears is worse than one without its sound, and that is worse than a missing text file or picture.
-  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.recording ?? notices.textFile ?? notices.screen ?? notices.damaged ?? updateNotice
+  const line = toolbarLine(notices, { error, session: session.notice, update: updateNotice }, asksForPicture)
   const closes = line === notices.sound ? "sound" : line === notices.recording ? "recording" : line === notices.screen ? "screen" : line === notices.damaged ? "damaged" : null
 
   return (

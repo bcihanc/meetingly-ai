@@ -35,8 +35,14 @@ export function clock(seconds: number): string {
   return h ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`
 }
 
-/** What an opened meeting plays: its picture, which has the sound in it, or the sound alone. */
-export function playedOf({ id, recording }: MeetingView): { src: string; picture: boolean } | null {
-  if (!recording || !(recording.video || recording.sound)) return null
-  return { src: recordingAddress(id, recording.video ? "video" : "sound", recording.bytes), picture: recording.video }
+/**
+ * What an opened meeting plays: its picture, which has the sound in it, or the sound alone. `broken` is the address of a
+ * film that the page could not play. The sound beside it takes its place, and the picture is `lost`.
+ */
+export function playedOf({ id, recording }: MeetingView, broken: string | null = null): { src: string; picture: boolean; lost: boolean } | null {
+  if (!recording) return null
+  const film = recording.video ? recordingAddress(id, "video", recording.bytes) : null
+  const lost = film !== null && film === broken && recording.sound
+  if (film && !lost) return { src: film, picture: true, lost }
+  return recording.sound ? { src: recordingAddress(id, "sound", recording.bytes), picture: false, lost } : null
 }

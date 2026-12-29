@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { pressDiscard, pressPicture, tooSoon, type Asking } from "../src/lib/toolbar"
+import { pressDiscard, pressPicture, tooSoon, toolbarLine, type Asking } from "../src/lib/toolbar"
 
 /** Presses the X at these moments, in ms, and says at which of them the session was discarded. */
 function presses(at: number[], heard = true): number[] {
@@ -66,5 +66,23 @@ describe("a press right after the buttons have moved", () => {
 
   it("always hides the windows and quits: somebody who shares the screen cannot wait", () => {
     expect(ignored("always")).toEqual([false, false, false, false, false, false])
+  })
+})
+
+describe("the line under the toolbar", () => {
+  const notices = { storage: "not saved", screen: "macOS does not let Meetingly record the screen.", damaged: "damaged" }
+
+  it("is the most important one", () => {
+    expect(toolbarLine(notices, {}, false)).toBe("not saved")
+    expect(toolbarLine(notices, { error: "an error" }, false)).toBe("an error")
+    expect(toolbarLine({ ...notices, storage: undefined }, { session: "reconnecting" }, false)).toBe("reconnecting")
+    expect(toolbarLine({ ...notices, storage: undefined }, { update: "an update" }, false)).toBe(notices.screen)
+    expect(toolbarLine({}, { update: "an update" }, false)).toBe("an update")
+    expect(toolbarLine({}, {}, false)).toBeNull()
+  })
+
+  it("says first why there is no picture when the user has just asked for one", () => {
+    expect(toolbarLine(notices, { error: "an error", session: "reconnecting" }, true)).toBe(notices.screen)
+    expect(toolbarLine({ ...notices, screen: undefined }, {}, true)).toBe("not saved")
   })
 })

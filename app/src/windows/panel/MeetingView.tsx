@@ -74,8 +74,10 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
     return true
   }
 
-  const played = meeting ? playedOf(meeting) : null
-  const player = usePlayer(played?.src ?? null)
+  // The address of a film that could not be played.
+  const [broken, setBroken] = useState<string | null>(null)
+  const played = meeting ? playedOf(meeting, broken) : null
+  const player = usePlayer(played?.src ?? null, played?.picture && meeting?.recording?.sound ? () => setBroken(played.src) : null)
   const heard = meeting && (player.playing || player.time > 0) ? playedLine(meeting.lines, player.time) : null
   const follow = (seconds: number) => {
     follows.current = true
@@ -128,7 +130,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           <div className="min-w-0 flex-1 pt-0.5">
             <h2 className="selectable truncate text-[12.5px] font-semibold text-white" title={meeting.title}>{meeting.title || t("Untitled meeting")}</h2>
             <p className="text-[10.5px] text-white/40">{formatDate(meeting.startTime)} · {meetingDuration(meeting.duration)}</p>
-            {played && <Player player={player} picture={played.picture} onMove={follow} />}
+            {played && <Player player={player} picture={played.picture} lost={played.lost} onMove={follow} />}
             {meeting.recording?.notice && <p className="mt-1 break-words text-[10.5px] leading-snug text-white/50">{meeting.recording.notice}</p>}
             <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
               {(meeting.summary || meeting.feedback) && <CopyButton label={meeting.feedback ? t("Copy feedback") : t("Copy report")} text={() => reportText(meeting)} />}

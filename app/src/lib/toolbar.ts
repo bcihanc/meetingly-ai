@@ -1,4 +1,4 @@
-import type { SessionState } from "@shared/types"
+import type { Notices, SessionState } from "@shared/types"
 
 /** The question on the toolbar's X, "Discard?": when it was first asked, and the last press on it. In ms of one clock. */
 export interface Asking {
@@ -40,4 +40,15 @@ export function pressPicture(picture: SessionState["screen"], pressed: number, n
  */
 export function tooSoon(moved: number, button: string | undefined, now: number): boolean {
   return button !== "always" && now - moved < (button === "listen" ? AFTER_SESSION_MS : DOUBLE_CLICK_MS)
+}
+
+/**
+ * The one line under the toolbar. A meeting that nobody hears is worse than one without its sound, and that is worse than a
+ * missing text file or picture. But when the user has just asked for a picture, why there is none comes first: without
+ * that the button would only go back, and nobody would know why.
+ */
+export function toolbarLine(notices: Notices, other: { error?: string | null; session?: string | null; update?: string | null }, asksForPicture: boolean): string | null {
+  const { shortcut, storage, sound, recording, textFile, screen, damaged } = notices
+  const lines = [asksForPicture ? screen : null, other.error, shortcut, storage, other.session, sound, recording, textFile, screen, damaged, other.update]
+  return lines.find((line) => line != null) ?? null
 }

@@ -98,7 +98,7 @@ const stored = (id) => meetings.find((m) => m.id === id)
 const item = ({ summary, feedback, reportError, lines, recording, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
 // line. It is always muted. window.mock.failSound = true makes the next one fail, and window.mock.film is the address of a film
-// for the meeting that has a picture.
+// for the meeting that has a picture ("data:video/mp4;base64,AAAA" is one that cannot be played).
 const tones = {}
 const toneOf = (address) => {
   const id = new URL(address.replace("recording:", "http:")).pathname.split("/")[1]
