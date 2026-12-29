@@ -5,8 +5,12 @@
 //! That waits until nobody needs the sound any more. Only then is it clear whether it stays, and so whether it may be in
 //! the film. The parts go when the film is complete and on the disk. What fails is tried again at the next start, three
 //! times in all. Then the parts stay as they are, and the meeting's page says so.
+//!
+//! The film gets its name in the last step. So a folder that has it needs nothing else, and parts beside it are what a kill
+//! or a failed deletion has left. No meeting gets another part after its film: that is made when the session is over, and
+//! no session goes on later.
 
-use super::{is_there, new_file, remove, Recordings, Shared, Stage, KEEPS_FREE, PACKED, VIDEO};
+use super::{is_there, new_file, remove, remove_files, Recordings, Shared, Stage, PACKED, VIDEO};
 use crate::disk;
 use crate::i18n::t;
 use futures_util::future::BoxFuture;
@@ -17,17 +21,20 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 const PART: &str = "picture-";
-/// The film, until it is complete.
+/// The film, until it is complete. Meanwhile film/join.rs and AVFoundation have files beside it, whose names begin like
+/// this too.
 const JOINING: &str = "meeting.tmp.mp4";
+const HALF: &str = "meeting.tmp.";
 /// How often it was tried.
 const TRIES: &str = "picture.tries";
 const MOST_TRIES: u32 = 3;
 /// The picture ends while there is still so much room on the disk. The sound goes on for hours in it, and the film needs
-/// as much room as the parts.
+/// as much room as the parts. It is also left free when a film is made: another meeting can be going on.
 const PICTURE_KEEPS_FREE: u64 = 1024 * 1024 * 1024;
 
-/// Makes a film (the last one) of these parts, each with its place in ms, and of the sound (film/join.rs).
-pub(crate) type Join = Arc<dyn Fn(Vec<(u64, PathBuf)>, Option<PathBuf>, PathBuf) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+/// Makes a film (the last one) of these parts, each with its place in ms, and of the sound (film/join.rs). False when there
+/// is nothing to see in any part, and so no film.
+pub(crate) type Join = Arc<dyn Fn(Vec<(u64, PathBuf)>, Option<PathBuf>, PathBuf) -> BoxFuture<'static, Result<bool, String>> + Send + Sync>;
 
 pub(super) fn join_parts() -> Join {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -45,25 +52,37 @@ pub(super) enum Film {
     Failed,
 }
 
+fn part_name(from: u64) -> String {
+    format!("{PART}{from:09}.mp4")
+}
+
 /// Where a part goes that begins at this moment of the meeting.
 pub(super) fn part_at(folder: &Path, from: u64) -> PathBuf {
-    folder.join(format!("{PART}{from:09}.mp4"))
+    folder.join(part_name(from))
+}
+
+/// Where the part with this name begins. None for every other file, also for a copy that the user has made.
+fn place_of(name: &str) -> Option<u64> {
+    let place = name.strip_prefix(PART)?.strip_suffix(".mp4")?.parse().ok()?;
+    (part_name(place) == name).then_some(place)
+}
+
+/// Whether this is a name that the app gives to something of the picture.
+pub(super) fn is_of_picture(name: &str) -> bool {
+    [VIDEO, TRIES].contains(&name) || name.starts_with(HALF) || place_of(name).is_some()
 }
 
 /// The parts that are there, each with its place in ms, in order.
 pub(super) fn parts_in(folder: &Path) -> Vec<(u64, PathBuf)> {
-    let place = |name: &str| name.strip_prefix(PART)?.strip_suffix(".mp4")?.parse().ok();
     let files = fs::read_dir(folder).into_iter().flatten().flatten();
-    let mut parts: Vec<_> = files.filter_map(|file| Some((place(&file.file_name().to_string_lossy())?, file.path()))).filter(|(_, file)| is_there(file)).collect();
+    let mut parts: Vec<_> = files.filter_map(|file| Some((place_of(&file.file_name().to_string_lossy())?, file.path()))).filter(|(_, file)| is_there(file)).collect();
     parts.sort();
     parts
 }
 
 /// Deletes everything that belongs to the picture, but the film when it `stays`.
 pub(super) fn remove_pictures(folder: &Path, film_stays: bool) -> std::io::Result<()> {
-    let goes = |name: &str| !name.starts_with("sound.") && !name.ends_with(".open") && !(film_stays && name == VIDEO);
-    let files = fs::read_dir(folder).into_iter().flatten().flatten();
-    files.filter(|file| goes(&file.file_name().to_string_lossy())).try_for_each(|file| remove(&file.path()))
+    remove_files(folder, |name| is_of_picture(name) && !(film_stays && name == VIDEO))
 }
 
 fn tries(folder: &Path) -> u32 {
@@ -102,7 +121,7 @@ impl Recordings {
 
     /// For the page of a stored meeting whose picture is not put together. None when there is no such picture.
     pub(super) fn about_picture(&self, id: &str, folder: &Path) -> Option<String> {
-        if parts_in(folder).is_empty() {
+        if parts_in(folder).is_empty() || is_there(&folder.join(VIDEO)) {
             return None;
         }
         let film = self.shared.status.lock().unwrap().films.get(id).copied();
@@ -120,15 +139,16 @@ impl Recordings {
     pub async fn join(&self, id: &str) -> Result<(), String> {
         let folder = self.folder(id)?;
         self.closed(id).await?;
-        if parts_in(&folder).is_empty() || is_waited_for(&folder) || tries(&folder) >= MOST_TRIES {
-            return Ok(());
-        }
         {
             let mut status = self.shared.status.lock().unwrap();
             if status.films.contains_key(id) {
                 return Ok(());
             }
             status.films.insert(id.into(), Film::Joining(tries(&folder)));
+        }
+        if self.clear(&folder) || parts_in(&folder).is_empty() || is_waited_for(&folder) || tries(&folder) >= MOST_TRIES {
+            self.shared.film(id, None);
+            return Ok(());
         }
         self.shared.changed();
         let joined = self.try_join(id, &folder).await;
@@ -141,6 +161,18 @@ impl Recordings {
         joined.map(|_| ())
     }
 
+    /// Deletes what a run that was killed, or a deletion that failed, has left: beside a film everything, else half of one.
+    /// True when there is a film. Then nothing is to be made of a part that is still there.
+    fn clear(&self, folder: &Path) -> bool {
+        let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let has_film = is_there(&folder.join(VIDEO));
+        let cleared = if has_film { remove_pictures(folder, true) } else { remove_files(folder, |name| name.starts_with(HALF)) };
+        if let Err(e) = cleared {
+            crate::warn!("recordings", "what is left of a picture could not be deleted: {e}");
+        }
+        has_film
+    }
+
     /// None when there is nothing left to do.
     async fn try_join(&self, id: &str, folder: &Path) -> Result<Option<Film>, String> {
         let why = |e: std::io::Error| e.to_string();
@@ -148,9 +180,12 @@ impl Recordings {
         let _alone = self.converts.lock().await;
         let (parts, sound) = (parts_in(folder), Some(folder.join(PACKED)).filter(|sound| is_there(sound)));
         let size = |file: &PathBuf| fs::metadata(file).map_or(0, |file| file.len());
-        let needs = parts.iter().map(|(_, part)| part).chain(&sound).map(size).sum::<u64>();
-        if (self.room)(&self.dir).is_some_and(|free| free < needs + KEEPS_FREE) {
-            crate::warn!("recordings", "the disk has no room to put {} MB of a picture together", needs / 1_000_000);
+        let sound_size = sound.as_ref().map_or(0, size);
+        let film_size = parts.iter().map(|(_, part)| size(part)).sum::<u64>() + sound_size;
+        // AVFoundation writes the film twice, to have its table at the beginning. And film/join.rs makes a copy of the sound.
+        let needs = 2 * film_size + sound_size;
+        if (self.room)(&self.dir).is_some_and(|free| free < needs + PICTURE_KEEPS_FREE) {
+            crate::warn!("recordings", "the disk has no room to put {} MB of a picture together", film_size / 1_000_000);
             return Ok(Some(Film::NoRoom));
         }
         set_tries(folder, tries(folder) + 1).map_err(why)?;
@@ -164,14 +199,18 @@ impl Recordings {
             let _ = remove_pictures(folder, true);
             return Ok(None);
         }
-        if let Err(e) = made {
-            let _ = fs::remove_file(&half);
-            return Err(e);
+        let has_film = made.inspect_err(|_| drop(fs::remove_file(&half)))?;
+        if has_film {
+            File::open(&half).and_then(|file| disk::sync(&file)).map_err(why)?;
+            fs::rename(&half, folder.join(VIDEO)).map_err(why)?;
+            crate::info!("recordings", "{count} parts of a picture, {} MB, put together in {} ms", film_size / 1_000_000, began.elapsed().as_millis());
+        } else {
+            crate::info!("recordings", "there is nothing to see in {count} parts of a picture");
         }
-        File::open(&half).and_then(|file| disk::sync(&file)).map_err(why)?;
-        fs::rename(&half, folder.join(VIDEO)).map_err(why)?;
-        remove_pictures(folder, true).map_err(why)?;
-        crate::info!("recordings", "{count} parts of a picture, {} MB, put together in {} ms", needs / 1_000_000, began.elapsed().as_millis());
+        // The film is good, whatever happens to the parts now. One that cannot be deleted goes at the next start (`clear`).
+        if let Err(e) = remove_pictures(folder, has_film) {
+            crate::warn!("recordings", "a part of a picture could not be deleted: {e}");
+        }
         Ok(None)
     }
 
@@ -192,7 +231,7 @@ impl Recordings {
 mod tests {
     use super::*;
     use crate::recordings::tests::{after_a_kill, names, run_joining, sound, Desk};
-    use crate::recordings::{Files, What};
+    use crate::recordings::{Files, What, GOING};
     use crate::session::tests::until;
     use crate::test_dir::test_dir;
     use serde_json::json;
@@ -205,6 +244,8 @@ mod tests {
     struct Table {
         asked: Mutex<Vec<(Vec<(u64, String)>, bool)>>,
         fails: Mutex<bool>,
+        /// The parts have no picture in them.
+        is_empty: Mutex<bool>,
         /// Each film waits for its turn.
         turns: Semaphore,
         free: AtomicU64,
@@ -212,7 +253,7 @@ mod tests {
 
     impl Table {
         fn new() -> Arc<Table> {
-            Arc::new(Table { asked: Default::default(), fails: Default::default(), turns: Semaphore::new(1000), free: AtomicU64::new(u64::MAX) })
+            Arc::new(Table { asked: Default::default(), fails: Default::default(), is_empty: Default::default(), turns: Semaphore::new(1000), free: AtomicU64::new(u64::MAX) })
         }
         fn run(self: &Arc<Self>, dir: &Path) -> Desk {
             let (table, disk) = (self.clone(), self.clone());
@@ -225,7 +266,7 @@ mod tests {
                     table.turns.acquire().await.unwrap().forget();
                     // The end of it can come after somebody has deleted everything.
                     let _ = fs::write(&out, "a film");
-                    if *table.fails.lock().unwrap() { Err("it cannot be read".into()) } else { Ok(()) }
+                    if *table.fails.lock().unwrap() { Err("it cannot be read".into()) } else { Ok(!*table.is_empty.lock().unwrap()) }
                 })
             });
             run_joining(dir, Arc::new(move |_| Some(disk.free.load(SeqCst))), join)
@@ -262,6 +303,23 @@ mod tests {
         d.recordings.of(id).unwrap().notice.unwrap_or_default()
     }
 
+    /// A meeting with a picture that is not put together, and the folder of the app as a kill leaves it for the next start.
+    async fn killed(name: &str) -> (PathBuf, String) {
+        let (dir, table) = (test_dir(name), Table::new());
+        let d = table.run(&dir);
+        session_with(&d, &TWO).await;
+        let id = d.finish().await;
+        // Nothing is put together in this run.
+        table.free.store(0, SeqCst);
+        d.recordings.ended(&id, Stage::People);
+        done(&d, &id).await;
+        let next = after_a_kill(&dir);
+        assert_eq!(names(&next.join("recordings").join(&id)), [ONE, OTHER, PACKED]);
+        (next, id)
+    }
+
+    const ONE: &str = "picture-000000500.mp4";
+    const OTHER: &str = "picture-000001200.mp4";
     const TWO: [(u64, &str); 2] = [(500, "the first"), (1200, "the second")];
 
     #[tokio::test]
@@ -352,7 +410,7 @@ mod tests {
         session_with(&d, &TWO).await;
         let id = d.finish().await;
         d.recordings.ended(&id, Stage::People);
-        let parts = ["picture-000000500.mp4", "picture-000001200.mp4"];
+        let parts = [ONE, OTHER];
         let mut d = d;
         for tried in 1..=3 {
             until("a try", || table.asked() == tried).await;
@@ -406,18 +464,169 @@ mod tests {
         let d = table.run(&dir);
         session_with(&d, &TWO).await;
         let id = d.finish().await;
-        table.free.store(KEEPS_FREE + 1000, SeqCst);
-        assert!(!d.recordings.has_room_for_picture());
+        // The film is written twice, and the sound once more. And a gigabyte must stay, or the picture of a meeting that
+        // goes on would end, and soon its sound.
+        d.recordings.pack(&id).await.unwrap();
+        let size = |name: &str| fs::metadata(folder(&d, &id).join(name)).unwrap().len();
+        let needs = 2 * (size(ONE) + size(OTHER) + size(PACKED)) + size(PACKED);
+        table.free.store(PICTURE_KEEPS_FREE + needs - 1, SeqCst);
         d.recordings.ended(&id, Stage::People);
         done(&d, &id).await;
         assert_eq!((table.asked(), notice(&d, &id).starts_with("There is not enough free space")), (0, true));
         assert_eq!(tries(&folder(&d, &id)), 0);
-        table.free.store(PICTURE_KEEPS_FREE, SeqCst);
-        assert!(d.recordings.has_room_for_picture());
+        for (free, has_room) in [(PICTURE_KEEPS_FREE - 1, false), (PICTURE_KEEPS_FREE, true)] {
+            table.free.store(free, SeqCst);
+            assert_eq!(d.recordings.has_room_for_picture(), has_room);
+        }
+        table.free.store(PICTURE_KEEPS_FREE + needs, SeqCst);
         let d = table.run(&after_a_kill(&dir));
         d.begin().await;
         done(&d, &id).await;
         assert_eq!(names(&folder(&d, &id)), [VIDEO, PACKED]);
+    }
+
+    /// The rename is the last step of a good joining. Whatever was left to do after it, the film is the whole one.
+    #[tokio::test]
+    async fn a_kill_after_any_step_of_the_joining_loses_nothing() {
+        let steps: [(&str, &[&str], bool); 9] = [
+            ("the try is counted", &[ONE, OTHER, TRIES], true),
+            ("half of the film is there", &[ONE, OTHER, TRIES, JOINING], true),
+            ("the film is complete, and not yet in its place", &[ONE, OTHER, TRIES, JOINING, "meeting.tmp.sound.mp4", "meeting.tmp.mp4.sb-8bf09a9d-o2JJDu"], true),
+            ("the film is in its place", &[ONE, OTHER, TRIES, VIDEO], false),
+            ("one part is deleted", &[OTHER, TRIES, VIDEO], false),
+            ("the other one is", &[ONE, TRIES, VIDEO], false),
+            ("both are", &[TRIES, VIDEO], false),
+            ("the count is, and a part is not", &[ONE, VIDEO], false),
+            ("all are", &[VIDEO], false),
+        ];
+        for (step, there, is_joined) in steps {
+            for tries_before in [1, MOST_TRIES] {
+                let (dir, id) = killed("pictures-step").await;
+                let place = dir.join("recordings").join(&id);
+                for name in [ONE, OTHER] {
+                    fs::remove_file(place.join(name)).unwrap();
+                }
+                for name in there {
+                    let content = match *name {
+                        ONE => "the first".into(),
+                        OTHER => "the second".into(),
+                        TRIES => tries_before.to_string(),
+                        _ => "the whole film".into(),
+                    };
+                    fs::write(place.join(name), content).unwrap();
+                }
+                let table = Table::new();
+                let d = table.run(&dir);
+                d.begin().await;
+                done(&d, &id).await;
+                let is_joined = is_joined && tries_before < MOST_TRIES;
+                let both = vec![(500, "the first".to_string()), (1200, "the second".to_string())];
+                assert_eq!(*table.asked.lock().unwrap(), if is_joined { vec![(both, true)] } else { vec![] }, "{step}, {tries_before}");
+                if there.contains(&VIDEO) || is_joined {
+                    assert_eq!(names(&place), [VIDEO, PACKED], "{step}, {tries_before}");
+                    assert_eq!(fs::read_to_string(place.join(VIDEO)).unwrap(), if is_joined { "a film" } else { "the whole film" }, "{step}");
+                    assert_eq!((d.recordings.of(&id).unwrap().parts, notice(&d, &id)), (false, String::new()), "{step}, {tries_before}");
+                } else {
+                    // It was the third try. The parts stay, and what it has begun goes.
+                    assert_eq!(names(&place), [ONE, OTHER, TRIES, PACKED], "{step}");
+                }
+                // No part of another film can come beside one that is complete.
+                assert!(d.recordings.new_part(&id, 3000).await.is_err());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn locked(file: &Path, is_locked: bool) {
+        let flag = if is_locked { "uchg" } else { "nouchg" };
+        assert!(std::process::Command::new("chflags").arg(flag).arg(file).status().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_part_that_cannot_be_deleted_does_not_cost_the_film() {
+        let (dir, id) = killed("pictures-locked").await;
+        let place = dir.join("recordings").join(&id);
+        let table = Table::new();
+        locked(&place.join(ONE), true);
+        for start in 1..=2 {
+            let d = table.run(&dir);
+            d.begin().await;
+            done(&d, &id).await;
+            // The other one goes all the same, and nothing is wrong for the user.
+            let there = d.recordings.of(&id).unwrap();
+            let left = (names(&place), table.asked(), there.video, there.parts, there.notice);
+            if left != (vec![VIDEO.to_string(), ONE.into(), PACKED.into()], 1, true, false, None) {
+                locked(&place.join(ONE), false);
+                panic!("start {start}: {left:?}");
+            }
+            assert_eq!(fs::read_to_string(place.join(VIDEO)).unwrap(), "a film");
+        }
+        locked(&place.join(ONE), false);
+        let d = table.run(&dir);
+        d.begin().await;
+        done(&d, &id).await;
+        assert_eq!((names(&place), table.asked()), (vec![VIDEO.to_string(), PACKED.into()], 1));
+    }
+
+    #[tokio::test]
+    async fn parts_with_nothing_in_them_go_and_nobody_is_told_of_them() {
+        for keeps in [true, false] {
+            let (dir, id) = killed("pictures-empty").await;
+            let table = Table::new();
+            *table.is_empty.lock().unwrap() = true;
+            let d = table.run(&dir);
+            if !keeps {
+                fs::remove_file(folder(&d, &id).join(PACKED)).unwrap();
+            }
+            d.begin().await;
+            done(&d, &id).await;
+            assert_eq!((names(&folder(&d, &id)), table.asked()), (if keeps { vec![PACKED.to_string()] } else { vec![] }, 1));
+            assert_eq!((d.recordings.of(&id).map(|it| it.notice), folder(&d, &id).exists()), (keeps.then_some(None), keeps));
+        }
+    }
+
+    /// "Show in Finder" leads the user into this folder.
+    #[tokio::test]
+    async fn a_file_that_the_app_has_not_made_is_never_deleted() {
+        let theirs = ["my cut.mp4", "notes.txt", "picture-000000500 copy.mp4", "picture-1.mp4", "meeting copy.mp4", "sound.mp3"];
+        let (dir, id) = killed("pictures-theirs").await;
+        let (all, place) = (dir.join("recordings"), dir.join("recordings").join(&id));
+        for name in theirs.into_iter().chain([".DS_Store"]) {
+            fs::write(place.join(name), "of the user").unwrap();
+        }
+        let and = |ours: &[&str]| {
+            let mut all: Vec<String> = theirs.iter().chain(ours).map(|name| name.to_string()).collect();
+            all.sort();
+            all
+        };
+        let table = Table::new();
+        let d = table.run(&dir);
+        d.begin().await;
+        done(&d, &id).await;
+        assert_eq!(table.asked.lock().unwrap()[0].0.len(), 2, "nor is it a part");
+        assert_eq!(names(&place), and(&[".DS_Store", VIDEO, PACKED]));
+        let ours = [VIDEO, PACKED].map(|name| fs::metadata(place.join(name)).unwrap().len()).iter().sum::<u64>();
+        assert_eq!(d.recordings.bytes(), ours, "and it is not counted");
+        d.recordings.delete(&id, What::Picture).await.unwrap();
+        assert_eq!(names(&place), and(&[".DS_Store", PACKED]));
+        for _ in 0..2 {
+            d.recordings.delete(&id, What::All).await.unwrap();
+            assert_eq!((names(&place), names(&all)), (and(&[".DS_Store"]), vec![id.clone()]));
+            d.recordings.delete_all().await.unwrap();
+        }
+        // And after a kill in the middle of a deletion.
+        let going = all.join(format!("{id}{GOING}"));
+        fs::rename(&place, &going).unwrap();
+        fs::write(going.join(PACKED), "a sound").unwrap();
+        let d = table.run(&dir);
+        d.begin().await;
+        assert_eq!((names(&place), names(&all)), (and(&[".DS_Store"]), vec![id.clone()]));
+        assert_eq!((d.recordings.of(&id), d.recordings.bytes()), (None, 0));
+        // The note of the Finder alone keeps no folder.
+        theirs.iter().for_each(|name| fs::remove_file(place.join(name)).unwrap());
+        d.recordings.delete(&id, What::All).await.unwrap();
+        assert_eq!(names(&all), [""; 0]);
     }
 
     #[tokio::test]

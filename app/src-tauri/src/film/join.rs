@@ -1,5 +1,5 @@
-//! One film of the parts of a picture and a sound. Nothing is encoded again, so an hour (680 MB) takes 5 seconds, and as much room
-//! as the parts.
+//! One film of the parts of a picture and a sound. Nothing is encoded again, so an hour (680 MB) takes 5 seconds. Meanwhile
+//! the film is on the disk twice.
 
 use super::{known, ms, told, url};
 use crate::objc::careful;
@@ -21,9 +21,10 @@ const LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How far a track of the film may be from what it was made of, in ms.
 const TOLERANCE_MS: u64 = 250;
 
-/// Makes `out` of these parts, each with its place in ms, in order, and of the sound, which begins at 0. It is an error when
-/// a track is not as long as expected. An error is for the log, and leaves no file.
-pub async fn join(parts: Vec<(u64, PathBuf)>, sound: Option<PathBuf>, out: PathBuf) -> Result<(), String> {
+/// Makes `out` of these parts, each with its place in ms, in order, and of the sound, which begins at 0. A part that is
+/// damaged is left out. It is an error when none can be read, or when a track is not as long as expected. An error is for
+/// the log, and leaves no file. Neither is there one when there is nothing to see in any part, and that is no error.
+pub async fn join(parts: Vec<(u64, PathBuf)>, sound: Option<PathBuf>, out: PathBuf) -> Result<bool, String> {
     let explicit = out.with_extension("sound.mp4");
     let _ = (fs::remove_file(&out), fs::remove_file(&explicit)); // of a run that was killed
     let joined = join_with(parts, sound, &explicit, &out).await;
@@ -31,7 +32,12 @@ pub async fn join(parts: Vec<(u64, PathBuf)>, sound: Option<PathBuf>, out: PathB
     joined.inspect_err(|_| drop(fs::remove_file(&out)))
 }
 
-async fn join_with(parts: Vec<(u64, PathBuf)>, sound: Option<PathBuf>, explicit: &Path, out: &Path) -> Result<(), String> {
+async fn join_with(parts: Vec<(u64, PathBuf)>, sound: Option<PathBuf>, explicit: &Path, out: &Path) -> Result<bool, String> {
+    let with_pictures = move || parts.into_iter().map(|part| Ok((has_pictures(&part.1)?, part))).collect::<std::io::Result<Vec<_>>>().map_err(|e| e.kind().to_string());
+    let parts: Vec<_> = blocking(with_pictures).await?.into_iter().filter(|(has_pictures, _)| *has_pictures).map(|(_, part)| part).collect();
+    if parts.is_empty() {
+        return Ok(false);
+    }
     if let Some(sound) = &sound {
         // AAC begins with some samples that nobody should hear. An m4a says how many in a note of Apple's own, and the film
         // would lose it: its sound would come 0.13 s late in other players. In this copy the edit list says it. The packets
@@ -44,7 +50,7 @@ async fn join_with(parts: Vec<(u64, PathBuf)>, sound: Option<PathBuf>, explicit:
     fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.kind().to_string())?;
     let file = out.to_path_buf();
     let got = blocking(move || Ok(Lengths::of(&asset(&file)))).await?;
-    if got.is_like(&expected) { Ok(()) } else { Err(format!("{expected:?} became {got:?}")) }
+    if got.is_like(&expected) { Ok(true) } else { Err(format!("{expected:?} became {got:?}")) }
 }
 
 /// Reading a file waits for the disk. An exception of Objective-C is an error here.
@@ -120,6 +126,16 @@ fn has_pictures(file: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// How much can be read of a part that was not closed, in ms. A file in which there is nothing goes.
+pub async fn rest(file: PathBuf) -> Option<u64> {
+    let length = move || match has_pictures(&file) {
+        Ok(true) => Ok(Lengths::of(&asset(&file)).picture),
+        Ok(false) => fs::remove_file(&file).map(|_| 0).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    blocking(length).await.ok().filter(|length| *length > 0)
+}
+
 fn compose(parts: &[(u64, PathBuf)], sound: Option<&Path>, out: &Path) -> Result<(Lengths, Export), String> {
     let mut expected = Lengths { picture: 0, sound: 0 };
     // Safety: all of this belongs to this thread, until the export goes on by itself. The files stay until it is done.
@@ -127,19 +143,23 @@ fn compose(parts: &[(u64, PathBuf)], sound: Option<&Path>, out: &Path) -> Result
         let film = AVMutableComposition::composition();
         let new_track = |kind| film.addMutableTrackWithMediaType_preferredTrackID(kind, kCMPersistentTrackID_Invalid).ok_or("no track");
         let picture = new_track(known(AVMediaTypeVideo))?;
+        let mut damaged = 0;
         for (place, file) in parts {
-            if !has_pictures(file).map_err(|e| e.kind().to_string())? {
-                continue;
-            }
             let part = asset(file);
-            let track = track(&part, known(AVMediaTypeVideo)).ok_or("a part cannot be read")?;
+            let track = track(&part, known(AVMediaTypeVideo)).filter(|track| to_ms(track.timeRange().duration.seconds()) > 0);
             // Never into the part before.
             let place = expected.picture.max(*place);
-            picture.insertTimeRange_ofTrack_atTime_error(track.timeRange(), &track, ms(place)).map_err(|e| told(Some(&e)))?;
-            expected.picture = place + to_ms(track.timeRange().duration.seconds());
+            let is_in = |track: &AVAssetTrack| picture.insertTimeRange_ofTrack_atTime_error(track.timeRange(), track, ms(place)).is_ok();
+            match track.filter(|track| is_in(track)) {
+                Some(track) => expected.picture = place + to_ms(track.timeRange().duration.seconds()),
+                None => damaged += 1,
+            }
+        }
+        if damaged > 0 {
+            crate::warn!("film", "{damaged} of {} parts of a picture cannot be read", parts.len());
         }
         if expected.picture == 0 {
-            return Err("there is no picture in it".into());
+            return Err("no part can be read".into());
         }
         if let Some(sound) = sound {
             let sound = asset(sound);
@@ -293,10 +313,33 @@ pub(crate) mod tests {
         part(&a, &[(0, 50)], 4000, false).await;
         // It was killed in its first two seconds, before anything could be read of it.
         fs::write(&b, b"\0\0\0\x1cftypmp42\0\0\0\x01mp41mp42isom\0\0\0\x08wide\0\0\0\0mdat and some pictures").unwrap();
-        join(vec![(0, a.clone()), (4000, b.clone())], None, out.clone()).await.unwrap();
+        assert_eq!(join(vec![(0, a.clone()), (4000, b.clone())], None, out.clone()).await, Ok(true));
         assert_eq!(shown(&out, &[3999]), (4000, vec![50]));
-        assert_eq!(join(vec![(4000, b)], None, out.clone()).await.unwrap_err(), "there is no picture in it");
-        assert!(!out.exists());
+        sound(&dir.join("sound.m4a"), 5).await;
+        assert_eq!(join(vec![(4000, b)], Some(dir.join("sound.m4a")), out.clone()).await, Ok(false), "a sound alone is no film");
+        assert_eq!(names(&dir), ["a.mp4", "b.mp4", "sound.m4a"]);
+    }
+
+    /// Such as a power cut can leave. The others are worth a film all the same.
+    #[tokio::test]
+    async fn a_part_that_is_damaged_is_left_out() {
+        let dir = folder("join-damaged");
+        let [a, b, c, out] = ["a.mp4", "b.mp4", "c.mp4", "out.mp4"].map(|name| dir.join(name));
+        part(&a, &[(0, 50)], 4000, false).await;
+        part(&c, &[(0, 150)], 3000, false).await;
+        let whole = fs::read(&a).unwrap();
+        let table = whole.windows(4).position(|name| name == b"moov").unwrap();
+        let mut cut = whole[..table + 40].to_vec();
+        cut.resize(whole.len(), 0);
+        for damaged in [b"\0\0\0\x10moov and then nothing".to_vec(), cut] {
+            fs::write(&b, damaged).unwrap();
+            assert_eq!(join(vec![(0, a.clone()), (4000, b.clone()), (8000, c.clone())], None, out.clone()).await, Ok(true));
+            let (length, shades) = shown(&out, &[3999, 8000, 10_999]);
+            assert_eq!((length, shades), (11_000, vec![50, 150, 150]));
+            assert!(crate::logger::lines().iter().any(|line| line.contains("1 of 3 parts of a picture cannot be read")));
+            // Alone it is an error, and it stays: perhaps somebody can mend it.
+            assert!(join(vec![(4000, b.clone())], None, out.clone()).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -307,7 +350,7 @@ pub(crate) mod tests {
         fs::write(&b, b"\0\0\0\x10moov and then nothing").unwrap();
         fs::write(dir.join("sound.m4a"), "no sound").unwrap();
         for (parts, sound) in [
-            (vec![(0, a.clone()), (4000, b)], None),
+            (vec![(0, b)], None),
             (vec![(0, a.clone())], Some(dir.join("sound.m4a"))),
             (vec![(0, a.clone())], Some(dir.join("none.m4a"))),
             (vec![(0, dir.join("none.mp4"))], None),

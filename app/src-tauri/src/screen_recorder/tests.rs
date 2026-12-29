@@ -170,7 +170,7 @@ fn world() -> World {
     let join = Arc::new(|parts: Vec<(u64, PathBuf)>, _: Option<PathBuf>, out: PathBuf| {
         let all: Vec<_> = parts.iter().map(|(from, file)| format!("{from}: {}", std::fs::read_to_string(file).unwrap())).collect();
         std::fs::write(out, all.join(", ")).unwrap();
-        Box::pin(async { Ok(()) }) as futures_util::future::BoxFuture<'static, Result<(), String>>
+        Box::pin(async { Ok(true) }) as futures_util::future::BoxFuture<'static, Result<bool, String>>
     });
     let d = run_joining(&dir, Arc::new(move |_| Some(disk.load(SeqCst))), join);
     let screen = Arc::new(MadeUp { windows: Mutex::new(vec![window(7, ZOOM, "Zoom Meeting"), window(8, ZOOM, "Zoom")]), ..Default::default() });

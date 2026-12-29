@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Instant;
 use tokio::sync::oneshot;
-use pictures::{join_parts, parts_in, Film};
+use pictures::{is_of_picture, join_parts, parts_in, Film};
 pub(crate) use pictures::Join;
 use writer::{Job, Writer};
 
@@ -57,6 +57,12 @@ const OURS: &str = "meeting_";
 const KEEPS_FREE: u64 = 200 * 1024 * 1024;
 /// A minute of sound waits for a disk that hangs. Then the sound ends.
 const MOST_WAITING: usize = 60 * SECOND_BYTES as usize;
+
+/// Whether the app gives this name to a file in the folder of a meeting. Everything else in there is the user's: "Show in
+/// Finder" leads to it.
+fn is_ours(name: &str) -> bool {
+    [WAV, PACKED, HALF_PACKED, UNPACKED, NOT_STORED].contains(&name) || Stage::ALL.iter().any(|stage| stage.mark() == name) || is_of_picture(name)
+}
 
 /// How many bytes are free where this folder is. None when nobody knows.
 pub(crate) type Room = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
@@ -376,7 +382,9 @@ impl Recordings {
         let all: Vec<&PathBuf> = [&sound, &video].into_iter().flatten().chain(&parts).collect();
         let bytes = all.iter().filter_map(|file| fs::metadata(file).ok()).map(|file| file.len()).sum();
         let notice = self.folder(id).ok().and_then(|folder| self.about_picture(id, &folder));
-        (!all.is_empty()).then_some(Recording { sound: sound.is_some(), video: video.is_some(), parts: !parts.is_empty(), notice, bytes })
+        // Beside a film they are only what could not be deleted.
+        let in_parts = video.is_none() && !parts.is_empty();
+        (!all.is_empty()).then_some(Recording { sound: sound.is_some(), video: video.is_some(), parts: in_parts, notice, bytes })
     }
 
     /// Deletes every recording but that of the meeting that is going on, also those that no meeting in the archive has.
@@ -393,7 +401,7 @@ impl Recordings {
     /// The space that all recordings take.
     pub fn bytes(&self) -> u64 {
         let ours = folders(&self.dir).into_iter().filter(|name| name.starts_with(OURS));
-        let files = ours.flat_map(|name| fs::read_dir(self.dir.join(name))).flatten().flatten();
+        let files = ours.flat_map(|name| fs::read_dir(self.dir.join(name))).flatten().flatten().filter(|file| is_ours(&file.file_name().to_string_lossy()));
         files.filter_map(|file| file.metadata().ok()).filter(|file| file.is_file()).map(|file| file.len()).sum()
     }
 
@@ -443,7 +451,7 @@ impl Recordings {
                     drop(self.delete(&name, What::All));
                 }
                 // One in which there is nothing goes.
-                None if name.starts_with(OURS) => drop(fs::remove_dir(&folder)),
+                None if name.starts_with(OURS) => remove_empty(&folder),
                 None => {}
             }
         }
@@ -535,6 +543,10 @@ fn is_there(file: &Path) -> bool {
     fs::symlink_metadata(file).is_ok_and(|it| it.is_file())
 }
 
+fn is_link(folder: &Path) -> bool {
+    fs::symlink_metadata(folder).is_ok_and(|it| it.is_symlink())
+}
+
 fn new_file(file: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -546,6 +558,26 @@ fn new_file(file: &Path) -> std::io::Result<File> {
 /// No error when it is not there.
 fn remove(file: &Path) -> std::io::Result<()> {
     fs::remove_file(file).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
+/// Deletes the files of these names, and the folder when nothing else is in it. What cannot be deleted does not keep the
+/// others.
+fn remove_files(folder: &Path, goes: impl Fn(&str) -> bool) -> std::io::Result<()> {
+    if is_link(folder) {
+        return Ok(());
+    }
+    let files: Vec<_> = fs::read_dir(folder).into_iter().flatten().flatten().filter(|file| goes(&file.file_name().to_string_lossy())).collect();
+    let done = files.iter().fold(Ok(()), |done, file| done.and(remove(&file.path())));
+    remove_empty(folder);
+    done
+}
+
+/// Only when nothing is left in it. The Finder makes a note of its own in every folder that it has shown.
+fn remove_empty(folder: &Path) {
+    const NOTE: &str = ".DS_Store";
+    if fs::read_dir(folder).is_ok_and(|mut left| left.all(|file| file.is_ok_and(|file| file.file_name() == NOTE))) {
+        let _ = remove(&folder.join(NOTE)).and_then(|_| fs::remove_dir(folder));
+    }
 }
 
 /// The names of all folders in there, also of those that are no meeting's.
@@ -1044,7 +1076,7 @@ pub(crate) mod tests {
         record();
         r.written().await;
         let part = "picture-000000500.mp4";
-        for picture in [VIDEO, part, "picture.tries", "half.tmp"] {
+        for picture in [VIDEO, part, "picture.tries", "meeting.tmp.mp4"] {
             fs::write(folder.join(picture), "picture").unwrap();
         }
         assert_eq!(r.files(ID), Files { sound: Some(folder.join(WAV)), video: Some(folder.join(VIDEO)), parts: vec![folder.join(part)] });

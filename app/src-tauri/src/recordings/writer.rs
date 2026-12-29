@@ -1,7 +1,7 @@
 //! The one thread that writes and deletes everything of the recordings, in the order in which it was asked (recordings.rs).
 
 use super::pictures::{is_waited_for, part_at, parts_in, remove_pictures};
-use super::{folders, new_file, remove, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, UNPACKED, WAV};
+use super::{folders, is_link, is_ours, new_file, remove, remove_empty, remove_files, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, UNPACKED, WAV};
 use crate::disk;
 use crate::i18n::t;
 use crate::settings::SettingsStore;
@@ -237,8 +237,8 @@ impl Writer {
     fn take_off(&self, id: &str, mark: &str) -> std::io::Result<()> {
         let folder = self.dir.join(id);
         remove(&folder.join(mark))?;
-        // Only when nothing is left in it, such as a picture.
-        let _ = fs::remove_dir(&folder);
+        // A picture can be left in it.
+        remove_empty(&folder);
         Ok(())
     }
 
@@ -264,13 +264,24 @@ impl Writer {
         }
         // Renamed first. So it is gone in one step, and whoever still packs it cannot put anything into it.
         let going = self.dir.join(format!("{id}{GOING}"));
-        let _ = fs::remove_dir_all(&going);
+        // Of a run that was killed.
+        remove_ours(&going, &folder)?;
         match fs::rename(&folder, &going) {
-            Ok(()) => fs::remove_dir_all(&going),
+            Ok(()) => remove_ours(&going, &folder),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
     }
+}
+
+/// Deletes what the app has made in `going`. What the user has put there is then in `folder`, as it was before. Of a link
+/// only the link goes.
+fn remove_ours(going: &Path, folder: &Path) -> std::io::Result<()> {
+    if is_link(going) {
+        return fs::remove_file(going);
+    }
+    remove_files(going, is_ours)?;
+    if going.exists() { fs::rename(going, folder) } else { Ok(()) }
 }
 
 #[cfg(test)]
