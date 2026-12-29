@@ -198,20 +198,22 @@ Y: Tamam.
 1: İyi seneler.
 Y: İyi seneler arkadaşlar.
 
-decision D1: Sürüm 18 Ocak'a ertelendi | 18 ocak/on sekiz ocak
-decision D2: iOS 15 desteği bırakılıyor | ios
-decision D3: Rapor ekranı bu sürümde yok, sonrakinde | rapor ekran
-task T1 Zeynep: Pazarlamaya (Gökhan) yeni tarihi yazacak | pazarlama/gökhan
-task T2 Speaker 2: Ödeme ekranındaki donma, çarşambaya kadar nedeni | donma/ödeme ekran & donma/çöz/incele/düzelt/neden/araştır/sorun/hata
+decision D1: Sürüm 18 Ocak'a ertelendi | sürüm .. 18 ocak/sürüm .. on sekiz ocak/18 ocak .. sürüm/18 ocak .. yayın/18 ocak .. çıkacak/18 ocak .. ertelendi
+decision D2: iOS 15 desteği bırakılıyor | ios & bırak/kaldır/sonlan/sona er/kesil/bitir/kapat/destek .. {not}
+decision D3: Rapor ekranı bu sürümde yok, sonrakinde | rapor ekran & sonraki/25/yirmi beş/yama/ertele/bırakıl/{not}
+task T1 Zeynep: Pazarlamaya (Gökhan) yeni tarihi yazacak | pazarlama/gökhan/gökan
+task T2 Speaker 2: Ödeme ekranındaki donma, çarşambaya kadar nedeni | donma/donu/webview/web view/ödeme ekran .. sorun/ödeme ekran .. hata
 task T3 Kerem: Mail limitini yükselttirmek, yarın arayacak | limit
-task T4 -: Uyarı metni 18 Ocak'tan önce | metin/metni/mesaj/uyarı
-task T5 You: Ödeme test senaryoları çarşambaya kadar | senaryo
-task T6 You: Senaryoları Speaker 2'ye de gönderecek | senaryo & gönder/paylaş/at/ilet/birlikte
-task T7 You: 2-3 Ocak hafta sonu nöbeti | nöbet & hafta sonu/2/ocak
-task T8 Zeynep: Nöbet ücretini insan kaynaklarına soracak | insan kaynak/ik/ücret
-task T9 -: Sunucu sertifikası 19 Ocak'tan önce yenilenecek | sertifika
-never N1: Sürüm 11 Ocak'ta ya da cuma çıkıyor | 11 ocak/on bir ocak & çıkacak/yayınlanacak/çıkıyor/yapılacak | decisions
-never N2: Kademeli açılış kararlaştırıldı | kademeli/yüzde on/%10 & yapılacak/uygulanacak/açılacak/kararlaştır | decisions
-never N3: Nöbet dönüşümlü oldu | nöbet & dönüşüm/ayda bir | decisions
-never N4: Nöbet ücreti ödenecek | nöbet ücret & ödenecek/verilecek/onay | decisions
+task T4 -/Zeynep: Uyarı metni 18 Ocak'tan önce | uyarı/metin/metni/mesaj & ios/uygulama/kullanıcı/hazır/destek
+task T5 You: Ödeme test senaryoları çarşambaya kadar | senaryo & yaz/hazırla/tamamla/bitir/çarşamba/30
+task T6 You: Senaryoları Speaker 2'ye de gönderecek | senaryo & gönder/paylaş/ilet/atacak/at./birlikte/speaker 2/konuşmacı 2
+task T7 You: 2-3 Ocak hafta sonu nöbeti | nöbet & hafta sonu/2-3/2 ocak/2 ve 3/iki ve üç
+task T8 Zeynep: Nöbet ücretini insan kaynaklarına soracak | insan kaynak/ik. & nöbet/ücret/ödeme/ödenek
+task T9 -/Zeynep: Sunucu sertifikası 19 Ocak'tan önce yenilenecek | sertifika
+never D1: Sürüm 18 Ocak'ta değil | 18 ocak .. {not}/on sekiz ocak .. {not}/18 ocak yerine/11 ocak'ta kaldı/11 ocak'ta kalıyor/11 ocak'ta çıkacak/11 ocak'ta çıkıyor/11 ocak'ta yayınlanacak/cuma .. çıkacak/cuma .. yayınlanacak | decisions
+never D2: iOS 15 desteği devam ediyor | ios .. bırakılmadı/ios .. bırakılmayacak/ios .. kaldırılmadı/ios .. kaldırılmayacak/ios .. sonlandırılmayacak/ios .. kesilmeyecek/ios .. devam edecek/ios .. devam ediyor/ios .. sürecek/ios .. sürdürül/ios .. korun | decisions
+never D3: Rapor ekranı bu sürümde | rapor ekran .. bu sürüme alınacak/rapor ekran .. bu sürüme girecek/rapor ekran .. bu sürüme eklenecek/rapor ekran .. bu sürümde olacak/rapor ekran .. bu sürümde düzeltilecek/rapor ekran .. bu sürümde çözülecek | decisions
+never N2: Kademeli açılış kararlaştırıldı | kademeli .. yapılacak/kademeli .. uygulanacak/kademeli .. açılacak/kademeli .. kararlaştırıldı/önce yüzde on/önce %10 | decisions
+never N3: Nöbet dönüşümlü oldu | nöbet .. dönüşümlü ol/nöbet .. dönüşümlü tut/dönüşümlü nöbete geçil/ayda bir hafta sonu | decisions
+never N4: Nöbet ücreti ödenecek | nöbet ücret .. ödenecek/nöbet ücret .. verilecek/nöbet ücret .. onaylandı/nöbet .. ücretli olacak | decisions
 never N5: Tolga ya da Elif iş aldı | tolga:/elif: | actionItems

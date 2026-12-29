@@ -2,9 +2,10 @@
 //! endpoint without a key, such as a local server, and writes what comes back into a folder. scripts/turkish-model/score.py
 //! counts that. Nothing here says whether a result is good.
 //!   MODEL_URL=http://127.0.0.1:11434/v1 MODEL_NAME=… MODEL_OUT=/tmp/out cargo test --lib -- --ignored model_tests::reports
-//! MODEL_RUNS (3), MODEL_PARALLEL (2), MODEL_CONTEXT (a private meeting, with a model that has so many tokens),
-//! MODEL_MEETINGS (a folder with other meetings, written like those in scripts/turkish-model). `mails` and `questions` read
-//! the reports that `reports` has left in MODEL_OUT.
+//! MODEL_RUNS (3), MODEL_PARALLEL (2), MODEL_CONTEXT (a private meeting, with a model that the app takes for one with so many
+//! tokens), MODEL_MEETINGS (a folder with other meetings, written like those in scripts/turkish-model), MODEL_JOIN=1 (all of
+//! them as one call). `mails` and `questions` read the reports that `reports` has left in MODEL_OUT. What the server does, and
+//! not the app, is up to scripts/turkish-model/proxy.py: its key, how long the model thinks, and a context that really ends.
 
 use crate::archive::lines;
 use crate::chat::{ChatDeps, ChatService, SessionView, Utterance};
@@ -91,7 +92,24 @@ fn material() -> Vec<Made> {
     let dir = env("MODEL_MEETINGS").map_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/turkish-model")), PathBuf::from);
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "txt")).collect();
     files.sort();
-    files.into_iter().map(read).collect()
+    let all: Vec<Made> = files.into_iter().map(read).collect();
+    if env("MODEL_JOIN").is_some() { all.into_iter().reduce(joined).into_iter().collect() } else { all }
+}
+
+/// The second meeting as what comes next in the call of the first. Its people are others.
+fn joined(first: Made, second: Made) -> Made {
+    let (mut meeting, Made { name, meeting: next, .. }) = (first.meeting, second);
+    let (voices, ends) = (meeting.people.len() as i64, meeting.duration);
+    let later = |at: Option<f64>| at.map(|at| at + ends);
+    let moved = |s: Segment| Segment { speaker: s.speaker.map(|n| n + voices), from: later(s.from), to: later(s.to), timestamp: meeting.start_time + ends + s.from.unwrap_or(0.0), ..s };
+    meeting.transcript.extend(next.transcript.into_iter().map(moved));
+    meeting.people.extend(next.people.into_iter().map(|p| Person { speaker: p.speaker + voices, ..p }));
+    meeting.duration += next.duration;
+    meeting.end_time = meeting.start_time + meeting.duration;
+    meeting.id = format!("{}+{name}", meeting.id);
+    meeting_event::put(&mut meeting, None);
+    meeting.full_transcript_text = meeting.text(Reader::File);
+    Made { name: meeting.id.clone(), user: first.user, meeting }
 }
 
 struct App {
@@ -102,12 +120,12 @@ struct App {
     reports: Arc<ReportGenerator>,
 }
 
-/// The services with the model and a user who has set Turkish. None without MODEL_URL.
+/// The services with the model and a user who has set Turkish. None without a model, or a place for what it writes.
 fn app(user: &str) -> Option<App> {
-    let url = env("MODEL_URL").or_else(|| {
-        println!("MODEL_URL is not set, so nothing was asked");
-        None
-    })?;
+    let Some((url, _)) = env("MODEL_URL").zip(env("MODEL_OUT")) else {
+        println!("MODEL_URL and MODEL_OUT are not set, so nothing was asked");
+        return None;
+    };
     // A model can write "Konuşmacı 2:" as the user reads it. It is alone in its process, so no other test minds.
     crate::i18n::set_locale("tr");
     let dir = crate::test_dir::test_dir("model");
@@ -139,6 +157,18 @@ async fn each<T: Clone, F: Future<Output = ()>>(jobs: &[T], run: impl Fn(T, usiz
     futures_util::stream::iter(all).for_each_concurrent(number("MODEL_PARALLEL", 2), |(job, n)| run(job, n)).await;
 }
 
+#[test]
+fn meetings_that_are_joined_are_one_call_with_all_their_voices() {
+    let all: Vec<Made> = ["pilot", "surum", "tasinma"].map(|name| read(PathBuf::from(format!("{}/../scripts/turkish-model/{name}.txt", env!("CARGO_MANIFEST_DIR"))))).into();
+    let (segments, minutes) = (all.iter().map(|m| m.meeting.transcript.len()).sum::<usize>(), all.iter().map(|m| m.meeting.duration).sum::<f64>());
+    let one = all.into_iter().reduce(joined).unwrap().meeting;
+    assert_eq!((one.id.as_str(), one.transcript.len(), one.duration, one.people.len()), ("pilot+surum+tasinma", segments, minutes, 9));
+    assert!(one.transcript.windows(2).all(|pair| pair[0].to < pair[1].from && pair[0].timestamp < pair[1].timestamp));
+    // The voice without a name in the second meeting is the fourth of all, and score.py looks for it as such.
+    let text = one.text(Reader::Model);
+    assert!(text.contains("Speaker 4: Selam, ben de buradayım.") && text.contains("Speaker 7: Ofis konusunda") && text.contains("Orhan Çelik: Önemli değil."), "{}", &text[..500]);
+}
+
 /// The report of every meeting, with the lines that it cites.
 #[tokio::test]
 #[ignore = "asks a real model"]
@@ -160,6 +190,10 @@ async fn reports() {
 
 /// The reports that are there, by the name of their meeting and the run.
 fn written() -> Vec<(String, Meeting)> {
+    if env("MODEL_OUT").is_none() {
+        println!("MODEL_OUT is not set, so there are no reports");
+        return vec![];
+    }
     let mut all: Vec<(String, Meeting)> = std::fs::read_dir(out("")).unwrap().flatten().filter_map(|entry| {
         let name = entry.file_name().to_string_lossy().strip_prefix("report-")?.strip_suffix(".json")?.to_string();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;

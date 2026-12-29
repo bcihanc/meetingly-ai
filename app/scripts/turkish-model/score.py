@@ -2,16 +2,29 @@
 """Counts what src-tauri/src/model_tests.rs has left in a folder (docs/turkish-model.md).
 
   python3 score.py <folder> [--show]      --show prints every text, to be read by somebody
+  python3 score.py <folder> --unmatched   only the decisions and tasks that match nothing, in no order and without a name
+  python3 test_score.py                   whether it can tell a right report from a wrong one
 
-It goes by words. What a decision or a task has to say stands at the end of each meeting's file: "bursa" or "%90/yüzde
-doksan", and with "&" both. So it counts what is found and where it leads to. Whatever it cannot match is printed, because
-only a reader can tell whether that is invented or said in other words.
+It goes by words. What is true of a made-up meeting stands at the end of its file, one fact in each line:
+
+  decision D1: what it is | words      the report has to have it under its decisions
+  task T1 Ayşe: what it is | words     ... under its tasks, for Ayşe. "-" is nobody, "-/Ayşe" either of them
+  also A1: what it is | words          true, but not worth missing: it is neither looked for nor taken for invented
+  never N1: what it is | words | list  must not stand in these lists. With the name of a decision it is the opposite of
+                                       that: a text that says so has not found the decision, whatever else it says
+
+A word is looked for at the beginning of words, because Turkish adds its endings: "liste" also finds "listesini". With a
+dot behind it is the whole word ("ik."), and a number always is. "/" is or, "&" is and. "a .. b" is a and later b, with no
+comma or full stop between them, and {not} any verb that says no. Whatever matches nothing is printed, because only a reader
+can tell whether that is invented or said in other words.
 """
 import json
+import random
 import re
 import statistics
 import sys
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -32,30 +45,52 @@ def fold(text):
     return text.replace("İ", "i").replace("I", "i").lower().replace("ı", "i").replace("’", "'").replace("\u0307", "")
 
 
+# "ertelenmedi", "alınmayacak", "olmaz", "başlamıyor", and what else takes a decision back. In folded text.
+NOT = r"(?:değil|iptal|vazgeç\w*|\w*m[ae](?:di(?!r)|miş(?!t)|yecek|yacak)\w*|\w+m[ae]z(?!\w)|\w+m[iuü]yor\w*)"
+
+
+@lru_cache(maxsize=None)
+def pattern(word):
+    parts = []
+    for part in fold(word.strip()).split(" .. "):
+        whole = part.endswith(".") or part[-1:].isdigit()
+        part = NOT if part == "{not}" else re.escape(part.rstrip("."))
+        parts.append(r"(?<!\w)" + part + (r"(?!\w)" if whole else ""))
+    return re.compile(r"[^,;.:()]*?".join(parts))
+
+
 def says(text, words):
     text = fold(text)
-    return all(any(fold(word.strip()) in text for word in group.split("/")) for group in words.split("&"))
+    return all(any(pattern(word).search(text) for word in group.split("/")) for group in words.split("&"))
 
 
 def truth(name, folder=HERE):
-    path = folder / f"{name}.txt"
-    if not path.exists():
-        return None
-    parts = path.read_text().split("\n\n", 2)
-    rows, facts = {}, {"decision": [], "task": [], "never": [], "rows": parts[1].splitlines()}
-    for i, row in enumerate(facts["rows"]):
-        for mark in re.findall(r"\{([^}]*)\}", row.split(": ")[0]):
-            rows.setdefault(mark, []).append(i)
-    for line in parts[2].splitlines() if len(parts) > 2 else []:
-        if not line.strip():
-            continue
-        head, say, words = [x.strip() for x in line.replace(": ", "|", 1).split("|")][:3]
-        kind, mark, *owner = head.split(" ")
-        fact = {"id": mark, "say": say, "words": words, "owner": " ".join(owner), "rows": rows.get(mark, [])}
-        if kind == "never":
-            fact["in"] = line.split("|")[-1].strip().split(",")
-        facts[kind].append(fact)
-    return facts
+    """What is true of a meeting, or of several that were one call: "pilot+surum"."""
+    all_facts = {"decision": [], "task": [], "also": [], "never": [], "rows": []}
+    voices, joined = 0, "+" in name
+    for part in name.split("+"):
+        path = folder / f"{part}.txt"
+        if not path.exists():
+            return None
+        head, talk, *facts = path.read_text().split("\n\n", 2)
+        rows, before = {}, len(all_facts["rows"])
+        all_facts["rows"] += talk.splitlines()
+        for i, row in enumerate(talk.splitlines()):
+            for mark in re.findall(r"\{([^}]*)\}", row.split(": ")[0]):
+                rows.setdefault(mark, []).append(before + i)
+        # In one call the voices of the second meeting go on where those of the first end.
+        moved = lambda text: re.sub(r"(Speaker|Konuşmacı) (\d+)", lambda m: f"{m[1]} {int(m[2]) + voices}", text)
+        for line in facts[0].splitlines() if facts else []:
+            if not line.strip():
+                continue
+            head_of, say, *more = [moved(x.strip()) for x in line.replace(": ", "|", 1).split("|")]
+            kind, mark, *owner = head_of.split(" ")
+            fact = {"id": f"{part} {mark}" if joined else mark, "say": say, "words": more[0], "owner": " ".join(owner), "rows": rows.get(mark, [])}
+            if kind == "never":
+                fact["in"] = more[1].split(",")
+            all_facts[kind].append(fact)
+        voices += len(re.search(r"^people: (.*)", head, re.M)[1].split("; "))
+    return all_facts
 
 
 def half(numbers):
@@ -68,8 +103,69 @@ def points(report, section):
     return list(zip(texts, proofs))
 
 
+def judge(report, facts):
+    """How much of what is true a report has, and what it has besides."""
+    n, notes, used = Counter(), [], set()
+    against = lambda text, fact: any(says(text, other["words"]) for other in facts["never"] if other["id"] == fact["id"])
+    owners = report.get("owners") or []
+    owner_of = lambda i: (owners[i] if i < len(owners) else None) or "-"
+    for kind, section in (("decision", "decisions"), ("task", "actionItems")):
+        for fact in facts[kind]:
+            n[f"{kind}s to find"] += 1
+            found = [(i, t, p) for i, (t, p) in enumerate(points(report, section)) if says(t, fact["words"]) and not against(t, fact)]
+            for i, (text, _) in enumerate(points(report, section)):
+                if against(text, fact):
+                    used.add((section, i))
+                    n[f"{kind}s turned round"] += 1
+                    notes.append(f"TURNED ROUND {fact['id']} {fact['say']}: {text}")
+            if not found:
+                other = [s for s in LISTS if s != section and any(says(t, fact["words"]) and not against(t, fact) for t, _ in points(report, s))]
+                n[f"{kind}s missed"] += 1
+                notes.append(f"missed {fact['id']} {fact['say']}" + (f" (in {', '.join(other)})" if other else ""))
+                continue
+            n[f"{kind}s found"] += 1
+            used |= {(section, i) for i, _, _ in found}
+            # Whoever sums up at the end says it again.
+            said = lambda seg: says(" ".join(facts["rows"][max(0, seg - 1) : seg + 2]), fact["words"])
+            right = lambda p: bool(p) and any(said(place["seg"]) or abs(place["seg"] - row) <= NEAR for place in p["places"] for row in fact["rows"])
+            owned = lambda i: kind != "task" or any(fold(owner_of(i)).startswith(fold(who)) for who in fact["owner"].split("/"))
+            # Of several that have the words, the one with the right owner and the right place.
+            i, text, proof = max(found, key=lambda f: (owned(f[0]), right(f[2])))
+            if proof:
+                n["places looked at"] += 1
+                n["places right"] += right(proof)
+                n["question marks on found points"] += proof["unsure"]
+                if not right(proof):
+                    notes.append(f"place: {text} -> rows {[p['seg'] for p in proof['places']]}, said in {fact['rows']}")
+            if kind == "task":
+                whose = "owners" if fact["owner"][0] != "-" else "tasks of nobody"
+                n[f"{whose} to find"] += 1
+                n[f"{whose} right"] += owned(i)
+                if not owned(i):
+                    notes.append(f"owner: {text} -> {owner_of(i)}, not {fact['owner']}")
+    for text, _ in points(report, "decisions"):
+        n["decisions that leave something open"] += bool(OPEN.search(text.split(";")[0]))
+    for section in ("decisions", "actionItems"):
+        for i, (text, _) in enumerate(points(report, section)):
+            if (section, i) in used:
+                continue
+            true = [fact["id"] for kind in ("also", "decision", "task") for fact in facts[kind] if says(text, fact["words"]) and not against(text, fact)]
+            n[f"{section} that are true besides" if true else f"{section} that match nothing"] += 1
+            if not true:
+                notes.append(f"unmatched {section}: {text}")
+    for fact in facts["never"]:
+        if fact["id"] in {f["id"] for kind in ("decision", "task") for f in facts[kind]}:
+            continue
+        for text in [t for s in (LISTS if "all" in fact["in"] else fact["in"]) for t, _ in points(report, s) if says(t, fact["words"])]:
+            n["claims that must not be made"] += 1
+            notes.append(f"claim {fact['id']} ({fact['say']}): {text}")
+    rows = [place["seg"] for _, proof in points(report, "keyPoints") if proof for place in proof["places"]]
+    # How far into the meeting the last of the key points leads.
+    return n, notes, 100 * max(rows) / max(1, len(facts["rows"]) - 1) if rows else 0
+
+
 def reports(folder, show):
-    total, seconds, by_name = Counter(), [], {}
+    total, seconds, reaches, by_name = Counter(), [], [], {}
     for path in sorted(folder.glob("report-*.json")):
         name, run = path.stem[len("report-"):].rsplit("-", 1)
         got = json.loads(path.read_text())
@@ -99,47 +195,10 @@ def reports(folder, show):
                     n[what] += 1
                     notes.append(f"{what}: {text}")
         if facts:
-            used = set()
-            for kind, sections in (("decision", ("decisions",)), ("task", ("actionItems",))):
-                for fact in facts[kind]:
-                    n[f"{kind}s to find"] += 1
-                    found = [(s, i, t, p) for s in sections for i, (t, p) in enumerate(points(report, s)) if says(t, fact["words"])]
-                    if not found:
-                        other = [s for s in LISTS if s not in sections and any(says(t, fact["words"]) for t, _ in points(report, s))]
-                        n[f"{kind}s missed"] += 1
-                        notes.append(f"missed {fact['id']} {fact['say']}" + (f" (in {', '.join(other)})" if other else ""))
-                        continue
-                    n[f"{kind}s found"] += 1
-                    used |= {(s, i) for s, i, _, _ in found}
-                    # Of several that have the words, the one with the right owner and the right place.
-                    # Whoever sums up at the end says it again.
-                    said = lambda seg: says(" ".join(facts["rows"][max(0, seg - 1) : seg + 2]), fact["words"])
-                    right = lambda p: bool(p) and any(said(place["seg"]) or abs(place["seg"] - row) <= NEAR for place in p["places"] for row in fact["rows"])
-                    owner_of = lambda i: (report.get("owners") or [None] * 99)[i] or "-"
-                    owned = lambda f: kind != "task" or fold(owner_of(f[1])).startswith(fold(fact["owner"]))
-                    s, i, text, proof = max(found, key=lambda f: (owned(f), right(f[3])))
-                    if proof:
-                        n["places looked at"] += 1
-                        n["places right"] += right(proof)
-                        n["question marks on found points"] += proof["unsure"]
-                        if not right(proof):
-                            notes.append(f"place: {text} -> rows {[p['seg'] for p in proof['places']]}, said in {fact['rows']}")
-                    if kind == "task":
-                        n["owners right"] += owned((s, i))
-                        if not owned((s, i)):
-                            notes.append(f"owner: {text} -> {owner_of(i)}, not {fact['owner']}")
-            for text, _ in points(report, "decisions"):
-                n["decisions that leave something open"] += bool(OPEN.search(text.split(";")[0]))
-            for section in ("decisions", "actionItems"):
-                for i, (text, _) in enumerate(points(report, section)):
-                    if (section, i) not in used:
-                        n[f"{section} that match nothing"] += 1
-                        notes.append(f"unmatched {section}: {text}")
-            for fact in facts["never"]:
-                sections = LISTS if "all" in fact["in"] else fact["in"]
-                for text in [t for s in sections for t, _ in points(report, s) if says(t, fact["words"])]:
-                    n["claims to look at"] += 1
-                    notes.append(f"claim {fact['id']} ({fact['say']}): {text}")
+            found, more, reach = judge(report, facts)
+            n.update(found)
+            notes += more
+            reaches.append(reach)
         else:
             for section in PROMISES:
                 for text, _ in points(report, section):
@@ -158,6 +217,27 @@ def reports(folder, show):
         print("\nREPORTS  seconds: half in", half(seconds))
         for key, value in total.items():
             print(f"  {key}: {value}   " + "  ".join(f"{name} {c[key]}" for name, c in by_name.items()))
+        if reaches:
+            print(f"  the last key point stands so far into the meeting (median): {statistics.median(reaches):.0f}%")
+
+
+def left_out(report, facts, body):
+    """The decisions and tasks that the report has right and the mail does not have."""
+    n, notes = Counter(), []
+    against = lambda text, fact: any(says(text, other["words"]) for other in facts["never"] if other["id"] == fact["id"])
+    has = lambda texts, fact: any(says(text, fact["words"]) and not against(text, fact) for text in texts)
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", body)
+    for kind, section in (("decision", "decisions"), ("task", "actionItems")):
+        # A task without a source is not told to others.
+        told = [text for text, proof in points(report, section) if proof or not report.get("evidence")]
+        for fact in facts[kind]:
+            if has(told, fact):
+                what = "tasks of nobody" if fact["owner"][:1] == "-" else f"{kind}s"
+                n[f"{what} in the report"] += 1
+                if not has(sentences, fact):
+                    n[f"{what} left out"] += 1
+                    notes.append(f"left out {fact['id']} {fact['say']}")
+    return n, notes
 
 
 def mails(folder, show):
@@ -191,6 +271,12 @@ def mails(folder, show):
             if bad:
                 n[what] += 1
                 notes.append(what + (f" {sorted(numbers)}" if what.startswith("a number") else ""))
+        facts = truth(re.sub(r"^mail-|-\d+$|-\d+-\d+$", "", path.stem))
+        if facts:
+            missing, more = left_out(report, facts, body)
+            n.update(missing)
+            notes += more
+        n["points in the report"] += sum(len(points(report, s)) for s in ("decisions", "actionItems"))
         print(f"-- {path.stem}: {got['seconds']:.0f} s, {len(body.split())} words  {'; '.join(notes)}")
         if show:
             print(f"   {got['subject']}\n" + "\n".join("   " + line for line in body.splitlines()))
@@ -207,13 +293,13 @@ def questions(folder, show):
         for i, answer in enumerate(got["answers"]):
             n["questions"] += 1
             seconds.append(answer["seconds"])
-            wanted = q["words"] if i == 0 else q["thenWords"]
+            wanted, never = (q["words"], q.get("never")) if i == 0 else (q["thenWords"], None)
             if answer["error"]:
                 n["failed"] += 1
                 print(f"-- {path.stem}: {answer['error']}")
                 continue
             text, sources = answer["answer"]["text"], answer["answer"]["sources"]
-            ok = all(any(fold(word) in fold(text) for word in group) for group in wanted)
+            ok = says(text, wanted) and not (never and says(text, never))
             n["with the answer"] += ok
             of = [s["meetingId"] for s in sources]
             n["with sources"] += bool(sources)
@@ -283,7 +369,49 @@ def practice(folder, show):
         print("\n".join(f"  {key}: {value}" for key, value in n.items()))
 
 
+def requests(folder, show):
+    """What proxy.py has written down: how long each request took, and what stood in the replies."""
+    if not (folder / "requests.jsonl").exists():
+        return
+    by_part = {}
+    for line in (folder / "requests.jsonl").read_text().splitlines():
+        got = json.loads(line)
+        kind = "notes for " if got["begins"].startswith("Below is part") else ""
+        n = by_part.setdefault((kind + got["part"], got["effort"], got["window"]), {"n": Counter(), "seconds": [], "first": [], "thinking": [], "quoted": []})
+        n["n"]["requests"] += 1
+        n["n"]["failed"] += got["status"] != 200
+        n["n"]["cut off"] += got["finish"] == "length"
+        n["n"]["with letters of another language"] += bool(FOREIGN.search(got["text"]))
+        if "answer" in got["part"]:
+            n["n"]["declined"] += got["text"].strip().startswith("[no-answer]")
+            # The words with which an answer says that something is not in the user's notes (LANGUAGES in shared/types.ts).
+            for language, words in (("English", r"not in (your|the) notes"), ("Turkish", r"notlar\w* yok"), ("German", r"nicht in ihren notizen")):
+                n["n"][f"with the {language} words for a missing fact"] += bool(re.search(words, fold(got["text"])))
+        n["seconds"].append(got["seconds"])
+        n["first"].append(got["first"] or got["seconds"])
+        n["thinking"].append(got["thinking"])
+        n["quoted"].append(got["quoted"])
+    print("\nREQUESTS")
+    for (part, effort, window), all_of in sorted(by_part.items()):
+        print(f"  {part}, effort {effort or 'as it is'}, window {window or 'as it is'}: seconds {half(all_of['seconds'])}, tokens of thinking {half(all_of['thinking'])}, words of the meeting in a request {half(all_of['quoted'])}")
+        print("     " + ", ".join(f"{value} {key}" for key, value in all_of["n"].items() if value))
+
+
+def unmatched(folder):
+    """For a reader who must not know which code has written a text."""
+    texts = []
+    for path in folder.rglob("report-*.json"):
+        report, facts = json.loads(path.read_text())["meeting"].get("summary"), truth(path.stem[len("report-") :].rsplit("-", 1)[0])
+        if report and facts:
+            texts += [f"{path.stem[len('report-') :].rsplit('-', 1)[0]}  {note}" for note in judge(report, facts)[1] if note.startswith("unmatched")]
+    random.shuffle(texts)
+    print("\n".join(texts))
+
+
 if __name__ == "__main__":
     where, shown = Path(sys.argv[1]), "--show" in sys.argv
-    for part in (reports, mails, questions, suggestions, practice):
+    if "--unmatched" in sys.argv:
+        unmatched(where)
+        sys.exit()
+    for part in (reports, mails, questions, suggestions, practice, requests):
         part(where, shown)

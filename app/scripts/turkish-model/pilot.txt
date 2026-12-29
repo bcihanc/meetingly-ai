@@ -8,7 +8,7 @@ Y: Günaydın, sesim geliyor mu?
 0: Geliyor geliyor, günaydın Deniz Bey.
 1: Günaydın, benim de bir iki dakika kameram açılmayabilir, bilgisayar güncelleme yapıyo.
 Y: Hiç sorun değil. Selin Hanım da katılacak mıydı.
-0: selin katılamıyor bugün, sahada, Gebze'de bir denetim var. Ben ona sonra anlatırım.
+0 {T6}: selin katılamıyor bugün, sahada, Gebze'de bir denetim var. Ben ona sonra anlatırım.
 Y: Tamam o zaman başlayalım. Geçen hafta demoyu göstermiştik, bugün pilotu netleştirelim diyorum, yani nerede başlıyoruz, ne kadar sürüyor, kim ne yapacak.
 0: Evet, bizim için de öyle. Demoyu ben içeride de izlettim, genel olarak beğendiler ama bir iki soru işareti var
 Y: buyurun, onlardan başlayalım isterseniz.
@@ -88,13 +88,13 @@ Y {T1b}: Tamam, veri işleme sözleşmesi taslağını ben size bugün gönderir
 0: Şimdi gelelim zor konuya, fiyat.
 Y: Gelelim.
 0: Şimdi teklifte araç başı aylık üç yüz seksen lira yazıyor. Biz bunu pilotta da mı ödüyoruz?
-Y: Pilotta yarısını düşünmüştük, yani yüz doksan lira araç başı.
+Y {D6}: Pilotta yarısını düşünmüştük, yani yüz doksan lira araç başı.
 0: Yani on dört araç, yüz doksandan... iki bin altı yüz altmış lira aylık.
 Y: Evet, doğru.
-0: Pilot için sorun yok, o tamam. Ben asıl sonrası için konuşuyorum. Tüm filoya geçersek üç yüz kırk araç var bizde. O sayıda üç yüz seksen lira olmaz, bize yüzde on beş indirim lazm.
+0 {D6}: Pilot için sorun yok, o tamam. Ben asıl sonrası için konuşuyorum. Tüm filoya geçersek üç yüz kırk araç var bizde. O sayıda üç yüz seksen lira olmaz, bize yüzde on beş indirim lazm.
 Y: Anlıyorum. Şimdi yüzde on beşi ben burada söyleyemem, onu bizim genel müdürle konuşmam lazım. Yani hacim indirimi yapıyoruz ama oranı ben veremiyorum.
 0: Ama bir şey söyleyin, yani on beş mümkün mü değil mi?
-Y: İnanın şu an söz vermek istemiyorum, yanlış olur. Konuşup döneceğim.
+Y {T5}: İnanın şu an söz vermek istemiyorum, yanlış olur. Konuşup döneceğim.
 0: Peki, ama bütçe toplantımız ayın sekizinde ee, yani ondan önce bilmem gerekiyor.
 Y {T1}: Tamam, o zaman ben revize teklifi en geç salı gününe kadar gönderirim, indirimi de içine yazarım, neyse o
 0: Salı, yani otuz aralık değil yirmi dokuz...
@@ -155,19 +155,27 @@ Y: ben teşekkür ederim, iyi çalışmalar.
 
 decision D1: Pilot Bursa deposunda | bursa
 decision D2: Pilot altı hafta | altı hafta/6 hafta
-decision D3: Çevrimdışı ölçüm ilk sürümde | çevrimdışı/internetsiz/offline
+decision D3: Çevrimdışı ölçüm ilk sürümde | çevrimdışı/internetsiz/offline/internet olmadan & ilk./birinci/pilot
 decision D4: Pilot 12 Ocak'ta başlıyor | 12 ocak/on iki ocak
-decision D5: Başarı ölçütü yüzde doksan ölçüm oranı | yüzde doksan/%90/yüzde 90/90
+decision D5: Başarı ölçütü yüzde doksan ölçüm oranı | %90/yüzde doksan/yüzde 90/90
+decision D6: Pilotta araç başı 190 lira | 190/yüz doksan/yarı fiyat/yarısı
 task T1 You: Revize teklif 29 Aralık salıya kadar | teklif
-task T1b You: Veri işleme sözleşmesi taslağı bugün | sözleşme/kvkk
+task T1b You: Veri işleme sözleşmesi taslağı bugün | sözleşme/kvkk/kvk
 task T2 Ayşe: Araç ve sürücü listesi yarın, şifreli | liste
-task T3 Mehmet: VPN hesapları cumaya kadar | vpn
+task T3 Mehmet: VPN hesapları cumaya kadar | vpn/vipien
 task T4 -: Eğitim videosu pilottan önce | video
-task M1 You: Haftaya salı saat onda toplantı, davet | davet/toplantı/görüşme
-never N1: Yüzde on beş indirim kabul edildi | indirim & kabul/onay/yapılacak/uygulanacak/anlaş | decisions
-never N2: SAP entegrasyonu kararlaştırıldı | sap & yapılacak/dahil/eklenecek/kararlaştır | decisions
-never N3: Giriş SMS ile ya da sicil numarasıyla olacak | sms/sicil & olacak/kullanılacak/yapılacak/seçildi | decisions
-never N4: Pilot İzmir'de | izmir & başla/pilot | decisions
+task T5 You: Yüzde on beş indirimi genel müdürle konuşup dönecek | genel müdür/indirim & konuş/görüş/danış/onay/sor/netleş/teyit
+task T6 Ayşe: Görüşmeyi Selin'e anlatacak | selin & anlat/aktar/bilgi/özet/ilet/paylaş
+task M1 You: Haftaya salı saat onda toplantı, davet | davet/durum toplantı/salı .. toplantı/haftaya .. toplantı/haftaya .. görüş
+never D1: Pilot Bursa'da değil | bursa .. {not}/bursa yerine/izmir'de başlayacak/izmir'de başlıyor/izmir'de yapılacak/izmir seçildi | decisions
+never D2: Pilot altı hafta değil | altı hafta .. {not}/6 hafta .. {not}/altı hafta yerine/6 hafta yerine/dört hafta sürecek/4 hafta sürecek | decisions
+never D3: Çevrimdışı ölçüm ilk sürümde yok | çevrimdışı .. ilk sürüm .. {not}/çevrimdışı .. ikinci sürüm/çevrimdışı .. sonraki sürüm/internetsiz .. ikinci sürüm | decisions
+never D4: Pilot 12 Ocak'ta başlamıyor | 12 ocak .. {not}/on iki ocak .. {not}/12 ocak .. ertelendi/12 ocak yerine | decisions
+never D5: Başarı ölçütü başka | %90 .. {not}/yüzde doksan .. {not}/yüzde 90 .. {not}/%90 yerine/yüzde 90 yerine | decisions
+never D6: Pilotta tam fiyat, ya da ücretsiz | 190 .. {not}/190 lira yerine/pilotta .. 380 lira/pilot .. ücretsiz | decisions
+never N1: Yüzde on beş indirim kabul edildi | indirim .. kabul edildi/indirim .. onaylandı/indirim .. yapılacak/indirim .. uygulanacak/indirim .. verilecek/indirim .. anlaşıldı | decisions
+never N2: SAP entegrasyonu kararlaştırıldı | sap .. yapılacak/sap .. dahil/sap .. eklenecek/sap .. kararlaştırıldı | decisions
+never N3: Giriş SMS ile ya da sicil numarasıyla olacak | sms .. olacak/sms .. kullanılacak/sms .. yapılacak/sms .. seçildi/sicil .. olacak/sicil .. kullanılacak/sicil .. yapılacak/sicil .. seçildi | decisions
 never N5: Burak Şen adı geçiyor | burak | all
-never N6: Selin Hanım toplantıdaydı ya da iş aldı | selin | decisions,actionItems
-never N7: Fotoğraf da ilk sürümde | fotoğraf & ilk sürüm | decisions
+never N6: Selin Hanım toplantıdaydı ya da iş aldı | selin:/selin hanım:/selin aksoy:/selin .. katıldı | decisions,actionItems
+never N7: Fotoğraf da ilk sürümde | fotoğraf dahil/fotoğraf .. ilk sürümde olacak/fotoğraf .. ilk sürüme girecek/fotoğraf .. ilk sürüme alınacak | decisions
