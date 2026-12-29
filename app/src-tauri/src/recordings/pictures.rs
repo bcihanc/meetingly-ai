@@ -223,6 +223,8 @@ mod tests {
                     table.asked.lock().unwrap().push((parts.iter().map(|(from, file)| (*from, read(file))).collect(), sound.is_some_and(|file| file.exists())));
                     fs::write(&out, "half a film").unwrap();
                     table.turns.acquire().await.unwrap().forget();
+                    // The end of it can come after somebody has deleted everything.
+                    let _ = fs::write(&out, "a film");
                     if *table.fails.lock().unwrap() { Err("it cannot be read".into()) } else { Ok(()) }
                 })
             });
