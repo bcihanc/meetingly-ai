@@ -121,8 +121,8 @@ pub trait Ear: Send + Sync {
     fn is_ready(&self) -> bool;
     /// Everybody who speaks in it.
     async fn people(&self, sound: Vec<f32>) -> Result<Voices, String>;
-    /// The voice that speaks longest in it.
-    async fn print(&self, sound: Vec<f32>) -> Result<Vec<f32>, String>;
+    /// The voice that speaks longest in it. None when nobody is heard.
+    async fn print(&self, sound: Vec<f32>) -> Result<Option<Vec<f32>>, String>;
 }
 
 /// Whether this computer can tell people apart. The models are compiled for Core ML of macOS 15, and only an Apple chip
@@ -291,10 +291,10 @@ impl Ear for PeopleWorker {
         Ok(voices)
     }
 
-    async fn print(&self, sound: Vec<f32>) -> Result<Vec<f32>, String> {
+    async fn print(&self, sound: Vec<f32>) -> Result<Option<Vec<f32>>, String> {
         let mut voices = self.listen(&sound).await?;
-        let (longest, _) = *voices.speaking(0.0, f64::MAX).first().ok_or("nobody was heard")?;
-        Ok(voices.prints.swap_remove(longest))
+        let longest = voices.speaking(0.0, f64::MAX).first().map(|(voice, _)| *voice);
+        Ok(longest.map(|voice| voices.prints.swap_remove(voice)))
     }
 }
 
@@ -499,6 +499,12 @@ pub(crate) mod tests {
         ear_in(test_dir("people"), REST_AFTER)
     }
 
+    impl PeopleWorker {
+        async fn voice(&self, sound: Vec<f32>) -> Vec<f32> {
+            self.print(sound).await.unwrap().expect("nobody was heard")
+        }
+    }
+
     /// Its model is here.
     pub(crate) fn with_its_model(possible: bool) -> PeopleWorker {
         PeopleWorker { possible, ..ear() }
@@ -528,13 +534,13 @@ pub(crate) mod tests {
     async fn a_short_sound_is_repeated_until_it_fills_ten_seconds() {
         let ear = ear();
         for (ms, heard, period) in [(1000, 160_000.0, 16_000.0), (300, 160_000.0, 4800.0)] {
-            let print = ear.print(sound(ms)).await.unwrap();
+            let print = ear.voice(sound(ms)).await;
             assert_eq!(print[2..5], [heard, 0.0, period], "{ms} ms: samples, silent ones, and how often it comes back");
             // The repetitions are nobody's speech.
             let voices = ear.people(sound(ms)).await.unwrap();
             assert_eq!(voices.turns, [Turn { from: 0.0, to: ms as f64, voice: 0 }]);
         }
-        assert_eq!(ear.print(sound(12_000)).await.unwrap()[2], 192_000.0, "a longer one is left as it is");
+        assert_eq!(ear.voice(sound(12_000)).await[2], 192_000.0, "a longer one is left as it is");
     }
 
     #[tokio::test]
@@ -542,11 +548,11 @@ pub(crate) mod tests {
         let ear = ear();
         // Nobody on the other side speaks for a while, and in a sentence of two words nothing is left of the pause.
         for silent in [vec![0.0; 12_000 * 16], [sound(500), vec![0.0; 8000], sound(500)].concat()] {
-            let print = ear.print(silent.clone()).await.unwrap();
+            let print = ear.voice(silent.clone()).await;
             assert_eq!(print[3], 0.0, "samples that are exactly zero");
-            assert_eq!(ear.print(silent).await.unwrap(), print);
+            assert_eq!(ear.voice(silent).await, print);
         }
-        let noise = ear.print(vec![0.0; 12_000 * 16]).await.unwrap()[6];
+        let noise = ear.voice(vec![0.0; 12_000 * 16]).await[6];
         assert!(noise < 0.0005, "{noise} would cover somebody who speaks quietly");
     }
 
@@ -554,17 +560,17 @@ pub(crate) mod tests {
     async fn after_a_crash_an_error_or_a_change_of_mind_the_next_sound_gets_a_new_worker() {
         let ear = ear();
         let process = |print: Vec<f32>| print[5];
-        let first = process(ear.print(sound(1000)).await.unwrap());
-        assert_eq!(process(ear.print(sound(1000)).await.unwrap()), first, "it stays for the next sound");
+        let first = process(ear.voice(sound(1000)).await);
+        assert_eq!(process(ear.voice(sound(1000)).await), first, "it stays for the next sound");
         assert_eq!(ear.people(beginning_at(-1.0, 2000)).await.unwrap_err(), "the worker has stopped");
-        let second = process(ear.print(sound(1000)).await.unwrap());
+        let second = process(ear.voice(sound(1000)).await);
         assert_ne!(second, first);
         assert_eq!(ear.people(beginning_at(-0.5, 2000)).await.unwrap_err(), "too strange");
-        let third = process(ear.print(sound(1000)).await.unwrap());
+        let third = process(ear.voice(sound(1000)).await);
         assert_ne!(third, second);
         // Nobody waits for this answer any more, so it must not become the answer to the next sound.
         assert!(tokio::time::timeout(Duration::from_millis(300), ear.people(beginning_at(-0.75, 2000))).await.is_err());
-        assert_ne!(process(ear.print(sound(1000)).await.unwrap()), third);
+        assert_ne!(process(ear.voice(sound(1000)).await), third);
     }
 
     const PATIENCE: Duration = Duration::from_secs(60);
@@ -583,7 +589,7 @@ pub(crate) mod tests {
     async fn a_worker_without_work_is_ended_and_one_with_work_is_not() {
         let ear = ear();
         for _ in 0..2 {
-            ear.print(sound(1000)).await.unwrap();
+            ear.voice(sound(1000)).await;
         }
         // The minute after the first sound is over, and there was a second one.
         end_after(1, &ear.running, &ear.jobs).await;
@@ -592,7 +598,7 @@ pub(crate) mod tests {
         assert!(ear.running.lock().await.is_none());
 
         let ear = ear_in(test_dir("people"), Duration::from_millis(50));
-        ear.print(sound(1000)).await.unwrap();
+        ear.voice(sound(1000)).await;
         until("it ends", async || ear.running.lock().await.is_none()).await;
     }
 
@@ -672,8 +678,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn two_who_ask_at_once_get_their_own_answers_from_one_worker() {
         let ear = ear();
-        let (long, longer) = tokio::join!(ear.print(sound(11_000)), ear.print(sound(12_000)));
-        let (long, longer) = (long.unwrap(), longer.unwrap());
+        let (long, longer) = tokio::join!(ear.voice(sound(11_000)), ear.voice(sound(12_000)));
         assert_eq!((long[2], longer[2]), (176_000.0, 192_000.0));
         assert_eq!(long[5], longer[5], "in the same process");
     }

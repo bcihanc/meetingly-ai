@@ -6,8 +6,13 @@
 //! What an earlier run did not get to is done at the next start: the marks in the folder of a recording say what that is.
 //! While the model is still being downloaded nothing waits, and a sound that is kept is heard once the model has come.
 //!
+//! A voice that is like that of a saved person (saved_people.rs) gets their name as a guess, right after the people are told
+//! apart. people/remember.rs has what the user can do with a voice.
+//!
 //! A meeting is worked on by one at a time, and one that is being deleted by nobody. Event: "changed", when the page has to
 //! ask again whose people are being found.
+
+mod remember;
 
 use crate::cut_sentences;
 use crate::events::Events;
@@ -16,20 +21,25 @@ use crate::meetings::{Meeting, MeetingStore};
 use crate::people_worker::{Ear, Voices};
 use crate::recordings::{Recordings, Stage};
 use crate::reports::{Claim, ReportGenerator, Running};
+use crate::saved_people::{best, SavedPeople, AFTER_A_MEETING};
 use crate::transcript_files::TranscriptAutosave;
 use crate::who_spoke::{self, To};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// The report waits this long at most.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
+pub(crate) use remember::sound_of;
+use remember::Wish;
+
 pub struct People {
     ear: Arc<dyn Ear>,
+    saved: Arc<SavedPeople>,
     recordings: Arc<Recordings>,
     meetings: Arc<MeetingStore>,
     autosave: Arc<TranscriptAutosave>,
@@ -41,6 +51,8 @@ pub struct People {
     left: Mutex<Vec<String>>,
     /// Two presses of the user at once are done one after the other.
     mending: Mutex<()>,
+    /// Whom the app is listening to, to remember their voice. The user can still say no.
+    wishes: Mutex<Vec<Wish>>,
     pub events: Events,
 }
 
@@ -69,12 +81,12 @@ impl Drop for Finding {
 }
 
 impl People {
-    pub fn new(ear: Arc<dyn Ear>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>) -> Arc<People> {
-        People::with_patience(ear, recordings, meetings, autosave, PATIENCE)
+    pub fn new(ear: Arc<dyn Ear>, saved: Arc<SavedPeople>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>) -> Arc<People> {
+        People::with_patience(ear, saved, recordings, meetings, autosave, PATIENCE)
     }
 
-    pub(crate) fn with_patience(ear: Arc<dyn Ear>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>, patience: Duration) -> Arc<People> {
-        Arc::new(People { ear, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), events: Default::default() })
+    pub(crate) fn with_patience(ear: Arc<dyn Ear>, saved: Arc<SavedPeople>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>, patience: Duration) -> Arc<People> {
+        Arc::new(People { ear, saved, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), wishes: Default::default(), events: Default::default() })
     }
 
     /// From here on every report waits for the people of its meeting.
@@ -169,6 +181,11 @@ impl People {
                 }
                 Err(Deaf::Model) => return self.recordings.ended(id, Stage::People),
             };
+            // Opened before anything is locked, because the keychain can ask the user first. Then nobody is forgotten between
+            // this look at them and the meeting that has their names.
+            drop(self.saved.all());
+            let in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
+            let saved = self.saved.all();
             // Onto the stored copy, which is gone when the meeting was deleted. The account is not told who was there.
             let (mut more_lines, mut as_they_are) = (0, 0);
             let stored = self.meetings.update(id, true, |m| {
@@ -177,11 +194,13 @@ impl People {
                 let whole = m.transcript.len();
                 as_they_are = cut_sentences::cut(m, &voices.turns);
                 more_lines = m.transcript.len() - whole;
-                who_spoke::tell_apart(m, &voices);
-                // The one place for saved people: `tell_apart` gives the number of the person for each of `voices.prints`,
-                // and a name that is set here is in the report. Nobody has the prints after this, and nobody keeps them.
+                let numbers = who_spoke::tell_apart(m, &voices);
+                // Nobody has the prints after this, and nobody keeps them.
+                for (number, print) in numbers.into_iter().zip(&voices.prints).filter_map(|(number, print)| Some((number?, print))) {
+                    who_spoke::recognise(m, number, best(&saved, print, AFTER_A_MEETING));
+                }
             });
-            drop(voices);
+            drop((voices, in_turn));
             let Some(m) = stored else { return };
             crate::info!("people", "{} people on the other side, {more_lines} more lines where they change, {as_they_are} lines up to one without a place left alone, found after {} ms", m.people.len(), began.elapsed().as_millis());
         }
@@ -215,13 +234,33 @@ impl People {
     }
 
     /// The user names somebody, or takes a name away with an empty one.
-    pub fn name(&self, id: &str, speaker: i64, name: &str) -> Result<(), String> {
-        self.mend(id, |m| who_spoke::name(m, speaker, name))
+    pub fn name(self: &Arc<Self>, id: &str, speaker: i64, typed: &str) -> Result<(), String> {
+        let name = who_spoke::typed_name(typed)?;
+        let _in_turn = self.in_turn(id)?;
+        let linked = self.linked_as(id, speaker, name.as_deref())?;
+        self.change(id, |m| {
+            if linked.is_none() {
+                who_spoke::unlink(m, speaker)?;
+            }
+            who_spoke::name(m, speaker, typed, linked.clone())
+        })?;
+        if let Some(saved) = linked {
+            self.learn(id, saved);
+        }
+        Ok(())
     }
 
     /// The user says whether a guess is right.
-    pub fn confirm(&self, id: &str, speaker: i64, yes: bool) -> Result<(), String> {
-        self.mend(id, |m| who_spoke::confirm(m, speaker, yes))
+    pub fn confirm(self: &Arc<Self>, id: &str, speaker: i64, yes: bool) -> Result<(), String> {
+        if !yes {
+            return self.name(id, speaker, "");
+        }
+        let linked = self.people_of(id).into_iter().find(|p| p.speaker == speaker).and_then(|p| p.person_id);
+        self.mend(id, |m| who_spoke::confirm(m, speaker))?;
+        if let Some(saved) = linked {
+            self.learn(id, saved);
+        }
+        Ok(())
     }
 
     /// The user gives lines to somebody else, by the places of their first and last segment.
@@ -229,9 +268,20 @@ impl People {
         self.mend(id, |m| who_spoke::assign(m, from_seg, to_seg, to))
     }
 
+    /// While it is held, the user changes nothing else, and nobody else works on this meeting.
+    fn in_turn(&self, id: &str) -> Result<(Claim, MutexGuard<'_, ()>), String> {
+        let in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
+        // The claim is let go first. Else whoever comes next would find the meeting still taken.
+        Ok((self.claims.claim(id).ok_or_else(still_finding)?, in_turn))
+    }
+
     fn mend(&self, id: &str, change: impl FnOnce(&mut Meeting) -> Result<(), String>) -> Result<(), String> {
-        let _in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
-        let _claim = self.claims.claim(id).ok_or_else(still_finding)?;
+        let _in_turn = self.in_turn(id)?;
+        self.change(id, change)
+    }
+
+    /// Only with `in_turn`.
+    fn change(&self, id: &str, change: impl FnOnce(&mut Meeting) -> Result<(), String>) -> Result<(), String> {
         let mut result = Err(t("This meeting could not be found."));
         self.meetings.update(id, true, |m| {
             // The other side of a practice is the app itself.
@@ -241,7 +291,7 @@ impl People {
         });
         result?;
         self.autosave.write_again(id);
-        Ok(())
+        self.settle()
     }
 }
 
@@ -276,11 +326,17 @@ pub(crate) mod tests {
         pub asked: Mutex<Vec<usize>>,
         /// Each answer takes one of these.
         pub answers_now: Semaphore,
+        /// What `print` hears. Without one left it hears `a_voice`.
+        pub prints: Mutex<VecDeque<Result<Option<Vec<f32>>, String>>>,
+        /// How it hears a sound for which there is none.
+        pub hears: Mutex<Option<fn(&[f32]) -> Vec<f32>>>,
+        /// The sounds that `print` was given.
+        pub alone: Mutex<Vec<Vec<f32>>>,
     }
 
     impl FakeEar {
         pub(crate) fn new(ready: bool) -> Arc<FakeEar> {
-            Arc::new(FakeEar { ready: AtomicBool::new(ready), answers: Default::default(), asked: Default::default(), answers_now: Semaphore::new(1000) })
+            Arc::new(FakeEar { ready: AtomicBool::new(ready), answers: Default::default(), asked: Default::default(), answers_now: Semaphore::new(1000), prints: Default::default(), hears: Default::default(), alone: Default::default() })
         }
         /// From now on it answers only when it is told to, with `answers_now`.
         fn waits(&self) {
@@ -301,15 +357,34 @@ pub(crate) mod tests {
             self.answers_now.acquire().await.unwrap().forget();
             self.answers.lock().unwrap().pop_front().unwrap_or_else(|| Ok(two_people()))
         }
-        async fn print(&self, _sound: Vec<f32>) -> Result<Vec<f32>, String> {
-            Err("nobody asks for one".into())
+        async fn print(&self, sound: Vec<f32>) -> Result<Option<Vec<f32>>, String> {
+            self.alone.lock().unwrap().push(sound);
+            self.answers_now.acquire().await.unwrap().forget();
+            let next = self.prints.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Ok(Some(self.hears.lock().unwrap().map_or_else(a_voice, |hears| hears(self.alone.lock().unwrap().last().unwrap())))))
         }
+    }
+
+    /// Two voices that have nothing in common, of about the length 1.
+    pub(crate) fn a_voice() -> Vec<f32> {
+        (0..256).map(|i| if i < 64 { PRINT } else { 0.0 }).collect()
+    }
+    pub(crate) fn another_voice() -> Vec<f32> {
+        a_voice().iter().enumerate().map(|(i, x)| if i % 2 == 0 { *x } else { -x }).collect()
+    }
+
+    /// What was said at each place of the report's key points and tasks, as the page finds it.
+    pub(crate) fn said_at_the_places(m: &Meeting) -> Vec<String> {
+        let evidence = &m.summary.as_ref().unwrap()["evidence"];
+        let proofs = ["keyPoints", "actionItems"].into_iter().flat_map(|list| evidence[list].as_array().unwrap());
+        let places = proofs.flat_map(|proof| proof["places"].as_array().unwrap());
+        places.map(|place| crate::archive::tests::words_at(m, &serde_json::from_value(place.clone()).unwrap())).collect()
     }
 
     /// Two voices who speak for a second each.
     pub(crate) fn two_people() -> Voices {
         let turn = |voice: usize| Turn { from: voice as f64 * 1000.0, to: voice as f64 * 1000.0 + 1000.0, voice };
-        Voices { turns: vec![turn(0), turn(1)], prints: vec![vec![PRINT; 256]; 2] }
+        Voices { turns: vec![turn(0), turn(1)], prints: vec![a_voice(); 2] }
     }
 
     impl World {
@@ -487,6 +562,30 @@ pub(crate) mod tests {
         assert!(w.text_file(&id).contains("Ayşe: Then we decide in May."));
     }
 
+    #[tokio::test]
+    async fn the_places_of_a_report_from_before_the_people_lead_to_the_same_moments_after_them() {
+        let reply = "**TITLE:**\nThe offer\n\n**KEY POINTS:**\n- The offer goes out on Friday [1]\n- Fine [2]\n\n**ACTION ITEMS:**\n- Them: decide in May [1]";
+        let again = "**TITLE:**\nThe offer\n\n**KEY POINTS:**\n- The offer goes out on Friday [1]\n- Fine [3]\n\n**ACTION ITEMS:**\n- Ayşe: decide in May [2]";
+        let server = TestServer::start(vec![Reply::Text(reply), Reply::Text(again)]);
+        let w = world_with(&new_folder(), Duration::from_millis(300));
+        w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+        w.set("ownKey", &server);
+        w.ear.waits();
+        let id = quick_talk(&w).await;
+        w.reported(&id).await;
+        let whole = "I send the offer on Friday. Then we decide in May.";
+        assert_eq!(said_at_the_places(&w.meetings.get(&id).unwrap()), [whole, "Fine with me.", whole]);
+        w.ear.answers_now.add_permits(1);
+        let m = w.found(&id).await;
+        // The sentence is two now, and its place is where it began.
+        assert_eq!(said_at_the_places(&m), ["I send the offer on Friday.", "Fine with me.", "I send the offer on Friday."]);
+        w.people.name(&id, 1, "Ayşe").unwrap();
+        w.reports.make(&id, true).unwrap();
+        let m = w.reported(&id).await;
+        assert_eq!(said_at_the_places(&m), ["I send the offer on Friday.", "Fine with me.", "Then we decide in May."]);
+        assert_eq!(m.summary.unwrap()["owners"], json!(["Ayşe"]));
+    }
+
     /// An answer cites the sentence, and then it is cut. The place still leads to its beginning.
     #[tokio::test]
     async fn a_place_from_before_the_cutting_opens_the_first_part() {
@@ -604,6 +703,16 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn presses_at_once_wait_for_each_other_and_none_is_refused() {
+        let w = world_in(&new_folder());
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| (0..5000).for_each(|_| drop(w.people.in_turn("m").unwrap())));
+            }
+        });
+    }
+
     #[tokio::test]
     async fn a_sound_that_is_gone_is_looked_for_only_once() {
         let dir = new_folder();
@@ -617,8 +726,8 @@ pub(crate) mod tests {
         std::fs::remove_file(w.recordings.files(&id).sound.unwrap()).unwrap();
         let w = world_in(&dir);
         w.begin().await;
-        until("the end of it", || w.recordings.for_later().is_empty()).await;
-        assert!(w.meetings.get(&id).unwrap().people.is_empty() && !w.recordings.folder(&id).unwrap().exists());
+        until("the end of it", || w.recordings.for_later().is_empty() && !w.recordings.folder(&id).unwrap().exists()).await;
+        assert!(w.meetings.get(&id).unwrap().people.is_empty());
     }
 
     #[tokio::test]

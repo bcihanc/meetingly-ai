@@ -9,10 +9,11 @@ use crate::calendar::Access;
 use crate::chat::{Capture, ChatDeps, ChatService};
 use crate::desktop::tests::MadeUp as MadeUpDesktop;
 use crate::documents::{self, DocumentStore};
+use crate::live_names::LiveNames;
 use crate::llm::{Chat, Llm};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
-use crate::people::tests::FakeEar;
+use crate::people::tests::{a_voice, another_voice, FakeEar};
 use crate::people::{People, PATIENCE};
 use crate::practice::tests::{FakeVoice, QUICK};
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
@@ -20,7 +21,9 @@ use crate::private_model::PrivateModelService;
 use crate::recordings::Recordings;
 use crate::reminders::tests::MadeUp as MadeUpReminders;
 use crate::reports::ReportGenerator;
-use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, said_between, until, LastSocket};
+use crate::saved_people::{tests::KEY, SavedPeople};
+use crate::secret_box::Safe;
+use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, said_between, sounded_between, until, FakeSocket, LastSocket};
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
@@ -37,6 +40,7 @@ const PRIVATE_REPORT: &str = "**TITLE:**\nCodename Walrus\n\n**OVERVIEW:**\nThe 
 const SECRETS: [&str; 5] = ["SECRET-42", "parental leave", "ninety thousand", "Codename Walrus", "tusk budget"];
 
 pub(crate) struct World {
+    pub dir: PathBuf,
     pub settings: Arc<SettingsStore>,
     pub meetings: Arc<MeetingStore>,
     pub session: Arc<RecordingSession>,
@@ -50,6 +54,8 @@ pub(crate) struct World {
     pub autosave: Arc<TranscriptAutosave>,
     pub recordings: Arc<Recordings>,
     pub ear: Arc<FakeEar>,
+    pub live_ear: Arc<FakeEar>,
+    pub saved: Arc<SavedPeople>,
     pub people: Arc<People>,
     pub unfinished: Arc<Unfinished>,
 }
@@ -82,7 +88,9 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     recordings.follow(&reports, &meetings);
     let (on_sound, on_sound_end) = recordings.hooks();
     let ear = FakeEar::new(true);
-    let people = People::with_patience(ear.clone(), recordings.clone(), meetings.clone(), autosave.clone(), patience);
+    let live_ear = FakeEar::new(true);
+    let saved = Arc::new(SavedPeople::new(dir.join("people.json"), KEY));
+    let people = People::with_patience(ear.clone(), saved.clone(), recordings.clone(), meetings.clone(), autosave.clone(), patience);
     people.follow(&reports);
     let (files, speakers) = (autosave.clone(), people.clone());
     let session = RecordingSession::new(SessionDeps {
@@ -100,6 +108,7 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
         on_started: None,
         on_sound: Some(on_sound),
         on_sound_end: Some(on_sound_end),
+        names: Some(Arc::new(LiveNames::new(live_ear.clone(), saved.clone()))),
         create_socket: Some(fake_sockets(socket.clone())),
     });
     let draft = Arc::downgrade(&session);
@@ -121,7 +130,7 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
     let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents: documents.clone(), voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
-    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, people, unfinished }
+    World { dir: dir.into(), settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, live_ear, saved, people, unfinished }
 }
 
 impl World {
@@ -129,13 +138,27 @@ impl World {
         self.settings.update(&json!({ slot: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
     }
 
+    /// The engine that was opened last.
+    pub fn engine(&self) -> Arc<FakeSocket> {
+        self.socket.lock().unwrap().clone().unwrap()
+    }
+
     pub fn hear(&self, text: &str) {
-        said(&self.socket.lock().unwrap().clone().unwrap(), text, "them", true);
+        said(&self.engine(), text, "them", true);
+    }
+
+    pub fn saved_file(&self) -> PathBuf {
+        self.dir.join("people.json")
     }
 
     /// The same with its place in the sound, in ms.
     pub fn hear_between(&self, text: &str, channel: &str, from: f64, to: f64) {
-        said_between(&self.socket.lock().unwrap().clone().unwrap(), text, channel, from, to);
+        said_between(&self.engine(), text, channel, from, to);
+    }
+
+    /// What a sentence of the other side sounds like, with its place.
+    pub fn sounds_like(&self, from: f64, to: f64) {
+        sounded_between(&self.engine(), from, to);
     }
 
     /// Asks in chat; the question must have reached `main`, because chat drops one without a word while it is busy.
@@ -179,8 +202,8 @@ impl World {
         until("the auto-answer", || self.chat.history().len() == 2).await;
         self.ask(main, "What about parental leave?").await;
         // Both sides are in the middle of a sentence, and the engine hands on its last words while the session ends.
-        live_from(&self.socket.lock().unwrap().clone().unwrap(), "So SECRET-42 it is, and when", "them");
-        live_from(&self.socket.lock().unwrap().clone().unwrap(), "I thought SECRET-42 was", "you");
+        live_from(&self.engine(), "So SECRET-42 it is, and when", "them");
+        live_from(&self.engine(), "I thought SECRET-42 was", "you");
         let socket = self.socket.lock().unwrap().clone().unwrap();
         let s = Arc::downgrade(&socket);
         *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "One last thing about SECRET-42", "them", true)));
@@ -549,6 +572,12 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     entries.flat_map(|path| if path.is_dir() { files_in(&path) } else { vec![path] }).collect()
 }
 
+/// What is in it. A new copy that has just taken the place of the old file is read there.
+#[cfg(unix)]
+fn content(file: &Path) -> Vec<u8> {
+    std::fs::read(file).unwrap_or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { vec![] } else { panic!("{file:?}: {e}") })
+}
+
 /// A voice print as somebody would write it down.
 #[cfg(unix)]
 const PRINT_DIGITS: [&str; 2] = ["0.123456", "0.12345"];
@@ -559,7 +588,7 @@ fn no_file_has_a_voice_print(dir: &Path) {
     let files = files_in(dir);
     assert!(files.iter().any(|file| file.ends_with("meetings.json")), "{files:?}");
     for file in files {
-        let content = std::fs::read(&file).unwrap();
+        let content = content(&file);
         let text = String::from_utf8_lossy(&content);
         assert!(!PRINT_DIGITS.iter().any(|digits| text.contains(digits)) && !content.windows(4).any(|four| four == bytes), "a voice print is in {file:?}");
     }
@@ -618,6 +647,91 @@ async fn a_name_goes_where_the_transcript_goes_and_a_voice_print_goes_nowhere() 
     no_file_has_a_voice_print(&dir);
     let lines = crate::logger::lines();
     assert!(lines.iter().any(|l| l.contains("the text file of a meeting could not be written again")));
+    let told: Vec<_> = lines.iter().filter(|l| l.contains("MACADAMIA") || PRINT_DIGITS.iter().any(|digits| l.contains(digits))).collect();
+    assert!(told.is_empty(), "{told:#?}");
+}
+
+/// The files in which this is, as a text or in its bytes.
+#[cfg(unix)]
+fn files_with(dir: &Path, words: &str) -> Vec<String> {
+    let has = |file: &PathBuf| content(file).windows(words.len()).any(|part| part == words.as_bytes());
+    files_in(dir).into_iter().filter(has).map(|file| file.file_name().unwrap().to_string_lossy().into_owned()).collect()
+}
+
+/// The user has the voice of MACADAMIA remembered, who is recognised in the next meeting, and forgets it. Whoever speaks
+/// with them is not saved. The voices of both have the digits of PRINT in them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_voice_is_sealed_nobody_elses_is_kept_and_a_forgotten_one_is_gone() {
+    for is_private in [true, false] {
+        let main = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**OVERVIEW:**\nIt was agreed.")]);
+        let private = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**OVERVIEW:**\nIt is agreed.")]);
+        let dir = new_folder();
+        let w = world_in(&dir);
+        w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+        w.set("ownKey", &main);
+        w.set("privateModel", &private);
+        keep_local(&w.session, is_private);
+
+        let first = w.long_talk(a_voice(), another_voice()).await;
+        no_file_has_a_voice_print(&dir);
+        assert!(files_with(&dir, "sealed").is_empty(), "nobody was chosen");
+        w.people.name(&first.id, 0, "Ayşe MACADAMIA").unwrap();
+        w.people.remember(&first.id, 0, false).await.unwrap();
+        no_file_has_a_voice_print(&dir);
+        assert_eq!(files_with(&dir, "sealed"), ["people.json"]);
+        let sealed = std::fs::read(w.saved_file()).unwrap();
+
+        // The next one, while it goes on: she speaks, and then the stranger.
+        w.live_ear.prints.lock().unwrap().extend([Ok(Some(a_voice())), Ok(Some(another_voice()))]);
+        w.session.start().await.unwrap();
+        w.session.send_audio(&[1; 8 * 64_000]);
+        for (n, from, words) in [(1, 0.0, "I send the offer on Friday."), (2, 4000.0, "Then we decide in May.")] {
+            w.hear_between(words, "them", from, from + 3000.0);
+            w.sounds_like(from, from + 3000.0);
+            until("the ear", || w.live_ear.alone.lock().unwrap().len() == n).await;
+        }
+        until("the name", || w.session.transcript().contains("MACADAMIA?")).await;
+        w.unfinished.save().unwrap();
+        w.autosave.save();
+        w.ask(&main, "Who sends the offer?").await;
+        assert!(main.requests().last().unwrap().contains("Them (Ayşe MACADAMIA): I send the offer on Friday.\\nThem: Then we decide in May."));
+        w.session.cancel();
+        w.unfinished.save().unwrap();
+
+        // And after it, with its report. The guess is right, so that her voice goes into the mean.
+        let id = w.long_talk(another_voice(), a_voice()).await.id;
+        w.people.confirm(&id, 1, true).unwrap();
+        until("the voice", || w.saved.all()[0].meetings() == 2).await;
+        no_file_has_a_voice_print(&dir);
+        assert_ne!(std::fs::read(w.saved_file()).unwrap(), sealed);
+        assert_eq!(w.saved.all().iter().map(|p| (p.name.as_str(), p.meetings())).collect::<Vec<_>>(), [("Ayşe MACADAMIA", 2)], "nothing of the stranger");
+        let (asked, silent) = if is_private { (&private, &main) } else { (&main, &private) };
+        assert!(asked.requests().last().unwrap().contains("Ayşe MACADAMIA: Then we decide in May."));
+        assert_eq!(silent.requests().len(), usize::from(is_private), "only the question during the meeting");
+
+        // What goes wrong with the file, of which the log must not say more either.
+        std::fs::create_dir_all(dir.join("people.json.tmp").join("x")).unwrap();
+        assert!(w.people.remember(&first.id, 1, false).await.is_err() && w.saved.save("Mehmet MACADAMIA", another_voice()).is_err());
+        std::fs::remove_dir_all(dir.join("people.json.tmp")).unwrap();
+        let elsewhere = SavedPeople::new(w.saved_file(), Safe::Key([9; 32]));
+        crate::log_failure("people:list", &elsewhere.list().unwrap_err());
+
+        let saved = w.saved.all()[0].id.clone();
+        assert!(!files_with(&dir, &saved).is_empty());
+        w.people.forget(Some(&saved)).unwrap();
+        assert!(files_with(&dir, &saved).is_empty() && files_with(&dir, "sealed").is_empty() && !w.saved_file().exists());
+        no_file_has_a_voice_print(&dir);
+        assert!(files_with(&dir, "MACADAMIA").contains(&"meetings.json".to_string()), "the names stay");
+
+        for body in main.requests().iter().chain(&private.requests()) {
+            assert!(!PRINT_DIGITS.iter().any(|digits| body.contains(digits)) && !body.contains(&saved), "{body}");
+        }
+    }
+    let lines = crate::logger::lines();
+    for about in ["the saved voices cannot be opened", "people.json cannot be written", "people:list failed", "2 people on the other side"] {
+        assert!(lines.iter().any(|l| l.contains(about)), "nothing was logged about {about}");
+    }
     let told: Vec<_> = lines.iter().filter(|l| l.contains("MACADAMIA") || PRINT_DIGITS.iter().any(|digits| l.contains(digits))).collect();
     assert!(told.is_empty(), "{told:#?}");
 }

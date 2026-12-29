@@ -9,6 +9,9 @@
 //! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`), how
 //! long it took from there until its people were found (`peopleMs`), and where its `sound` is. There is no screenshot
 //! then. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
+//! `lines` says when each finished sentence came, and `named` when a saved person was recognised in one, in ms since the
+//! first sound. With IGPT_SMOKE_REMEMBER=<name> the first person on the other side then gets that name and is remembered in
+//! the profile, for the next run to recognise. `remembered` says why that did not work.
 //! IGPT_SMOKE=play instead opens each stored meeting that has a sound or a picture, and prints SMOKE_PLAY {json} with what the page can do
 //! with it (see `play`). Nothing is heard.
 //! IGPT_SMOKE=pdf saves the report of each stored meeting as a PDF in IGPT_SMOKE_PDF, a new temporary folder without it, and
@@ -19,9 +22,10 @@
 use crate::app::App;
 use crate::archive;
 use crate::llm::ai_ready;
+use crate::secret_box::Safe;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How a run with IGPT_SMOKE_LEAVE ends, in the middle of the meeting: by the menu's Quit ("menu"), by the system
@@ -37,6 +41,12 @@ fn finishes() -> bool {
 /// Whether Quit throws the session away: a smoke run leaves nothing behind, unless it tries just that.
 pub fn discards() -> bool {
     std::env::var("IGPT_SMOKE").is_ok() && leave().is_none()
+}
+
+/// What seals the saved voices. A run must not make the keychain ask the user anything, so it has a key that is no secret,
+/// and cannot open what the app itself has sealed.
+pub fn safe() -> Safe {
+    if std::env::var("IGPT_SMOKE").is_ok() { Safe::Key(*b"no secret, only for a smoke run!") } else { Safe::System }
 }
 
 /// What Cmd+Q, or a log out, sends to a Mac app. It arrives between two events, as theirs does.
@@ -227,6 +237,15 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     report["peopleMs"] = json!(t0.elapsed().as_millis() as u64);
+    if let Ok(name) = std::env::var("IGPT_SMOKE_REMEMBER") {
+        let t0 = Instant::now();
+        let remembered = match app.people.name(&saved.id, 0, &name) {
+            Ok(()) => app.people.remember(&saved.id, 0, false).await,
+            Err(e) => Err(e),
+        };
+        report["remembered"] = remembered.map_or_else(|e| json!(e), |same| json!(same));
+        report["rememberMs"] = json!(t0.elapsed().as_millis() as u64);
+    }
     // The app packs it by itself. When it does not, the report names the unpacked one.
     let sound = || app.recordings.files(&saved.id).sound;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -240,7 +259,9 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
     loop {
         let Some(stored) = app.meetings.get(&saved.id) else { return Value::Null };
         if !gets_report || stored.summary.is_some() || stored.status == "failed" || Instant::now() >= deadline {
-            return archive::view(&stored);
+            let mut view = archive::view(&stored);
+            app.people.add_saved(&saved.id, &mut view);
+            return view;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -269,6 +290,20 @@ pub fn start(app: Arc<App>) {
         let heard = Arc::new(Mutex::new(vec![]));
         let h = heard.clone();
         app.session.events.on("utterance", move |u| h.lock().unwrap().push(u["text"].as_str().unwrap_or("").to_string()));
+        // The finished sentences and the names of saved people, with the ms since the first sound at which each one came.
+        let first_sound = Arc::new(OnceLock::<Instant>::new());
+        let came = |event: &str| {
+            let (list, first) = (Arc::new(Mutex::new(vec![])), first_sound.clone());
+            let all = list.clone();
+            app.session.events.on(event, move |e| {
+                if e["isFinal"] != false {
+                    let at = first.get().map(|first| first.elapsed().as_millis() as u64);
+                    list.lock().unwrap().push(json!({ "at": at, "from": e["from"], "to": e["to"], "name": e["name"] }));
+                }
+            });
+            all
+        };
+        let (lines, named) = (came("transcript"), came("named"));
         match std::env::var("IGPT_SMOKE_WAV").ok().and_then(|p| read_wav(&p)) {
             Some(speech) => {
                 let t0 = Instant::now();
@@ -282,6 +317,7 @@ pub fn start(app: Arc<App>) {
                         }
                         // A chunk is 100 ms long. Faster, the engine would still be behind when the session is finished.
                         let pace = Duration::from_millis(if finish { 100 } else { 20 });
+                        let _ = first_sound.set(Instant::now());
                         for chunk in samples.chunks(1600) {
                             let stereo: Vec<u8> = chunk.iter().flatten().flat_map(|side| side.to_le_bytes()).collect();
                             app.session.send_audio(&stereo);
@@ -297,6 +333,8 @@ pub fn start(app: Arc<App>) {
                         }
                         if finish {
                             report["meeting"] = finish_meeting(&app, &mut report).await;
+                            report["lines"] = json!(*lines.lock().unwrap());
+                            report["named"] = json!(*named.lock().unwrap());
                             report["utterances"] = json!(heard.lock().unwrap().clone());
                         } else {
                             let deadline = Instant::now() + Duration::from_secs(20);

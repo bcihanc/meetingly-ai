@@ -935,9 +935,11 @@ mod tests {
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
         let said = Segment { text: "hello".into(), channel: Some("them".into()), speaker: Some(0), ..Default::default() };
-        let people = vec![crate::meetings::Person { name: Some("Ayşe".into()), confirmed: true, person_id: Some("saved".into()), ..Default::default() }];
+        let ayse = crate::meetings::Person { name: Some("Ayşe".into()), confirmed: true, person_id: Some("saved".into()), ..Default::default() };
+        let people = vec![ayse, crate::meetings::Person { speaker: 1, offered: vec!["saved".into(), "saved-2".into()], ..Default::default() }];
+        let summary = Some(json!({ "actionItems": ["You: call", "send it"] }));
         let reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], print: "0".into() });
-        meetings.save(Meeting { id: "m".into(), status: "completed".into(), full_transcript_text: "Them: hello".into(), transcript: vec![said], people, reported, ..Default::default() }, false);
+        meetings.save(Meeting { id: "m".into(), status: "completed".into(), full_transcript_text: "Them: hello".into(), transcript: vec![said], people, reported, summary: summary.clone(), reminded: vec![1], ..Default::default() }, false);
         let before = meetings.get("m").unwrap();
         let sent = Arc::new(Mutex::new(vec![]));
         let log = sent.clone();
@@ -949,10 +951,11 @@ mod tests {
         assert!(sent.contains("Them: hello") && !sent.contains("Ayşe") && !sent.contains("people") && !sent.contains("saved"), "{sent}");
 
         // Renamed in the dashboard, which knows nothing of who spoke.
-        let copy = json!({ "id": "r1", "localId": "m", "title": "Renamed", "status": "completed", "transcript": [{ "text": "hello", "channel": "them" }], "fullTranscriptText": "Them: hello", "updated": (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc3339() });
+        let copy = json!({ "id": "r1", "localId": "m", "title": "Renamed", "status": "completed", "summary": summary, "transcript": [{ "text": "hello", "channel": "them" }], "fullTranscriptText": "Them: hello", "updated": (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc3339() });
         cloud.import_meeting(&copy);
         let after = meetings.get("m").unwrap();
         assert_eq!((after.title.as_str(), &after.people, &after.reported, &after.transcript), ("Renamed", &before.people, &before.reported, &before.transcript));
+        assert_eq!(after.reminded, [1]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

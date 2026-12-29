@@ -8,6 +8,7 @@ use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Who may read a file. It has these rights from its first moment.
 #[derive(Clone, Copy, PartialEq)]
@@ -152,6 +153,22 @@ impl JsonFile {
         })
     }
 
+    /// Everything of it that is not the file itself: a new copy that a kill has left behind, and the damaged ones that were
+    /// set aside.
+    pub fn delete_copies(&mut self) -> std::io::Result<()> {
+        let (Some(dir), Some(name)) = (self.file.parent(), self.file.file_name()) else { return Ok(()) };
+        let name = name.to_string_lossy();
+        self.set_aside = None;
+        copies_set_aside(dir, &name).iter().chain([&dir.join(format!("{name}{HALF}"))]).try_for_each(|copy| gone(copy))
+    }
+
+    /// The file and every copy of it.
+    pub fn delete(&mut self) -> std::io::Result<()> {
+        gone(&self.file)?;
+        (self.in_the_way, self.unsaved) = (false, None);
+        self.delete_copies()
+    }
+
     /// Why the disk does not have the newest state. None when it has.
     pub fn unsaved(&self) -> Option<String> {
         self.unsaved.clone()
@@ -161,6 +178,11 @@ impl JsonFile {
     pub fn take_set_aside(&mut self) -> Option<PathBuf> {
         self.set_aside.take()
     }
+}
+
+/// Deletes a file. One that is not there is no error.
+fn gone(file: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(file).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 /// The answer of `why` for a full disk.
@@ -212,6 +234,23 @@ pub fn damaged(dir: &Path, begins: &str) -> Option<PathBuf> {
 pub fn copies_set_aside(dir: &Path, name: &str) -> Vec<PathBuf> {
     let begins = format!("{name}{DAMAGED}");
     all_damaged(dir).into_iter().filter(|aside| aside.starts_with(&begins)).map(|aside| dir.join(aside)).collect()
+}
+
+/// The lines about files that were set aside at this start. Each one is true for as long as its file is there.
+#[derive(Default)]
+pub struct Told(Mutex<Vec<(PathBuf, String)>>);
+
+impl Told {
+    pub fn set(&self, files: Vec<(PathBuf, String)>) {
+        *self.0.lock().unwrap() = files;
+    }
+
+    /// What the user still has to know.
+    pub fn line(&self) -> Option<String> {
+        let mut files = self.0.lock().unwrap();
+        files.retain(|(file, _)| file.exists());
+        (!files.is_empty()).then(|| files.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join(" "))
+    }
 }
 
 /// The user has closed the line about them.
@@ -298,6 +337,50 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         file.write(&[3]).unwrap();
         assert_eq!((read_json(&path), file.unsaved()), (Ok(Some(vec![3])), None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_is_deleted_with_every_copy_of_it_and_nothing_else() {
+        let dir = folder("delete");
+        let path = dir.join("a.json");
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        // Damaged at an earlier start, killed in the middle of a write, and two files that only look alike.
+        replace(&path, b"[1,2", Access::Private).unwrap();
+        let mut file = JsonFile::new(path.clone());
+        assert_eq!(file.read::<Vec<u8>>(), None);
+        file.write(&[3]).unwrap();
+        for name in ["a.json.tmp", "b.json", "xa.json.damaged-2026-12-28-101500"] {
+            std::fs::write(dir.join(name), "[]").unwrap();
+        }
+        assert_eq!(names().len(), 5);
+        file.delete_copies().unwrap();
+        assert_eq!((names(), file.take_set_aside()), (vec!["a.json".to_string(), "b.json".into(), "xa.json.damaged-2026-12-28-101500".into()], None));
+        for _ in 0..2 {
+            file.delete().unwrap();
+            assert_eq!(names(), ["b.json", "xa.json.damaged-2026-12-28-101500"]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_line_about_a_damaged_file_goes_with_the_file() {
+        let dir = folder("told");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = ["a", "b"].map(|name| (dir.join(name), format!("{name} is kept."))).into();
+        files.iter().for_each(|(file, _)| std::fs::write(file, "x").unwrap());
+        let told = Told::default();
+        assert_eq!(told.line(), None);
+        told.set(files);
+        assert_eq!(told.line().as_deref(), Some("a is kept. b is kept."));
+        std::fs::remove_file(dir.join("a")).unwrap();
+        assert_eq!(told.line().as_deref(), Some("b is kept."));
+        std::fs::remove_file(dir.join("b")).unwrap();
+        assert_eq!(told.line(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

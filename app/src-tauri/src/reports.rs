@@ -450,6 +450,8 @@ async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, 
 
 async fn report(meeting: &Meeting, writer: &Writer, language: &str, user: &str) -> Result<Value, LlmError> {
     let lines = lines(meeting, Reader::Model);
+    // Somebody else has this name in the transcript, so it does not say who the user is.
+    let user = if owners::person(user, meeting).is_some() { "" } else { user };
     let notes = notes(&lines, writer, language).await?;
     let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), user)).await?;
     let mut parsed = parse_report(&reply, lines.len());
@@ -1296,6 +1298,50 @@ mod tests {
         let report = p.report().await.summary.unwrap();
         assert_eq!((&report["actionItems"], &report["owners"]), (&json!(["Mehmet: teklifi cuma günü hazırlayacak"]), &json!(["Mehmet"])));
         assert_eq!(proven(&report, "actionItems"), [Some("5".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn somebody_else_with_the_name_of_the_user_is_not_taken_for_the_user() {
+        let reply = "**TITLE:**\nPlan\n\n**ACTION ITEMS:**\n- Ayşe: bütçe dosyasını yollayacak [2]\n- You: Ayşe’yi ara [6]\n- You: reklam filmini çek [1]";
+        let p = private("same-name", "", 4096, vec![Reply::Text(reply)]);
+        p.settings.update(&json!({ "userName": "Ayşe" }), Origin::Local);
+        for is_guess in [true, false] {
+            p.meetings.update("m1", true, |m| {
+                turkish(m, &p.settings, &[&CALL[..5], &[("them", "Ayşe, kar yağacakmış.")]].concat());
+                m.people[0].confirmed = !is_guess;
+            });
+            let report = p.report().await.summary.unwrap();
+            let asked = p.asked().pop().unwrap();
+            assert!(asked.contains("[2] Ayşe: Bende") && asked.contains("for the user, who is \"You\" in the transcript, or") && !asked.contains("whose name"), "{asked}");
+            assert_eq!(report["owners"], json!(["Ayşe", "You", "You"]));
+            assert_eq!(report["actionItems"][0], "Ayşe: bütçe dosyasını yollayacak");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_report_knows_certain_names_and_guesses_and_not_who_is_only_offered() {
+        let reply = "**TITLE:**\nPlan\n\n**ACTION ITEMS:**\n- Ayşe: bütçe dosyasını yollayacak [2]\n- Elif: listeyi atacak [4]\n- Speaker 3: kar yağacak mı baksın [6]";
+        let p = private("names-of-all-kinds", "", 4096, vec![Reply::Text(reply)]);
+        p.meetings.update("m1", true, |m| {
+            turkish(m, &p.settings, &CALL);
+            m.transcript.iter_mut().filter(|s| s.speaker.is_some()).zip(0..).for_each(|(s, n)| s.speaker = Some(n));
+            let person = |speaker| crate::meetings::Person { speaker, ..Default::default() };
+            m.people = vec![
+                crate::meetings::Person { name: Some("Ayşe".into()), confirmed: true, ..person(0) },
+                crate::meetings::Person { name: Some("Elif".into()), person_id: Some("saved-1".into()), ..person(1) },
+                crate::meetings::Person { offered: vec!["saved-2".into(), "saved-3".into()], ..person(2) },
+            ];
+        });
+        let m = p.report().await;
+        assert!(p.asked()[0].contains("[4] Elif: Olur") && p.asked()[0].contains("[6] Speaker 3: Evet") && !p.asked()[0].contains("saved-"), "{}", p.asked()[0]);
+        assert_eq!((&m.summary.as_ref().unwrap()["owners"], &m.reported.as_ref().unwrap().names), (&json!(["Ayşe", "Elif", "Speaker 3"]), &vec!["Ayşe".to_string(), "Elif".into()]));
+        let told = |m: &Meeting| (crate::archive::view(m)["namesOpen"] == true, crate::archive::view(m)["reportOutdated"] == true);
+        assert_eq!(told(&m), (true, false), "the guess is open");
+        let mut right = m.clone();
+        crate::who_spoke::confirm(&mut right, 1).unwrap();
+        assert_eq!(told(&right), (false, false));
+        crate::who_spoke::name(&mut right, 2, "Mehmet", Some("saved-2".into())).unwrap();
+        assert_eq!((told(&right), &right.summary), ((false, true), &m.summary), "the page offers to write it again");
     }
 
     #[tokio::test]

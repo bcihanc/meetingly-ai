@@ -208,6 +208,23 @@ The table comes from a trial outside of the app, with the app's filter for inven
 
 The limit of 0.65 for a saved person after the meeting lies in the gap.
 
+### The voice that is saved
+
+"Remember this voice" makes the voice from the sentences of the meeting in which only this person speaks, the longest first. How much of it is enough? The voices of the six calls with two people, made like that, against those of the other calls:
+
+| Up to about | Taken | The same person | Two people | Time, half of them |
+|---|---|---|---|---|
+| 10 s | 11 to 28 s | at least 0.76, median 0.82 | at most 0.51 | 0.08 s |
+| 30 s | 16 to 54 s | at least 0.79, median 0.88 | at most 0.52 | 0.16 s |
+| 60 s | 16 to 80 s | at least 0.79, median 0.89 | at most 0.52 | 0.25 s |
+| **120 s (the app)** | 16 to 127 s | at least 0.79, median 0.90 | at most 0.53 | 0.54 s |
+| 300 s | 16 to 312 s | at least 0.79, median 0.90 | at most 0.52 | 0.60 s |
+| all | 16 to 370 s | at least 0.79, median 0.91 | at most 0.52 | 0.59 s |
+
+- A whole sentence is taken, so a little more than the limit comes together.
+- With less than 10 s the app refuses. Voices near that limit still reach the 0.65, but only just: 28 of 10 to 14 s, made only of sentences of up to 5 s or of the shortest ones, are like the same person by at least 0.68, median 0.79 (36 pairs), and like somebody else by at most 0.47, median 0.15 (244 pairs).
+- The same name with a voice that is less than 0.55 alike counts as another person. Two people never came above 0.53 here, and one person never below 0.68.
+
 ## One sentence against saved people
 
 Each sentence of at least 1 s of the six calls with two people, by itself, against one voice of everybody from another call. The name is taken from a similarity of 0.55 when the next person is at least 0.1 behind. Only people who also speak in another call can be named right.
@@ -221,10 +238,26 @@ Each sentence of at least 1 s of the six calls with two people, by itself, again
 
 - Nobody was ever named who does not speak in the sentence. All 15 wrong names are of the second person in it.
 - The first column was 34.8, 87.5, 94.0 and 100 percent without the noise, and 47.8, 90.6, 96.0 and 100 with one of -65 dBFS. In the first row that is 8, 9 and 11 of 23 sentences.
+- With the mean of a person's voices from all other calls, which are two at most here, the table stays the same or gets a little better: 85.7 percent of the sentences of 2 to 4 s and 84.8 of those of 4 to 8 s are named right, with one more name of the other one in it. A mean of up to ten, as the app makes it, needs more calls of one person than these.
 - With a limit of 0.5 more short sentences are named (56.5 and 96.9 percent in the first two rows), and three times in 287 sentences of one person somebody wrong.
 - A sentence of the app has 0.25 s of sound before and after the speech, so one of 1 to 2 s holds 0.5 to 1.5 s of speech. The first trial cut pieces of pure speech and named 66 percent of those.
 - In 4 of 572 sentences the model heard nobody.
 - Half of the sentences took less than 0.06 s, 9 of 10 less than 0.09 s.
+
+The same 566 sentences by how many people speak in them for at least 1 s. "Missing" has no name although whoever speaks longest is saved:
+
+| | The one who speaks longest | The other one in it | Somebody who is not in it | Missing | Nobody to name, and no name |
+|---|---|---|---|---|---|
+| One person (304) | 222 | 0 | 0 | 26 | 56 |
+| Two people (262) | 199 | 15 | 0 | 21 | 27 |
+
+### In a meeting that goes on
+
+The app itself, twice with a saved person and twice without: 90 s of a call with two people on the other side, one of them saved from 90 s of another call, and somebody else as the user. Both speech models run at the same time.
+
+- The live words came at the same moment: 61 of 61 texts, half of the differences within 4 ms. Two equal runs differ by as much.
+- The finished sentences came 24 and 47 ms later in the middle, probably because the voice is heard just before the second model writes. Two equal runs differ by 0 and 8 ms.
+- A name was there before the text of its sentence. The saved person got it in 3 sentences, and the other one in none. After the meeting the saved person was named for the whole call, and the other one was not.
 
 ## Time, memory and a crash
 
@@ -298,4 +331,4 @@ target/release/meetingly --people-bench /tmp/turkish/people/call/rec0?.wav > two
 uv run --with numpy python ../scripts/turkish-speech/speakers.py /tmp/turkish two.jsonl
 ```
 
-The other kinds are `*-pauses.wav`, `*-p0?.wav`, `*-quiet*.wav`, `*+*.wav` and `*-noisy.wav`. The noisy ones are only made when `prepare.py` has made its clips in the same folder before. With `PEOPLE_BENCH_TEXT=tr` in front of the third command the app's second model (620 MB, it has to be in the same folder) also writes the sentences, and the words are scored whole and cut. With `PEOPLE_BENCH_ALONE=1` each sentence is also compared by itself with the voices of the other recordings. No voice print is written, only how alike two of them are.
+The other kinds are `*-pauses.wav`, `*-p0?.wav`, `*-quiet*.wav`, `*+*.wav` and `*-noisy.wav`. The noisy ones are only made when `prepare.py` has made its clips in the same folder before. With `PEOPLE_BENCH_TEXT=tr` in front of the third command the app's second model (620 MB, it has to be in the same folder) also writes the sentences, and the words are scored whole and cut. With `PEOPLE_BENCH_ALONE=1` each sentence is also compared by itself with the voices of the other recordings, and with `PEOPLE_BENCH_REMEMBER=1` so is the voice that the app would save of each person. No voice print is written, only how alike two of them are.

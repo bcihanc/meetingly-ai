@@ -77,7 +77,7 @@ fn meeting(id: &str) -> Meeting {
         duration: 60_000.0,
         transcript: vec![said("DÖKÜM: bütçeyi onaylayalım mı")],
         text_file: Some(TextFile { path: "/Users/x/Documents/DÖKÜM.txt".into(), print: String::new() }),
-        people: vec![Person { speaker: 0, name: Some("Ayşe Yılmaz".into()), confirmed: false, person_id: None }],
+        people: vec![Person { speaker: 0, name: Some("Ayşe Yılmaz".into()), confirmed: false, ..Default::default() }],
         reported: Some(Reported { names: vec!["Ayşe Yılmaz".into()], print: String::new() }),
         summary: Some(report()),
         ..Default::default()
@@ -120,6 +120,22 @@ async fn the_model_gets_the_report_and_nothing_else_of_the_meeting() {
     assert!(w.desktop.done().is_empty(), "writing a draft opens nothing");
 }
 
+/// "Ayşe: …" in the report is the other one then. Nobody tells the model that this is the user, as in the request for the report.
+#[tokio::test]
+async fn somebody_else_with_the_name_of_the_user_does_not_become_the_writer_of_the_mail() {
+    let main = TestServer::start(vec![Reply::Text("SUBJECT: Bütçe\nMAIL:\nMerhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,")]);
+    let w = world();
+    w.set("ownKey", &main);
+    w.after.settings.update(&json!({ "userName": "ayşe yılmaz" }), Origin::Local);
+    for confirmed in [false, true] {
+        w.change(|m| m.people[0].confirmed = confirmed);
+        let draft = w.after.write_mail("m").await.unwrap();
+        let request = main.requests().pop().unwrap();
+        assert!(request.contains("without a name and without a placeholder") && !request.contains("ayşe yılmaz"), "{request}");
+        assert!(draft["body"].as_str().unwrap().ends_with("Saygılarımla,\nayşe yılmaz"), "the app signs it: {draft}");
+    }
+}
+
 /// The mail is written from the texts of the report. So the page gets every name in them, and warns about those that no
 /// confirmed person has: also after a "No", and after another name.
 #[tokio::test]
@@ -128,7 +144,7 @@ async fn a_draft_comes_with_every_name_of_its_report_whatever_was_said_since() {
     let w = world();
     w.set("ownKey", &main);
     for name in [None, Some("Elif Kaya"), Some("Ayşe Yılmaz")] {
-        w.change(|m| m.people[0] = Person { speaker: 0, name: name.map(String::from), confirmed: name.is_some(), person_id: None });
+        w.change(|m| m.people[0] = Person { speaker: 0, name: name.map(String::from), confirmed: name.is_some(), ..Default::default() });
         assert_eq!(w.after.write_mail("m").await.unwrap()["names"], json!(["Ayşe Yılmaz"]));
     }
 }

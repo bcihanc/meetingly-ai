@@ -3,7 +3,7 @@
 //! Port of electron/asr-worker.ts.
 //!
 //! Parent → worker, framed on stdin: one byte type, a little-endian u32 length, then the payload.
-//!   1 start         JSON { libDir, modelPath, language, threads, keepAudio, bySound }
+//!   1 start         JSON { libDir, modelPath, language, threads, keepAudio, bySound, voices? }
 //!   2 audio         16 kHz stereo signed 16-bit, interleaved: left = microphone (you), right = system audio (them)
 //!   3 stop
 //!   4 start-refine  JSON { libDir, modelPath, threads, backend }   (the second pass, in a worker of its own)
@@ -17,7 +17,8 @@
 //!   {"type":"refined","id","text","ms","audioMs"} | {"type":"error","message"} | {"type":"log","message"}
 //!   `from` and `to` say where the sentence begins and ends, in ms since the first sample of the first audio frame.
 //!   `heard` says how much sound had been taken in when the words were there, counted from the same sample.
-//!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on. With bySound the text of a final is
+//!   `audio` is the utterance (16 kHz mono 16-bit PCM, base64) when keepAudio is on, and with `voices` that of the other side
+//!   also without it. With bySound the text of a final is
 //!   empty when the live model has heard nothing of it, and `clear` says whether its sound was surely speech. A refined text is empty when the
 //!   model failed or was guessing.
 
@@ -118,6 +119,11 @@ fn hear_sides<E: engine::Engine>(segmenters: &mut [Segmenter<E>], sides: [&[i16]
     results.into_iter().collect()
 }
 
+/// Whether the finals of this side have their sound: for the second model, or to recognise a voice of the other side.
+fn keeps_audio(start: &Value, channel: u8) -> bool {
+    start["keepAudio"] == true || (start["voices"] == true && channel == 1)
+}
+
 /// What the parent is told, after so much sound.
 fn line(event: Event, heard_ms: usize) -> Value {
     match event {
@@ -171,7 +177,7 @@ pub fn worker_main() {
                     let by_sound = msg["bySound"] == true;
                     let side = |channel| -> Result<_, String> {
                         let stream = m.open_stream()?;
-                        Ok(if by_sound { Segmenter::by_sound(stream, channel, SpeechGate::default()) } else { Segmenter::with_audio(stream, channel, keep) })
+                        Ok(if by_sound { Segmenter::by_sound(stream, channel, SpeechGate::default()) } else { Segmenter::with_audio(stream, channel, keeps_audio(&msg, channel)) })
                     };
                     segmenters = vec![side(0)?, side(1)?];
                     model = Some(m);
@@ -348,6 +354,13 @@ mod tests {
         assert_eq!(line(sentence(None), 2000), json!({ "type": "final", "channel": 1, "text": "Yes.", "speechFinal": true, "from": 1200, "to": 1680, "audio": "AQD//w==" }));
         assert_eq!(line(sentence(Some(false)), 2000)["clear"], false);
         assert_eq!(line(Event::Speaking { channel: 0, from_ms: 960 }, 2000), json!({ "type": "speaking", "channel": 0, "from": 960 }));
+    }
+
+    #[test]
+    fn only_the_other_side_is_heard_again_to_recognise_a_voice() {
+        let sides = |start: Value| [keeps_audio(&start, 0), keeps_audio(&start, 1)];
+        assert_eq!([sides(json!({ "keepAudio": false })), sides(json!({ "keepAudio": false, "voices": true }))], [[false, false], [false, true]]);
+        assert_eq!([sides(json!({ "keepAudio": true })), sides(json!({ "keepAudio": true, "voices": true }))], [[true, true], [true, true]]);
     }
 
     #[test]

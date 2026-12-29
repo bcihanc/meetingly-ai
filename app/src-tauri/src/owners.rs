@@ -67,7 +67,8 @@ fn several(who: &str, m: &Meeting, user: &str) -> Option<(String, String)> {
             None => (clean_name(&NOTE.replace_all(part, " ")), NOTE.captures_iter(part).map(|note| note.get(1).unwrap().as_str()).collect()),
         };
         let mut shown = part.to_string();
-        if let Some(name) = name {
+        // "Unknown" is nobody, also beside others.
+        if let Some(name) = name.filter(|name| data_word(name).as_deref() != Some("Unknown")) {
             let is_certain = |name: &str| known(name, m, user).is_some();
             let owner = one(&name, m, user);
             if !is_certain(&name) {
@@ -98,7 +99,8 @@ fn several(who: &str, m: &Meeting, user: &str) -> Option<(String, String)> {
     }
     let owners = owners.join(AND);
     // "Siz ve Cihan": the user, and nobody else.
-    Some((if data_word(&owners).is_some() && !stored.contains('(') { owners.clone() } else { stored }, owners))
+    let is_said_twice = data_word(&owners).is_some() && !stored.contains('(') && !stored.contains("Unknown");
+    Some((if is_said_twice { owners.clone() } else { stored }, owners))
 }
 
 /// The name without "Bey" or "Hanım" behind it.
@@ -112,8 +114,8 @@ fn in_order(name: &str) -> String {
     name.split_once(AND).map_or(name.into(), |(last, first)| format!("{first} {last}").replace(AND, " "))
 }
 
-/// Somebody of the meeting by the whole name.
-fn person(who: &str, m: &Meeting) -> Option<String> {
+/// Somebody of the meeting by the whole name, which can be a guess.
+pub fn person(who: &str, m: &Meeting) -> Option<String> {
     let who = clean_name(who)?;
     let is_called = |name: &str| is_same_name(name, untitled(&who));
     m.people.iter().filter_map(|p| p.name.as_deref()).find(|name| is_called(name) || is_called(&in_order(name))).map(in_order)
@@ -136,6 +138,8 @@ fn known(who: &str, m: &Meeting, user: &str) -> Option<String> {
     let short = format!("{} ", untitled(&who));
     let begins = |name: &str| is_same_name(&name.chars().take(short.chars().count()).collect::<String>(), &short);
     let mut called: Vec<String> = m.people.iter().filter_map(|p| p.name.as_deref()).map(in_order).filter(|name| begins(name)).collect();
+    // A guess can have the name of somebody else in the meeting.
+    called.dedup_by(|a, b| is_same_name(a, b));
     if is_same_name(user, untitled(&who)) || begins(user) {
         called.push("You".into());
     }
@@ -219,7 +223,7 @@ mod tests {
 
     /// Ayşe Yılmaz and Mehmet on the other side, and somebody without a name.
     fn meeting(said: &str) -> Meeting {
-        let person = |speaker, name: Option<&str>| Person { speaker, name: name.map(String::from), confirmed: speaker == 0, person_id: None };
+        let person = |speaker, name: Option<&str>| Person { speaker, name: name.map(String::from), confirmed: speaker == 0, ..Default::default() };
         let transcript = vec![Segment { text: said.into(), channel: Some("them".into()), speaker: Some(0), ..Default::default() }];
         Meeting { language: "tr".into(), transcript, people: vec![person(0, Some("Ayşe Yılmaz")), person(1, Some("Mehmet")), person(2, None)], ..Default::default() }
     }
@@ -364,9 +368,23 @@ mod tests {
     }
 
     #[test]
+    fn two_voices_with_one_name_are_one_owner() {
+        // The second one is a guess, else they would be one person already.
+        let mut m = meeting(SAID);
+        m.people[2].name = Some("Ayşe Yılmaz".into());
+        assert_eq!(assign("Ayşe: ara".into(), &m, "Ayşen"), ("Ayşe: ara".into(), Some("Ayşe Yılmaz".into())));
+        assert_eq!(assign("Ayşe Hanım ve siz: ara".into(), &m, "Ayşen").1.as_deref(), Some("Ayşe Yılmaz, You"));
+    }
+
+    #[test]
     fn a_label_that_names_nobody_goes() {
         assert_eq!(assign("Unknown: takvimi güncelle".into(), &meeting(SAID), ""), ("takvimi güncelle".into(), None));
         assert_eq!(in_language("tr", || assign("Bilinmeyen konuşmacı: ara".into(), &meeting(SAID), "")), ("ara".into(), None));
+        // Beside others it is still nobody.
+        for (task, owners) in [("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz")), ("You ve Unknown: ara", Some("You")), ("Unknown ve rapor ekibi: ara", None), ("Unknown/Unknown: ara", None)] {
+            assert_eq!(assign(task.into(), &meeting(SAID), ""), (task.to_string(), owners.map(String::from)), "{task}");
+        }
+        assert_eq!(in_language("tr", || as_read("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz")).into_owned()), "Bilinmeyen konuşmacı ve Ayşe: ara");
     }
 
     #[test]

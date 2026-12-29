@@ -90,8 +90,7 @@ impl AfterMeeting {
         let meeting = self.reported(id)?;
         let writer = self.reports.writer(&meeting)?;
         let settings = self.settings.get();
-        let report = meeting.summary.as_ref().unwrap_or(&Value::Null);
-        let (subject, body) = mail_draft::write(&writer, report, meeting.start_time, &settings.output_language, &settings.user_name).await?;
+        let (subject, body) = mail_draft::write(&writer, &meeting, &settings.output_language, &settings.user_name).await?;
         crate::info!("mail", "a draft of {} characters", body.chars().count());
         // Of the report that it was written from. The page says which of them nobody has confirmed by now.
         let names: Vec<&String> = meeting.reported.iter().flat_map(|reported| &reported.names).collect();

@@ -114,7 +114,7 @@ fn meeting(said: &[(&str, &str, f64, f64)]) -> Meeting {
         let speaker = (!matches!(who, "you" | "them")).then(|| {
             let known = m.people.iter().position(|p| p.name.as_deref() == Some(who));
             known.unwrap_or_else(|| {
-                m.people.push(Person { speaker: m.people.len() as i64, name: Some(who.into()), confirmed: true, person_id: None });
+                m.people.push(Person { speaker: m.people.len() as i64, name: Some(who.into()), confirmed: true, ..Default::default() });
                 m.people.len() - 1
             }) as i64
         });

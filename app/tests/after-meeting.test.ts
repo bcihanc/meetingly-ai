@@ -47,7 +47,7 @@ describe("the mail in the box", () => {
 })
 
 describe("names that nobody has confirmed", () => {
-  const person = (name: string | null, confirmed: boolean): MeetingPerson => ({ speaker: 0, name, confirmed, clips: [] })
+  const person = (name: string | null, confirmed: boolean): MeetingPerson => ({ speaker: 0, name, confirmed, remembered: false, offered: [], clips: [] })
   const mail: Mail = arrived(NO_MAIL, draft("Ayşe sends it.", { names: ["Ayşe", "Mehmet"] }))
 
   it("stand above the draft until the user confirms them", () => {

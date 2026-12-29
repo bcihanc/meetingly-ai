@@ -8,7 +8,9 @@
 //! and one with how alike the voices of any two files are, which are numbered as in the command:
 //!   { alike: [[file, voice, file, voice, similarity]] }
 //!   PEOPLE_BENCH_ALONE=1 also listens to each sentence of at least 1 s by itself, as in a meeting with saved people, and
-//!   compares it with the voices of the other files: alone: { ms, alike: [[file, voice, similarity]] }
+//!   compares it with the voices of the other files: alone: { audioMs, ms, alike: [[file, voice, similarity]] }
+//!   PEOPLE_BENCH_REMEMBER=1 also makes the voice of each person as "Remember this voice" does, and compares it with the
+//!   voices of the other files: remembered: [[voice, { audioMs, ms, alike: as above }]]
 //!   PEOPLE_BENCH_TEXT=tr also writes the sentences with the app's second model for that language and gives each its person,
 //!   once whole and once cut where the person changes: lines: { whole: [[from, to, voice, text]], cut: [the same] }.
 //!   There is no live text here, so a sentence that the app would leave as the live model wrote it is missing.
@@ -21,8 +23,9 @@ use crate::asr_spike::read_wav_mono16;
 use crate::cut_sentences;
 use crate::local_asr::uses_refined;
 use crate::meetings::{Meeting, Segment};
+use crate::people::sound_of;
 use crate::people_worker::{alike, is_possible, Ear, PeopleWorker, Voices};
-use crate::who_spoke::tell_apart;
+use crate::who_spoke::{alone, tell_apart};
 use serde_json::{json, Value};
 use std::ops::Range;
 use std::path::Path;
@@ -75,6 +78,23 @@ fn written(model: &mut OfflineModel, language: &str, r: &Recording) -> Result<Va
     Ok(json!({ "whole": lines(whole), "cut": lines(cut) }))
 }
 
+/// The voices that the app would save of the people in a recording.
+async fn remembered(ear: &dyn Ear, own: usize, recordings: &[Recording]) -> Value {
+    let r = &recordings[own];
+    let ms = |samples: usize| samples as f64 / 16.0;
+    let sentence = |s: Sentence| Segment { text: "…".into(), channel: Some("them".into()), from: Some(ms(s.spoken.start)), to: Some(ms(s.spoken.end)), ..Default::default() };
+    let mut m = Meeting { transcript: sentences(&r.sound).into_iter().map(sentence).collect(), ..Default::default() };
+    let numbers = tell_apart(&mut m, &r.voices);
+    let mut out = vec![];
+    for (voice, number) in numbers.into_iter().enumerate().filter_map(|(voice, number)| Some((voice, number?))) {
+        let sound = sound_of(&r.sound, &alone(&m, number));
+        if !sound.is_empty() {
+            out.push(json!([voice, by_itself(ear, &sound, own, recordings).await]));
+        }
+    }
+    json!(out)
+}
+
 /// The app's second model for this language, on the part of the computer that the app takes.
 fn second_model(models: &Path, language: &str) -> Result<OfflineModel, String> {
     let refine = refine_model_for(language).ok_or("the app has no second model for this language")?;
@@ -96,14 +116,14 @@ async fn listen(ear: &dyn Ear, path: &str) -> Result<Recording, String> {
     Ok(Recording { path: path.into(), sound, voices, ms: started.elapsed().as_millis() as u64 })
 }
 
-/// A sentence by itself against the voices of all recordings but its own.
-async fn alone(ear: &dyn Ear, sound: &[f32], own: usize, recordings: &[Recording]) -> Value {
+/// One sound against the voices of all recordings but its own.
+async fn by_itself(ear: &dyn Ear, sound: &[f32], own: usize, recordings: &[Recording]) -> Value {
     let started = Instant::now();
-    let Ok(print) = ear.print(sound.to_vec()).await else { return Value::Null };
+    let Ok(Some(print)) = ear.print(sound.to_vec()).await else { return Value::Null };
     let ms = started.elapsed().as_millis() as u64;
     let others = recordings.iter().enumerate().filter(|(file, _)| *file != own);
     let alike: Vec<Value> = others.flat_map(|(file, r)| r.voices.prints.iter().enumerate().map(move |(voice, p)| (file, voice, p))).map(|(file, voice, p)| json!([file, voice, alike(&print, p)])).collect();
-    json!({ "ms": ms, "alike": alike })
+    json!({ "audioMs": sound.len() / 16, "ms": ms, "alike": alike })
 }
 
 async fn measure(models: &Path, paths: &[String]) -> Result<(), String> {
@@ -126,12 +146,15 @@ async fn measure(models: &Path, paths: &[String]) -> Result<(), String> {
             let voices: Vec<Value> = speaking.iter().map(|(voice, ms)| json!([voice, ms.round(), (ms / speech * 1000.0).round() / 1000.0])).collect();
             let mut line = json!({ "from": from, "to": to, "clear": clear, "voices": voices });
             if each_alone && audio.len() >= LONG_ENOUGH {
-                line["alone"] = alone(&ear, &r.sound[audio.start..audio.end.min(r.sound.len())], file, &recordings).await;
+                line["alone"] = by_itself(&ear, &r.sound[audio.start..audio.end.min(r.sound.len())], file, &recordings).await;
             }
             lines.push(line);
         }
         let turns: Vec<Value> = r.voices.turns.iter().map(|t| json!([t.from.round(), t.to.round(), t.voice])).collect();
         let mut line = json!({ "file": r.path, "audioMs": r.sound.len() / 16, "ms": r.ms, "turns": turns, "sentences": lines });
+        if std::env::var("PEOPLE_BENCH_REMEMBER").as_deref() == Ok("1") {
+            line["remembered"] = remembered(&ear, file, &recordings).await;
+        }
         if let (Some(writer), Some(language)) = (writer.as_mut(), &language) {
             line["lines"] = written(writer, language, r)?;
         }

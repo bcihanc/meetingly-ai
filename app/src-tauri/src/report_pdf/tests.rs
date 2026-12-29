@@ -17,7 +17,7 @@ fn proof(from: &[f64], unsure: bool) -> Value {
 
 /// 42 minutes with Ayşe, who was only recognised, and somebody without a name.
 fn meeting() -> Meeting {
-    let person = |speaker, name: Option<&str>| Person { speaker, name: name.map(String::from), confirmed: false, person_id: None };
+    let person = |speaker, name: Option<&str>| Person { speaker, name: name.map(String::from), confirmed: false, ..Default::default() };
     let said = |text: &str, speaker, minute: f64| Segment { text: text.into(), channel: Some("them".into()), speaker: Some(speaker), timestamp: START + minute * 60_000.0, ..Default::default() };
     Meeting {
         id: "m".into(),
@@ -92,7 +92,7 @@ fn a_name_that_was_rejected_or_changed_is_named_as_long_as_the_report_has_it() {
     let warns = |name: Option<&str>, confirmed: bool| {
         let mut m = meeting();
         m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe Yılmaz".into(), "Mehmet Işık".into()], print: String::new() });
-        m.people = vec![Person { speaker: 0, name: name.map(String::from), confirmed, person_id: None }, Person { speaker: 1, name: Some("mehmet ışık".into()), confirmed: true, person_id: None }];
+        m.people = vec![Person { speaker: 0, name: name.map(String::from), confirmed, ..Default::default() }, Person { speaker: 1, name: Some("mehmet ışık".into()), confirmed: true, ..Default::default() }];
         let text = read(&html(&m, ""));
         // Mehmet is confirmed, and a capital letter makes no other name.
         let says = text.contains("This report uses names that nobody has confirmed: Ayşe Yılmaz\nWhen the names are right, the report can be written again.");

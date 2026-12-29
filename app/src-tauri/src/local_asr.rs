@@ -8,7 +8,7 @@ use crate::asr::{refine_payload, worker_command, write_frame, FRAME_AUDIO, FRAME
 use crate::asr_model::{AsrModel, RefineOptions};
 use crate::i18n::{t, tv};
 use crate::refine_queue::{FinalText, RefineQueue};
-use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket};
+use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket, Voice};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -109,11 +109,15 @@ fn refine_start(refine: &RefineOptions) -> Vec<u8> {
     json!({ "libDir": native_lib_dir(), "modelPath": refine.model_path, "threads": threads, "backend": refine.backend }).to_string().into_bytes()
 }
 
-/// The start frame of a live worker.
-fn live_start(model_path: PathBuf, language: &str, refine: Option<&RefineOptions>) -> Vec<u8> {
+/// The start frame of a live worker. With `voices` it also hands on what the other side sounds like.
+fn live_start(model_path: PathBuf, language: &str, refine: Option<&RefineOptions>, voices: bool) -> Vec<u8> {
     let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) / 2).clamp(2, 4);
     let by_sound = refine.is_some_and(|r| r.by_sound);
-    json!({ "libDir": native_lib_dir(), "modelPath": model_path, "language": language, "threads": threads, "keepAudio": refine.is_some(), "bySound": by_sound }).to_string().into_bytes()
+    let mut start = json!({ "libDir": native_lib_dir(), "modelPath": model_path, "language": language, "threads": threads, "keepAudio": refine.is_some(), "bySound": by_sound });
+    if voices {
+        start["voices"] = json!(true);
+    }
+    start.to_string().into_bytes()
 }
 
 /// The first worker that a new copy of the app starts can take 16 s on a Mac, because macOS compiles the code for the
@@ -233,6 +237,8 @@ pub struct LocalAsrSocket {
     language: String,
     model: Arc<AsrModel>,
     refine: Option<RefineOptions>,
+    /// Somebody wants to know what the other side sounds like (live_names.rs).
+    voices: bool,
     sink: SocketSink,
     child: Mutex<Option<Worker>>,
     refiner: Mutex<Option<Worker>>,
@@ -261,11 +267,12 @@ fn channel_name(c: u8) -> String {
 }
 
 impl LocalAsrSocket {
-    pub fn new(language: String, model: Arc<AsrModel>, refine: Option<RefineOptions>, sink: SocketSink) -> Arc<LocalAsrSocket> {
+    pub fn new(language: String, model: Arc<AsrModel>, refine: Option<RefineOptions>, voices: bool, sink: SocketSink) -> Arc<LocalAsrSocket> {
         let me = Arc::new(LocalAsrSocket {
             language,
             model,
             refine,
+            voices,
             sink,
             child: Mutex::new(None),
             refiner: Mutex::new(None),
@@ -349,6 +356,11 @@ impl LocalAsrSocket {
                 let audio: Option<Vec<i16>> = msg["audio"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).map(|bytes| bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect());
                 let f = FinalText { channel, text: msg["text"].as_str().unwrap_or("").to_string(), speech_final: msg["speechFinal"] == true, clear: msg["clear"] == true, from: msg["from"].as_u64().unwrap_or(0), to: msg["to"].as_u64().unwrap_or(0) };
                 self.sides.lock().unwrap().insert(channel, Side { ended: f.to, began: None });
+                // Before the second pass, so that a name can be there as soon as the words are.
+                if let (Some(audio), true, 1) = (&audio, self.voices, channel) {
+                    let sound = audio.iter().map(|x| f32::from(*x) / 32_768.0).collect();
+                    (self.sink)(SocketEvent::Voice(Voice { from: f.from as f64, to: f.to as f64, sound }));
+                }
                 self.on_final(f, audio);
                 // Only now: until here somebody still spoke, and from here on the sentence waits, or is out.
                 self.speaking.lock().unwrap().remove(&channel);
@@ -521,7 +533,7 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
                 (me.sink)(SocketEvent::Close { code, reason: "speech worker exited".into(), by_us: me.closed_by_us.load(Ordering::SeqCst) });
             },
         )?;
-        worker.send(FRAME_START, live_start(model_path, &self.language, self.refine.as_ref()));
+        worker.send(FRAME_START, live_start(model_path, &self.language, self.refine.as_ref(), self.voices));
         *self.child.lock().unwrap() = Some(worker);
         match tokio::time::timeout(READY_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => {}
@@ -628,7 +640,7 @@ mod tests {
                 }
             }
         });
-        (LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), refine, sink), out)
+        (LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), refine, false, sink), out)
     }
 
     impl LocalAsrSocket {
@@ -704,6 +716,53 @@ mod tests {
         reader.join().unwrap();
     }
 
+    /// Every event of an engine that hands on what the other side sounds like, or does not.
+    fn sounding(refine: Option<RefineOptions>, voices: bool) -> (Arc<LocalAsrSocket>, Arc<Mutex<Vec<String>>>) {
+        let out = Arc::new(Mutex::new(vec![]));
+        let list = out.clone();
+        let sink: SocketSink = Arc::new(move |event| {
+            list.lock().unwrap().push(match event {
+                SocketEvent::Voice(voice) => format!("{} to {}: {:?}", voice.from, voice.to, voice.sound),
+                SocketEvent::Transcript(e) => format!("{} {}", e.is_final, e.text),
+                _ => "something else".into(),
+            });
+        });
+        (LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), refine, voices, sink), out)
+    }
+
+    #[tokio::test]
+    async fn what_the_other_side_sounds_like_is_handed_on_before_its_words_when_somebody_wants_it() {
+        // 0.5 and -1.
+        let sentence = |channel: u8, text: &str| json!({ "type": "final", "channel": channel, "text": text, "speechFinal": true, "clear": true, "audio": "AEAAgA==", "from": 1000, "to": 2500 });
+        for second_model in [false, true] {
+            let says = |voices| {
+                let (asr, out) = sounding(turkish().filter(|_| second_model), voices);
+                for (channel, text) in [(1, "We ship in May."), (0, "Good."), (1, "")] {
+                    asr.on_message(sentence(channel, text), &Mutex::new(None));
+                }
+                asr.on_message(json!({ "type": "final", "channel": 1, "text": "Without a sound.", "speechFinal": true, "from": 3000, "to": 4000 }), &Mutex::new(None));
+                let out = out.lock().unwrap().clone();
+                out
+            };
+            let (with, without) = (says(true), says(false));
+            let voice = "1000 to 2500: [0.5, -1.0]";
+            assert_eq!(with.iter().position(|e| e == voice), Some(0));
+            assert_eq!(with.iter().filter(|e| *e == voice).count(), 2, "{with:?}");
+            assert_eq!(with.into_iter().filter(|e| e != voice).collect::<Vec<_>>(), without, "nothing else changes");
+        }
+    }
+
+    #[test]
+    fn a_worker_hears_of_voices_only_when_somebody_is_saved() {
+        let start = |refine: Option<&RefineOptions>, voices| serde_json::from_slice::<Value>(&live_start("model".into(), "tr-TR", refine, voices)).unwrap();
+        for refine in [None, turkish()] {
+            let (mut with, without) = (start(refine.as_ref(), true), start(refine.as_ref(), false));
+            assert_eq!(without.as_object().unwrap().keys().collect::<Vec<_>>(), ["bySound", "keepAudio", "language", "libDir", "modelPath", "threads"]);
+            assert_eq!(with.as_object_mut().unwrap().remove("voices"), Some(json!(true)));
+            assert_eq!(with, without);
+        }
+    }
+
     /// Each finished sentence with its times.
     type Placed = Arc<Mutex<Vec<(String, Option<f64>, Option<f64>)>>>;
 
@@ -719,7 +778,7 @@ mod tests {
                 }
             }
         });
-        (LocalAsrSocket::new("tr-TR".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), refine, sink), out)
+        (LocalAsrSocket::new("tr-TR".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), refine, false, sink), out)
     }
 
     #[cfg(unix)]
@@ -969,7 +1028,7 @@ mod tests {
                 log.lock().unwrap().push((e.is_final, e.text));
             }
         });
-        let new = || LocalAsrSocket::new("tr-TR".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), turkish(), sink.clone());
+        let new = || LocalAsrSocket::new("tr-TR".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), turkish(), false, sink.clone());
         // There is none, or not yet. The words that the model took back at the end go away.
         let asr = new();
         asr.writes("partial", 1, "eh");

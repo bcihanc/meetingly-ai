@@ -281,10 +281,10 @@ pub fn view(m: &Meeting) -> Value {
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["unfinished"] = json!(m.unfinished == Some(true));
-    // Whoever knows fills these two in (app.rs).
+    // Whoever knows fills these two in (app.rs), and of the people whether they are remembered and who is offered.
     out["recording"] = Value::Null;
     out["findingPeople"] = json!(false);
-    let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "clips": clips(m, p.speaker) });
+    let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "remembered": false, "offered": [], "clips": clips(m, p.speaker) });
     out["people"] = m.people.iter().map(person).collect();
     out["namesOpen"] = json!(names_open(m));
     out["reportOutdated"] = json!(report_outdated(m));
@@ -408,7 +408,7 @@ pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -529,10 +529,37 @@ mod tests {
         let v = view(&with_people());
         let clip = |from: f64| json!({ "from": from, "to": from + 4000.0 });
         assert_eq!(v["people"], json!([
-            { "speaker": 0, "name": "Ayşe", "confirmed": false, "clips": [clip(0.0), clip(5000.0)] },
-            { "speaker": 1, "name": null, "confirmed": false, "clips": [clip(10_000.0)] },
+            { "speaker": 0, "name": "Ayşe", "confirmed": false, "remembered": false, "offered": [], "clips": [clip(0.0), clip(5000.0)] },
+            { "speaker": 1, "name": null, "confirmed": false, "remembered": false, "offered": [], "clips": [clip(10_000.0)] },
         ]));
         assert_eq!(view(&meeting("b", 0.0, vec![]))["people"], json!([]));
+    }
+
+    /// What was said at a place, found as the page does it (`lineOf` in src/lib/player.ts).
+    pub(crate) fn words_at(m: &Meeting, place: &Place) -> String {
+        let all = lines(m, Reader::Page);
+        let has = |part: &&Part| part.from.zip(part.to).is_some_and(|(from, to)| Some(from) == place.from || (Some(from) < place.from && place.from < Some(to)));
+        let parts = all.iter().filter(|line| (line.label == "You") == place.you).flat_map(|line| &line.parts).filter(has);
+        parts.max_by(|a, b| a.from.unwrap().total_cmp(&b.from.unwrap())).map_or(String::new(), |part| m.transcript[part.seg].text.clone())
+    }
+
+    #[test]
+    fn a_name_in_the_report_is_unconfirmed_until_somebody_in_the_meeting_certainly_has_it() {
+        let person = |name: &str, confirmed: bool, saved: Option<&str>| Person { name: Some(name.into()), confirmed, person_id: saved.map(String::from), ..Default::default() };
+        let in_report = |names: &[&str], people: Vec<Person>| {
+            let reported = Some(crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), print: String::new() });
+            unconfirmed_names(&Meeting { reported, people, ..Default::default() }).into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        // A saved voice only suggests a name, until the user says yes.
+        assert_eq!(in_report(&["Ayşe", "Elif"], vec![person("Ayşe", true, None), person("Elif", false, Some("1"))]), ["Elif"]);
+        assert_eq!(in_report(&["Elif"], vec![person("Elif", true, Some("1"))]), [""; 0]);
+        // One that came after the report is not in it.
+        assert_eq!(in_report(&["Ayşe"], vec![person("Ayşe", true, None), person("Elif", false, Some("1"))]), [""; 0]);
+        // The saved person got another name, which an open guess follows, or was forgotten. The report has the old one.
+        assert_eq!(in_report(&["Elif"], vec![person("Elif Kaya", false, Some("1"))]), ["Elif"]);
+        assert_eq!(in_report(&["Elif"], vec![Person { offered: vec!["1".into(), "2".into()], ..Default::default() }]), ["Elif"]);
+        // A second voice that is taken for somebody who is certainly there.
+        assert_eq!(in_report(&["Ayşe"], vec![person("Ayşe", true, Some("1")), person("Ayşe", false, Some("1"))]), [""; 0]);
     }
 
     #[test]

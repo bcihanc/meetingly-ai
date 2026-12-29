@@ -28,8 +28,14 @@ let settings = {
 // All have a sound, 1 also a picture, 8 one that is not put together, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
 // of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
 // Meeting 0 has two people on the other side, Ayşe, which is a guess that its report has too, and one without a name. 1 has
-// one person and 3 has three. The report of 0 knows where its points were said, and so does every one that is made here. Those
-// of the others are from before that. In all others nobody was told apart. window.mock.find("m0") tells them apart once more, in 5 s.
+// one person and 3 has three. In all others nobody was told apart. The report of 0 knows where its points were said, and so
+// does every one that is made here. Those of the others are from before that. window.mock.find("m0") tells them apart once more, in 5 s.
+// The voices of Ayşe, Mehmet and Elif are saved. That is how the guess in 0 was made, and in 3 the second person can be Mehmet
+// or Elif. Meetingly cannot remember a voice of 1, which is too short, nor of one without a recording. The second person in 0
+// sounds like Mehmet: remembered under another name, the answer is the question whether it is him. With the name of Ayşe or
+// Elif it says too that he cannot get that name (`nameTaken`). Nobody else sounds like anybody, so with a name that is saved
+// the answer is that it is saved with another voice. A "No" counts while the app still listens, for 1.5 seconds.
+// window.mock.lockVoices() is the Mac on which the saved voices cannot be opened, until all of them are forgotten.
 const SECONDS_A_LINE = 4
 const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
 const SAID = ["Shall we start with the pricing?", "I can send the offer on Friday.", "The release moves to next week.", "Who takes the follow-up?"]
@@ -103,7 +109,7 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
 const spoken = Object.fromEntries(
   [[0, 2], [1, 1], [3, 3]].map(([i, count]) => {
     const m = meetings[i]
-    m.people = Array.from({ length: count }, (_, speaker) => ({ speaker, name: i === 0 && speaker === 0 ? "Ayşe" : null, confirmed: false, clips: [] }))
+    m.people = Array.from({ length: count }, (_, speaker) => ({ speaker, name: i === 0 && speaker === 0 ? "Ayşe" : null, confirmed: false, remembered: i === 0 && speaker === 0, saved: i === 0 && speaker === 0 ? "v1" : null, offered: i === 3 && speaker === 1 ? ["Mehmet", "Elif Şahin-Karaosmanoğlu"] : [], clips: [] }))
     let next = 0
     // Every seventh one has two people in it, so it is nobody's.
     return [m.id, m.lines.map((line) => (line.label === "You" ? undefined : ++next % 7 ? next % count : null))]
@@ -137,8 +143,68 @@ const mend = (id, change, saysSomethingElse = true) => {
     return person
   })
   relabel(m)
+  settle()
   m.reportOutdated ||= Boolean(m.summary) && saysSomethingElse
   emit("meetings:changed")
+}
+// `from` are the meetings that a voice is from. Those of the first three are not in the list.
+let voices = [
+  { id: "v1", name: "Ayşe", from: ["x1", "x2", "x3"], since: Date.now() - 60 * 86_400_000 },
+  { id: "v2", name: "Mehmet", from: ["x1"], since: Date.now() - 9 * 86_400_000 },
+  { id: "v3", name: "Elif Şahin-Karaosmanoğlu", from: Array.from({ length: 10 }, (_, n) => `x${n}`), since: Date.now() - 200 * 86_400_000 }
+]
+// Whose voice the people of a meeting really have.
+const soundsLike = { m0: ["v1", "v2"], m3: [null, "v2"] }
+const LOCKED = "The saved voices cannot be opened on this computer. If it stays that way, forget all of them in Settings and save them again."
+const plainName = (name) => name.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("ı", "i")
+const isSame = (a, b) => Boolean(a && b) && plainName(a) === plainName(b)
+const savedAs = (name) => voices.find((v) => isSame(v.name, name))
+// `saved` is the link of a person to a voice, as in the app. The page sees `remembered`.
+const link = (p, saved) => Object.assign(p, { saved, remembered: Boolean(saved) })
+// The rules of `settle` in people/remember.rs: a print belongs to somebody in its meeting who is certainly that person, and a
+// guess has the name that the voice has.
+const settle = () => {
+  if (window.mock.locked) return
+  const told = (id) => meetings.find((m) => m.id === id && m.people.length)
+  for (const v of voices) v.from = v.from.filter((id) => !told(id) || told(id).people.some((p) => p.confirmed && p.saved === v.id))
+  voices = voices.filter((v) => v.from.length)
+  for (const m of meetings.filter((m) => m.people.length)) {
+    for (const p of m.people) {
+      const voice = voices.find((v) => v.id === p.saved)
+      if (!voice) link(p, null)
+      else if (!p.confirmed) p.name = voice.name
+      p.offered = p.offered.filter(savedAs)
+    }
+    relabel(m)
+  }
+}
+const hear = (voice, meeting) => (voice.from = [...voice.from.filter((id) => id !== meeting), meeting].slice(-10))
+// What a meeting has given can be of anybody in it who is certainly that person, so none of them is linked any longer.
+const unlink = (m, p) => {
+  const { saved } = p
+  if (p.confirmed) m.people.filter((other) => other.confirmed && other.saved === saved).forEach((other) => link(other, null))
+  link(p, null)
+}
+// The rules of `follow` in saved_people.rs: what becomes of the voice when the user changes the name.
+const follow = (m, p, name) => {
+  const voice = voices.find((v) => v.id === p.saved) ?? (p.offered.some((offered) => isSame(offered, name)) ? savedAs(name) : undefined)
+  if (!voice) return link(p, null)
+  const alone = p.confirmed && voice.from.every((id) => id === m.id) && !m.people.some((other) => other !== p && other.confirmed && other.saved === voice.id)
+  if (name && (isSame(voice.name, name) || (!isSame(p.name, name) && alone && !savedAs(name)))) voice.name = name
+  else if (!isSame(p.name, name)) return unlink(m, p)
+  link(p, voice.id)
+  hear(voice, m.id)
+}
+// Takes 1.5 seconds, as long as it takes to listen to the recording again. False when the user has said no meanwhile.
+let wishes = []
+const listen = async (id, p) => {
+  if (!p?.confirmed) throw new Error("Enter the name first, or say that it is right.")
+  if (!stored(id).recording?.sound) throw new Error("The recording of this meeting is not there, and without it a voice cannot be remembered.")
+  if (id === "m1") throw new Error("There is too little of this voice alone in the recording. At least 10 seconds are needed.")
+  const wish = { p }
+  wishes.push(wish)
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  return wishes.includes(wish)
 }
 // Two people of whom the user has said that they have the same name are one.
 const joinNames = (m) => {
@@ -305,20 +371,83 @@ const answers = {
     mend(id, (m, person) => {
       const name = typed.replace(/[\s:]+/g, " ").trim().slice(0, 60)
       if (/^(you|them|unknown|speaker ?\d+)$/i.test(name)) throw new Error("The transcript already uses this word for somebody else. Enter a name.")
-      Object.assign(person(speaker), { name: name || null, confirmed: Boolean(name) })
+      const p = person(speaker)
+      follow(m, p, name)
+      Object.assign(p, { name: name || null, confirmed: Boolean(name), offered: [] })
       joinNames(m)
     }),
   "meetings:confirm": (id, speaker, yes) =>
     mend(id, (m, person) => {
-      Object.assign(person(speaker), yes ? { confirmed: true } : { name: null, confirmed: false })
+      const p = person(speaker)
+      follow(m, p, yes ? p.name : "")
+      Object.assign(p, yes ? { confirmed: true } : { name: null, confirmed: false, offered: [] })
       joinNames(m)
     }, !yes),
   "meetings:assign": (id, fromSeg, toSeg, to) =>
     mend(id, (m, person) => {
       const speaker = to === "new" ? Math.max(-1, ...m.people.map((p) => p.speaker)) + 1 : person(to).speaker
-      if (to === "new") m.people.push({ speaker, name: null, confirmed: false, clips: [] })
+      if (to === "new") m.people.push({ speaker, name: null, confirmed: false, remembered: false, saved: null, offered: [], clips: [] })
       spoken[id] = (spoken[id] ?? []).map((who, seg) => (who !== undefined && seg >= fromSeg && seg <= toSeg ? speaker : who))
     }),
+  "meetings:remember": async (id, speaker, yes, anyway) => {
+    const p = stored(id).people.find((p) => p.speaker === speaker)
+    if (!yes) {
+      wishes = wishes.filter((wish) => wish.p !== p)
+      unlink(stored(id), p)
+      settle()
+      emit("meetings:changed")
+      return null
+    }
+    if (window.mock.locked) throw new Error(LOCKED)
+    if (!(await listen(id, p))) return null
+    const like = voices.find((v) => v.id === soundsLike[id]?.[speaker])
+    let voice = voices.find((v) => v.id === p.saved)
+    if (!voice) {
+      voice = savedAs(p.name)
+      if (like && like !== voice && !anyway) return { same: { id: like.id, name: like.name, nameTaken: Boolean(voice) } }
+      if (voice && voice !== like) throw new Error("This name is saved with another voice. Enter a fuller name, with the surname for example.")
+    }
+    if (!voice) voices.push((voice = { id: crypto.randomUUID(), name: p.name, from: [], since: Date.now() }))
+    hear(voice, id)
+    link(p, voice.id)
+    settle()
+    emit("meetings:changed")
+    return null
+  },
+  "people:rename": async (saved, name, id, speaker) => {
+    const voice = voices.find((v) => v.id === saved)
+    if (window.mock.locked) throw new Error(LOCKED)
+    if (!name.trim()) throw new Error("Enter a name first.")
+    if (savedAs(name) && savedAs(name) !== voice) throw new Error("Somebody else is saved under this name.")
+    if (!voice) throw new Error("This person has changed in the meantime. Try again.")
+    if (id) {
+      const p = stored(id).people.find((p) => p.speaker === speaker)
+      if (!(await listen(id, p))) return
+      hear(voice, id)
+      link(p, saved)
+    }
+    voice.name = name.trim()
+    settle()
+    emit("meetings:changed")
+  },
+  "people:list": () => {
+    if (window.mock.locked) throw new Error(LOCKED)
+    return voices.map(({ from, ...voice }) => ({ ...voice, meetings: from.length }))
+  },
+  "people:forget": (id) => {
+    wishes = wishes.filter(({ p }) => p.saved !== id && savedAs(p.name)?.id !== id)
+    voices = voices.filter((v) => v.id !== id)
+    settle()
+    emit("meetings:changed")
+  },
+  "people:forget-all": () => {
+    window.mock.locked = false
+    emit("app:notices", (answers["app:notices"] = {}))
+    wishes = []
+    voices = []
+    settle()
+    emit("meetings:changed")
+  },
   "after:pdf": () => new Promise((resolve) => setTimeout(() => resolve(true), 1500)),
   "after:mail": (id) => new Promise((resolve) => setTimeout(() => resolve(mailAbout(stored(id))), 1500)),
   "after:open-mail": { whole: true, mayBeCut: false, copied: false, withoutGuests: false },
@@ -519,6 +648,18 @@ window.mock = {
     }
     found(true)
     setTimeout(() => found(false), 5000)
+  },
+  lockVoices: () => {
+    window.mock.locked = true
+    emit("app:notices", (answers["app:notices"] = { voices: LOCKED }))
+  },
+  // Two finished sentences of the other side in the live transcript. The first one gets its name a moment later.
+  // window.mock.emit("transcript:named", { seg: 0, from: 1000, name: null }) takes it away, as when Ayşe is forgotten.
+  hear: () => {
+    const say = (text, from) => emit("session:transcript", { text, isFinal: true, speechFinal: true, confidence: 1, speaker: null, channel: "them", from, to: from + 3000 })
+    say("I can send the offer on Friday.", 1000)
+    say("Then we decide in May.", 5000)
+    setTimeout(() => emit("transcript:named", { seg: 0, from: 1000, name: "Ayşe?" }), 800)
   },
   set: (channel, valueOrFunction) => {
     answers[channel] = valueOrFunction

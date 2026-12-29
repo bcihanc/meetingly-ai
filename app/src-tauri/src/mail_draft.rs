@@ -8,6 +8,7 @@ use crate::i18n::{lower, t};
 use crate::llm::{describe_without_quotes, Message, Task};
 use crate::meeting_questions::{date, without_marks};
 use crate::meetings::Meeting;
+use crate::owners;
 use crate::reports::Writer;
 use crate::speakers::name_in_a_request;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -86,13 +87,16 @@ fn system(language: &str) -> String {
     )
 }
 
-/// Asks the model for the mail about a report: its subject and its text. An error is in words for the user.
-pub(crate) async fn write(writer: &Writer, report: &Value, start_time: f64, language: &str, user: &str) -> Result<(String, String), String> {
+/// Asks the model for the mail about the report of this meeting: its subject and its text. An error is in words for the user.
+pub(crate) async fn write(writer: &Writer, meeting: &Meeting, language: &str, user: &str) -> Result<(String, String), String> {
+    let report = meeting.summary.as_ref().unwrap_or(&Value::Null);
     let source = source(report);
     if writer.room.is_some_and(|room| estimate_tokens(&source) > room) {
         return Err(t("The private model's context size is too small for this meeting."));
     }
-    let messages = vec![Message::new("system", system(language)), Message::new("user", build_prompt(&source, start_time, user))];
+    // Somebody else in the report has this name, so it does not say who the user is. The app signs the mail then.
+    let name = if owners::person(user, meeting).is_some() { "" } else { user };
+    let messages = vec![Message::new("system", system(language)), Message::new("user", build_prompt(&source, meeting.start_time, name))];
     let reply = writer.model.chat(messages, None, Task::Report, None).await.map_err(|err| {
         crate::error!("mail", "no draft: {}", err.for_log());
         describe_without_quotes(&err)

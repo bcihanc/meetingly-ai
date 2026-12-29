@@ -23,8 +23,18 @@ pub struct TranscriptEvent {
     pub to: Option<f64>,
 }
 
+/// What a finished sentence of the other side sounds like, as 16 kHz mono from -1 to 1. Its times are those of the sentence
+/// in `TranscriptEvent`, which can come later or, when nobody has said anything, never.
+pub struct Voice {
+    pub from: f64,
+    pub to: f64,
+    pub sound: Vec<f32>,
+}
+
 pub enum SocketEvent {
     Transcript(TranscriptEvent),
+    /// Only from an engine that was asked for it.
+    Voice(Voice),
     Error(String),
     /// Percent of the speech model downloaded (first use only).
     Progress(u8),

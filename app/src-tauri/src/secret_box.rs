@@ -36,6 +36,9 @@ fn unavailable() -> String {
     crate::i18n::t("Secure key storage is unavailable. Enable your operating system's keychain before saving or using an API key. Key-free local models still work.")
 }
 
+/// What a sealed text begins with.
+const SEALED: &str = "enc:";
+
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
 }
@@ -48,7 +51,7 @@ fn encrypt_with(key: &[u8], prefix: &[u8], plain: &str) -> Result<String, String
     let mut blob = prefix.to_vec();
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ct);
-    Ok(format!("enc:{}", b64().encode(blob)))
+    Ok(format!("{SEALED}{}", b64().encode(blob)))
 }
 
 /// None when the key or the text is not the one it was sealed with.
@@ -61,27 +64,53 @@ fn decrypt_with(key: &[u8], body: &[u8]) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+/// With which key a file of the app is sealed.
+#[derive(Clone)]
+pub enum Safe {
+    /// With the system's, like the API keys.
+    System,
+    /// With this one. For the tests and the smoke runs, which must not make the keychain ask the user anything.
+    Key([u8; 32]),
+}
+
+impl Safe {
+    fn key(&self, create: bool) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Safe::System => platform::master_key(create),
+            Safe::Key(key) => Ok(Some(key.to_vec())),
+        }
+    }
+
+    pub fn seal(&self, plain: &str) -> Result<String, String> {
+        let key = self.key(true)?.ok_or_else(unavailable)?;
+        encrypt_with(&key, platform::PREFIX, plain)
+    }
+
+    /// None when it was sealed with another key, or when that key is gone.
+    pub fn open(&self, sealed: &str) -> Result<Option<String>, String> {
+        let Some(blob) = sealed.strip_prefix(SEALED).and_then(|encoded| b64().decode(encoded).ok()) else { return Ok(None) };
+        let Some(body) = blob.strip_prefix(platform::PREFIX) else { return Ok(None) };
+        Ok(self.key(false)?.and_then(|key| decrypt_with(&key, body)))
+    }
+}
+
 /// Seals a key for settings.json.
 pub fn seal(plain: &str) -> Result<String, String> {
-    let key = platform::master_key(true)?.ok_or_else(unavailable)?;
-    encrypt_with(&key, platform::PREFIX, plain)
+    Safe::System.seal(plain)
 }
 
 /// Opens the sealed key of `slot`. Older builds saved plain values: those come back as they are.
 pub fn open(stored: &str, slot: Slot) -> Result<String, String> {
-    let Some(encoded) = stored.strip_prefix("enc:") else { return Ok(stored.to_string()) };
-    let blob = b64().decode(encoded).map_err(|_| reenter(slot))?;
-    if blob.len() < 3 || &blob[..3] != platform::PREFIX {
-        return Err(reenter(slot));
+    if !stored.starts_with(SEALED) {
+        return Ok(stored.to_string());
     }
-    let key = platform::master_key(false)?.ok_or_else(|| reenter(slot))?;
-    decrypt_with(&key, &blob[3..]).ok_or_else(|| reenter(slot))
+    Safe::System.open(stored)?.ok_or_else(|| reenter(slot))
 }
 
 /// A key saved in plain text by an old build is sealed on startup (the setting stays if the keychain is missing).
 pub fn seal_legacy(settings: &crate::settings::SettingsStore) {
     let Some(own) = settings.get().own_key else { return };
-    if own.key.is_empty() || own.key.starts_with("enc:") {
+    if own.key.is_empty() || own.key.starts_with(SEALED) {
         return;
     }
     match seal(&own.key) {
