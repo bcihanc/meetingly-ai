@@ -9,7 +9,8 @@ const TURKISH = "infoplist/tr.lproj/InfoPlist.strings"
 describe("the texts of macOS's questions", () => {
   it("are all there in Turkish, or a Turkish user is asked in English", () => {
     const asked = [...read("Info.plist").matchAll(/<key>(NS\w+UsageDescription)<\/key>/g)].map((m) => m[1])
-    const turkish = [...read(TURKISH).matchAll(/^(\w+) = ".+";$/gm)].map((m) => m[1])
+    // macOS can read none of them when one has a quotation mark in it without a backslash.
+    const turkish = [...read(TURKISH).matchAll(/^(\w+) = "(?:[^"\\]|\\.)+";$/gm)].map((m) => m[1])
     expect(asked.length).toBeGreaterThan(3)
     expect(turkish).toEqual(asked)
   })
