@@ -10,6 +10,7 @@ use crate::evidence;
 use crate::i18n::{locale, t};
 use crate::mail_draft::{self, addressed, mailto, recipients, Draft, MailLink};
 use crate::meetings::{Meeting, MeetingStore};
+use crate::owners;
 use crate::reminders::{self, Reminder, Reminders};
 use crate::report_pdf::{self, Printer};
 use crate::reports::ReportGenerator;
@@ -147,7 +148,8 @@ impl AfterMeeting {
             return Ok(0);
         }
         let note = format!("{}\n{}", meeting.title, date(meeting.start_time, &locale())).trim().to_string();
-        let reminder = |&i: &usize| Reminder { title: reminders::title(tasks[i], owners[i].as_str()), note: note.clone() };
+        let voices = owners::voices([&meeting]);
+        let reminder = |&i: &usize| Reminder { title: reminders::title(tasks[i], owners[i].as_str(), &voices), note: note.clone() };
         reminders::add(&*self.reminders, chosen.iter().map(reminder).collect()).await?;
         // The report can have been written again while macOS asked for the permission.
         let mut added = [meeting.reminded, chosen.clone()].concat();

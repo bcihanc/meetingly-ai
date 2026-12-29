@@ -9,8 +9,9 @@ mod event_kit;
 
 use crate::calendar::Access;
 use crate::i18n::t;
-use crate::owners::{as_read, without_labels};
+use crate::owners::{as_read, with_voices, without_labels};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The list that the tasks go into. It is found by its name, so one that the user has made is as good.
@@ -80,8 +81,8 @@ impl Reminders for NoReminders {
 }
 
 /// A task as it stands in the reminders. All tasks there are the user's own, so one of theirs does not say so.
-pub fn title(task: &str, owner: Option<&str>) -> String {
-    if owner == Some("You") { without_labels(task, owner) } else { as_read(task, owner).into() }
+pub fn title(task: &str, owner: Option<&str>, voices: &BTreeSet<i64>) -> String {
+    if owner == Some("You") { with_voices(&without_labels(task, owner), voices).into() } else { as_read(task, owner, voices).into() }
 }
 
 fn tasks(report: &Value) -> Vec<&str> {
@@ -249,12 +250,13 @@ pub(crate) mod tests {
         in_language("tr", || {
             for (task, owner, there) in [
                 ("You: teklifi gönder", Some("You"), "teklifi gönder"),
+                ("You: senaryoları Speaker 2’ye gönder", Some("You"), "senaryoları Konuşmacı 2’ye gönder"),
                 ("You ve Ayşe: sunumu hazırla", Some("You, Ayşe Yılmaz"), "Siz ve Ayşe: sunumu hazırla"),
                 ("Speaker 2: salonu ayırtır", Some("Speaker 2"), "Konuşmacı 2: salonu ayırtır"),
                 ("Ayşe: sözleşmeyi hazırlar", Some("Ayşe Yılmaz"), "Ayşe: sözleşmeyi hazırlar"),
                 ("Bütçe: kontrol edilecek", None, "Bütçe: kontrol edilecek"),
             ] {
-                assert_eq!(title(task, owner), there);
+                assert_eq!(title(task, owner, &BTreeSet::from([2])), there);
             }
         });
     }

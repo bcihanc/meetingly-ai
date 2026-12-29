@@ -3,12 +3,13 @@
 //! stands for the user or for a label of the transcript is stored as that data word, which whoever shows the task translates.
 
 use crate::archive::speaks_turkish;
-use crate::i18n::{lower, t, tv};
+use crate::i18n::{lower, t, translate, tv};
 use crate::meetings::Meeting;
 use crate::search::{each_word, Telling};
 use crate::speakers::{clean_name, data_word, is_same_name, Reader};
 use regex::{Captures, Regex};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 /// What a model can call the user, who is "You" in the transcript.
@@ -227,28 +228,49 @@ pub fn without_labels(task: &str, owners: Option<&str>) -> String {
     each_label(task, owners, |_| String::new()).trim_start_matches(|c: char| c == ':' || c.is_whitespace()).into()
 }
 
+/// The numbers of those who speak on the other side of these meetings, as their labels have them. Whoever has got a name since
+/// is still "Speaker 2" in a report from before.
+pub fn voices<'a>(meetings: impl IntoIterator<Item = &'a Meeting>) -> BTreeSet<i64> {
+    let of = |m: &'a Meeting| m.transcript.iter().filter(|s| s.channel.as_deref() != Some("you")).filter_map(|s| s.speaker).chain(m.people.iter().map(|p| p.speaker));
+    meetings.into_iter().flat_map(of).map(|speaker| speaker + 1).collect()
+}
+
 /// A text of a report with its voices as the user reads them: "Speaker 2 ile" is "Konuşmacı 2 ile". Nobody is called that,
-/// so it needs no owners. "You" and "Them" in a sentence can be words of its language. The page does the same (withVoices in
-/// src/lib/meetings.ts).
-pub fn with_voices(text: &str) -> Cow<'_, str> {
-    static VOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bSpeaker ([0-9]+)\b").unwrap());
-    VOICE.replace_all(text, |voice: &Captures| tv("Speaker {n}", &[("n", voice[1].into())]))
+/// so it needs no owners, but a loudspeaker can be, so it has to be one of the `voices`. "You" and "Them" in a sentence can be
+/// words of its language. The page does the same (withVoices in src/lib/meetings.ts).
+pub fn with_voices<'a>(text: &'a str, voices: &BTreeSet<i64>) -> Cow<'a, str> {
+    static VOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bSpeaker ([0-9]+)(\.[0-9])?").unwrap());
+    VOICE.replace_all(text, |found: &Captures| match found[1].parse() {
+        Ok(n) if found.get(2).is_none() && voices.contains(&n) => voice(&n.to_string()),
+        _ => found[0].to_string(),
+    })
+}
+
+fn voice(n: &str) -> String {
+    tv("Speaker {n}", &[("n", n.into())])
+}
+
+/// What of a text in this language can have been said in the meeting: the 2 of "Konuşmacı 2" is no number of the point.
+pub fn without_voices(text: &str, language: &str, voices: &BTreeSet<i64>) -> String {
+    let label = regex::escape(&translate(language, "Speaker {n}")).replace(r"\{n\}", "([0-9]+)");
+    let Ok(label) = Regex::new(&format!("(?:Speaker ([0-9]+)|{label})")) else { return text.into() };
+    let is_voice = |found: &Captures| found.get(1).or(found.get(2)).and_then(|n| n.as_str().parse().ok()).is_some_and(|n| voices.contains(&n));
+    label.replace_all(text, |found: &Captures| if is_voice(found) { String::new() } else { found[0].to_string() }).into_owned()
 }
 
 /// A task as the user reads it, with these words translated. The page does the same (taskText in src/lib/meetings.ts).
-pub fn as_read<'a>(task: &'a str, owners: Option<&str>) -> Cow<'a, str> {
-    as_others_read(task, owners, "")
+pub fn as_read<'a>(task: &'a str, owners: Option<&str>, voices: &BTreeSet<i64>) -> Cow<'a, str> {
+    as_others_read(task, owners, "", voices)
 }
 
 /// The same for a text that others read, too: "You" would be the reader there. So `user` stands in its place, unless it is
 /// empty.
-pub fn as_others_read<'a>(task: &'a str, owners: Option<&str>, user: &str) -> Cow<'a, str> {
+pub fn as_others_read<'a>(task: &'a str, owners: Option<&str>, user: &str, voices: &BTreeSet<i64>) -> Cow<'a, str> {
     let task = each_label(task, owners, |label| match label {
         "You" if !user.is_empty() => user.into(),
-        label if label.starts_with("Speaker ") => label.into(),
-        label => t(label),
+        label => label.strip_prefix("Speaker ").map_or_else(|| t(label), voice),
     });
-    match with_voices(&task) {
+    match with_voices(&task, voices) {
         Cow::Owned(task) => task.into(),
         Cow::Borrowed(_) => task,
     }
@@ -259,6 +281,8 @@ mod tests {
     use super::*;
     use crate::i18n::in_language;
     use crate::meetings::{Person, Segment};
+
+    const NONE: BTreeSet<i64> = BTreeSet::new();
 
     /// Ayşe Yılmaz and Mehmet on the other side, and somebody without a name.
     fn meeting(said: &str) -> Meeting {
@@ -439,7 +463,23 @@ mod tests {
         for (task, stored) in [("Unknown ve rapor ekibi: ara", "rapor ekibi: ara"), ("rapor ekibi, satış ve Unknown: ara", "rapor ekibi, satış: ara"), ("Unknown/Unknown: ara", "ara")] {
             assert_eq!(assign(task.into(), &meeting(SAID), ""), (stored.to_string(), None), "{task}");
         }
-        assert_eq!(in_language("tr", || as_read("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz")).into_owned()), "Bilinmeyen konuşmacı ve Ayşe: ara");
+        assert_eq!(in_language("tr", || as_read("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz"), &NONE).into_owned()), "Bilinmeyen konuşmacı ve Ayşe: ara");
+    }
+
+    #[test]
+    fn the_voices_of_a_meeting_are_those_who_spoke_with_and_without_a_name() {
+        let said = |channel: Option<&str>, speaker| Segment { channel: channel.map(String::from), speaker, ..Default::default() };
+        let m = Meeting { transcript: vec![said(Some("them"), Some(0)), said(None, Some(4)), said(Some("you"), Some(7)), said(Some("them"), None)], people: vec![Person { speaker: 1, ..Default::default() }], ..Default::default() };
+        assert_eq!(voices([&m]), BTreeSet::from([1, 2, 5]));
+        assert_eq!(voices([&meeting(SAID), &m]), BTreeSet::from([1, 2, 3, 5]));
+    }
+
+    #[test]
+    fn the_number_of_a_voice_is_nothing_that_was_said() {
+        let voices = BTreeSet::from([2]);
+        for (text, left) in [("Konuşmacı 2 sözleşmeyi imzalayacak", " sözleşmeyi imzalayacak"), ("Speaker 2’ye 2 dosya", "’ye 2 dosya"), ("JBL Speaker 3", "JBL Speaker 3"), ("Konuşmacı 20", "Konuşmacı 20")] {
+            assert_eq!(without_voices(text, "tr", &voices), left);
+        }
     }
 
     #[test]
@@ -458,14 +498,14 @@ mod tests {
     #[test]
     fn the_label_of_a_task_is_translated_for_the_reader_and_a_name_is_not() {
         in_language("tr", || {
-            assert_eq!(as_read("You: teklifi hazırla", Some("You")), "Siz: teklifi hazırla");
-            assert_eq!(as_read("Speaker 2: arar", Some("Speaker 2")), "Konuşmacı 2: arar");
+            assert_eq!(as_read("You: teklifi hazırla", Some("You"), &NONE), "Siz: teklifi hazırla");
+            assert_eq!(as_read("Speaker 2: arar", Some("Speaker 2"), &NONE), "Konuşmacı 2: arar");
             // A model can translate it by itself. It is stored as the data word all the same.
             let stored = |task: &str| assign(task.into(), &meeting(SAID), "");
             assert_eq!(stored("Konuşmacı 3: arar"), ("Speaker 3: arar".into(), Some("Speaker 3".into())));
             assert_eq!(stored("Karşı taraf: arar"), ("Them: arar".into(), Some("Them".into())));
         });
-        assert_eq!(as_read("Ayşe: arar", Some("Ayşe Yılmaz")), "Ayşe: arar");
+        assert_eq!(as_read("Ayşe: arar", Some("Ayşe Yılmaz"), &NONE), "Ayşe: arar");
         in_language("tr", || {
             for (task, owner, read) in [
                 ("You ve Ayşe: You: arar", "You, Ayşe Yılmaz", "Siz ve Ayşe: You: arar"),
@@ -477,15 +517,25 @@ mod tests {
                 // A name of somebody.
                 ("You Jin: arar", "You Jin", "You Jin: arar"),
             ] {
-                assert_eq!(as_read(task, Some(owner)), read);
+                assert_eq!(as_read(task, Some(owner), &NONE), read);
             }
         });
-        assert_eq!(as_read("You: teklifi hazırla", None), "You: teklifi hazırla", "an old report stays as it is");
-        // A voice is nobody's name, wherever it stands.
+        assert_eq!(as_read("You: teklifi hazırla", None, &NONE), "You: teklifi hazırla", "an old report stays as it is");
+        // A voice of the meeting is nobody's name, wherever it stands.
+        let voices = BTreeSet::from([2, 12]);
         in_language("tr", || {
-            assert_eq!(as_read("You: senaryoları Speaker 2’ye gönder", Some("You")), "Siz: senaryoları Konuşmacı 2’ye gönder");
-            assert_eq!(as_read("Speaker 12 ile konuşulacak", None), "Konuşmacı 12 ile konuşulacak");
-            assert_eq!(with_voices("Speaker 2 anlattı, You Jin dinledi."), "Konuşmacı 2 anlattı, You Jin dinledi.");
+            assert_eq!(as_read("You: senaryoları Speaker 2’ye gönder", Some("You"), &voices), "Siz: senaryoları Konuşmacı 2’ye gönder");
+            assert_eq!(as_read("Speaker 12 ile konuşulacak", None, &voices), "Konuşmacı 12 ile konuşulacak");
+            for (text, read) in [
+                ("Speaker 2 anlattı, You Jin dinledi.", "Konuşmacı 2 anlattı, You Jin dinledi."),
+                ("Speaker 2ye sorulacak", "Konuşmacı 2ye sorulacak"),
+                // Something else with that name.
+                ("JBL Speaker 3 alınacak", "JBL Speaker 3 alınacak"),
+                ("Speaker 2.0 sürümü, Speaker 2.", "Speaker 2.0 sürümü, Konuşmacı 2."),
+                ("Speaker 22 ve Speaker 1", "Speaker 22 ve Speaker 1"),
+            ] {
+                assert_eq!(with_voices(text, &voices), read);
+            }
         });
         for (task, owner, said) in [
             ("You: teklifi hazırla", "You", "teklifi hazırla"), ("You (satış): ara", "You", "(satış): ara"), ("You ve Ayşe: ara", "You, Ayşe Yılmaz", "ve Ayşe: ara"),

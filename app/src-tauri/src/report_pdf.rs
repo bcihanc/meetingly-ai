@@ -11,12 +11,13 @@ use crate::archive::{lines, open_names, Line, Place};
 use crate::evidence::{self, Proof};
 use crate::i18n::{locale, t, tv};
 use crate::meetings::Meeting;
-use crate::owners::{as_others_read, name_of_user, with_voices};
+use crate::owners::{as_others_read, name_of_user, voices, with_voices};
 use crate::reports::PROMISES;
 use crate::speakers::{label, Reader, Who};
 use crate::transcript_files::{date, speaker, transcript_file_name};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -114,11 +115,11 @@ fn mark(proof: Option<&Proof>, lines: &[Line], marks: &mut Marks) -> String {
 }
 
 /// A list of the report under its heading. Empty without points.
-fn list(heading: &str, key: &str, report: &Value, lines: &[Line], user: &str, marks: &mut Marks) -> String {
+fn list(heading: &str, key: &str, report: &Value, lines: &[Line], (user, voices): (&str, &BTreeSet<i64>), marks: &mut Marks) -> String {
     let (evidence, owners) = evidence::stored(report);
     let texts = report[key].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate();
     let point = |(i, text): (usize, &str)| {
-        let text = if key == "actionItems" { as_others_read(text, owners[i].as_str(), user) } else { with_voices(text) };
+        let text = if key == "actionItems" { as_others_read(text, owners[i].as_str(), user, voices) } else { with_voices(text, voices) };
         let proof = Option::<Proof>::deserialize(&evidence[key][i]).unwrap_or_default();
         // Without evidence nobody knows. And a point that promises nothing has no time then, and no more.
         let says_nothing = evidence.is_null() || (proof.is_none() && !PROMISES.contains(&key));
@@ -151,14 +152,14 @@ fn length(ms: f64) -> String {
 pub fn html(m: &Meeting, user: &str) -> String {
     let nothing = Value::Null;
     let report = m.summary.as_ref().unwrap_or(&nothing);
-    let (lines, language) = (lines(m, Reader::Page), locale());
+    let (lines, language, voices) = (lines(m, Reader::Page), locale(), voices([m]));
     // Two people with one name could not be told apart.
     let you = t("You");
     let user = if name_of_user(user, m).is_empty() && !user.is_empty() { &you } else { user };
     let paragraph = |class: &str, text: &str| format!("<p{class} dir=\"auto\">{}</p>\n", escaped(text));
 
     let overview = report["overview"].as_str().unwrap_or("").lines().map(str::trim).filter(|text| !text.is_empty());
-    let overview: String = overview.map(|text| paragraph("", &with_voices(text))).collect();
+    let overview: String = overview.map(|text| paragraph("", &with_voices(text, &voices))).collect();
     let mut points = if overview.is_empty() { overview } else { format!("<h2>{}</h2>\n{overview}", escaped(&t("Summary"))) };
     let mut marks = Marks::default();
     // In the order of the page (`reportSections` in src/lib/meetings.ts).
@@ -170,7 +171,7 @@ pub fn html(m: &Meeting, user: &str) -> String {
         (t("Follow-up questions"), "followUpQuestions"),
         (t("Topics"), "topics"),
     ] {
-        points += &list(&heading, key, report, &lines, user, &mut marks);
+        points += &list(&heading, key, report, &lines, (user, &voices), &mut marks);
     }
 
     let title = if m.title.trim().is_empty() { t("Untitled meeting") } else { m.title.clone() };

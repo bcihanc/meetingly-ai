@@ -97,13 +97,14 @@ describe("the tasks for the reminders", () => {
     actionItems: ["You: write the offer", "Ann: call them", "You and Ann: book a room", "look for a date", "You Jin: send it"],
     owners: ["You", "Ann", "You, Ann", null, "You Jin"]
   }
-  const ticked = (summary: MeetingSummary, reminded: number[] = []) => tasksOf({ summary, reminded }).map((task) => task.ticked)
+  const spoken = { people: [], lines: [] }
+  const ticked = (summary: MeetingSummary, reminded: number[] = []) => tasksOf({ ...spoken, summary, reminded }).map((task) => task.ticked)
 
   it("are ticked at first when they are the user's own or nobody's", () => {
     expect(ticked(summary)).toEqual([true, false, true, true, false])
   })
   it("are not ticked once they are added", () => {
-    const tasks = tasksOf({ summary, reminded: [0, 1] })
+    const tasks = tasksOf({ ...spoken, summary, reminded: [0, 1] })
     expect(tasks.map((task) => task.added)).toEqual([true, true, false, false, false])
     expect(tasks.map((task) => task.ticked)).toEqual([false, false, true, true, false])
   })
@@ -113,7 +114,7 @@ describe("the tasks for the reminders", () => {
   it("say when they have no source", () => {
     const list = { keyPoints: [], decisions: [], nextSteps: [], followUpQuestions: [], topics: [] }
     const evidence = { ...list, actionItems: [null, { places: [], unsure: true }, null, null, null] }
-    expect(tasksOf({ summary: { ...summary, evidence }, reminded: [] }).map((task) => task.unsourced)).toEqual([true, false, true, true, true])
-    expect(tasksOf({ summary: null, reminded: [] })).toEqual([])
+    expect(tasksOf({ ...spoken, summary: { ...summary, evidence }, reminded: [] }).map((task) => task.unsourced)).toEqual([true, false, true, true, true])
+    expect(tasksOf({ ...spoken, summary: null, reminded: [] })).toEqual([])
   })
 })

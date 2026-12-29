@@ -4,7 +4,7 @@
 use crate::evidence;
 use crate::meeting_event;
 use crate::meetings::{Meeting, Person, Segment};
-use crate::owners::{as_read, with_voices};
+use crate::owners::{as_read, voices, with_voices};
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
 use crate::speakers::{folded, has_speakers, label, who, Reader, Who};
@@ -186,9 +186,10 @@ pub(crate) fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
 fn report_on_the_page(m: &Meeting) -> impl Iterator<Item = Cow<'_, str>> {
     let tasks = m.summary.iter().filter_map(|report| Some((report["actionItems"].as_array()?, report["owners"].as_array()?)));
     let owners: Vec<(&Value, &Value)> = tasks.flat_map(|(tasks, owners)| tasks.iter().zip(owners)).collect();
+    let voices = voices([m]);
     report_texts(m).map(move |text| match owners.iter().find(|(task, _)| *task == text) {
-        Some((_, owner)) => as_read(text, owner.as_str()),
-        None => with_voices(text),
+        Some((_, owner)) => as_read(text, owner.as_str(), &voices),
+        None => with_voices(text, &voices),
     })
 }
 

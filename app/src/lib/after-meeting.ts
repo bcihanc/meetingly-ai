@@ -95,9 +95,9 @@ export interface Task {
 }
 
 /** The tasks of the report, in its order. A report from before it knew who does them does not say which are the user's. */
-export function tasksOf({ summary, reminded }: Pick<MeetingView, "summary" | "reminded">): Task[] {
+export function tasksOf({ summary, reminded, ...spoken }: Pick<MeetingView, "summary" | "reminded" | "lines" | "people">): Task[] {
   if (!summary) return []
-  return reportPoints(summary, "actionItems").map(({ text, unsourced }, i) => {
+  return reportPoints(summary, "actionItems", spoken).map(({ text, unsourced }, i) => {
     const added = reminded.includes(i)
     const owner = summary.owners?.[i]
     const isTheirs = owner === null || Boolean(owner?.split(", ").includes("You"))

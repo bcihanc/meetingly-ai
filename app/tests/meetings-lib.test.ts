@@ -89,8 +89,16 @@ const sourced: MeetingSummary = {
   }
 }
 
+const line = (n: number, label: string, isName = false): MeetingLine => ({ n, seg: n, lastSeg: n, label, isName, speaker: null, text: `t${n}`, at: 0, from: null, parts: [] })
+
+/** A meeting in which the second and the twelfth voice of the other side have no name, and the third has one. */
+const spoken = {
+  people: [{ speaker: 1, name: null, confirmed: false, remembered: false, offered: [], clips: [] }, { speaker: 2, name: "Ayşe", confirmed: true, remembered: false, offered: [], clips: [] }],
+  lines: [line(0, "You"), line(1, "Speaker 12"), line(2, "Speaker 7", true)]
+}
+
 describe("reportSections", () => {
-  const points = (summary: MeetingSummary) => Object.fromEntries(reportSections(summary).map(({ title, list }) => [title, list]))
+  const points = (summary: MeetingSummary) => Object.fromEntries(reportSections(summary, spoken).map(({ title, list }) => [title, list]))
   it("has with each point where it was said, and says of a promise when nothing stands behind it", () => {
     const { Decisions, "Action items": tasks, "Next steps": steps, "Key points": key, Topics } = points(sourced)
     expect(Decisions).toEqual([{ text: "Ship Friday", places: [at, { ...at, n: 9 }], unsure: true, unsourced: false }])
@@ -100,13 +108,13 @@ describe("reportSections", () => {
   })
   it("says nothing about the sources of a report from before them", () => {
     for (const evidence of [undefined, null]) {
-      const all = reportSections({ ...sourced, evidence }).flatMap(({ list }) => list ?? [])
+      const all = reportSections({ ...sourced, evidence }, spoken).flatMap(({ list }) => list ?? [])
       expect(all.some((point) => point.places.length || point.unsure || point.unsourced)).toBe(false)
     }
   })
   it("names the user and a voice in the language of the interface, and leaves names and old reports alone", () => {
     setLocale("tr")
-    const tasks = (summary: MeetingSummary) => reportSections(summary).find(({ list }) => list?.some((point) => point.text === "Look"))!.list!.map((task) => task.text)
+    const tasks = (summary: MeetingSummary) => reportSections(summary, spoken).find(({ list }) => list?.some((point) => point.text === "Look"))!.list!.map((task) => task.text)
     expect(tasks(sourced)).toEqual(["Siz: call Ann", "Konuşmacı 2: write", "Ayşe: read", "Look"])
     expect(tasks({ ...sourced, owners: null })).toEqual(["You: call Ann", "Konuşmacı 2: write", "Ayşe: read", "Look"])
     // Every one of several people, and nothing after the colon.
@@ -125,17 +133,18 @@ describe("reportSections", () => {
   })
   it("names a voice in the language of the interface wherever a report has it", () => {
     setLocale("tr")
-    const told = { ...sourced, overview: "Speaker 2 anlattı.", nextSteps: ["Speaker 12’ye sorulacak"], actionItems: ["You: Speaker 2’ye yaz"], owners: ["You"] }
-    const read = reportSections(told).flatMap(({ text, list }) => text ?? list!.map((point) => point.text))
-    expect(read).toEqual(expect.arrayContaining(["Konuşmacı 2 anlattı.", "Konuşmacı 12’ye sorulacak", "Siz: Konuşmacı 2’ye yaz"]))
+    const told = { ...sourced, overview: "Speaker 2 anlattı.", nextSteps: ["Speaker 12ye sorulacak", "Speaker 3’e sorulacak"], actionItems: ["You: Speaker 2’ye yaz"], owners: ["You"] }
+    const read = (summary: MeetingSummary) => reportSections(summary, spoken).flatMap(({ text, list }) => text ?? list!.map((point) => point.text))
+    expect(read(told)).toEqual(expect.arrayContaining(["Konuşmacı 2 anlattı.", "Konuşmacı 12ye sorulacak", "Konuşmacı 3’e sorulacak", "Siz: Konuşmacı 2’ye yaz"]))
+    // Something else with that name, and somebody who is called so.
+    const others = ["JBL Speaker 1 alınacak", "Speaker 2.0 çıkacak", "Speaker 7 aradı"]
+    expect(read({ ...told, nextSteps: others })).toEqual(expect.arrayContaining(others))
     setLocale("en")
   })
   it("leaves times and marks out of a copied report", () => {
     expect(reportText(view({ summary: sourced }))).toContain("Decisions\n- Ship Friday\n\nAction items\n- You: call Ann\n- Speaker 2: write\n- Ayşe: read\n- Look\n\nNext steps")
   })
 })
-
-const line = (n: number, label: string, isName = false): MeetingLine => ({ n, seg: n, lastSeg: n, label, isName, speaker: null, text: `t${n}`, at: 0, from: null, parts: [] })
 
 describe("reportAgain", () => {
   type Told = Parameters<typeof reportAgain>[0]

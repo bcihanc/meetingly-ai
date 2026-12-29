@@ -267,7 +267,7 @@ function Report({ meeting, length, onPlace }: {
   if (meeting.feedback) return <Feedback feedback={meeting.feedback} />
   if (meeting.summary) {
     const { generatedAt } = meeting.summary
-    const sections = reportSections(meeting.summary)
+    const sections = reportSections(meeting.summary, meeting)
     return (
       <div className="space-y-2">
         {sections.some(({ list }) => list?.some((point) => point.unsure)) && (

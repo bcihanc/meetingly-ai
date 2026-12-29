@@ -9,7 +9,7 @@ use crate::fit::{estimate_tokens, language_in, shorten_to_chars, shorten_to_fit,
 use crate::i18n::t;
 use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
-use crate::owners::with_voices;
+use crate::owners::{voices, with_voices};
 use crate::private_model::PrivateModelService;
 use crate::reports::without_torn_end;
 use crate::request_text::{without_addresses, without_marks};
@@ -110,6 +110,8 @@ struct Picked {
     lines: Vec<Line>,
     /// What was said is searched as Turkish.
     turkish: bool,
+    /// The numbers of the voices on the other side.
+    voices: BTreeSet<i64>,
     /// 0 for the best match.
     place: usize,
 }
@@ -293,6 +295,7 @@ fn gather(all: &[Meeting], ask: &Ask, thread: Option<&Thread>) -> Result<Found, 
         other_side: other_side(candidates[m]),
         lines: std::mem::take(&mut lines[m]).into_iter().map(quoted_line).collect(),
         turkish: archive::speaks_turkish(candidates[m]),
+        voices: voices([candidates[m]]),
         place,
     };
     let meetings = chosen.iter().copied().map(pick).collect();
@@ -554,6 +557,7 @@ impl MeetingQuestions {
         if text.is_empty() {
             return Err(t("(empty reply)"));
         }
+        let voices = found.meetings.iter().flat_map(|m| m.voices.iter().copied()).collect();
         thread.meetings.extend(found.meetings.iter().map(|m| m.id.clone()));
         // Code in the answer still has its brackets after the citations are gone.
         thread.exchanges.push(Exchange { question: without_brackets(&ask.question), answer: without_brackets(&clean_citations(&text, 0)) });
@@ -562,7 +566,7 @@ impl MeetingQuestions {
         }
         self.while_running(&running, |st| st.thread = Some(thread))?;
         let sources: Vec<Source> = request.passages.into_iter().filter(|s| cited.contains(&s.n)).collect();
-        Ok(json!({ "text": with_voices(&text), "sources": sources, "leftOut": found.left_out, "cut": reply.cut }))
+        Ok(json!({ "text": with_voices(&text, &voices), "sources": sources, "leftOut": found.left_out, "cut": reply.cut }))
     }
 
     /// Changes the state for a question, unless that question has been cancelled.
@@ -1216,7 +1220,11 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         crate::i18n::in_language("tr", || runtime.block_on(async {
             let w = world(archive(), vec![Reply::Text("Teklifi Speaker 2’ye siz yollarsınız [1].")], vec![Reply::Text("x")]);
-            assert_eq!(w.questions.ask(about_all("offer 1")).await.unwrap()["text"], "Teklifi Konuşmacı 2’ye siz yollarsınız [1].");
+            let ask = || w.questions.ask(about_all("offer 1"));
+            assert_eq!(ask().await.unwrap()["text"], "Teklifi Speaker 2’ye siz yollarsınız [1].", "no meeting has such a voice");
+            w.questions.clear();
+            w.meetings.update("a", true, |m| m.transcript[0].speaker = Some(1));
+            assert_eq!(ask().await.unwrap()["text"], "Teklifi Konuşmacı 2’ye siz yollarsınız [1].");
             w.ask(about_all("offer 2")).await;
             assert_eq!(messages(w.main.requests().last().unwrap())[1].content, "Teklifi Speaker 2’ye siz yollarsınız.");
         }));

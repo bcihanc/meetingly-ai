@@ -74,9 +74,16 @@ export interface ReportPoint {
   unsourced: boolean
 }
 
-/** A text of a report with its voices in the language of the interface, wherever they stand. The search does the same (with_voices in owners.rs). */
-function withVoices(text: string): string {
-  return text.replace(/\bSpeaker \d+\b/g, speakerText)
+/** What the texts of a report are shown with: the meeting, for the numbers of its voices. */
+type Spoken = Pick<MeetingView, "lines" | "people">
+
+/**
+ * A text of a report with the voices of its meeting in the language of the interface, wherever they stand. "JBL Speaker 2" stays
+ * where nobody is Speaker 2. The search does the same (with_voices in owners.rs).
+ */
+function withVoices(text: string, { lines, people }: Spoken): string {
+  const voices = new Set([...people.map(({ speaker }) => `Speaker ${speaker + 1}`), ...lines.filter(({ isName }) => !isName).map(({ label }) => label)])
+  return text.replace(/\bSpeaker \d+(\.\d)?/g, (label) => (voices.has(label) ? speakerText(label) : label))
 }
 
 /**
@@ -86,7 +93,7 @@ function withVoices(text: string): string {
 function taskText(task: string, owners: string | null | undefined): string {
   const colon = task.indexOf(":")
   if (!owners || colon < 0) return task
-  const label = /\b(?:You|Them|Unknown)\b/g
+  const label = /\b(?:You|Them|Unknown|Speaker \d+)\b/g
   const names = owners.split(", ").filter((owner) => owner.replace(label, ""))
   const who = task.slice(0, colon).replace(label, (word) => (names.some((name) => name.includes(word)) ? word : speakerText(word)))
   return who + task.slice(colon)
@@ -95,12 +102,12 @@ function taskText(task: string, owners: string | null | undefined): string {
 const PROMISES: ReportList[] = ["decisions", "actionItems", "nextSteps"]
 
 /** The points of one list of the report. */
-export function reportPoints(summary: MeetingSummary, section: ReportList): ReportPoint[] {
+export function reportPoints(summary: MeetingSummary, section: ReportList, spoken: Spoken): ReportPoint[] {
   return summary[section].map((text, i) => {
     // Undefined in a report from before there was evidence: nobody knows then whether it has a source.
     const proof = summary.evidence?.[section][i]
     return {
-      text: withVoices(section === "actionItems" ? taskText(text, summary.owners?.[i]) : text),
+      text: withVoices(section === "actionItems" ? taskText(text, summary.owners?.[i]) : text, spoken),
       places: proof?.places ?? [],
       unsure: proof?.unsure ?? false,
       unsourced: PROMISES.includes(section) && proof === null
@@ -109,10 +116,10 @@ export function reportPoints(summary: MeetingSummary, section: ReportList): Repo
 }
 
 /** The report's sections that have something in them, in reading order. */
-export function reportSections(summary: MeetingSummary): { title: string; text?: string; list?: ReportPoint[] }[] {
-  const points = (section: ReportList) => reportPoints(summary, section)
+export function reportSections(summary: MeetingSummary, spoken: Spoken): { title: string; text?: string; list?: ReportPoint[] }[] {
+  const points = (section: ReportList) => reportPoints(summary, section, spoken)
   return [
-    { title: t("Summary"), text: withVoices(summary.overview.trim()) },
+    { title: t("Summary"), text: withVoices(summary.overview.trim(), spoken) },
     { title: t("Decisions"), list: points("decisions") },
     { title: t("Action items"), list: points("actionItems") },
     { title: t("Next steps"), list: points("nextSteps") },
@@ -164,7 +171,7 @@ export function reportAgain(
 export function reportText(view: MeetingView): string {
   const sections = view.feedback
     ? feedbackSections(view.feedback)
-    : view.summary && reportSections(view.summary).map(({ title, text, list }) => [title, ...(list ? list.map((point) => `- ${point.text}`) : [text])].join("\n"))
+    : view.summary && reportSections(view.summary, view).map(({ title, text, list }) => [title, ...(list ? list.map((point) => `- ${point.text}`) : [text])].join("\n"))
   return sections ? [view.title, ...sections].join("\n\n") : ""
 }
 

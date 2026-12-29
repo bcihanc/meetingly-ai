@@ -50,10 +50,11 @@ pub(crate) const SECTIONS: [(&str, &str); 8] = [
 
 /// The sections with a promise. The page says so when one of them has no source, or one that says something else.
 pub(crate) const PROMISES: [&str; 3] = ["decisions", "actionItems", "nextSteps"];
-/// Of every other list only the first points stay. The request asks for fewer.
+/// The lists of which the request asks for so many points at most, and how many of them stay.
+const SHORT: [&str; 2] = ["keyPoints", "topics"];
 const MAX_POINTS: usize = 12;
-/// A reply that goes round in circles.
-const MAX_PROMISES: usize = 60;
+/// More is a reply that goes round in circles.
+const MOST_POINTS: usize = 60;
 
 /// Whether somebody still works on the transcript of a meeting, and when they are done.
 type Others = Arc<dyn Fn(&str) -> Option<BoxFuture<'static, ()>> + Send + Sync>;
@@ -217,7 +218,7 @@ fn parse_report(text: &str, lines: usize) -> Parsed {
     Parsed {
         title: QUOTES.replace_all(&title, "").trim().to_string(),
         overview: PAREN.replace(&overview, "").trim().to_string(),
-        lists: SECTIONS[2..].iter().map(|(key, name)| (*key, points(&section(text, name), lines, if PROMISES.contains(key) { MAX_PROMISES } else { MAX_POINTS }))).collect(),
+        lists: SECTIONS[2..].iter().map(|(key, name)| (*key, points(&section(text, name), lines, if SHORT.contains(key) { MAX_POINTS } else { MOST_POINTS }))).collect(),
     }
 }
 
@@ -226,12 +227,13 @@ fn parse_report(text: &str, lines: usize) -> Parsed {
 fn summary(parsed: Parsed, meeting: &Meeting, lines: &[Line], language: &str, user: &str) -> Value {
     let mut out = json!({ "title": parsed.title, "overview": parsed.overview, "generatedAt": now_ms(), "language": language });
     let mut evidence = Map::new();
+    let voices = owners::voices([meeting]);
     for (key, points) in parsed.lists {
         let are_tasks = key == "actionItems";
         let (mut texts, mut owners, mut proofs) = (vec![], vec![], vec![]);
         for (text, cited) in points {
             let (text, owner) = if are_tasks { owners::assign(text, meeting, user) } else { (text, None) };
-            let task = owners::without_labels(&text, owner.as_deref());
+            let task = owners::without_voices(&owners::without_labels(&text, owner.as_deref()), language, &voices);
             // Where the task has "You", somebody can have said the name. Alone the name is nothing to look for.
             let turkish = speaks_turkish(meeting);
             let looked_for = if owners::has_user(owner.as_deref()) && !evidence::is_silent(&task, turkish) { format!("{user} {task}") } else { task };
@@ -432,7 +434,8 @@ impl ReportGenerator {
                     }
                     // The only place where a report renames its meeting. A title that somebody has given must stay.
                     if !title.is_empty() && !meeting_event::gives_the_title(m) {
-                        m.title = title;
+                        // Nobody translates a title on the way out, because the user can have written it.
+                        m.title = owners::with_voices(&title, &owners::voices([&*m])).into_owned();
                     }
                     m.status = "completed".into();
                     m.reminded = follow(m.summary.as_ref(), &m.reminded, &summary);
@@ -930,9 +933,9 @@ mod tests {
     #[test]
     fn no_promise_is_cut_off_and_a_long_list_of_other_points_is() {
         let list = |header: &str| format!("**{header}:**\n{}\n", (1..=20).map(|i| format!("- Nokta {i}\n")).collect::<String>());
-        let report = report_of(&["TITLE", "KEY POINTS", "DECISIONS", "ACTION ITEMS", "NEXT STEPS", "TOPICS"].map(list).join("\n"), "tr");
+        let report = report_of(&["TITLE", "KEY POINTS", "DECISIONS", "ACTION ITEMS", "NEXT STEPS", "FOLLOW-UP QUESTIONS", "TOPICS"].map(list).join("\n"), "tr");
         let count = |key: &str| (report[key].as_array().unwrap().len(), report["evidence"][key].as_array().unwrap().len());
-        assert_eq!(["decisions", "actionItems", "nextSteps"].map(count), [(20, 20); 3]);
+        assert_eq!(["decisions", "actionItems", "nextSteps", "followUpQuestions"].map(count), [(20, 20); 4], "what was left open goes there, however much it is");
         assert_eq!(["keyPoints", "topics"].map(count), [(12, 12); 2]);
     }
 
@@ -1318,6 +1321,24 @@ mod tests {
             for (old, stays) in [(&whole, true), (&half, false)] {
                 let server = TestServer::start(vec![Reply::Cut(HALF)]);
                 let (settings, meetings, reports) = services("cut-again");
+    #[test]
+    fn a_title_and_the_proof_of_a_point_know_a_voice_for_what_it_is() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let reply = "**TITLE:**\nSpeaker 2 ile teklif\n\n**DECISIONS:**\n- Konuşmacı 2 sözleşmeyi imzalayacak [1]\n- Speaker 2 ara verecek [1]";
+        let m = crate::i18n::in_language("tr", || runtime.block_on(async {
+            let p = private("voice", "", 4096, vec![Reply::Text(reply)]);
+            p.meetings.update("m1", true, |m| {
+                turkish(m, &p.settings, &[("them", "İki dakika ara verelim.")]);
+                m.people = (0..2).map(|speaker| crate::meetings::Person { speaker, ..Default::default() }).collect();
+            });
+            p.report().await
+        }));
+        let report = m.summary.unwrap();
+        assert_eq!((m.title.as_str(), &report["title"]), ("Konuşmacı 2 ile teklif", &json!("Speaker 2 ile teklif")));
+        // "İki" is not the 2 of the voice.
+        assert_eq!(["/evidence/decisions/0/unsure", "/evidence/decisions/1/unsure"].map(|path| report.pointer(path).unwrap().clone()), [json!(true), json!(false)]);
+    }
+
                 for slot in ["ownKey", "privateModel"] {
                     settings.update(&json!({ slot: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
                 }
@@ -1670,7 +1691,7 @@ mod tests {
         p.meetings.update("m1", true, |m| turkish(m, &p.settings, &CALL));
         let report = p.report().await.summary.unwrap();
         for (section, _) in &SECTIONS[2..] {
-            let most = if PROMISES.contains(section) { 15 } else { 12 };
+            let most = if SHORT.contains(section) { 12 } else { 15 };
             assert_eq!((report[*section].as_array().unwrap().len(), proven(&report, section).len()), (most, most), "{section}");
             assert_eq!((&report[*section][11], proven(&report, section)[11].as_ref().unwrap().trim_end_matches('?')), (&json!("Nokta 12"), "0"), "{section}");
         }
