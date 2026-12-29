@@ -67,22 +67,28 @@ fn said(m: &Meeting, language: &str) -> String {
 }
 
 /// Title, date and length, then the transcript with the speaker on each turn. Windows line endings open everywhere.
-fn text_in(m: &Meeting, title: &str, language: &str) -> String {
-    let t = |text: &str| translate(language, text);
+/// `interface` is the language of the length, which 1.3.5 already translated when all else was in English.
+fn text_in(m: &Meeting, title: &str, language: &str, interface: &str) -> String {
+    let t = |text: &str| translate(interface, text);
     let minutes = ((m.duration / 60_000.0).round() as i64).max(1);
     format!("{title}\r\n{} · {}\r\n\r\n{}", date(m.start_time, language), t("{minutes} min").replace("{minutes}", &minutes.to_string()), said(m, language))
 }
 
 /// The meeting's text file in the interface language of now. The app reads it again only to tell whether it was changed.
 pub fn transcript_text(m: &Meeting) -> String {
-    text_in(m, &m.title, &locale())
+    let language = locale();
+    text_in(m, &m.title, &language, &language)
 }
 
-/// Whether a file is to the letter what the app would have written for this meeting, under this name. Its title is taken
-/// from the file: the report can have given the meeting another one since. Behind a longer one somebody has written.
+/// Whether a file is to the letter what the app, or 1.3.5, would have written for this meeting, under this name. Its
+/// title is taken from the file: the report can have given the meeting another one since. Behind a longer one somebody
+/// has written.
 fn is_of(m: &Meeting, name: &str, text: &str) -> bool {
     let title = text.split("\r\n").next().unwrap_or_default();
-    title.chars().count() <= TITLE_CHARS && is_name_or_copy(Path::new(name), &transcript_file_name(m.start_time, title)) && i18n::languages().any(|language| text_in(m, title, language) == text)
+    let is_written_in = |language: &str, interface: &str| text_in(m, title, language, interface) == text;
+    title.chars().count() <= TITLE_CHARS
+        && is_name_or_copy(Path::new(name), &transcript_file_name(m.start_time, title))
+        && i18n::languages().any(|interface| is_written_in(interface, interface) || is_written_in("en", interface))
 }
 
 /// Tells one content from another.
@@ -770,6 +776,37 @@ mod tests {
             assert!(autosave.delete_of(&tuesday, &meetings).is_ok_and(|line| line.is_none()));
             assert_eq!((second.exists(), known.file.exists()), (false, true));
             let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_file_that_1_3_5_wrote_goes_and_a_form_that_no_version_wrote_stays() {
+        let start_time = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 12, 4, 16, 17, 0).unwrap().timestamp_millis() as f64;
+        let old = Meeting { title: "Fiyat görüşmesi".into(), start_time, local_only: None, ..older("old", 0, "Fiyat kırk.") };
+        // To the letter as 1.3.5 wrote it with a Turkish interface: only the minutes are in Turkish.
+        let written = "Haftalık toplantı\r\nDecember 4, 2026 at 4:17 PM · 2 dk\r\n\r\nThem: Fiyat kırk.\r\nYou: Fine.\r\n";
+        for (what, text, goes) in [
+            ("as it was", written.to_string(), true),
+            ("one word", written.replace("kırk", "elli"), false),
+            ("the date in Turkish, the speakers in English", written.replace("December 4, 2026 at 4:17 PM", "4 Aralık 2026, 16:17"), false),
+            ("the date in English, the speakers in Turkish", written.replace("Them:", "Karşı taraf:").replace("You:", "Siz:"), false),
+            ("a single speaker in Turkish", written.replace("You:", "Siz:"), false),
+        ] {
+            for private in [None, Some(true)] {
+                let (root, autosave, _) = going_on("older-1-3-5");
+                let old = Meeting { local_only: private, ..old.clone() };
+                std::fs::create_dir_all(&autosave.dir).unwrap();
+                let file = autosave.dir.join("2026-12-04 16-17 Haftalık toplantı.txt");
+                std::fs::write(&file, &text).unwrap();
+                let (went, line) = asked_and_deleted(&autosave, &old, &archive(&root, &[old.clone()]));
+                assert_eq!((went, file.exists()), (goes, !goes), "{what}");
+                assert_eq!(line.is_some_and(|line| line.contains("2026-12-04 16-17 Haftalık toplantı.txt")), !goes, "{what}");
+                // Another meeting of the same minute with the same words could own it.
+                std::fs::write(&file, &text).unwrap();
+                let twin = Meeting { id: "twin".into(), ..old.clone() };
+                assert!(!asked_and_deleted(&autosave, &old, &archive(&root, &[old.clone(), twin])).0 && file.exists(), "{what}");
+                let _ = std::fs::remove_dir_all(root);
+            }
         }
     }
 
