@@ -111,6 +111,36 @@ export function reportSections(summary: MeetingSummary): { title: string; text?:
   ].filter((section) => section.text || section.list?.length)
 }
 
+/**
+ * What is said above a report when it can be written again, or null. `host` is where the private model is: null without one,
+ * and undefined as long as nobody knows.
+ */
+export function reportAgain(
+  { summary, status, localOnly, reportOutdated, reportError }: Pick<MeetingView, "summary" | "status" | "localOnly" | "reportOutdated" | "reportError">,
+  host: string | null | undefined
+): {
+  /** The old one stays until the new one is there. */
+  writing: boolean
+  outdated: boolean
+  error: string | null
+  /** Of the button. Null as long as nobody knows it. */
+  label: string | null
+  /** Why the button cannot be pressed. */
+  missing: string | null
+} | null {
+  const writing = status === "processing"
+  if (!summary || !(writing || reportOutdated || reportError)) return null
+  const known = !localOnly || host !== undefined
+  const label = localOnly && host ? t("Write the report again with {host}", { host }) : t("Write the report again")
+  return {
+    writing,
+    outdated: reportOutdated,
+    error: writing ? null : reportError,
+    label: known ? label : null,
+    missing: localOnly && host === null ? t("Set a private model first.") : null
+  }
+}
+
 /** The report, or the feedback of a practice, as plain text to paste elsewhere: without the times and the marks. */
 export function reportText(view: MeetingView): string {
   const sections = view.feedback

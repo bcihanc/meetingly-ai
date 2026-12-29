@@ -25,9 +25,18 @@ export function usePlayer(src: string | null, onBroken: (() => void) | null = nu
   const [length, setLength] = useState<number | null>(null)
   const [speed, setSpeed] = useState(1)
   const [failed, setFailed] = useState(false)
+  // Where a clip ends by itself, and where the one that plays now begins. In seconds.
+  const until = useRef<number | null>(null)
+  const ending = useRef(0)
+  const [clip, setClip] = useState<number | null>(null)
   const listening = useSessionState().status !== "idle"
 
   const pause = () => element.current?.pause()
+  const noClip = () => {
+    clearTimeout(ending.current)
+    until.current = null
+    setClip(null)
+  }
   const start = () => {
     const sound = element.current
     if (!sound || listening) return
@@ -41,6 +50,7 @@ export function usePlayer(src: string | null, onBroken: (() => void) | null = nu
   }
   const jump = (seconds: number) => {
     const sound = element.current
+    noClip()
     if (!sound) return
     setTime(seconds)
     const there = sound.readyState > 0 && !sound.error
@@ -67,6 +77,7 @@ export function usePlayer(src: string | null, onBroken: (() => void) | null = nu
   useEffect(() => {
     if (listening) pause()
   }, [listening])
+  useEffect(() => () => clearTimeout(ending.current), [])
   useEvent("windows:state", ({ chat, panelTab }) => {
     if (!chat || panelTab !== "meetings") pause()
   })
@@ -84,11 +95,19 @@ export function usePlayer(src: string | null, onBroken: (() => void) | null = nu
       wanted.current = null
     },
     onTimeUpdate: (e: React.SyntheticEvent<HTMLVideoElement>) => {
-      if (wanted.current === null) setTime(e.currentTarget.currentTime)
+      if (wanted.current !== null) return
+      const { currentTime, playbackRate } = e.currentTarget
+      setTime(currentTime)
+      if (until.current === null) return
+      // It comes about four times a second, which would let the next person's first word through.
+      const left = (until.current - currentTime) / playbackRate
+      clearTimeout(ending.current)
+      if (left < 0.4) ending.current = window.setTimeout(pause, Math.max(left, 0) * 1000)
     },
     onPlay: () => setPlaying(true),
     onPause: (e: React.SyntheticEvent<HTMLVideoElement>) => {
       setPlaying(false)
+      noClip()
       if (wanted.current === null) setTime(e.currentTarget.currentTime)
     },
     onError: () => {
@@ -112,6 +131,16 @@ export function usePlayer(src: string | null, onBroken: (() => void) | null = nu
     playFrom: (seconds: number) => {
       if (listening) return
       jump(seconds)
+      start()
+    },
+    clip,
+    /** Plays a stretch and stops at its end, or stops it when it is the one that plays. */
+    playClip: (from: number, to: number) => {
+      if (listening) return
+      if (clip === from) return pause()
+      jump(from)
+      until.current = to
+      setClip(from)
       start()
     }
   }

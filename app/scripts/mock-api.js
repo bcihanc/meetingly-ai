@@ -28,7 +28,8 @@ let settings = {
 // All have a sound, 1 also a picture, 8 one that is not put together, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
 // of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
 // Meeting 0 has two people on the other side, Ayşe, which is a guess that its report has too, and one without a name. 1 has
-// one person and 3 has three. In all others nobody was told apart. The report of 0 knows where its points were said, and so
+// one person, 3 has three, 7 two whom nobody can hear any more, 10 ten, and in 13 all three have a certain name. In all others
+// nobody was told apart. window.mock.failReport = true makes the next report fail. The report of 0 knows where its points were said, and so
 // does every one that is made here. Those of the others are from before that. window.mock.find("m0") tells them apart once more, in 5 s.
 // The voices of Ayşe, Mehmet and Elif are saved. That is how the guess in 0 was made, and in 3 the second person can be Mehmet
 // or Elif. Meetingly cannot remember a voice of 1, which is too short, nor of one without a recording. The second person in 0
@@ -74,7 +75,7 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
   const status = i === 4 ? "processing" : i === 5 ? "failed" : i > 5 && i % 9 === 0 ? "failed" : "completed"
   const hasReport = i === 0 || (i > 5 && status === "completed" && i % 3 !== 0)
   const startTime = Date.now() - i * 7 * 3_600_000
-  const lines = Array.from({ length: i === 3 ? 150 : 8 }, (_, n) => ({
+  const lines = Array.from({ length: { 3: 150, 10: 40 }[i] ?? 8 }, (_, n) => ({
     n,
     label: i === 2 ? "" : ["Them", "You", "Speaker 2", "Unknown"][i === 3 ? n % 4 : n % 2],
     text: i === 3 ? `${n}. ${SAID.join(" ")}`.repeat(1 + (n % 3)) : SAID[n % SAID.length],
@@ -99,21 +100,34 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
     people: [],
     findingPeople: false,
-    namesOpen: false,
+    openNames: [],
     reportOutdated: false,
     lines: lines.map((line) => ({ ...line, isName: false, speaker: null }))
   }
 })
+// The people of these meetings: a guess has a question mark, and nobody has named the empty ones.
+const PEOPLE = {
+  0: ["Ayşe?", ""],
+  1: [""],
+  3: ["", "", ""],
+  7: ["Zeynep Kılıç", ""],
+  10: ["Ayşe?", "Burak Demir", "", "", "Deniz?", "", "Gökhan Öztürk", "", "", ""],
+  13: ["Zeynep Kılıç", "Burak Demir", "İrem Çağlayan"]
+}
 // Who says each segment of the other side. The labels and the clips follow from that, as in the app.
 const spoken = Object.fromEntries(
-  [[0, 2], [1, 1], [3, 3]].map(([i, count]) => {
+  Object.entries(PEOPLE).map(([i, names]) => {
     const m = meetings[i]
-    m.people = Array.from({ length: count }, (_, speaker) => ({ speaker, name: i === 0 && speaker === 0 ? "Ayşe" : null, confirmed: false, remembered: i === 0 && speaker === 0, saved: i === 0 && speaker === 0 ? "v1" : null, offered: i === 3 && speaker === 1 ? ["Mehmet", "Elif Şahin-Karaosmanoğlu"] : [], clips: [] }))
+    m.people = names.map((name, speaker) => ({ speaker, name: name.replace("?", "") || null, confirmed: Boolean(name) && !name.endsWith("?"), remembered: false, saved: null, offered: [], clips: [] }))
+    // The names that its report was written with. One from before them has none.
+    m.reported = i === "0" || i === "13" ? m.people.filter((p) => p.name).map((p) => p.name) : []
     let next = 0
     // Every seventh one has two people in it, so it is nobody's.
-    return [m.id, m.lines.map((line) => (line.label === "You" ? undefined : ++next % 7 ? next % count : null))]
+    return [m.id, m.lines.map((line) => (line.label === "You" ? undefined : ++next % 7 ? next % names.length : null))]
   })
 )
+Object.assign(meetings[0].people[0], { remembered: true, saved: "v1" })
+meetings[3].people[1].offered = ["Mehmet", "Elif Şahin-Karaosmanoğlu"]
 const relabel = (m) => {
   const who = spoken[m.id]
   m.people = m.people.filter((p) => who.includes(p.speaker))
@@ -128,7 +142,7 @@ const relabel = (m) => {
   for (const p of m.people) {
     p.clips = m.lines.filter((line) => who[line.seg] === p.speaker).slice(0, 2).map(({ from }) => ({ from, to: from + 3500 }))
   }
-  m.namesOpen = Boolean(m.summary) && m.people.some((p) => p.name === "Ayşe" && !p.confirmed)
+  m.openNames = (m.summary ? m.reported : []).filter((name) => !m.people.some((p) => p.confirmed && p.name.toLowerCase() === name.toLowerCase()))
 }
 Object.keys(spoken).forEach((id) => relabel(stored(id)))
 stored("m0").summary = reportOf(stored("m0"))
@@ -234,12 +248,12 @@ for (const [i, more] of [
   meetings.splice(i, 0, {
     id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
     status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null,
-    people: [], findingPeople: false, namesOpen: false, reportOutdated: false,
+    people: [], findingPeople: false, openNames: [], reportOutdated: false,
     lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, parts: [{ seg: 2 * n + i, from: null, to: null }], isName: false, speaker: null, ...line }))),
     ...more
   })
 }
-const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, namesOpen, reportOutdated, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, openNames, reported, reportOutdated, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
 // line. It is always muted. window.mock.failSound = true makes the next one fail, and window.mock.film is the address of a film
 // for the meeting that has a picture ("data:video/mp4;base64,AAAA" is one that cannot be played).
@@ -316,7 +330,14 @@ const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
+  if (window.mock.failReport) {
+    window.mock.failReport = false
+    Object.assign(m, { status: m.summary ? "completed" : "failed", reportError: "localhost:11434 is not answering. Is the server running?" })
+    return emit("meetings:changed")
+  }
+  m.reported = m.people.filter((p) => p.name).map((p) => p.name)
   Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: reportOf(m) }) })
+  if (m.people.length) relabel(m)
   emit("meetings:changed")
 }
 
@@ -353,7 +374,7 @@ const answers = {
   "meetings:name": (id, speaker, typed) =>
     mend(id, (m, person) => {
       const name = typed.replace(/[\s:]+/g, " ").trim().slice(0, 60)
-      if (/^(you|them|unknown|speaker ?\d+)$/i.test(name)) throw new Error("The transcript already uses this word for somebody else. Enter a name.")
+      if (/^(you|them|unknown|speaker ?\d+|siz|karşı taraf|konuşmacı ?\d+)$/i.test(name)) throw new Error("The transcript already uses this word for somebody else. Enter a name.")
       const p = person(speaker)
       follow(m, p, name)
       Object.assign(p, { name: name || null, confirmed: Boolean(name), offered: [] })
@@ -417,6 +438,7 @@ const answers = {
     if (window.mock.locked) throw new Error(LOCKED)
     return voices.map(({ from, ...voice }) => ({ ...voice, meetings: from.length }))
   },
+  "people:names": () => [...new Set(meetings.flatMap((m) => m.people.filter((p) => p.confirmed).map((p) => p.name)))],
   "people:forget": (id) => {
     wishes = wishes.filter(({ p }) => p.saved !== id && savedAs(p.name)?.id !== id)
     voices = voices.filter((v) => v.id !== id)
@@ -552,9 +574,9 @@ const answers = {
   "audio:start": { warnings: [] },
   "windows:fit": null,
   "app:log": null,
-  // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar", "calls", "screen"]).
-  "app:features": ["echo", "recordings", "calendar", "calls", "screen"],
+  // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" is there once its model has
+  // been downloaded. Before that: window.mock.emit("app:features", ["echo", "recordings", "calendar", "calls", "screen"]).
+  "app:features": ["echo", "recordings", "people", "calendar", "calls", "screen"],
   "calendar:state": () => calendar,
   "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
   "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),

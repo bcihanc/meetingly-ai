@@ -191,6 +191,8 @@ export interface InvokeMap {
   "people:rename": (id: string, name: string, meeting?: string, speaker?: number) => void
   /** Everybody whose voice is saved. It fails with a line for the user when they cannot be opened on this computer. */
   "people:list": () => SavedPerson[]
+  /** The names that the user has confirmed in the stored meetings, each once, that of the newest meeting first. */
+  "people:names": () => string[]
   /** Deletes a voice. The name stays in the meetings that have it. */
   "people:forget": (id: string) => void
   /** Works also when they cannot be opened. */
@@ -370,6 +372,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:remember",
   "people:rename",
   "people:list",
+  "people:names",
   "people:forget",
   "people:forget-all",
   "meetings:text-file",

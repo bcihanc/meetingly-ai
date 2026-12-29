@@ -757,8 +757,8 @@ export interface MeetingView extends MeetingItem {
   people: MeetingPerson[]
   /** The people are being told apart right now, and the report waits for that. */
   findingPeople: boolean
-  /** The report has a name in it that nobody has confirmed. */
-  namesOpen: boolean
+  /** Names in the report that nobody in the meeting certainly has: guesses, and those that the user has taken away since. */
+  openNames: string[]
   /** Somebody was named, or lines went to somebody else, since the report was written. */
   reportOutdated: boolean
   lines: MeetingLine[]

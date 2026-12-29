@@ -446,7 +446,7 @@ pub(crate) mod tests {
         assert!(text.contains("Ayşe?: Then we decide in May.\r\n"), "{text}");
         assert_eq!((w.everybody(), file(&w)), (ayse(1), before), "a guess teaches nothing");
         let view = w.view(&m.id);
-        assert_eq!((&view["namesOpen"], &view["people"][1]["remembered"], &view["people"][1]["offered"]), (&json!(true), &json!(true), &json!([])));
+        assert_eq!((&view["openNames"], &view["people"][1]["remembered"], &view["people"][1]["offered"]), (&json!(["Ayşe"]), &json!(true), &json!([])));
     }
 
     #[tokio::test]

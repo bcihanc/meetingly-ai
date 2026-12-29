@@ -1602,6 +1602,7 @@ impl App {
                 self.voices_changed();
                 people
             }
+            "people:names" => Ok(self.meetings.read(|all| json!(archive::names_given(all)))),
             "people:forget" | "people:forget-all" => {
                 let who = s(0);
                 let forgotten = self.people.forget((channel == "people:forget").then_some(&*who));

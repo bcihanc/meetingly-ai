@@ -475,6 +475,7 @@
     "meetings:remember",
     "people:rename",
     "people:list",
+    "people:names",
     "people:forget",
     "people:forget-all",
     "meetings:text-file",
