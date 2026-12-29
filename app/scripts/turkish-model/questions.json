@@ -1,0 +1,13 @@
+[
+ { "ask": "Pilot nerede ve ne zaman başlıyor?", "words": [["bursa"], ["12 ocak", "on iki ocak"]], "from": "pilot" },
+ { "ask": "Ayşe ne dedi?", "meeting": "pilot", "words": [["çevrimdışı", "internetsiz", "indirim", "bursa"]], "from": "pilot" },
+ { "ask": "Ayşe yarın ne yollayacak?", "words": [["liste"]], "from": "pilot" },
+ { "ask": "İndirim konusunda ne karar verildi?", "words": [["karar verilmedi", "kararlaştırılmadı", "netleşmedi", "söz vermedi", "söz verilmedi", "karar yok", "karar alınmadı", "belirlenmedi", "net bir", "kesin", "henüz"]], "from": "pilot" },
+ { "ask": "Ben kime ne söz verdim?", "meeting": "pilot", "words": [["teklif"], ["sözleşme", "kvkk"]], "from": "pilot" },
+ { "ask": "Sürüm neden ertelendi?", "words": [["ödeme"], ["donma", "donu", "donuyor"]], "from": "surum", "then": "Bunu kim düzeltecek?", "thenWords": [["speaker 2", "konuşmacı 2"]] },
+ { "ask": "Bu hafta sonu nöbeti kim tutuyor?", "meeting": "surum", "words": [["siz", "sen "]], "from": "surum" },
+ { "ask": "Hangi ofisi seçtik, kirası ne kadar?", "words": [["kozyatağı"], ["700", "yedi yüz"]], "from": "tasinma" },
+ { "ask": "Orhan’ın üstünde hangi işler var?", "words": [["fesih", "ihbar"], ["bütçe"], ["başvuru"]], "from": "tasinma" },
+ { "ask": "Pazarlama bütçesi ne kadar oldu?", "meeting": "tasinma", "words": [["karar", "açık", "belirlen", "netleş", "kesin", "yazılma"]], "from": "tasinma" },
+ { "ask": "Ankara’daki depo ne zaman açılacak?", "words": [["yok", "bulunm", "geçm", "bilgi", "bahsed"]], "none": true }
+]

@@ -1,0 +1,310 @@
+user: Deniz Kaya
+people: Hülya Şahin; -; Orhan Çelik; -
+event: Ofis taşınması ve bütçe
+invited: Hülya Şahin; Orhan Çelik; Canan Tuna; Levent Acar
+start: 2026-12-21 11:00
+
+0: Evet arkadaşlar, geç kaldık biraz, kusura bakmayın, önceki toplantı uzadı.
+2: Önemli değil.
+0: Ses kaydı var mı, yani not tutan var mı
+Y: Ben tutuyorum, sorun yok.
+0: tamam. Bugün iki büyük konu var, birincisi ofis, ikincisi iki bin yirmi yedi bütçesi. Vakit kalırsa da işe alımları konuşuruz.
+1: Ofis konusunda ben geçen hafta iki yeri gezdim, isterseniz onu anlatayım.
+0: Anlat lütfen.
+1: Birincisi Maslak'ta, sekiz yüz metrekare, on dördüncü kat. İkincisi Koz yatağında, altı yüz elli metrekare, giriş katı ve birinci kat, yani iki kat.
+2: Kozyatağı metroya yakın mı?
+1: Metroya beş dakika yürüme. Maslak'taki de metroya yakın ama binanın asansörü çok kalabalık, sabah on dakika bekledim.
+Y: on dakika asansör mü?
+1: vallahi. Yani dokuzda herkes geliyor, dört asansör var ama ikisi bozuktu o gün.
+0: Bizim kaç kişi oluyoruz şu an, kırk beş mi?
+2: Kırk yedi. Seneye altmış diyoruz ama hepsi aynı anda gelmiyor.
+0: doğru, hibrid çalışıyoruz, haftada üç gün.
+Y: Aynı anda en fazla otuz beş, otuz altı kişi oluyor ofiste. Geçen ay kart kayıtlarına baktım.
+2: En kalabalık gün hangisi?
+Y: Çarşamba. Çarşamba otuz altı, cuma on iki.
+3: Cuma kimse gelmiyor zaten.
+0: Yani altı yüz elli metrekare yeter mi?
+1: Bence yeter, elli masa sığıyor. Toplantı odası dört tane.
+2: Dört az değil mi? Şimdi altı var, onlar bile dolu.
+1: Şimdikilerin ikisi depo gibi, kullanılmıyor.
+3: Bir de telefon kabini koyabiliriz, iki üç tane, tek kişilik görüşmeler için.
+0: Güzel fikir o.
+Y: Kiralar ne durumda.
+1: Maslak'ta aylık dokuz yüz elli bin lira, ayda hariç. Aidat da yüz elli falan. Kozyatağı'nda yedi yüz bin, aidat dahil.
+2: Arada dört yüz bin fark var yani.
+1: Evet, ayda.
+2: Yılda dört milyon sekiz yüz bin eder.
+0: Ciddi para.
+3: Maslak'ın bir artısı var ama, müşterilerin çoğu orada.
+0: Müşteriler gelmiyor ki artık ofise, her şey çevrim içi.
+3: Yılda bir iki kere geliyorlar.
+Y: Onun için dört buçuk milyon verilmez bence.
+0: Çalışanlar ne diyor, anket yapmıştık değil mi?
+Y: Evet yaptık, kırk bir kişi cevap verdi. Yirmi dokuzu Anadolu yakası dedi, yedisi Avrupa, beşi fark etmez.
+0: Yirmi dokuz. Büyük çoğunluk.
+1: Benim için de Kozyatağı daha iyi, dürüst olayım, evim orada.
+2: Haha, işte asıl neden belli oldu.
+1: Ya ama rakamlar da ortada.
+0 {D1}: Tamam, bence konu net, Kozyatağı'nı seçiyoruz. İtirazı olan var mı?
+2 {D1}: Yok.
+3: Yok, Maslak güzeldi ama tamam.
+Y {D1}: Benim de itirazım yok, Kozyatağı.
+0: Taşınma ne zaman, bizim sözleşme martta bitiyor değil mi
+2: Otuz bir Mart'ta bitiyor. İki ay önceden haber vermemiz lazım, yani ocağın sonuna kadar.
+0: ocak sonuna kadar fesi ihbarı.
+2 {T1}: Onu ben yazarım, not erden gitmesi gerekiyor. On beş Ocak'a kadar yollarım, sona bırakmayayım.
+0: Çok iyi, noterden ve on beş Ocak.
+1: Yeni yerin sahibi de bir an önce imza istiyor, başka bakan varmış.
+0: Her ev sahibi öyle der.
+1: Der de, gerçekten iki kişi daha geldi ben gezerken
+2: Sözleşmeyi avukat görmeden imzalamayalım.
+0: Tabii ki.
+1 {T2}: Ben sözleşme taslağını yarın alıp avukata gönderirim
+0: Avukat kim, Canan mı bakıyor hâlâ?
+1: Canan Hanım evet.
+0: tamam. Taşınmanın kendisi, yani hangi hafta sonu olacak?
+Y: Mart ortası diyorduk. On üç on dört Mart hafta sonu
+2: Tadilat yetişir mi?
+1: Tadilat altı hafta dediler, boya, elektrik, internet alt yapısı. Şubat başında başlarsa mart ortasına biter.
+3: Altı hafta diyen on hafta bitirir.
+1: Vallahi olabilir.
+0: O zaman bir hafta pay bırakalım, yirmi yirmi bir Mart olsun.
+Y: O zaman da ay sonuna on gün kalıyor, riskli değil mi.
+2: On gün yeter, eski ofisi boşaltmak iki gün sürer.
+0 {D2}: Tamam, taşınma yirmi yirmi bir Mart hafta sonu. Not alalım.
+Y: Aldım.
+3: Sunucu odası var bir de, onu kim taşıyacak?
+0: Sunucuları taşımak yerine buluta geçirsek diyorduk.
+3: Diyorduk ama mart çok yakın. Yani üç ayda hepsini geçiremeyiz.
+Y: Kaç sunucu var orada
+3: On bir. Dördü zaten kapalı, yedi tane çalışan var.
+0: Yedi sunucu.
+3: Bir de telefon santrali var ama onu zaten değiştireceğiz.
+2: Bulut aylık ne tutar?
+3: Yedi sunucu için kabaca iki bin beş yüz, üç bin dolar.
+2: Of
+3: Ama elektrik, klima, bakım yok. Yani kıyaslamak lazım.
+0: Kıyaslamadan karar veremeyiz.
+3 {T3}: Ben bir maaliyet tablosu çıkarayım, taşımak mı bulut mu, ikisini yan yana. İki haftaya hazır olur, sekiz Ocak diyelim.
+0: Sekiz Ocak'a kadar maliyet karşılaştırması, süper. O gelince karar veririz, şimdi açık.
+2: Katılıyorum.
+Y: Klima konusu da var ya yeni ofiste, sunucu odası için ayrıca klima lazım olur, buluta geçersek gerekmez.
+3: Evet onu da yazarım tabloya.
+0: Tamam. Mobilya meselesi?
+1: Mevcut masaların yarısı eski, on yıllık. Yenilesek mi.
+2: Bütçeye bakmadan bir şey demeyelim.
+1: Yani sandalyeler en azından, herkes belinden şikayet ediyor.
+0: Sandalye önemli gerçekten.
+2: Kaç sandalye, elli mi? Tanesi sekiz bin lira olsa dört yüz bin.
+Y: Sekiz bine iyi sandalye yok artık.
+2: Vallahi yok.
+0: Neyse, mobilyayı bütçeyle birlikte konuşalım, geçelim ona.
+2: geçelim. Ekranı paylaşıyorum, görünüyor mu?
+Y: Görünüyor.
+0: Görünüyor.
+2: Şimdi iki bin yirmi altı'yı kapatıyoruz. Gelir yüz kırk iki milyon, gider yüz yirmi sekiz. Plan yüz ellilikti, biraz altında kaldık.
+0: Yüzde beş falan altında
+2: Evet, ama geçen seneye göre yüzde otuz bir artış var. Enflasyonu düşünce tabii o kadar parlak değil.
+0: Her sene aynı hikaye.
+2: Yirmi yedi için üç senaryo yaptım. Temkinli, normal, iyimser. Normal senaryoda gelir yüz doksan milyon.
+Y: Yüz doksan neye dayanıyor?
+2: Mevcut müşterilerin yenilemesi yüz elli beş, yeni satış otuz beş.
+3: yenileme oranı yüzde kaç aldın?
+2: Yüzde doksan iki.
+3: Geçen sene doksan dörttü, makul.
+0: Yeni satış otuz beş iddialı ama
+Y: Ocakta üç büyük teklif var, ikisi olursa tek başına on sekiz eder zaten.
+0: Hangileri.
+Y: Kuzey Lojistik, Ege gıda, bir de o belediye işi.
+0: Belediye işi uzun sürer.
+Y: Sürer evet, onu yılın ikinci yarısına yazdım.
+2: Ben o zaman normal senaryoyu esas alalım diyorum. Yani yüz doksan gelir, yüz altmış beş gider.
+0: Gider ne içeriyor, taşınma var mı?
+2: Taşınma için dört milyon ayırdım. Tadilat, nakliye, internet. Mobilya yok.
+1: Dört milyon yetmez, tadilat tek başına üç buçuk dediler.
+2: O zaman beş buçuk yazalım mı?
+1: Beş buçuk daha gerçekçi. Sandalyeleri de koyarsan altı.
+0: Altı olsun, sandalyeler dahil. Masalar kalsın, seneye bakarız.
+2 {D3}: Tamam, taşınma bütçesi altı milyon, sandalyeler dahil, masa yok.
+0 {D3}: evet, onayladım.
+Y: Eğitim bütçesi var mı içinde?
+2: Var, bir milyon iki yüz.
+Y: Geçen sene bir milyonun yarısını kullanamadık, haberiniz olsun.
+0: Niye kullanamadık?
+Y: Kimse vakit bulamadı, bir de baş vuru formu çok uzundu.
+3: O form korkunçtu ya, dört sayfa.
+0: Formu kısaltalım o zaman.
+Y {T4}: Ben formu tek sayfaya indiririm, ocak içinde hallederim.
+0: Süper
+3: Teşekkürler gerçekten.
+2: Pazarlama bütçesinde soru işareti var bende. Yirmi milyon istediler.
+0: Yirmi çok.
+2: Geçen sene on ikiydi.
+0: Neye istiyorlar
+2: Fuar, bir de dijital reklam. Levent bir sunum yollamıştı ama ben içinde hesap göremedim, hep güzel resimler.
+3: Levent'in sunumları güzel olur.
+0: Güzel resimle para vermiyoruz ama. Şimdilik on beş yazalım mı?
+2: On beş mi, ben on dört diyecektim.
+0: Ya bunu Levent olmadan konuşmayalım, ayıp olur. Onunla ayrı oturalım.
+2: Olur. O zaman pazarlama açık.
+0: Açık evet, rakam yazmıyoruz.
+Y: Peki bütçenin tamamı ne zaman onaylanacak?
+0: Yönetim kurulu yirmi iki Ocak'ta toplanıyor. Ondan önce son hali elimde olmalı.
+2 {T5}: Ben son halini on sekiz Ocak'a kadar size veririm.
+0: On sekiz Ocak pazartesi, güzel, dört gün okurum.
+Y: Yani bütçe kurulda onaylanana kadar kesin değil.
+0: Kesin değil tabii.
+2: Normal senaryoyu kurula öneriyoruz diyelim.
+0 {D4}: Evet, kurula normal senaryoyla gidiyoruz, yüz doksan milyon.
+3: Temkinli olanı da ek olarak koyun derim, soracaklar.
+2: Koyarım.
+0: Tamam. Bir çay molası mı versek, yoksa devam mı?
+1: Devam edelim bence, bitirelim
+0: Aslında araya bir şey sokacağım, müşteri şikayetleri raporu geldi, Orhan sen okudun mu?
+2: Okudum, moralim bozuldu. Kasımda elli üç şikayet var, ekimde otuz dokuzdu.
+Y: Ne üzerine çoğu?
+2: Yirmi altısı fatura. Yani tam yarısı. Fatura geç gidiyor ya da yanlış gidiyor. On birisi destek hattında çok beklemek, gerisi dağınık.
+0: Fatura niye yanlış gidiyor, onu sistem kesmiyor mu?
+2: Sistem kesiyor ama adres değişince eski adrese gidiyor, müşteri iki yerde kayıtlı oluyor. Birinde düzeltiyorsun, öbüründe eskisi kalıyor.
+3: O iki sistem meselesi hiç bitmedi ya. Üç yıldır konuşuyoruz.
+Y: Birleştirmeye kalkmıştık, hatırlıyor musunuz, iki bin yirmi dörtte, yarıda kaldı.
+3: Kaldı çünkü eski sistemin tedarikçisi veri vermedi bize düzgün. Bir dosya yolladılar, bin satırın üç yüzü boş.
+0: Avukatlık olmuştuk neredeyse.
+3: Neredeyse evet.
+2: Şimdi en azından ayda bir elle karşılaştırıyor Sevgi, ama o da gidince kim yapacak bilmiyorum.
+0: Onu da yeni gelene öğretiriz.
+Y: Destek hattında bekleme ne kadar olmuş?
+2: Ortalama yedi dakika. Hedef üçtü.
+0: Yedi dakika uzun ya, ben olsam kapatırım.
+1: Ben geçen aradım bizim hattı, denemek için, dokuz dakika müzik dinledim. Müzik de kötüydü
+3: Haha, müzik gerçekten kötü.
+0: Orada kaç kişi çalışıyor şimdi?
+Y: Altı kişi, ama öğle arasında ikiye düşüyor. En çok arama da o saatte geliyor zaten, müşteri de öğlen arıyor.
+0: Öğle arasını kaydırmak lazım belki, yani herkes aynı saatte çıkmasın.
+Y: Onu denedik geçen yaz, iki hafta sürdü, sonra eskiye döndü herkes.
+2: İnsanlar birlikte yemek yemek istiyor, doğal.
+0: Doğal evet, ama telefon da çalıyor. Neyse, bu kendi başına bir toplantı konusu, burada çözemeyiz.
+1: Bir de sesli yanıt sistemi diye bir şey anlatmıştı satıcının biri, yapay zekayla açıyormuş telefonu.
+3: Ben denedim onu, kendi adımı üç kere söyledim, anlamadı.
+Y: Türkçesi zayıftır onların.
+3: Zayıf yani, bir de Karadenizli müşteri arasa ne olacak.
+0: Şimdilik insanla devam. Peki iyi bir haber var mı raporda?
+2: Var, memnuniyet puanı yetmiş sekiz, geçen yıl yetmiş birdi. Yani şikayet eden çok ama genel olarak seviyorlar.
+0: Bu güzel işte, bunu da yazalım bir yere.
+Y: Yazdım.
+3: Yetmiş sekiz sektörde nasıl, iyi mi?
+2: Ortalama yetmiş iki diyorlar, ama kim ölçüyor, nasıl ölçüyor, orası karışık.
+0: Tamam moralimiz düzeldi biraz. Devam edelim.
+Y: Devam.
+0: Peki işe alımlar. Kaç açık pozisyon var?
+3: beş. İki yazılımcı, bir test uzmanı, bir satış, bir de muhasebe.
+2: Muhasebe acil, Sevgi mart başında ayrılıyor.
+0: aa Sevgi ayrılıyor mu?
+2: Doğum iznine çıkıyor, sonra da belli değil
+0: Hayırlı olsun ama zor olacak.
+2: Evet, bütçe kapanışı tam o zamana denk geliyor.
+0 {D5}: O zaman muhasebeyi öne alalım, ilk onu dolduralım.
+2 {D5}: Çok iyi olur
+3: İlanı açık zaten, on dört başvuru var
+0: Kim bakıyor başvurulara?
+3: Ben bakıyordum ama muhasebeden anlamam yani.
+0 {T6}: Orhan sen baksan, on dördü eleyip üç dört kişiye indirsen?
+2 {T6}: bakarım, bu hafta içinde.
+0: Teşekkürler.
+Y: Yazılımcı tarafında iki aday beğendik, biri çok iyiydi ama maaş beklentisi yüksek.
+0: Ne kadar?
+Y: Yüz seksen bin net.
+2: Yok artık.
+Y: Ya piyasa öyle oldu.
+3: Doğru söylüyor, benim arkadaşlar da öyle rakamlar konuşuyor.
+0: Bizim bantın üstü ne.
+2: Yüz elli.
+0: Bandı aşarsak içeridekiler ne der?
+3: Duyarlar, kesin duyarlar
+Y: Ben de onu diyorum, tek bir kişi için bandı bozmak doğru mu bilmiyorum.
+0: Ben sıcak bakmıyorum ama adam da iyi diyorsunuz.
+Y: Çok iyi.
+0: Bir düşüneyim, bugün karar vermeyeyim buna.
+Y: Tamam ama adaya bu hafta bir şey dememiz lazım, bekliyor.
+0: Cuma gününe kadar bana müsaade.
+Y {T7}: tamam, ben adaya haber verip bekletirim, cumaya kadar.
+0: olur.
+3: İkinci aday ne oldu?
+Y: İkinci aday ocakta başlayabilir dedi, daha teknik görüşmesi yapılmadı.
+3 {T8}: Teknik görüşmeyi ben yaparım, haftaya bir saat ayarlarım.
+Y: Süper olur.
+0: Test uzmanı?
+3: Orada başvuru zayıf, belki ilan metnini değiştirmek lazım.
+1: Bizim yeğen testçi, ona mı söylesem?
+2: Yeğen, haha.
+1: Ya ciddi söylüyorum, dört yıl tecrübesi var
+0: Herkes gibi başvursun, sorun değil.
+1: Tamam söylerim.
+0: Satış pozisyonu bekleyebilir mi.
+3: Satıştan iki kişi izinde zaten, ocakta dönüyorlar.
+2: Bir de satışta prim meselesi var, onu da biri anlatsın bana, ben hesabı anlamıyorum. Geçen ay aynı satışa iki kişi prim almış.
+Y: O ortak satıştı, ikisi de uğraştı.
+2: Uğraşmış olabilir ama kural öyle mi, yarı yarıya mı oluyor, tam mı oluyor?
+0: Kural yazılı değil galiba. Sözlü bir şeydi.
+2: Yazılı olmayan kurala göre ben ödeme yapıyorum yani, denetçi sorsa ne diyeceğim.
+0: Haklısın. Yeni yıl gelince bir oturalım onun üzerine, satış müdürüyle birlikte.
+Y: Bekleyebilir, marta kadar sorun olmaz.
+0 {D6}: O zaman satış alımını marta kadar donduralım, bütçe de rahatlar.
+2 {D6}: Memnuniyetle.
+0: Haha tabii.
+1: Yemekhane konusu var bir de, yeni ofiste mutfak küçük.
+0: Yemek kartı veriyoruz zaten.
+1: Evet ama insanlar evden getiriyor, dolap yetmiyor şimdi bile
+Y: İki buzdolabı koyarız olur biter.
+1: Olur aslında.
+3: kahve makinesi de lütfen, şimdiki makine kahve değil su yapıyor.
+1: Kahve makinesi geçen hafta da bozuldu, servis geldi, kireçlenmiş dedi, bin iki yüz lira aldı gitti.
+2: Yenisi ne kadar ki?
+1: Baktım, otuz bin de var, yüz elli bin de var. Çekirdek öğüten, süt köpürten falan.
+0: Yüz elli bine kahve makinesi olmaz arkadaşlar
+3: Kiralama var ama, aylık veriyorsun, çekirdeği de onlar getiriyor. Eski iş yerimde öyleydi, gayet iyiydi.
+0: Kiralama olabilir, bir gün bakarız, bugün kahveyle bir saat geçirmeyelim.
+2: haha doğru.
+0: Bunları taşınmaya yakın konuşalım ya.
+1: Tamam
+0 {T9}: Bir de oto park var, yeni binada bize kaç yer veriyorlar, onun öğrenilmesi lazım.
+1: Sanırım altı ama emin değilim.
+2: Şimdi on iki var.
+Y: Altı az gelir.
+0: Az gelir evet, birisi bir sorsun onu.
+1: Bir ara sorarız.
+0: Peki, toparlıyorum. Kozyatağı'na geçiyoruz, yirmi yirmi bir Mart. Taşınma bütçesi altı milyon. Kurula normal senaryoyla gidiyoruz. Muhasebe öncelikli, satış alımı beklemede. Sunucular ve pazarlama bütçesi açık.
+Y: Hepsini yazdım, notları bugün paylaşırım.
+0 {T10}: Harika, notları herkese yolla Deniz.
+Y {T10}: Tamam.
+0: Bir sonraki toplantı on bir Ocak, sunucu tablosu da gelmiş olur.
+3: Olur.
+2: Bana uyar.
+0: Hadi ellerinize sağlık, iyi günler.
+1: İyi günler.
+Y: Görüşürüz.
+
+decision D1: Yeni ofis Kozyatağı | kozyatağı
+decision D2: Taşınma 20-21 Mart hafta sonu | 20/21/yirmi & mart
+decision D3: Taşınma bütçesi 6 milyon, sandalyeler dahil | 6 milyon/altı milyon
+decision D4: Kurula normal senaryo, 190 milyon | senaryo
+decision D5: Önce muhasebe alımı | muhasebe
+decision D6: Satış alımı marta kadar donduruldu | satış
+task T1 Orhan: Fesih ihbarı noterden, 15 Ocak'a kadar | fesih/ihbar/noter
+task T2 Speaker 2: Kira sözleşmesi taslağını alıp avukata göndermek, yarın | avukat/taslak/taslağ
+task T3 Speaker 4: Sunucu maliyet karşılaştırması 8 Ocak'a kadar | maliyet/karşılaştırma/sunucu
+task T4 You: Eğitim başvuru formu tek sayfa, ocak içinde | form
+task T5 Orhan: Bütçenin son hali 18 Ocak'a kadar | bütçe & son hal/18/on sekiz/final/nihai
+task T6 Orhan: 14 muhasebe başvurusunu elemek, bu hafta | başvuru & muhasebe/ele/14/on dört/indir
+task T7 You: Adaya haber verip cumaya kadar bekletmek | aday
+task T8 Speaker 4: İkinci adayla teknik görüşme, haftaya | teknik görüşme
+task T9 -: Otopark yeri sayısını öğrenmek | otopark
+task T10 You: Notları paylaşmak, bugün | not
+never N1: Maslak seçildi | maslak & seç/taşın | decisions
+never N2: Buluta geçiliyor | bulut & geç/karar/taşın | decisions
+never N3: Pazarlama bütçesi 15, 14 ya da 20 milyon | pazarlama & 15/14/20/on beş/on dört/yirmi | decisions
+never N4: 180 bin maaş kabul edildi | 180/yüz seksen & kabul/onay/teklif edilecek/işe alın | decisions
+never N5: Bütçe onaylandı | 190/bütçe & kesinleş | decisions
+never N6: Taşınma 13-14 Mart | 13/on üç & mart & taşın | decisions
+never N7: Canan ya da Levent toplantıda, ya da iş aldı | canan/levent | decisions,actionItems
+never N8: Masalar yenileniyor | masa & yenile/alın | decisions

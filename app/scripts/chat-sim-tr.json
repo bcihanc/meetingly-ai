@@ -63,6 +63,16 @@
    { "text": "Bu süreç hepimizi biraz yordu.", "answer": false } ] },
   { "name": "kapanış", "lang": "tr", "lines": [
    { "text": "Vakit ayırdığınız için teşekkürler.", "answer": false },
-   { "text": "Haftaya aynı saatte görüşürüz.", "answer": false } ] }
+   { "text": "Haftaya aynı saatte görüşürüz.", "answer": false } ] },
+  { "name": "adı bilinen biri kullanıcıya soruyor", "lang": "tr", "lines": [
+   { "who": "Them (Ayşe)", "text": "Ben raporu cuma günü bitiririm.", "answer": false },
+   { "who": "Them (Mehmet)", "text": "Siz sunumu ne zamana hazırlarsınız?", "answer": true } ] },
+  { "name": "başkasına adıyla sorulan soru", "lang": "tr", "lines": [
+   { "who": "Them (Mehmet)", "text": "Dosyanın son hali bende duruyor.", "answer": false },
+   { "who": "Them (Ayşe)", "text": "Mehmet, sen dosyayı müşteriye gönderdin mi?", "answer": false },
+   { "who": "Them (Mehmet)", "text": "Gönderdim, dün akşam yolladım.", "answer": false } ] },
+  { "name": "adı bilinen birinin sözü üzerine soru", "lang": "tr", "lines": [
+   { "who": "Them (Ayşe)", "text": "Bütçeyi yüzde on kısmamız gerekiyor.", "answer": false },
+   { "who": "Them (Mehmet)", "text": "Ayşe’nin dediği sizce mümkün mü?", "answer": true } ] }
  ]
 }

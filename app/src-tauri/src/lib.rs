@@ -47,6 +47,8 @@ pub mod plan;
 pub mod practice;
 pub mod practice_text;
 #[cfg(test)]
+mod model_tests;
+#[cfg(test)]
 mod privacy_tests;
 pub mod private_model;
 pub mod recording_address;

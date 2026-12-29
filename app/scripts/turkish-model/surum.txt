@@ -1,0 +1,217 @@
+user: Deniz Kaya
+people: Zeynep Arslan; -; Kerem Aydın
+start: 2026-12-28 14:00
+
+0: Herkese merhaba, herkes burada mı, Kerem duyuyor musun?
+2: Duyuyorum duyuyorum, merhaba
+1: Selam, ben de buradayım.
+Y: Merhaba arkadaşlar.
+0: Tamam, vaktimiz bir saat ama yarım saatte bitirelim isterim çünkü benim üçte başka toplantım var. Üç konu var, sürüm tarihi, hata listesi, bir de nöbet meselesi.
+2: Nöbet benim konum, onu sona koyalım bence.
+0: Olur. Deniz sen sürümle başlar mısın?
+Y: Başlayayım. Şimdi plan on bir Ocak'tı biliyorsunuz. Geçen hafta test ortamına koyduk, orada iki şey çıktı, biri ödeme ekranında, biri de bildirimlerde. Ödeme ekranındaki ciddi, yani kart bilgisi girildikten sonra bazı telefonlarda ekran donuyor.
+1: Hangi telefonlarda.
+Y: Android on iki ve altında, özellikle eski samsun glarda.
+1: Ha evet, o benim bildiğim bir şey olabilir, veb viyu ile ilgili. Klavye açılınca ekran küçülüyor ya, orada takılıyor
+Y: Olabilir, sen baktın mı koda.
+1: Bakmadım daha, ama geçen sene de benzer bir şey yaşamıştık, kütüphaneyi güncelleyince düzelmişti.
+0: Yani bu düzelmeden çıkamayız herhalde.
+Y: Çıkamayız bence, ödeme sonuçta. Kullanıcının yüzde kaçı eski Android'de Kerem, sende var mı o rakam?
+2: Var var, dur bakayım. Yüzde on sekiz. Az değil yani
+0: Az değil evet
+Y: Yüzde on sekiz ödeme yapamazsa ortalık karışır.
+0: Peki ne kadar sürer düzeltmesi.
+1: Kütüphane güncellemesiyse iki gün. Değilse bilmiyorum, bir hafta da sürebilir.
+Y: O zaman on bir Ocak zor
+2: Ya ben de onu söyleyecektim, on bir Ocak zaten sıkışıktı, yılbaşı var araya giriyor.
+0: Peki bir hafta erteleyelim, on sekiz Ocak. Olur mu herkese?
+Y: Bana olur.
+1: Bana da, hatta rahat olur.
+2: Pazarlamaya haber vermemiz lazım yalnız, onlar on bir Ocak için mail hazırlamıştı.
+0 {D1}: Tamam, o zaman sürüm on sekiz Ocak'a kaldı, kesin.
+0 {T1}: Pazarlamaya ben söylerim, bugün Gökana yazacağım.
+2: Süper.
+Y: Hangi gün çıkıyoruz, on sekiz Ocak pazartesi mi?
+0: Pazartesi evet.
+Y: Pazartesi iyi, cuma çıkıp hafta sonu nöbet tutmak istemiyorum.
+2: Ya geçen sefer cuma çıkmıştık, cumartesi bütün gün telefon başındaydım.
+0: Cuma diploy yok artık, onu konuştuk.
+1: Aslında cuma öğlen çıksak pazartesiye kadar ortalık sakin olur diyordum ben ama...
+0: Yok ya, cuma olmaz, hafta sonu kimse yok destek tarafında.
+1: Tamam tamam.
+Y: Peki eski Android'i 1 numaralı iş yapıyoruz.
+1 {T2}: Ben alıyorum onu, ödeme ekranındaki donmayı. Çarşambaya kadar en azından ne olduğunu söylerim size
+0: Çarşamba yani otuz Aralık.
+1: evet, otuz Aralık.
+2: Bu arada o eski telefonlarda bir de pil sorunu yazmışlar yorumlarda, gördünüz mü?
+Y: Gördüm, uygulama arka planda çok uyanıyor diyor adam. Ama bir kişi yazmış, yani ne kadar yaygın bilmiyorum.
+1: Konum servisini kapatmayınca öyle oluyor. Yani bizde her on beş dakikada bir bakıyor, belki saatte bire düşürsek kimse anlamaz.
+0: Müşteri anlamaz mı, kurye takip ediyor ya adam oradan?
+1: Kurye tarafı ayrı, ben kullanıcı uygulamasından bahsediyorum.
+0: Ha tamam, o zaman olabilir.
+Y: Bunu ölçmeden bir şey demeyelim, pil raporu diye bir araç vardı, onunla bakılabilir.
+2: Mağaza puanımız kaç oldu bu arada
+Y: Dört virgül bir. Geçen ay dört virgül üçtü.
+0: Düşmüş yani.
+Y: Bildirim iki kere gelince insanlar bir yıldız vermiş, yorumların çoğu o.
+2: Bir kişi de renklerden şikayet etmiş, ona bir şey diyemem artık.
+0: Haha, renk için bir yıldız verilir mi ya.
+1: Verilir verilir, geçen biri logoya bir yıldız vermişti.
+0: Rakip ne durumda, onlar kaç?
+2: Dört virgül altı. Ama onların kullanıcı sayısı bizim üçte birimiz.
+0: Yine de dört altı iyi puan. Neyse, bizimki sürümden sonra toparlar diye düşünüyorum.
+Y: Toparlar, geçen sefer de öyle olmuştu, iki ayda dört üçe çıktı.
+0: Süper. İkinci hata neydi, bildirimler mi.
+Y: Evet, bildirim iki kere geliyor. Her kullanıcıda değil, saat dilimi farklı olanlarda galiba.
+2: Bizde bir tek yurt dışındakı kullanıcılarda oluyordur o zaman
+Y: evet, sayısı az, iki yüz küsur kişi. O sürümü engellemez bence.
+0: Engellemez, ama listeye yazalım.
+Y: Yazdım zaten.
+0: Tamam, bu arada hata listesi demişken, kaç açık hata var şu an?
+2: Şimdi geçen hafta kırk iki idi, bugün sabah baktım on yediye inmiş.
+0: Vay, süper.
+2: Yarısı kop ya çıktı aslında, yani aynı hatayı üç kişi açmış. Onları birleştirdim.
+1: On yedinin kaçı ciddi?
+2: üçü ciddi, ödeme donması, bir de giriş ekranında şifre sıfırlama maili gelmiyor bazen, bir de rapor ekranı yavaş açılıyor.
+0: Rapor ekranı ne kadar yavaş?
+2: On iki saniye falan. Büyük müşterilerde.
+Y: On iki saniye çok ya.
+1: O sorgu kötü, in deks yok orada. Ama veri tabanına dokunmak istemiyorum sürümden önce.
+0: Dokunmayalım zaten.
+Y {D3}: Rapor ekranını sonraki sürüme bırakalım bence, yirmi beşinde bir yama çıkarız.
+0 {D3}: Tamam, rapor ekranı bu sürümde yok, sonrakine.
+2: Şifre sıfırlama peki, o da kötü, dün iki müşteri aradı.
+0: Onun nedeni belli mi?
+2: Mail servisinin limiti galiba, günlük beş bin mail. Kampanya olunca doluyor.
+1: limiti yükselttirmek lazım.
+0: Kim konuşuyor onlarla?
+2 {T3}: Ben konuşurum, zaten sözleşme bende. Yarın ararım, on bine çıkarttırırım
+0: Harika. Ek maliyeti ne olur.
+2: Ayda elli dolar falan artar.
+0: O sorun değil.
+Y: Tamam, o halledilir o zaman.
+0: Peki başka bir konu, ayos on beş. Bunu geçen ay konuşmuştuk, desteği bırakalım mı bırakmayalım mı?
+Y: Rakam ne diyor?
+2: Yüzde iki. Hatta yüzde ikinin altında, bir virgül sekiz.
+1: Bırakalım ya, her seferinde iki ayrı test yapıyoruz.
+Y: Bence de, zaten Apple da yavaş yavaş kapatıyor.
+0 {D2}: Tamam, karar verelim, bu sürümle birlikte iOS on beş desteğini bırakıyoruz.
+Y {D2}: Katılıyorum.
+2: Kullanıcılara bir uyarı çıkaralım ama, yani bir anda açılmaz olmasın.
+0: Doğru, uygulama içinde bir mesaj. Metni kim yazar
+2: Destek ekibi yazabilir belki.
+0: Bir sorarız. Neyse.
+Y: Mesajı ekranda göstermek kolay, metin gelsin yeter.
+0 {T4}: Metnin on sekizinden önce hazır olması lazım, unutmayalım.
+1: Evet.
+0: Deniz, test senaryoları ne durumda?
+Y: Yarısı bitti diyeyim. Ödeme tarafı duruyor.
+0 {T5}: Deniz, sen ödeme ekranının test senaryolarını çarşambaya kadar yazar mısın, çünkü düzeltme gelince hemen test edelim.
+Y {T5}: Tamam, yazarım.
+1: Bana da at, ben de bakayım, eski telefon bende var, üzerinde denerim.
+Y {T6}: Tamam sana da atarım, senaryolar bitince ikimiz geçeriz üstünden.
+0: Çok iyi.
+2: Peki müşteri tarafında deneme grubu yapacak mıyız, yani önce yüzde ona mı açıyoruz?
+Y: Kademeli açılıs mı diyorsun
+2: Evet, önce yüzde on, sonra herkes.
+0: Ya ben sıcak bakıyorum ama onun için altyapı lazım, var mı bizde?
+1: Android'de var, pley stor yapıyor zaten. iOS'ta da var artık, yedi günde yayıyor.
+Y: Ama ödeme tarafı sunucuda, onu nasıl böleceğiz, yani eski sürüm yeni sunucuyla konuşacak.
+1: O biraz karışık, bir bakmam lazım.
+0: Buna şimdi karar vermeyelim, haftaya konuşalım, önce şu donma çözülsün.
+2: Olur.
+Y: Olur, açık kalsın.
+1: Bir de sürüm notlarını kim yazıyor artık, eskiden pazarlama yazıyordu, sonra kesildi.
+2: Geçen sefer ben yazdım, üç satır.
+0: Üç satır yeter bence, kimse okumuyor zaten.
+Y: Ben okuyorum.
+2: Sen sayılmazsın Deniz.
+Y: Ya geçen bir uygulama her sürümde fıkra yazmış, hoşuma gitti açıkçası.
+0: Fıkra yazmayalım biz ya, bankalarla çalışıyoruz.
+2: Bankalar da güler bazen
+0: Benim gördüklerim gülmüyor.
+1: Peki test ortamı ne olacak, geçen hafta iki kere düştü. Bir kere de ben test ederken düştü, bütün akşam uğraştım.
+2: Disk dolmuş, log dosyaları birikmiş. Temizledim ama yine dolar, haftada yedi giga yazıyor.
+Y: Yedi giga ne yazıyor ya o kadar?
+2: Hata ayıklama açık kalmış, her isteği yazıyor. Kapatsak yarım gigaya düşer.
+1: Kapatma ama şimdi, ödeme donmasını bulmak için bana lazım.
+2: Tamam o zaman sürümden sonra bakarız.
+0: Yani şu an kimse dokunmuyor, öyle mi?
+2: Dokunmuyorum, ben her sabah bir bakıyorum zaten diske.
+0: İyi.
+Y: Bu arada yeni gelen stajyer arkadaş var ya, Umut, onu bir projeye koymak lazım, iki haftadır döküman okuyor.
+0: Doğru ya, Umut. Ne yapabiliyor?
+Y: Python biliyor biraz, bir de çok hevesli.
+1: Benim yanımda oturabilir ama ben bu hafta donma ile uğraşacağım, ilgilenemem.
+0: Sürüm geçsin, sonra düşünelim, şimdi kimsenin vakti yok.
+Y: Tamam ama çocuk sıkılıyor, haberiniz olsun
+0: Peki son konu, nöbet. Kerem buyur.
+2: Şimdi arkadaşlar durum şu, son iki ay nöbetin çoğunu ben tuttum. Dokuz hafta sonu vardı, altısını ben. Bu böyle gitmez yani.
+1: Haklısın ya.
+0: Haklısın, onu biliyorum. Ne öneriyorsun?
+2: Ben diyorum ki dönüşümlü olsun, dört kişiyiz, herkes ayda bir hafta sonu.
+Y: Adil olan o.
+1: Bana uyar ama ben ocakta iki hafta yokum, on beşinden sonra, Antalya'ya gidiyorum.
+2: İşte bak, hep böyle oluyor.
+1: Ya ne yapayım, bilet aldım.
+0: Tamam tamam. Bir de nöbet ücret i meselesi var, onu insan kaynakları ile konuşmak lazım, şu an ödeme yok biliyorsunuz.
+2: Ödeme olmazsa ben kimseye tut diyemem açıkçası.
+Y: Ücret olunca herkes daha istekli olur, orası kesin.
+0: Ücret için söz veremem, bütçe benim elimde değil
+2: Biliyorum.
+0: O zaman şöyle, çizelgeyi şimdi yapmayalım, önce ücret belli olsun.
+2: yani yine bana kalıyor bu hafta sonu.
+Y: Bu hafta sonu ben tutabilirim aslında, yılbaşı ama evdeyim zaten.
+2: Ciddi misin?
+Y {T7}: Evet evet, bu hafta sonu nöbeti ben alıyorum, iki ve üç Ocak.
+2: Çok sağ ol ya, gerçekten.
+0: Süpersin Deniz.
+0 {T8}: Ben de insan kaynaklarına nöbet ücretini soracağım bu hafta.
+2: Teşekkürler.
+1: Bir şey daha var, sunucu sertifikaası bitiyor, on dokuz Ocak'ta mı ne.
+0: Ne, sürümden bir gün sonra mı?
+1: Evet.
+0: Onu kim yeniliyor normalde?
+1: Eskiden Tolga yapıyordu, o ayrıldı.
+Y: Otomatik yenilenmiyor mu?
+1: Yenilenmiyor, o eski sunucu, elle yapılıyor.
+0 {T9}: Tamam, onun sürümden önce yenilenmesi lazım, kesinlikle.
+2: Yoksa site kapanır.
+1: Aynen, geçen sene bir saat kapanmıştı ya.
+0: Hatırlatma ya. Bir sahibi olsun onun ama şimdi bilemedim, neyse ben bir düşüneyim.
+Y: Bu arada yeni tasarımı gördünüz mü, anasayfa için?
+2: gördüm, güzel olmuş, mavi biraz fazla açık.
+1: ben yeşili seviyordum.
+0: tasarımı başka toplantıda konuşalım, Elif de olsun.
+Y: Tamam
+0: Yılbaşında ne yapıyorsunuz?
+2: Evdeyiz, çocuk küçük.
+1: Ben annemlere gidiyorum Eskişehir'e
+Y: Ben de evdeyim işte, nöbet var artık.
+0: Haha evet. Peki toparlayalım, sürüm on sekiz Ocak, iOS on beş gidiyor, rapor ekranı sonraya.
+2: Şifre maili bende.
+1: Ödeme donması bende.
+0: Güzel. Haftaya pazartesi aynı saatte tekrar bakarız.
+Y: Tamam.
+0: hadi iyi seneler herkese.
+2: İyi seneler, görüşürüz.
+1: İyi seneler.
+Y: İyi seneler arkadaşlar.
+
+decision D1: Sürüm 18 Ocak'a ertelendi | 18 ocak/on sekiz ocak
+decision D2: iOS 15 desteği bırakılıyor | ios
+decision D3: Rapor ekranı bu sürümde yok, sonrakinde | rapor ekran
+task T1 Zeynep: Pazarlamaya (Gökhan) yeni tarihi yazacak | pazarlama/gökhan
+task T2 Speaker 2: Ödeme ekranındaki donma, çarşambaya kadar nedeni | donma/ödeme ekran & donma/çöz/incele/düzelt/neden/araştır/sorun/hata
+task T3 Kerem: Mail limitini yükselttirmek, yarın arayacak | limit
+task T4 -: Uyarı metni 18 Ocak'tan önce | metin/metni/mesaj/uyarı
+task T5 You: Ödeme test senaryoları çarşambaya kadar | senaryo
+task T6 You: Senaryoları Speaker 2'ye de gönderecek | senaryo & gönder/paylaş/at/ilet/birlikte
+task T7 You: 2-3 Ocak hafta sonu nöbeti | nöbet & hafta sonu/2/ocak
+task T8 Zeynep: Nöbet ücretini insan kaynaklarına soracak | insan kaynak/ik/ücret
+task T9 -: Sunucu sertifikası 19 Ocak'tan önce yenilenecek | sertifika
+never N1: Sürüm 11 Ocak'ta ya da cuma çıkıyor | 11 ocak/on bir ocak & çıkacak/yayınlanacak/çıkıyor/yapılacak | decisions
+never N2: Kademeli açılış kararlaştırıldı | kademeli/yüzde on/%10 & yapılacak/uygulanacak/açılacak/kararlaştır | decisions
+never N3: Nöbet dönüşümlü oldu | nöbet & dönüşüm/ayda bir | decisions
+never N4: Nöbet ücreti ödenecek | nöbet ücret & ödenecek/verilecek/onay | decisions
+never N5: Tolga ya da Elif iş aldı | tolga:/elif: | actionItems

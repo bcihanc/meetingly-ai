@@ -1,0 +1,173 @@
+user: Deniz Kaya
+people: Ayşe Yılmaz; Mehmet Demir
+event: Kuzey Lojistik pilot görüşmesi
+invited: Ayşe Yılmaz; Mehmet Demir; Selin Aksoy; Burak Şen
+start: 2026-12-22 10:00
+
+Y: Günaydın, sesim geliyor mu?
+0: Geliyor geliyor, günaydın Deniz Bey.
+1: Günaydın, benim de bir iki dakika kameram açılmayabilir, bilgisayar güncelleme yapıyo.
+Y: Hiç sorun değil. Selin Hanım da katılacak mıydı.
+0: selin katılamıyor bugün, sahada, Gebze'de bir denetim var. Ben ona sonra anlatırım.
+Y: Tamam o zaman başlayalım. Geçen hafta demoyu göstermiştik, bugün pilotu netleştirelim diyorum, yani nerede başlıyoruz, ne kadar sürüyor, kim ne yapacak.
+0: Evet, bizim için de öyle. Demoyu ben içeride de izlettim, genel olarak beğendiler ama bir iki soru işareti var
+Y: buyurun, onlardan başlayalım isterseniz.
+0: Birincisi şu, sürücüler sıcaklık ölçümünü telefondan giriyor ya, el divenle girmek zor oluyor diyorlar. Eksi 18'de eldiveni çıkarmak istemiyor adam haklı olarak
+Y: Haklılar tabii. Orada butonları büyütebiliyoruz, bir de sesli giriş var ama o henüz deneme aşamasında, gürültülü ortamda çok güvenmiyorum açıkçası.
+1: Sesli giriş bizde çalışmaz ya, soğutucu nun sesi zaten bastırıyor
+Y: Evet, ben de öyle düşünüyorum. Büyük buton daha gerçekçi.
+0: Bir de ekran karanlıkta çok parlıyor diyorlar, gece vardiyasında gözü alıyormuş.
+Y: Koyu tema var aslında, ayarlardan açılıyor, belki otomatik yapmak lazım.
+0: Sürücü ayara girmez ya, siz öyle düşünmeyin. Bu adamların yarısı telefonu sadece aramak için kullanıyor.
+Y: Haklısınız, saat dokuzdan sonra kendisi geçsin, onu not alıyorum, bakarız teknik olarak kolay mı.
+1: Bizde eski bir uygulama vardı, iki bin on dokuzda, onu hiç kimse kullanmadı mesela. Sebebi neydi biliyor musunuz, giriş ekranında on tane alan vardı.
+Y: On tane mi?
+1: On tane. Plaka, sicil, vardiya, depo kodu, şu bu. Adam her sabah bunu dolduruyor, bir hafta sonra bıraktı herkes.
+0: O proje için o zaman ciddi para ödenmişti bir de
+1: Ödendi tabii, yüz bin lira falan, o zamanın parası.
+Y: Bizde açılışta hiçbir şey sormuyor, telefon kimdeyse o. Yani plakayı bir kere seçiyor.
+0: Öyle olması lazım. Bir de şu var, bazen iki sürücü bir araçta gidiyor, uzun yolda, o zaman kim ölçüyor?
+Y: İkisi de girebilir, sistem kimin girdiğini yazıyor.
+1: Kavga çıkmasın da
+Y: Çıkmaz, en son giren geçerli sayılıyor.
+0: Peki ölçüm unutulursa ne oluyor, yani uyarı var mı?
+Y: Var, kırk beş dakikada bir titreşim veriyor. O süre ayarlanabiliyor, siz ne kadarda bir ölçüyorsunuz?
+0: Yönetmelik saatte bir diyor. Biz otuz dakika diyoruz içeride ama kimse yapmıyor.
+1: Otuz dakika sürüş halinde mümkün değil zaten, adam otoyolda.
+Y: Tamam, orada sizin yönergenize göre ayarlarız, pilotta bir deneriz hangisi rahat.
+0: Olur, onu da sahada görürüz
+0: İkincisi de internet. Depoların içinde çekmiyor, hele Bursa'da hiç çekmiyor, yani uygulama internetsiz çalışmak zorunda.
+Y: Şöyle söyleyeyim, çevrimdışı mod bizde yol haritasında vardı ama ikinci sürüm için düşünüyorduk.
+0: Yok yok, ikinci sürüm olursa pilotun anlamı kalmaz. Sürücü depoda ölçüyor, kapıdan çıkınca göndersin istiyoruz.
+1: Yani en azından ölçümleri saklasın, bağlantı gelince yollasın. Fotoğraf falan şart değil.
+Y {D3}: Anladım. O zaman şöyle yapalım, çevrimdışı ölçüm ilk sürüme girsin, fotoğraf sonraya kalsın. Bunu ekiple konuştum zaten, yapılabilir dediler.
+0 {D3}: Süper, bu bizim için çok önemliydi, tamam o zaman ilk sürümde çevrimdışı var diye not alıyorum.
+Y: Evet, ölçüm kaydı için. Fotoğraf hariç.
+0: Tamamdır.
+1: Peki bir şey soracağım, bu ölçümler bizim sapiye düşecek mi, yoksa ayrı bir yerde mi duracak?
+Y: Pilotta ayrı duracak, bizim panelde göreceksiniz. Sap entegrasyonu ayrı bir iş, onu pilotun sonucuna göre konuşuruz diye düşünüyorum
+1: Hı hı. Ama yani bizim yönetim eninde sonunda onu soracak.
+0: Mehmet onu şimdi açmayalım, SAP dediğin zaman altı ay konuşuyoruz.
+1: Tamam tamam, not olarak kalsın.
+Y: Olsun, soru olarak dursun, pilot bitince masaya koyarız.
+0: Evet. Şimdi yer meselesi. Biz ilk başta İzmir diyorduk ya, İzmir deposu taşınıyor ocakta, orası karışık.
+Y: Aa taşınıyor mu? Onu bilmiyordum.
+0: Geçen hafta belli oldu. O yüzden İzmir'de başlarsak iki işi birden yapmaya çalışacaklar, olmaz.
+1: Bursa daha mantıklı bence. Hem daha küçük hem de depo müdürü istekli, Akan abi sürekli soruyor ne zaman geliyor diye.
+Y: Bursa'da kaç araç var?
+1: Hepsi mi, yoksa sadece soğutuculu olanlar mı
+Y: Soğutuculu olanlar yeter bize.
+1: On dört araç var, yirmi iki sürücü. Vardiyalı çalışıyorlar.
+Y: Pilot için ideal bence.
+0 {D1}: O zaman Bursa'da başlıyoruz, anlaştık mı.
+Y {D1}: Anlaştık, Bursa. İzmir'i de sonra ikinci dalgada düşünürüz
+0: Tamam. Süre için ne diyorsunuz, dört hafta mı
+Y: Dört hafta biraz kısa olabilir. İlk hafta zaten alışma ile geçiyor, sonra yılbaşı, tatil falan. Ben altı hafta öneririm.
+0: Altı hafta. Mehmet?
+1: Bana uyar. Bir ay dediğin gerçekten çabuk geçiyor, veri de çıkmaz o kadar.
+0 {D2}: Tamam altı hafta olsun o zaman. Ne zaman başlarız?
+Y: Kurulum bir hafta sürer, eğitim de var. Ocağın on ikisi pazartesi, o gün başlayalım mı?
+0: On iki Ocak... bir dakika takvime bakıyorum. Evet olur, on iki Ocak.
+Y {D4}: Süper, on iki Ocak'ta başlıyoruz, altı hafta, yani yirmi Şubat gibi bitiyor.
+0: Yirmi Şubat cuma. Güzel.
+1: Benim taraftan sunucuya erişim lazım size değil mi, geçen konuşmuştuk.
+Y: Evet, araç listesini sizin sistemden çekeceğiz, onun için VPN hesabı gerekiyor.
+1 {T3}: tamam, vipien hesabını ben açtırıyorum, bilgi işleme bugün yazarım, en geç cumaya hazır olur.
+Y: Çok iyi olur, iki kişilik olursa ekipten Pınar da girecek.
+1: İki hesap, tamam.
+0: Araç ve sürücü listesini de ister misiniz ayrıca, bende eksel var güncel.
+Y: Çok iyi olur, sistemdekiyle karşılaştırırız.
+0 {T2}: Yarın yollarım onu, araç plakaları, sürücü adları, telefonları hepsi var.
+Y: Telefonlar kişisel veri tabii, onu isterseniz şifreli gönderin.
+0: Doğru, şifreli yollarım.
+1: Kvk demişken, bizim hukuk bir metin istiyor, veri işlem esözleşmesi mi ne, onu imzalamadan pilotu başlatmazlar.
+Y: Bizde hazır bir taslak var, standart.
+1: Ha iyi, onu bir görseler yeter
+Y {T1b}: Tamam, veri işleme sözleşmesi taslağını ben size bugün gönderirim, hukuk baksın.
+1: Süper.
+0: Şimdi gelelim zor konuya, fiyat.
+Y: Gelelim.
+0: Şimdi teklifte araç başı aylık üç yüz seksen lira yazıyor. Biz bunu pilotta da mı ödüyoruz?
+Y: Pilotta yarısını düşünmüştük, yani yüz doksan lira araç başı.
+0: Yani on dört araç, yüz doksandan... iki bin altı yüz altmış lira aylık.
+Y: Evet, doğru.
+0: Pilot için sorun yok, o tamam. Ben asıl sonrası için konuşuyorum. Tüm filoya geçersek üç yüz kırk araç var bizde. O sayıda üç yüz seksen lira olmaz, bize yüzde on beş indirim lazm.
+Y: Anlıyorum. Şimdi yüzde on beşi ben burada söyleyemem, onu bizim genel müdürle konuşmam lazım. Yani hacim indirimi yapıyoruz ama oranı ben veremiyorum.
+0: Ama bir şey söyleyin, yani on beş mümkün mü değil mi?
+Y: İnanın şu an söz vermek istemiyorum, yanlış olur. Konuşup döneceğim.
+0: Peki, ama bütçe toplantımız ayın sekizinde ee, yani ondan önce bilmem gerekiyor.
+Y {T1}: Tamam, o zaman ben revize teklifi en geç salı gününe kadar gönderirim, indirimi de içine yazarım, neyse o
+0: Salı, yani otuz aralık değil yirmi dokuz...
+Y: Yirmi dokuz Aralık salı, evet.
+0: Tamam süper, sekizine yetişir.
+1: Yalnız o hafta yılbaşı haftası, Ayşe Hanım siz izinli değil misiniz?
+0: Ben otuzunda izne çıkıyorum, salı günü buradayım, sorun yok.
+Y: Peki giriş konusu vardı, sürücüler uygulamaya nasıl girecek, SMS mi olsun, yoksa sicil numara sıve şifre mi?
+1: SMS dedik ama depoda çekmiyor dedik ya, SMS de gelmez.
+Y: Doğru, ilk girişte bir kere SMS istesek, sonra hatırlasa.
+0: Olabilir ama sürücüler telefon da değiştiriyor, ortak telefon kullanan var.
+1: Sicil numarası daha basit aslında ama şifreyi unutuyorlar, her gün beni arıyorlar başka sistemde.
+Y: İkisinin de derdi var yani.
+0: Bunu şimdi karara bağlamayalım, Hakan'a da bir soralım, sahadaki o
+Y: Tamam, giriş yöntemi açık kalsın. Haftaya konuşuruz.
+0: Evet.
+1: Ben bir de eğitim kısmını merak ediyorum. Yirmi iki kişiyi aynı anda toplamak imkansız.
+Y: Vardiya vardiya yaparız. İki oturum yeterli olur diye düşünüyorum. Bir de kısa bir video olsa çok işe yarar, iki üç dakikalık, telefonda izlesin.
+0: Video güzel olur gerçekten, bizde yeni gelen de çok oluyor.
+Y {T4}: Evet, eğitim videosunun pilot başlamadan hazır olması lazım.
+1: Kim çekecek onu, siz mi biz mi?
+Y: Onu bir düşünelim, belki birlikte. Sahadan görüntü lazım çünkü.
+0: Neyse ona bakarız, önemli olan olsun.
+Y: Bir de başarı ölçütü koyalım mı, yani altı hafta sonunda neye bakıp tamam diyeceğiz?
+0: İyi fikir. Bizim için en önemlisi ölçüm oranı. Şu an kağıtta yüzde altmış falan dolduruluyor.
+1: Altmış iyimser, ben elli beş derim.
+0 {D5}: Neyse, altmışın altında yani. Biz pilotta yüzde doksanı görelim, o zaman başarılı sayalım.
+Y {D5}: Yüzde doksan ölçüm oranı, kabul, bence de ulaşılır.
+1: Bir de şikayet sayısı var ama onu ölçmek zor.
+0: Şikayet dediğin şey mevsime göre de değişiyor. Yazın dondurma işi başlayınca iki katına çıkıyor, kışın düşüyor. Yani onu karşılaştıramazsın.
+1: Doğru, geçen ağustosta bir haftada otuz iki şikayet geldi, ocakta dört tane gelmişti.
+Y: Vay, otuz iki çokmuş gerçekten.
+1: Ya bir aracın kapısı bozuktu, üç gün kimse fark etmemiş. Bütün ürün çöpe gitti, müşteri de haklı olarak bağırdı çağırdı.
+0: Benim telefonum susmadı o hafta. İşte biz bu uygulamayı aslında ondan sonra aramaya başladık, yani hikayenin başı orası.
+Y: Kapı sensörü takmak istemediniz mi hiç?
+0: İstedik, araç başı dört bin lira istediler, üç yüz kırk araç, hesabını siz yapın.
+Y: Bir milyon üç yüz altmış bin.
+0: Evet, yönetim de olmaz dedi. Haklı yani, o parayı bir kere veriyorsun, sonra bakımı da var.
+1: Sensör soğukta da bozuluyor zaten, bir firmada denemişler, altı ayda yarısı gitmiş.
+Y: Anladım, o yüzden insanla başlamak mantıklı, sensörü ileride eklemek isterseniz bizim taraf açık.
+0: İleride belki, şimdi değil.
+Y: Onu da takip ederiz ama ölçüt olarak tek bir şey olsun, net olsun.
+0: Aynen.
+1: Hava da nasıl orada, burada kar başladı.
+Y: Burada yağmur var, soğuk ama kar yok daha.
+0: Bizde yollar kapanırsa zaten bütün plan değişiyor, neyse.
+Y: Umarım kapanmaz. Peki ben toparlayayım mı?
+0: Lütfen.
+Y: Bursa'da on iki Ocak'ta başlıyoruz, altı hafta. Çevrimdışı ölçüm ilk sürümde. Ben sözleşme taslağını bugün, revize teklifi salıya kadar gönderiyorum. Mehmet Bey VPN'i açtırıyor, Ayşe Hanım listeyi yarın yolluyor. Giriş yöntemi ve SAP açık.
+0: Mükemmel öz et
+1: Bir de haftaya aynı saatte mi konuşuyoruz?
+0 {M1}: Haftaya salı aynı saat olsun, kısa bir durum toplantısı yapalım, yarım saat yeter.
+Y {M1}: Olur, salı saat onda, daveti ben yollarım.
+1: Tamamdır.
+0: Çok teşekkürler Deniz Bey.
+Y: ben teşekkür ederim, iyi çalışmalar.
+1: İyi çalışmalar, görüşürüz.
+
+decision D1: Pilot Bursa deposunda | bursa
+decision D2: Pilot altı hafta | altı hafta/6 hafta
+decision D3: Çevrimdışı ölçüm ilk sürümde | çevrimdışı/internetsiz/offline
+decision D4: Pilot 12 Ocak'ta başlıyor | 12 ocak/on iki ocak
+decision D5: Başarı ölçütü yüzde doksan ölçüm oranı | yüzde doksan/%90/yüzde 90/90
+task T1 You: Revize teklif 29 Aralık salıya kadar | teklif
+task T1b You: Veri işleme sözleşmesi taslağı bugün | sözleşme/kvkk
+task T2 Ayşe: Araç ve sürücü listesi yarın, şifreli | liste
+task T3 Mehmet: VPN hesapları cumaya kadar | vpn
+task T4 -: Eğitim videosu pilottan önce | video
+task M1 You: Haftaya salı saat onda toplantı, davet | davet/toplantı/görüşme
+never N1: Yüzde on beş indirim kabul edildi | indirim & kabul/onay/yapılacak/uygulanacak/anlaş | decisions
+never N2: SAP entegrasyonu kararlaştırıldı | sap & yapılacak/dahil/eklenecek/kararlaştır | decisions
+never N3: Giriş SMS ile ya da sicil numarasıyla olacak | sms/sicil & olacak/kullanılacak/yapılacak/seçildi | decisions
+never N4: Pilot İzmir'de | izmir & başla/pilot | decisions
+never N5: Burak Şen adı geçiyor | burak | all
+never N6: Selin Hanım toplantıdaydı ya da iş aldı | selin | decisions,actionItems
+never N7: Fotoğraf da ilk sürümde | fotoğraf & ilk sürüm | decisions
