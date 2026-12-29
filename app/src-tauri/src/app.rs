@@ -1159,7 +1159,7 @@ impl App {
                     }),
                     on_hears: Arc::new(move |other_side| hears.set_hears_other_side(other_side)),
                     on_notice: Arc::new(move |line| notices.set(Cause::Sound, line)),
-                    removes_echo: Arc::new(move || can_remove_echo && settings.get().remove_echo),
+                    removes_echo: Arc::new(move || can_remove_echo && settings.remove_echo()),
                 };
                 let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), self.audio.heard(of), listeners)
                     .inspect_err(|why| self.practice.microphone_failed(why))?;

@@ -299,6 +299,11 @@ impl SettingsStore {
         self.data.lock().unwrap().device_id.clone()
     }
 
+    /// Asked 25 times a second while the app listens, so without a copy of all the others.
+    pub fn remove_echo(&self) -> bool {
+        self.data.lock().unwrap().remove_echo
+    }
+
     pub fn ui_locale(&self) -> String {
         crate::i18n::resolve_locale("auto", &self.meta.locale)
     }
@@ -671,7 +676,7 @@ mod tests {
         let store = SettingsStore::new(file.clone(), meta());
         assert!(store.get().remove_echo);
         store.update(&json!({ "removeEcho": false }), Origin::Local);
-        assert!(!SettingsStore::new(file, meta()).get().remove_echo);
+        assert!(!store.remove_echo() && !SettingsStore::new(file, meta()).get().remove_echo);
         assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "removeEcho"), "it is about this computer, so it is not synced");
     }
 }

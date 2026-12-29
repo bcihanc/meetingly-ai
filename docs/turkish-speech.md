@@ -322,7 +322,7 @@ Limits:
 - One computer. Windows, Linux and Macs without an Apple chip were not measured.
 - Loud voices behind the speaker make a sentence end late, see [Voices in the background](#voices-in-the-background).
 - A soft word right before or behind a sentence, which the gate misses and only the live model hears, is in the live text but not in the sound of the sentence. The better text then drops it.
-- Without headphones the other side comes out of the loudspeakers and into the microphone. The gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. The app takes that sound out before the engine hears it, see [echo.md](echo.md).
+- Without headphones the other side comes out of the loudspeakers and into the microphone. The gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. On a Mac with an Apple chip the app takes that sound out before the engine hears it, see [echo.md](echo.md). Elsewhere it is still written a second time as "you".
 
 ## Sources
 
