@@ -58,13 +58,15 @@ pub struct PrivateModelSetting {
     pub context_tokens: u32,
 }
 
-/// A calendar whose events are no meetings (calendar.rs). Its account can give it another id, and then it is found again
-/// by the other two.
+/// A calendar whose events are no meetings (`follow` in calendar.rs).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LeftOutCalendar {
-    pub id: String,
+    /// The one it has, and those that it had before: with them it can come back.
+    pub ids: Vec<String>,
     pub title: String,
     pub account: String,
+    /// Other calendars with this title and account, which the user has left on beside it.
+    pub beside: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -182,12 +184,7 @@ pub fn normalize(s: &Value) -> Settings {
         let context_tokens = k.get("contextTokens").and_then(Value::as_f64).unwrap_or(4096.0).clamp(2048.0, 1_000_000.0) as u32;
         Some(PrivateModelSetting { base_url: base.into(), model: model.into(), key: k.get("key").and_then(Value::as_str).unwrap_or("").into(), context_tokens })
     });
-    let mut calendars_left_out: Vec<LeftOutCalendar> = vec![];
-    for one in s.get("calendarsLeftOut").and_then(Value::as_array).into_iter().flatten().filter_map(|c| LeftOutCalendar::deserialize(c).ok()) {
-        if !calendars_left_out.iter().any(|other| other.id == one.id) {
-            calendars_left_out.push(one);
-        }
-    }
+    let calendars_left_out = s.get("calendarsLeftOut").and_then(Value::as_array).into_iter().flatten().filter_map(|c| LeftOutCalendar::deserialize(c).ok()).collect();
     let lang = |key: &str| {
         let v = string_or(s, key, "en");
         if shared::is_language(&v) {
@@ -703,8 +700,8 @@ mod tests {
         let file = tmp("calendars");
         let store = SettingsStore::new(file.clone(), meta());
         assert!(store.get().calendars_left_out.is_empty());
-        let calendar = |id: &str| json!({ "id": id, "title": "Ev", "account": "iCloud" });
-        store.update(&json!({ "calendarsLeftOut": [calendar("a"), 7, calendar("b"), calendar("a"), { "id": "c" }] }), Origin::Local);
+        let calendar = |id: &str| json!({ "ids": [id], "title": "Ev", "account": "iCloud", "beside": ["x"] });
+        store.update(&json!({ "calendarsLeftOut": [calendar("a"), 7, calendar("b"), { "ids": ["c"] }] }), Origin::Local);
         let kept = SettingsStore::new(file, meta()).get().calendars_left_out;
         assert_eq!(serde_json::to_value(kept).unwrap(), json!([calendar("a"), calendar("b")]));
         assert!(normalize(&json!({ "calendarsLeftOut": "a" })).calendars_left_out.is_empty());

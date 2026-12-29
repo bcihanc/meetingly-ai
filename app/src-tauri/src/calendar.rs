@@ -161,21 +161,26 @@ impl Diary for NoDiary {
     }
 }
 
-/// The calendars that are left out, as they are now. Apple says that a calendar can lose its id when its account is read in
-/// full again. Then it is the one with the same title in the same account.
+/// The calendars that are left out, compared with those that are there now. Apple says that a calendar can lose its id when
+/// its account is read in full again. So when none of its ids is there, it is the one with the same title in an account of
+/// the same name, but never one that the user has left on beside it. It keeps its old ids: an account that was off for a
+/// while can come back with them.
+///
+/// When it and such a namesake get new ids at the same time, nothing says which is which. Then both are left out. The user
+/// sees that in the list and can switch one on, and nobody would see that a private event has named a meeting.
 fn follow(left_out: &[LeftOutCalendar], now: &[CalendarInfo]) -> Vec<LeftOutCalendar> {
-    let found = |one: &LeftOutCalendar| {
-        let has_id = now.iter().any(|c| c.id == one.id);
-        let is_it = |c: &&CalendarInfo| if has_id { c.id == one.id } else { c.title == one.title && c.account == one.account };
-        let found: Vec<_> = now.iter().filter(is_it).map(left_out_as).collect();
-        // One that is not there now can come back.
-        if found.is_empty() { vec![one.clone()] } else { found }
-    };
-    left_out.iter().flat_map(found).collect()
-}
-
-fn left_out_as(c: &CalendarInfo) -> LeftOutCalendar {
-    LeftOutCalendar { id: c.id.clone(), title: c.title.clone(), account: c.account.clone() }
+    let mut all = left_out.to_vec();
+    for one in &mut all {
+        let there: Vec<_> = now.iter().filter(|c| one.ids.contains(&c.id)).collect();
+        if let (Some(first), false) = (there.first(), there.iter().any(|c| c.title == one.title && c.account == one.account)) {
+            // It was renamed.
+            (one.title, one.account) = (first.title.clone(), first.account.clone());
+        }
+        let is_new = |c: &&CalendarInfo| c.title == one.title && c.account == one.account && !one.ids.contains(&c.id) && !one.beside.contains(&c.id);
+        let new: Vec<_> = now.iter().filter(is_new).map(|c| c.id.clone()).collect();
+        if there.is_empty() { one.ids.extend(new) } else { one.beside.extend(new) }
+    }
+    all
 }
 
 /// The calendar with what the user has chosen about it.
@@ -207,7 +212,7 @@ impl Calendar {
     fn view(&self, calendars: Option<Vec<CalendarInfo>>) -> Value {
         let left_out = self.settings.get().calendars_left_out;
         let shown = calendars.map(|all| {
-            let one = |c: CalendarInfo| json!({ "leftOut": left_out.iter().any(|other| other.id == c.id), "id": c.id, "title": c.title, "account": c.account, "color": c.color });
+            let one = |c: CalendarInfo| json!({ "leftOut": left_out.iter().any(|one| one.ids.contains(&c.id)), "id": c.id, "title": c.title, "account": c.account, "color": c.color });
             all.into_iter().map(one).collect::<Vec<_>>()
         });
         json!({ "access": Access::Connected, "calendars": shown })
@@ -233,7 +238,7 @@ impl Calendar {
             return Some(vec![]);
         }
         self.look().await?;
-        Some(self.settings.get().calendars_left_out.into_iter().map(|c| c.id).collect())
+        Some(self.settings.get().calendars_left_out.into_iter().flat_map(|one| one.ids).collect())
     }
 
     /// Asks for the permission. macOS does that only once, so after a no this opens the place where it can be given.
@@ -259,11 +264,21 @@ impl Calendar {
         let seen = self.seen.lock().unwrap();
         // The others stay, also those that the calendar does not name now: their account can be offline.
         let mut left_out = self.settings.get().calendars_left_out;
-        left_out.retain(|other| other.id != id);
-        if !used {
-            left_out.extend(seen.iter().find(|c| c.id == id).map(left_out_as));
+        let has = |one: &LeftOutCalendar| one.ids.iter().any(|other| other == id);
+        if used {
+            for one in left_out.iter_mut().filter(|one| has(one)) {
+                one.ids.retain(|other| other != id);
+                // What only has ids from before would find the calendar again by its title.
+                if !seen.iter().any(|c| one.ids.contains(&c.id)) {
+                    one.ids.clear();
+                }
+            }
+            left_out.retain(|one| !one.ids.is_empty());
+        } else if !left_out.iter().any(has) {
+            let entry = |c: &CalendarInfo| LeftOutCalendar { ids: vec![c.id.clone()], title: c.title.clone(), account: c.account.clone(), beside: vec![] };
+            left_out.extend(seen.iter().find(|c| c.id == id).map(entry));
         }
-        self.settings.update(&json!({ "calendarsLeftOut": left_out }), Origin::Local);
+        self.settings.update(&json!({ "calendarsLeftOut": follow(&left_out, &seen) }), Origin::Local);
         match self.settings.unsaved() {
             Some(why) => Err(format!("{} {why}", t("Your settings could not be saved."))),
             None => Ok(self.view(Some(seen.clone()))),
@@ -512,23 +527,69 @@ pub(crate) mod tests {
         calendar.choose("home", false).unwrap();
         // The account was read in full again, and another one has a calendar with the same title.
         now(&[info("work 2", "İş", "iCloud"), info("home 2", "Ev", "iCloud"), info("other", "Ev", "Google")]);
-        assert_eq!(calendar.left_out().await.unwrap(), ["home 2"], "also when nobody has opened the settings since");
+        let left_out = calendar.left_out().await.unwrap();
+        assert!(left_out.contains(&"home 2".into()) && !left_out.contains(&"other".into()), "also when nobody has opened the settings since");
         assert_eq!(off(&calendar.state().await), ["home 2"]);
         // From now on it goes by the new id, whatever it is called, and later by its new title.
         now(&[info("home 2", "Aile", "iCloud"), info("new", "Ev", "iCloud")]);
-        assert_eq!(calendar.left_out().await.unwrap(), ["home 2"]);
+        assert_eq!(off(&calendar.state().await), ["home 2"]);
         now(&[info("home 3", "Aile", "iCloud"), info("new", "Ev", "iCloud")]);
-        assert_eq!(calendar.left_out().await.unwrap(), ["home 3"]);
+        assert_eq!(off(&calendar.state().await), ["home 3"]);
+        // One that comes to it later with the same title is another one.
+        now(&[info("home 3", "Aile", "iCloud"), info("second", "Aile", "iCloud")]);
+        assert_eq!(off(&calendar.state().await), ["home 3"]);
     }
 
-    #[test]
-    fn a_calendar_goes_by_its_title_only_when_its_id_is_gone() {
-        let left_out = [left_out_as(&info("a", "Takvim", "iCloud"))];
-        let now = |all: &[CalendarInfo]| follow(&left_out, all).into_iter().map(|c| c.id).collect::<Vec<_>>();
-        assert_eq!(now(&[info("a", "Takvim", "iCloud"), info("b", "Takvim", "iCloud")]), ["a"], "two of them share a title");
-        // Nothing says which of the two it was. Better one too many is left out than one too few.
-        assert_eq!(now(&[info("c", "Takvim", "iCloud"), info("d", "Takvim", "iCloud")]), ["c", "d"]);
-        assert_eq!(now(&[]), ["a"]);
+    /// Calendars with one title in one account, or in two accounts with one name.
+    fn namesakes(ids: &[&str]) -> Vec<CalendarInfo> {
+        ids.iter().map(|id| info(id, "Takvim", "Exchange")).collect()
+    }
+
+    /// The ids that the page shows as left out, when the calendars with these ids are there one after the other. Before the
+    /// first look `choices` were switched off, while `a` and `b` were there.
+    async fn over_time(choices: &[&str], looks: &[&[&str]]) -> (Arc<Calendar>, Vec<String>) {
+        let (diary, calendar, _) = calendar(MadeUp { calendars: Mutex::new(Some(namesakes(&["a", "b"]))), ..MadeUp::with(Access::Connected) });
+        calendar.state().await;
+        for id in choices {
+            calendar.choose(id, false).unwrap();
+        }
+        let mut shown = vec![];
+        for ids in looks {
+            *diary.calendars.lock().unwrap() = Some(namesakes(ids));
+            shown.push(off(&calendar.state().await).join(" "));
+        }
+        (calendar, shown)
+    }
+
+    #[tokio::test]
+    async fn a_namesake_that_the_user_left_on_stays_on() {
+        // The user deletes the one that they do not need, or its account is off for a while and comes back.
+        assert_eq!(over_time(&["a"], &[&["b"], &["b"], &["b", "a"]]).await.1, ["", "", "a"]);
+        assert_eq!(over_time(&["a", "b"], &[&["b"], &["b", "a"]]).await.1, ["b", "b a"], "the user switched both off");
+        // One that came after the choice was left on as well.
+        assert_eq!(over_time(&["a"], &[&["a", "b", "late"], &["b", "late"]]).await.1, ["a", ""]);
+        // The account comes back with another id, while the namesake was there all the time.
+        assert_eq!(over_time(&["a"], &[&["b"], &["b", "a2"], &["b"], &["b", "a"]]).await.1, ["", "a2", "", "a"]);
+        // It was taken for another one, and then it comes back itself.
+        assert_eq!(over_time(&["a"], &[&["b", "new"], &["b", "new", "a"]]).await.1, ["new", "new a"]);
+    }
+
+    #[tokio::test]
+    async fn when_both_namesakes_get_new_ids_both_are_left_out_until_the_user_says_which() {
+        let (calendar, shown) = over_time(&["a"], &[&["c", "d"]]).await;
+        assert_eq!(shown, ["c d"]);
+        assert_eq!(off(&calendar.choose("d", true).unwrap()), ["c"]);
+        assert_eq!(off(&calendar.state().await), ["c"], "and it stays like that");
+    }
+
+    #[tokio::test]
+    async fn a_calendar_that_is_switched_on_again_stays_on() {
+        // Nothing of the old id is left that could find it by its title.
+        let (calendar, shown) = over_time(&["a"], &[&["a2", "b"]]).await;
+        assert_eq!(shown, ["a2"]);
+        assert!(off(&calendar.choose("a2", true).unwrap()).is_empty());
+        assert!(off(&calendar.state().await).is_empty());
+        assert!(calendar.settings.get().calendars_left_out.is_empty());
     }
 
     #[tokio::test]
@@ -536,7 +597,7 @@ pub(crate) mod tests {
         let (diary, calendar, _) = calendar(MadeUp { calendars: Mutex::new(None), ..MadeUp::with(Access::Connected) });
         assert_eq!(calendar.left_out().await, Some(vec![]));
         assert_eq!(diary.read.load(SeqCst), 0, "nothing is left out, so nothing is read for it");
-        calendar.settings.update(&json!({ "calendarsLeftOut": [left_out_as(&info("home", "Ev", "iCloud"))] }), Origin::Local);
+        calendar.settings.update(&json!({ "calendarsLeftOut": [{ "ids": ["home"], "title": "Ev", "account": "iCloud", "beside": [] }] }), Origin::Local);
         assert_eq!(calendar.left_out().await, None);
     }
 
