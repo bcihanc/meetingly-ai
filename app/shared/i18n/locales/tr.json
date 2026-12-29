@@ -390,7 +390,7 @@
  "The picture could not be put together. Meetingly tries again at its next start.": "Görüntü birleştirilemedi. Meetingly bir sonraki açılışta yeniden dener.",
  "The picture could not be recorded. The sound goes on.": "Görüntü kaydedilemedi. Ses kaydı sürüyor.",
  "The picture could not be shown. Only the sound can be played.": "Görüntü gösterilemedi. Yalnızca ses çalınabilir.",
- "The picture has stopped, and comes back by itself with the call. The sound goes on.": "Görüntü kaydı durdu, görüşme devam edince kendiliğinden yeniden başlar. Ses kaydı sürüyor.",
+ "The picture has stopped. It goes on by itself as soon as the call and its window are back. The sound goes on.": "Görüntü kaydı durdu. Görüşme ve penceresi geri gelince kendiliğinden devam eder. Ses kaydı sürüyor.",
  "The picture is being put together with the sound.": "Görüntü sesle birleştiriliyor.",
  "The picture is not being recorded any more, because less than 1 GB is free on the disk. The sound goes on.": "Diskte 1 GB’tan az boş alan kaldığı için görüntü artık kaydedilmiyor. Ses kaydı sürüyor.",
  "The picture is not being recorded any more. The sound goes on.": "Görüntü artık kaydedilmiyor. Ses kaydı sürüyor.",

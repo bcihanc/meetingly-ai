@@ -9,8 +9,10 @@
 //! meeting is over (`Wish`). It follows only the call that the session records (asks/recorded_call.rs), so a private call
 //! after the meeting has no picture. A picture that stops with that call, or because its window was closed, comes back when
 //! the call goes on, also in the program to which the page of a link hands it on. It comes back only with a certain window,
-//! and never with the choice of macOS. When no window is certain for a while, a line leads to the button, and the wish of a
-//! press ends. What the user has chosen belongs to no call. It stays until Finish, and when it closes nothing takes its place.
+//! and never with the choice of macOS. For that window it waits as long as the call goes on: Zoom puts it away while the
+//! user shares the screen. But when the call goes on in a program that never had a certain window, a line leads to the button
+//! after a while, and the wish of a press ends. What the user has chosen belongs to no call. It stays until Finish, and when
+//! it closes nothing takes its place.
 //!
 //! The picture is written in parts, each with its place on the clock of the meeting (film.rs). A pause ends a part, and
 //! Resume begins one with the same window. What becomes of the parts is in recordings/pictures.rs. The picture never goes to
@@ -46,8 +48,7 @@ const LOOK: Duration = Duration::from_secs(1);
 /// A call's window gets its title only after a moment. Only when it is still unclear after so many looks, the app shows
 /// the choice of windows by itself.
 const PATIENCE: u32 = 10;
-/// When the picture is to come back, a line says after so many looks that it is unclear. That is longer than a call takes to
-/// be over: its window often goes first.
+/// When the call goes on in a program that never had a certain window, a line says after so many looks that it is unclear.
 const TELLS: u32 = 20;
 /// From then on macOS is asked for the windows only at every fifth look.
 const NOW_AND_THEN: u32 = 5;
@@ -189,8 +190,9 @@ struct State {
     source: Option<Source>,
     /// The call whose window that is. None when the user has chosen.
     call: Option<Program>,
-    /// The picture has stopped, and comes back when the call goes on.
-    comes_back: bool,
+    /// The call that had the picture until it stopped. It comes back as soon as this one goes on and its window is there, or
+    /// when the session's call goes on in another program with a certain window.
+    back_with: Option<Program>,
     /// The window that was closed. A program can put it away and keep it, and then macOS still lists it.
     lost: Option<u32>,
     wish: Wish,
@@ -256,7 +258,7 @@ impl State {
 
     /// What was recorded, or would come back, is not wanted any more.
     fn leave(&mut self) -> Option<Source> {
-        (self.call, self.comes_back, self.unclear) = (None, false, 0);
+        (self.call, self.back_with, self.unclear) = (None, None, 0);
         self.source.take()
     }
 }
@@ -317,7 +319,7 @@ impl ScreenRecorder {
         match (&state.source, state.has_picture()) {
             (Some(_), true) => "on",
             (Some(_), false) => "starting",
-            (None, _) if state.looking || state.comes_back => "starting",
+            (None, _) if state.looking || state.back_with.is_some() => "starting",
             (None, _) => "off",
         }
     }
@@ -449,9 +451,9 @@ impl ScreenRecorder {
                 Source::Window(id) if why == Why::Closed => Some(id),
                 _ => None,
             };
-            state.comes_back = call.is_some_and(|call| why == Why::CallOver || (why == Why::Closed && is_known_by_title(call)));
-            if state.comes_back {
-                state.problem = Some(t("The picture has stopped, and comes back by itself with the call. The sound goes on."));
+            state.back_with = call.filter(|call| why == Why::CallOver || (why == Why::Closed && is_known_by_title(*call)));
+            if state.back_with.is_some() {
+                state.problem = Some(t("The picture has stopped. It goes on by itself as soon as the call and its window are back. The sound goes on."));
             } else {
                 (state.wish, state.problem) = (Wish::No, line(why, state.begun));
             }
@@ -476,7 +478,7 @@ impl ScreenRecorder {
                 _ if state.waited >= FIRST_WITHIN => Some(Why::Failed),
                 _ => None,
             };
-            let is_there = state.source.is_some() || state.comes_back;
+            let is_there = state.source.is_some() || state.back_with.is_some();
             (state.source.is_some(), is_there && !state.wants_picture(by_setting), ends, is_news)
         };
         if is_switched_off {
@@ -512,7 +514,7 @@ impl ScreenRecorder {
         let Some(call) = Some(()).filter(|_| is_wanted).and_then(|_| self.calls.call()) else {
             let mut state = self.state.lock().unwrap();
             // What the user was told holds until there is a window.
-            state.unclear = if state.unclear < TELLS { 0 } else { TELLS };
+            state.unclear = if state.unclear < TELLS || state.back_with.is_some() { 0 } else { TELLS };
             return;
         };
         let unclear = {
@@ -541,10 +543,10 @@ impl ScreenRecorder {
                     false
                 }
                 _ if !state.tried && unclear >= PATIENCE => true,
-                _ if state.tried && unclear == TELLS => {
+                _ if state.tried && unclear == TELLS && state.back_with != Some(call) => {
                     crate::info!("screen", "the picture does not come back: no window is certain");
                     // The setting still gets a certain window. After a press the button is off, and that is what it says.
-                    (state.wish, state.comes_back) = (Wish::AsSet, false);
+                    (state.wish, state.back_with) = (Wish::AsSet, None);
                     state.problem = Some(t("It is not certain which window has the call, so there is no picture. The sound goes on. To choose the window, press “Record the call’s window” on the toolbar."));
                     false
                 }

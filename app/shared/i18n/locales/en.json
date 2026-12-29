@@ -367,7 +367,7 @@
  "The picture could not be put together. Meetingly tries again at its next start.",
  "The picture could not be recorded. The sound goes on.",
  "The picture could not be shown. Only the sound can be played.",
- "The picture has stopped, and comes back by itself with the call. The sound goes on.",
+ "The picture has stopped. It goes on by itself as soon as the call and its window are back. The sound goes on.",
  "The picture is being put together with the sound.",
  "The picture is not being recorded any more, because less than 1 GB is free on the disk. The sound goes on.",
  "The picture is not being recorded any more. The sound goes on.",

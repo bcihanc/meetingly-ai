@@ -13,7 +13,7 @@ const CHROME: &str = "com.google.Chrome";
 const WHATSAPP: &str = "net.whatsapp.WhatsApp";
 const FACETIME: &str = "com.apple.FaceTime";
 
-const COMES_BACK: &str = "The picture has stopped, and comes back by itself with the call. The sound goes on.";
+const COMES_BACK: &str = "The picture has stopped. It goes on by itself as soon as the call and its window are back. The sound goes on.";
 
 fn window(id: u32, bundle: &str, title: &str) -> WindowInfo {
     WindowInfo { id, bundle: bundle.into(), title: title.into(), width: 1200.0, height: 800.0, is_on_screen: true }
@@ -427,6 +427,56 @@ async fn the_window_that_a_call_opens_anew_is_found_again() {
         w.look(1).await;
         w.records("window 10");
         assert_eq!(w.screen.choices.load(SeqCst), 0);
+    }
+}
+
+/// Zoom puts its window away while the user shares the screen, and that can be the whole meeting.
+#[tokio::test]
+async fn a_picture_waits_for_its_window_as_long_as_the_call_goes_on() {
+    for by_itself in [false, true] {
+        let w = world();
+        w.session(2).await;
+        w.begins(by_itself).await;
+        w.records("window 7");
+        w.has_windows(&[window(8, ZOOM, "Zoom Workplace")]);
+        w.stops(0, Why::Closed);
+        w.recorder.settled().await;
+        let looks = w.screen.looks.load(SeqCst);
+        for _ in 0..600 {
+            w.look(1).await;
+            w.waits();
+        }
+        let looks = w.screen.looks.load(SeqCst) - looks;
+        assert!((100..=150).contains(&looks), "macOS is not asked every second: {looks}");
+        w.has_windows(&[window(7, ZOOM, "Zoom Meeting"), window(8, ZOOM, "Zoom Workplace")]);
+        w.look(NOW_AND_THEN).await;
+        w.records("window 7");
+
+        // A mute in the middle of it changes nothing, and after that the window is found at once.
+        w.hear(1).await;
+        w.has_windows(&[]);
+        w.stops(1, Why::Closed);
+        w.look(TELLS * 2).await;
+        w.calls.is(None);
+        w.look(TELLS * 2).await;
+        w.calls.is(Some(ZOOM));
+        w.look(1).await;
+        w.waits();
+        w.has_windows(&[window(9, ZOOM, "Zoom Meeting")]);
+        w.look(1).await;
+        w.records("window 9");
+
+        // A press while it waits ends that.
+        w.hear(1).await;
+        w.has_windows(&[]);
+        w.stops(2, Why::Closed);
+        w.look(TELLS * 2).await;
+        w.waits();
+        w.recorder.stop().await;
+        assert_eq!((w.recorder.state(), w.problem()), ("off", String::new()));
+        w.has_windows(&[window(9, ZOOM, "Zoom Meeting")]);
+        w.look(TELLS * 2).await;
+        assert_eq!((w.recorder.state(), w.parts().len(), w.screen.choices.load(SeqCst)), ("off", 3, 0));
     }
 }
 
@@ -859,13 +909,18 @@ async fn what_the_user_has_chosen_belongs_to_no_call_and_stays_until_finish() {
 /// The choice of macOS in the middle of a call would be in the user's way, so a line leads to the button.
 #[tokio::test]
 async fn a_picture_that_comes_back_never_brings_up_the_choice() {
-    for by_itself in [false, true] {
+    for (by_itself, away) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = world();
         w.session(2).await;
         w.begins(by_itself).await;
+        if away {
+            w.has_windows(&[]);
+            w.stops(0, Why::Closed);
+            w.look(TELLS * 2).await;
+        }
         w.calls.is(None);
         w.look(1).await;
-        // The call goes on in a program whose windows say nothing.
+        // The call goes on in a program whose windows say nothing. No window was ever certain for that one.
         w.has_windows(&[window(1, WHATSAPP, "WhatsApp"), window(7, ZOOM, "Zoom Meeting")]);
         w.calls.is(Some(WHATSAPP));
         w.look(TELLS - 1).await;
@@ -997,12 +1052,17 @@ async fn a_private_call_after_the_meeting_is_never_filmed() {
             talk.pass(0..600, &[ZOOM]);
             w.begins(by_itself).await;
             w.records("window 7");
+            // Its window goes first, as at the end of every call.
+            w.has_windows(&[window(1, FACETIME, "Ann")]);
+            w.stops(0, Why::Closed);
+            w.look(5).await;
             talk.pass(600..3600, &[]);
             w.look(1).await;
             talk.pass(3600..3700, &[FACETIME]);
             w.look(TELLS * 2).await;
             w.waits();
             assert_eq!((w.parts().len(), w.screen.choices.load(SeqCst)), (1, 0));
+            w.has_windows(&[window(7, ZOOM, "Zoom Meeting"), window(1, FACETIME, "Ann")]);
             talk.pass(3700..3720, &[ZOOM]);
             w.look(1).await;
             w.records("window 7");
