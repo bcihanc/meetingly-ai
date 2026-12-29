@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type HTMLAttributes, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { cn } from "@/lib/utils"
+import { guard } from "./meant"
 
 /** Between the box and the edge of the window, and the height that it has at most. */
 const MARGIN = 8
@@ -8,7 +9,8 @@ const HEIGHT = 260
 
 /**
  * A box beside `anchor`, over everything else, so that no scrolling list cuts it off: below it, or above it where there is
- * more room. A press or a scroll of the user elsewhere closes it. It moves nothing on the page.
+ * more room. A press or a scroll of the user elsewhere closes it. It moves nothing on the page, and lies over things that the
+ * user can be about to press.
  */
 export function Popover({ anchor, onClose, className, children, ...more }: { anchor: RefObject<HTMLElement | null>; onClose: () => void } & HTMLAttributes<HTMLDivElement>) {
   const box = useRef<HTMLDivElement>(null)
@@ -28,6 +30,7 @@ export function Popover({ anchor, onClose, className, children, ...more }: { anc
   }).current
   // At every render: what is in it changes while the user types, and so does the page under it.
   useLayoutEffect(place)
+  useLayoutEffect(() => guard(box.current!), [])
   useEffect(() => {
     const elsewhere = (e: Event) => {
       const target = e.target as Node

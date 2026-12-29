@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { setLocale } from "../shared/i18n"
 import type { MeetingLine, MeetingPerson } from "../shared/types"
-import { becomesOneWith, canBeGiven, cleanName, isNamed, isSameName, nameOffers, personLabel, withName } from "../src/lib/people"
+import { becomesOneWith, canBeGiven, cleanName, isNamed, isSameName, nameOffers, personLabel, withName, whereIs } from "../src/lib/people"
 
 /** Somebody on the other side. "Ayşe?" is a guess, "Ayşe" is certain. */
 const person = (speaker: number, name: string | null = null): MeetingPerson => ({
@@ -43,6 +43,21 @@ describe("nameOffers", () => {
     expect(offers(view, ["Elif Şahin-Karaosmanoğlu"], [], "kara")).toEqual([["saved", "Elif Şahin-Karaosmanoğlu"]])
     expect(offers(view, ["Mehmet"], [], "zz")).toEqual([])
   })
+  it("does not offer a name that the user has just refused, until they type it", () => {
+    const groups = (typed: string) => nameOffers({ people: [person(0)] }, ["Ayşe", "Mehmet"], [], 0, typed, "Ayşe").map(({ names }) => names)
+    expect(groups("")).toEqual([["Mehmet"]])
+    expect(groups("ay")).toEqual([["Ayşe"]])
+  })
+  it("keeps a chosen name when more names arrive before it, also in the spelling that the list has by then", () => {
+    const names = (saved: string[]) => nameOffers({ people: [person(0)] }, saved, ["Mehmet", "Zeynep"], 0, "").flatMap((group) => group.names)
+    expect(whereIs(names([]), "Mehmet")).toBe(0)
+    expect(whereIs(names(["Ayşe", "Elif", "mehmet"]), "Mehmet")).toBe(2)
+    expect(whereIs(names([]), "Ayşe")).toBe(-1)
+  })
+  it("tells two people apart whose names differ only in a mark, so that the arrow keys get past them", () => {
+    const [same] = nameOffers({ people: [person(0), person(1, "Ayşe"), person(2, "Ayse")] }, [], [], 0)
+    expect(same.names.map((name) => whereIs(same.names, name))).toEqual([0, 1])
+  })
   it("shows only the first saved and earlier names until something is typed, and says how many more there are", () => {
     const many = Array.from({ length: 12 }, (_, i) => `Name ${i}`)
     const [saved, earlier] = nameOffers({ people: [person(0)] }, many, ["Elif"], 0)
@@ -63,6 +78,13 @@ describe("cleanName", () => {
     expect(cleanName("  Ayşe \n Yılmaz: ")).toBe("Ayşe Yılmaz")
     expect(cleanName(" : ")).toBe("")
     expect(cleanName("a".repeat(70))).toHaveLength(60)
+  })
+  it("has no signs that nobody sees, so that a pasted name is known as the one it is", () => {
+    // Zero width space, soft hyphen, a mark for the direction, and a control character.
+    expect(cleanName("Ay\u200bşe\u00ad\u200f\u0007Yılmaz\ufeff")).toBe("Ayşe Yılmaz")
+    expect(isSameName("Ay\u200bşe", "Ayşe")).toBe(true)
+    // Persian needs this one inside a word. At the end it is nothing.
+    expect(cleanName("علی\u200cرضا\u200c")).toBe("علی\u200cرضا")
   })
 })
 

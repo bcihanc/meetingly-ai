@@ -143,8 +143,9 @@ pub fn clean_name(typed: &str) -> Option<String> {
     Some(name.trim_matches(|c: char| c.is_whitespace() || is_joiner(c)).to_string()).filter(|name| !name.is_empty())
 }
 
-/// Lowercase, with one i for both Turkish ones: nobody can tell which of them an I is.
-fn folded(name: &str) -> String {
+/// Lowercase, with one i for both Turkish ones: nobody can tell which of them an I is. Names that are the same folded are the
+/// same name.
+pub(crate) fn folded(name: &str) -> String {
     lower(name).replace('ı', "i")
 }
 

@@ -1,14 +1,15 @@
 import { useId, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { Check, ChevronDown, ChevronRight, Pause, Pencil, Play } from "lucide-react"
 import type { MeetingPerson, MeetingView } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { becomesOneWith, howMany, isNamed, isSameName, personLabel } from "@/lib/people"
 import { clock, playable } from "@/lib/player"
-import { tooSoon } from "@/lib/toolbar"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { NameField, useKnownNames } from "./NameField"
+import { guard, hasScrolled } from "./meant"
 import type { usePlayer } from "./Player"
 
 /** What the user can do with the people of this meeting, beside naming them. */
@@ -19,7 +20,7 @@ interface Can {
   remember: boolean
 }
 
-/** Where the focus goes as soon as a change is there: to this person, or to whoever has the name by then. */
+/** Whose change it is, and where the focus goes when it is there: to this person, or to whoever has the name by then. */
 type Goal = { speaker: number; name: string | null }
 
 /** What the app says to the last press on somebody. */
@@ -38,7 +39,7 @@ const SMALL = "h-6 shrink-0 px-2 text-[11px]"
 /**
  * The people on the other side, above the report: one row for each, with what can be done next. It opens as one line when
  * everybody has a name that is certain. While the user works in it nothing folds, because the last name is often followed by
- * "Remember this voice".
+ * "Remember this voice". What the app says seconds after a press moves nothing and takes no focus.
  */
 export function People({ meeting, player, remember, onClip }: { meeting: MeetingView; onClip: () => void } & Can) {
   const { people } = meeting
@@ -46,11 +47,12 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
   const known = useKnownNames()
   const consent = useId()
   const box = useRef<HTMLElement>(null)
+  useLayoutEffect(() => guard(box.current!), [])
   const goal = useRef<Goal | null>(null)
   const [, look] = useState(0)
-  // By the person's number, and not in their row: two people can become one while the app still works.
-  const [told, setTold] = useState<Record<number, Told>>({})
-  const tell = (speaker: number, news: Partial<Told>) => setTold((all) => ({ ...all, [speaker]: { ...NOTHING, ...news } }))
+  // By the person's number, and not in their row: two people can become one while the app still works. The last news is last.
+  const [told, setTold] = useState<ReadonlyMap<number, Told>>(new Map())
+  const tell = (speaker: number, news: Partial<Told>) => setTold((all) => new Map([...all].filter(([other]) => other !== speaker)).set(speaker, { ...NOTHING, ...news }))
   const turns = useRef<Record<number, number>>({})
   /** Does something with a person, and says at their row what came of it: only the last one, because "no" does not wait. */
   const run: Run = async (speaker, busy, action) => {
@@ -66,6 +68,18 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
     }
   }
 
+  // A new person can get the number of somebody who is gone, and nothing that was for the other one.
+  useLayoutEffect(() => {
+    const gone = [...told.keys()].filter((speaker) => !people.some((p) => p.speaker === speaker))
+    if (!gone.length) return
+    gone.forEach((speaker) => turns.current[speaker]++)
+    setTold((all) => new Map([...all].filter(([speaker]) => !gone.includes(speaker))))
+  }, [people])
+
+  // Below the list is the room for what the app says about one of them. The first one keeps it until the user is done with that.
+  const [place, setPlace] = useState<HTMLElement | null>(null)
+  const about = [...told].find(([speaker, { error, same }]) => (error || same) && people.some((p) => p.speaker === speaker))?.[0]
+
   // The control that was pressed goes with the change, and the user goes on in the same row, or in that of the person who two
   // have become.
   useLayoutEffect(() => {
@@ -75,16 +89,26 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
     if (!person) return
     goal.current = null
     const at = document.activeElement
-    // Whoever has gone somewhere else meanwhile stays there.
-    if (at && at !== document.body && !box.current?.contains(at)) return
-    const row = box.current?.querySelector<HTMLElement>(`[data-person="${person.speaker}"]`)
-    row?.scrollIntoView({ block: "nearest" })
-    row?.querySelector<HTMLElement>("[data-next]")?.focus({ preventScroll: true })
+    // Whoever has gone somewhere else meanwhile stays there, also in another row.
+    if (at && at !== document.body && !at.closest(`[data-person="${speaker}"]`)) return
+    goTo(person.speaker)
   })
+  /** The focus goes to what can be done next with a person. Only the list scrolls for it, and not the page. */
+  const goTo = (speaker: number) => {
+    const row = box.current?.querySelector<HTMLElement>(`[data-person="${speaker}"]`)
+    if (!row) return
+    const [list, frame, at] = [row.parentElement!, row.parentElement!.getBoundingClientRect(), row.getBoundingClientRect()]
+    const by = Math.min(at.top - frame.top, 0) || Math.max(at.bottom - frame.bottom, 0)
+    if (by) {
+      list.scrollTop += by
+      hasScrolled(box.current!)
+    }
+    row.querySelector<HTMLElement>("[data-next]")?.focus({ preventScroll: true })
+  }
 
   const hasSound = Boolean(meeting.recording?.sound)
   return (
-    <section ref={box} aria-label={howMany(people)} className="rounded-md border border-white/10 bg-white/[0.03] [container-type:inline-size]">
+    <section ref={box} aria-label={howMany(people)} className="relative z-10 rounded-md border border-white/10 bg-white/[0.03] [container-type:inline-size]">
       <button
         type="button"
         aria-expanded={open}
@@ -94,6 +118,7 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
         {open ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
         <span className="shrink-0 font-medium">{howMany(people)}{!open && ":"}</span>
         {!open && <span className="min-w-0 truncate text-white/80">{people.map((p) => personLabel(p, people)).join(", ")}</span>}
+        {!open && about !== undefined && <News told={told.get(about)!} />}
       </button>
       {open && (
         <>
@@ -108,10 +133,12 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
                 player={player}
                 remember={remember && (hasSound || person.remembered)}
                 consent={consent}
-                told={told[person.speaker] ?? NOTHING}
+                told={told.get(person.speaker) ?? NOTHING}
+                place={remember ? (person.speaker === about ? place : null) : undefined}
                 onClip={onClip}
                 run={run}
                 onSeen={() => tell(person.speaker, NOTHING)}
+                onNext={() => goTo(person.speaker)}
                 onGoal={(next) => {
                   goal.current = next
                   // The change can be here already.
@@ -120,13 +147,17 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
               />
             ))}
           </ul>
-          {/* Once for all boxes and there from the start: it is read before one is pressed, and no row grows. */}
           {remember && (
-            <p id={consent} className="select-none border-t border-white/[0.06] px-1.5 py-1 text-[10.5px] leading-snug text-white/45">
-              {hasSound
-                ? t("A remembered voice print is sensitive personal data. Tell the person first and get their consent.")
-                : t("The recording of this meeting is not there, and without it a voice cannot be remembered.")}
-            </p>
+            <div className="relative select-none">
+              {/* Once for all boxes and there from the start: it is read before one is pressed, and no row grows. */}
+              <p id={consent} className={cn("border-t border-white/[0.06] px-1.5 py-1 text-[10.5px] leading-snug text-white/45", about !== undefined && "invisible")}>
+                {hasSound
+                  ? t("“Remember this voice” saves a voice print, which is sensitive personal data. Tell the person first and get their consent.")
+                  : t("The recording of this meeting is not there, and without it a voice cannot be remembered.")}
+              </p>
+              {/* What the app says seconds after a press has the same room. Where that is too little, it lies over what follows. */}
+              <div ref={setPlace} aria-live="polite" className="absolute inset-0" />
+            </div>
           )}
         </>
       )}
@@ -136,17 +167,21 @@ export function People({ meeting, player, remember, onClip }: { meeting: Meeting
 
 /**
  * One person: who it is, how they sound, and the one thing to do next. Every state of it has the same height, so that nothing
- * moves when the user presses. Only an error or a question of the app comes below it.
+ * moves when the user presses.
  */
-function Row({ meeting, person, known, player, remember, consent, told, run, onSeen, onClip, onGoal }: {
+function Row({ meeting, person, known, player, remember, consent, told, place, run, onSeen, onNext, onClip, onGoal }: {
   meeting: MeetingView
   person: MeetingPerson
   known: ReturnType<typeof useKnownNames>
   consent: string
   told: Told
+  /** Where the news of this person stands, and null when it is not their turn. Undefined where that room is not there. */
+  place: HTMLElement | null | undefined
   run: Run
   /** What was told is done with. */
   onSeen: () => void
+  /** The focus goes to what can be done next here. */
+  onNext: () => void
   onClip: () => void
   onGoal: (goal: Goal) => void
 } & Can) {
@@ -154,6 +189,8 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
   const { speaker, name, confirmed, offered } = person
   const { busy, error, same } = told
   const [editing, setEditing] = useState(false)
+  // The name that they are not called, as the user has said here.
+  const [refused, setRefused] = useState("")
   const toPencil = useRef(false)
   const row = useRef<HTMLLIElement>(null)
   const label = personLabel(person, people)
@@ -162,43 +199,46 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
     toPencil.current = false
   }, [editing])
 
-  // A second press while something runs does nothing. The buttons stay as they are, because one that is off loses the focus.
-  const setName = (next: string) => {
-    if (busy) return
-    void run(speaker, "change", async () => {
+  // It ends without a word also when the user has said no meanwhile. Whether it is saved is what the meeting says.
+  const listen = (who: number, anyway?: boolean) => run(who, "voice", async () => (await api.invoke("meetings:remember", id, who, true, anyway))?.same)
+  /** `wanted`: the voice is to be remembered under this name. With the name two people can become one, so it is that one's. */
+  const giveName = async (next: string, wanted: boolean) => {
+    let who: MeetingPerson | undefined
+    await run(speaker, wanted ? "voice" : "change", async () => {
       await api.invoke("meetings:name", id, speaker, next)
       setEditing(false)
       onGoal({ speaker, name: next || null })
+      if (wanted) who = (await api.invoke("meetings:get", id))?.people.find((p) => isNamed(p) && isSameName(p.name!, next))
     })
+    if (who && !who.remembered) await listen(who.speaker)
+  }
+
+  // A second press while something runs does nothing. The buttons stay as they are, because one that is off loses the focus.
+  // Only a name does not wait for the voice: the app gives up a voice whose person changes meanwhile, and so it listens again.
+  // It does that also when it has asked something about the voice: the user has answered with a name.
+  const setName = (next: string) => {
+    if (busy !== "change") void giveName(next, next !== "" && (busy === "voice" || same !== null))
   }
   const answer = (yes: boolean) => {
     if (busy) return
+    setRefused(yes ? "" : name ?? "")
     void run(speaker, "change", async () => {
       await api.invoke("meetings:confirm", id, speaker, yes)
       onGoal({ speaker, name: yes ? name : null })
     })
   }
-
-  // It ends without a word also when the user has said no meanwhile. Whether it is saved is what the meeting says.
-  const listen = (who: number, anyway?: boolean) => run(who, "voice", async () => (await api.invoke("meetings:remember", id, who, true, anyway))?.same)
   const setRemembered = (yes: boolean) => {
     if (!yes) void run(speaker, "change", async () => void (await api.invoke("meetings:remember", id, speaker, false)))
     else if (!busy) void listen(speaker)
   }
-  /** Before the buttons of the question go. */
-  const toBox = () => row.current?.querySelector<HTMLElement>("[data-next]")?.focus({ preventScroll: true })
-  const itIsThem = async (them: NonNullable<Told["same"]>) => {
-    toBox()
-    if (!them.nameTaken) return run(speaker, "voice", () => api.invoke("people:rename", them.id, name!, id, speaker))
-    // Somebody else is saved under the name that was entered, so this person gets the name of the voice. With that they can
-    // become one with somebody else in the meeting.
-    let who: MeetingPerson | undefined
-    await run(speaker, "voice", async () => {
-      await api.invoke("meetings:name", id, speaker, them.name)
-      onGoal({ speaker, name: them.name })
-      who = (await api.invoke("meetings:get", id))?.people.find((p) => isNamed(p) && isSameName(p.name!, them.name))
-    })
-    if (who && !who.remembered) await listen(who.speaker)
+  // Somebody else can be saved under the name that was entered. Then this person gets the name of the voice.
+  const itIsThem = (them: NonNullable<Told["same"]>) =>
+    them.nameTaken ? giveName(them.name, true) : run(speaker, "voice", () => api.invoke("people:rename", them.id, name!, id, speaker))
+
+  /** Before the pressed button goes. */
+  const leaveNews = (action: () => void) => {
+    onNext()
+    action()
   }
 
   const joins = (other: string) => becomesOneWith(people, speaker, other)
@@ -212,10 +252,7 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
       data-next={confirmed && !remember ? "" : undefined}
       title={name ? t("Change the name") : t("Somebody else")}
       aria-label={`${name ? t("Change the name") : t("Somebody else")}: ${label}`}
-      onClick={() => {
-        setEditing(true)
-        if (!busy) onSeen()
-      }}
+      onClick={() => setEditing(true)}
     >
       <Pencil className="h-3 w-3" />
     </Button>
@@ -228,7 +265,7 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
   return (
     <li ref={row} data-person={speaker} aria-label={label} className="border-t border-white/[0.06] py-0.5 first:border-t-0">
       <div className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-1.5 [@container(min-width:450px)]:grid-cols-[16px_minmax(0,1fr)_auto_236px]">
-        <Mark person={person} />
+        {error || same ? <News told={told} /> : <Mark person={person} />}
         <span className={cn("selectable truncate text-[12px]", name ? "text-white/90" : "text-white/60")} title={label}>{label}</span>
         <span className="flex h-6 items-center gap-1">
           {player && person.clips.filter((clip) => playable(clip, player.length)).map(({ from, to }, i) => {
@@ -259,7 +296,7 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
         <div className="col-span-2 col-start-2 flex h-6 min-w-0 items-center gap-1 [@container(min-width:450px)]:col-span-1 [@container(min-width:450px)]:col-start-4">
           {field ? (
             <div className="min-w-0 flex-1">
-              <NameField person={person} view={meeting} known={known} onName={setName} onLeave={editing ? leave : undefined} />
+              <NameField person={person} view={meeting} known={known} refused={refused} onName={setName} onLeave={editing ? leave : undefined} />
             </div>
           ) : !name ? (
             offered.map((other, i) => (
@@ -269,10 +306,11 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
             ))
           ) : !confirmed ? (
             <>
+              {/* First, so that it keeps its place when the text of the other one grows. */}
+              <Button variant="secondary" size="sm" className={SMALL} aria-label={`${label} ${t("No")}`} onClick={() => answer(false)}>{t("No")}</Button>
               <Button variant="secondary" size="sm" className={SMALL} aria-label={`${label} ${joins(name) ? t("Yes, the same person") : t("Yes")}`} title={joins(name) ? t("The two people with this name become one.") : undefined} onClick={() => answer(true)}>
                 {joins(name) ? t("Yes, the same person") : t("Yes")}
               </Button>
-              <Button variant="secondary" size="sm" className={SMALL} aria-label={`${label} ${t("No")}`} onClick={() => answer(false)}>{t("No")}</Button>
             </>
           ) : (
             remember && (
@@ -285,75 +323,81 @@ function Row({ meeting, person, known, player, remember, consent, told, run, onS
                   onChange={(e) => setRemembered(e.target.checked)}
                   className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-sky-500 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
                 />
-                <span className={cn("truncate", busy === "voice" && "animate-pulse")} role="status">{busy === "voice" ? t("Listening to the voice…") : t("Remember this voice")}</span>
+                <span className={cn("truncate", busy === "voice" && "animate-pulse")} role="status">{busy === "voice" ? t("Learning the voice in the recording…") : t("Remember this voice")}</span>
               </label>
             )
           )}
           {pencil}
         </div>
       </div>
-      {error && <p role="alert" className="selectable break-words pb-1 pl-[22px] text-[11px] leading-snug text-rose-300">{error}</p>}
-      {same && name && (
-        <SavedAs
-          same={same}
-          name={name}
-          joins={same.nameTaken && Boolean(joins(same.name))}
-          onThem={() => void itIsThem(same)}
-          onSomebodyElse={() => {
-            toBox()
-            void listen(speaker, true)
-          }}
-          onCancel={() => {
-            toBox()
-            onSeen()
-          }}
-        />
+      {/* Only where no voice can be remembered, so it comes at once. */}
+      {error && place === undefined && <p role="alert" className="selectable break-words pb-1 pl-[22px] text-[11px] leading-snug text-rose-300">{error}</p>}
+      {place && (error || same) && createPortal(
+        <Below
+          style={error ? "border-white/10 bg-rose-500/15 text-rose-300" : "border-amber-400/25 bg-amber-500/10 text-amber-100"}
+          onLeave={() => leaveNews(onSeen)}
+          buttons={
+            <>
+              {same && <Button variant="secondary" size="sm" className={SMALL} onClick={() => leaveNews(() => void itIsThem(same))}>{t("The same person")}</Button>}
+              {same && <Button variant="secondary" size="sm" className={SMALL} onClick={() => leaveNews(() => void listen(speaker, true))}>{t("Somebody else")}</Button>}
+              <Button variant="ghost" size="sm" className={SMALL} onClick={() => leaveNews(onSeen)}>{same ? t("Cancel") : t("Close")}</Button>
+            </>
+          }
+        >
+          {error ? `${label}: ${error}` : same && name && savedAs(same, name, Boolean(joins(same.name)))}
+        </Below>,
+        place
       )}
     </li>
   )
 }
 
-/** Certain, a guess, or nobody yet, also for those who see no colours. */
-function Mark({ person }: { person: MeetingPerson }) {
-  const [style, text] = isNamed(person)
-    ? ["bg-emerald-500/20 text-emerald-300", <Check key="is" className="h-2.5 w-2.5" />]
-    : person.name || person.offered.length ? ["bg-amber-300/15 text-amber-200", "?"] : ["bg-white/10 text-white/50", person.speaker + 1]
-  return <span aria-hidden className={cn("flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-medium tabular-nums", style)}>{text}</span>
+/** The question whether somebody is the one whose voice is saved under another name, with what a yes does. */
+function savedAs(same: NonNullable<Told["same"]>, name: string, joins: boolean): string {
+  return [
+    t("{person}: this voice is already saved as {name}.", { person: name, name: same.name }),
+    same.nameTaken ? t("If it is the same person, they get the name {name} here too.", { name: same.name }) : t("If it is the same person, they are saved as {name} from now on.", { name }),
+    same.nameTaken && joins && t("The two people with this name become one.")
+  ].filter(Boolean).join(" ")
 }
 
-/** The question whether somebody is the one whose voice is saved under another name. */
-function SavedAs({ same, name, joins, onThem, onSomebodyElse, onCancel }: { same: NonNullable<Told["same"]>; name: string; joins: boolean; onThem: () => void; onSomebodyElse: () => void; onCancel: () => void }) {
-  const first = useRef<HTMLButtonElement>(null)
-  // It comes by itself, and the user can be about to press the box above it.
-  const shown = useRef(performance.now())
-  const unlessTooSoon = (answer: () => void) => () => !tooSoon(shown.current, undefined, performance.now()) && answer()
-  useLayoutEffect(() => {
-    const [row, at] = [first.current?.closest("li"), document.activeElement]
-    row?.scrollIntoView({ block: "nearest" })
-    // It comes after some seconds, and the user can be at something else by then.
-    if (at === document.body || row?.contains(at)) first.current?.focus({ preventScroll: true })
-  }, [])
-  const question = t("This voice is already saved as {name}.", { name: same.name })
-  const then = !same.nameTaken
-    ? t("If it is the same person, they are saved as {name} from now on.", { name })
-    : [t("If it is the same person, they get the name {name} here too.", { name: same.name }), joins && t("The two people with this name become one.")].filter(Boolean).join(" ")
+const ASKS = "bg-amber-300/15 text-amber-200"
+
+function Sign({ style, children }: { style: string; children: React.ReactNode }) {
+  return <span aria-hidden className={cn("flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-medium tabular-nums", style)}>{children}</span>
+}
+
+/** The app has said something about them, which stands below the list. */
+function News({ told }: { told: Told }) {
+  return told.error ? <Sign style="bg-rose-500/20 text-rose-300">!</Sign> : <Sign style={cn(ASKS, "ring-1 ring-amber-300/60")}>?</Sign>
+}
+
+/** Certain, a guess, or nobody yet, also for those who see no colours. */
+function Mark({ person }: { person: MeetingPerson }) {
+  if (isNamed(person)) return <Sign style="bg-emerald-500/20 text-emerald-300"><Check className="h-2.5 w-2.5" /></Sign>
+  if (person.name || person.offered.length) return <Sign style={ASKS}>?</Sign>
+  return <Sign style="bg-white/10 text-white/50">{person.speaker + 1}</Sign>
+}
+
+/** What the app says about somebody, in the room below the list. */
+function Below({ style, onLeave, buttons, children }: { style: string; onLeave: () => void; buttons: React.ReactNode; children: React.ReactNode }) {
+  const text = useId()
   return (
     <div
-      role="alertdialog"
-      aria-label={`${question} ${then}`}
-      className="mb-1 rounded-md border border-amber-400/25 bg-amber-500/10 p-1.5"
+      role="group"
+      aria-labelledby={text}
+      // In a narrow window it lies over what follows.
+      className="grid min-h-full rounded-md bg-[#141416] shadow-2xl [@container(min-width:450px)]:shadow-none"
       onKeyDown={(e) => {
         if (e.key !== "Escape") return
         // Not the panel's own Escape, which would hide it.
         e.stopPropagation()
-        onCancel()
+        onLeave()
       }}
     >
-      <p className="break-words text-[11px] leading-snug text-amber-100">{question} {then}</p>
-      <div className="mt-1 flex flex-wrap justify-end gap-1">
-        <Button ref={first} variant="secondary" size="sm" className={SMALL} onClick={unlessTooSoon(onThem)}>{t("The same person")}</Button>
-        <Button variant="secondary" size="sm" className={SMALL} onClick={unlessTooSoon(onSomebodyElse)}>{t("Somebody else")}</Button>
-        <Button variant="ghost" size="sm" className={SMALL} onClick={onCancel}>{t("Cancel")}</Button>
+      <div className={cn("flex flex-col justify-center gap-x-2 gap-y-1 rounded-md border px-1.5 py-0.5 [@container(min-width:450px)]:flex-row [@container(min-width:450px)]:items-center", style)}>
+        <p id={text} className="selectable min-w-0 flex-1 break-words text-[10.5px] leading-snug">{children}</p>
+        <div className="flex shrink-0 justify-end gap-1">{buttons}</div>
       </div>
     </div>
   )

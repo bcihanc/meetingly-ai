@@ -56,8 +56,9 @@ export const Transcript = memo(
       if (!now) return
       setAsked(null)
       const next = buttonOf(lineOf(lines, now.place))
-      // A new person has made the list above longer. Only some web views hold what is read in its place by themselves.
-      if (next && !CSS.supports("overflow-anchor", "auto")) next.closest(".scroll")!.scrollTop += next.getBoundingClientRect().top - now.top
+      // A new person has made the list above longer. A web view that holds what is read in its place by itself does not always do
+      // it, and leaves it to the page that has done it.
+      if (next) next.closest(".scroll")!.scrollTop += next.getBoundingClientRect().top - now.top
       const focused = document.activeElement
       if (!focused || focused === document.body || focused.closest("[data-who], [role=menu]")) next?.focus({ preventScroll: true })
     }, [lines])
@@ -84,6 +85,10 @@ export const Transcript = memo(
     }
 
     const menu = lines.find((line) => line.n === asked && gives(line))
+    // It does not come back by itself, for example when the people have been found again.
+    useLayoutEffect(() => {
+      if (asked !== null && !menu) setAsked(null)
+    })
     return lines.flatMap((line, i) => [
       <div
         key={line.n}
@@ -119,7 +124,8 @@ export const Transcript = memo(
             aria-expanded={line.n === asked}
             onClick={(e) => {
               e.stopPropagation()
-              setAsked(line.n === asked ? null : line.n)
+              // The second half of a double click would close it again.
+              if (e.detail < 2) setAsked(line.n === asked ? null : line.n)
             }}
             className={cn(
               "absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded text-white/60 opacity-0 hover:bg-white/15 hover:text-white focus:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 group-hover/line:opacity-100",

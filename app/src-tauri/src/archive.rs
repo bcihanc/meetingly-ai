@@ -7,12 +7,13 @@ use crate::meetings::{Meeting, Person, Segment};
 use crate::owners::as_read;
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
-use crate::speakers::{has_speakers, is_same_name, label, who, Reader, Who};
+use crate::speakers::{folded, has_speakers, label, who, Reader, Who};
 use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 /// Longest transcript line, in characters.
@@ -255,26 +256,21 @@ pub fn item(m: &Meeting) -> Value {
     })
 }
 
-/// The names in the report that nobody in the meeting certainly has now: a guess, and also a name that the user has taken
-/// away or changed since. Only a new report is without them.
+/// The names in the report that nobody in the meeting certainly has now, each once: a guess, and also a name that the user
+/// has taken away or changed since.
 pub fn open_names(m: &Meeting) -> Vec<&str> {
     // As the request had them, and so the report.
-    let certain: Vec<String> = m.people.iter().filter(|p| p.confirmed).map(|p| label(m, Who::Named(p.speaker), Reader::Model).text).collect();
+    let mut known: HashSet<String> = m.people.iter().filter(|p| p.confirmed).map(|p| folded(&label(m, Who::Named(p.speaker), Reader::Model).text)).collect();
     let in_report = m.reported.iter().filter(|_| has_report(m)).flat_map(|reported| &reported.names);
-    in_report.filter(|name| !certain.iter().any(|known| is_same_name(known, name))).map(String::as_str).collect()
+    in_report.filter(|name| known.insert(folded(name))).map(String::as_str).collect()
 }
 
 /// The names that the user has confirmed in these meetings, each once, that of the newest meeting first.
 pub fn names_given(all: &[Meeting]) -> Vec<&str> {
     let mut newest: Vec<&Meeting> = all.iter().collect();
     newest.sort_by(|a, b| b.start_time.total_cmp(&a.start_time));
-    let mut names: Vec<&str> = vec![];
-    for name in newest.into_iter().flat_map(|m| &m.people).filter(|p| p.confirmed).filter_map(|p| p.name.as_deref()) {
-        if !names.iter().any(|known| is_same_name(known, name)) {
-            names.push(name);
-        }
-    }
-    names
+    let mut known = HashSet::new();
+    newest.into_iter().flat_map(|m| &m.people).filter(|p| p.confirmed).filter_map(|p| p.name.as_deref()).filter(|name| known.insert(folded(name))).collect()
 }
 
 /// Whether the transcript says something else by now than the one that the report was written from, or a guest whom it knows
@@ -290,10 +286,9 @@ fn report_outdated(m: &Meeting) -> bool {
         return m.people.len() > 1 || without_guess.people.iter().any(|p| p.name.is_some());
     };
     let is_in_it = |m: &Meeting| reported.print == print_of(m.text(Reader::Model).as_bytes());
-    let mut names = meeting_event::names_for_the_report(m);
-    names.extend(m.people.iter().filter_map(|p| p.name.clone()));
-    let is_there = |guest: &String| names.iter().any(|name| is_same_name(name, guest));
-    !(is_in_it(m) || is_in_it(&without_guess)) || !reported.guests.iter().all(is_there)
+    let guests = meeting_event::names_for_the_report(m);
+    let names: HashSet<String> = guests.iter().chain(m.people.iter().filter_map(|p| p.name.as_ref())).map(|name| folded(name)).collect();
+    !(is_in_it(m) || is_in_it(&without_guess)) || !reported.guests.iter().all(|guest| names.contains(&folded(guest)))
 }
 
 /// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, the people on the other
@@ -670,6 +665,9 @@ pub(crate) mod tests {
         let gone = Meeting { people: vec![m.people[1].clone()], ..m.clone() };
         assert_eq!(told(&gone), json!(["Ayşe"]), "all lines went to somebody else");
         assert_eq!(told(&Meeting { summary: None, ..m.clone() }), json!([]));
+        // Two voices that are taken for the same person.
+        let two = Meeting { reported: Some(reported(&m, &["Ayşe", "Elif", "ayşe"])), ..m.clone() };
+        assert_eq!(told(&two), json!(["Ayşe", "Elif"]), "each name once");
         // The request has a name without the signs that could end a quotation, and so has the report.
         m.people[0] = Person { name: Some("Ayşe \"Ayş\" Işık".into()), confirmed: true, ..Default::default() };
         m.reported = Some(reported(&m, &["Ayşe Ayş Işık"]));
