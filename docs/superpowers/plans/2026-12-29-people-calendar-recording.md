@@ -298,7 +298,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 - Windows and Linux were not compiled. There a text file moves in a way of its own (`disk.rs`: `MoveFileExW` on Windows, `renameat_with` on Linux), which was never built or run. `rust-builds.yml` is the first to do it, at the next push to `main`.
 - Intel Macs, macOS 14 and 15, a Mac with 8 GB, two screens.
-- The words of macOS in Turkish: they are in the bundle, and `Bundle` picks them for a Turkish user, but nobody has seen macOS ask.
+- The words of macOS in Turkish: `Bundle` picks them for a Turkish user, but nobody has seen macOS ask. The one for the Documents folder came after the bundle that was looked into, and the one for the calendar was changed after it.
 - In a signed build: the PDF's process, the dialog in front of the window and hidden in stealth mode, Apple Mail and Outlook with a long draft.
 
 **A real model** (to be replaced by the results in `docs/turkish-model.md`)
@@ -313,7 +313,6 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 **Interface**
 
 - No screen reader has read the new parts.
-- Two Turkish texts got their last wording after the last look at the preview: "Kayıt uyarısını kopyala" and the one that leads to "Dosyalar ve Klasörler". Both are shorter than others that fit in the same places.
 - A full disk while a picture is written, and a drive with Documents that goes away.
 
 ## Known gaps
@@ -324,7 +323,9 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - Somebody who says less than 3 percent and less than 10 s stays "Karşı taraf".
 - Core ML ended the worker once in about 550 recordings, for no known reason. It is asked once more.
 - The first person saved during a meeting is recognised from the next start of the engine.
-- A person who loses all lines after being remembered stays saved until "Unut".
+- The first meetings have no people while the model for it is on its way. With recordings kept they get them once it is there, and with recordings off never.
+- A murmur in the background can count as one more person.
+- With headphones, while both speak, about 1 of the user's words in 100 more is wrong, because the other side is taken out of the microphone all the same (`docs/echo.md`).
 - When `people.json` cannot be written, a press changes the name and still answers with an error.
 - A model file that is damaged later but keeps its size is not noticed. The same holds for the speech models.
 
@@ -332,6 +333,8 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 - A call that begins more than 5 minutes after Listen has no picture without a press, also with the setting on. No line says so at that moment.
 - A private call in the same program as an unfinished meeting looks like a mute and is filmed.
+- A private FaceTime call is filmed as well when it rings before the end of the recorded call and the user presses "Kayda devam et", within 5 minutes after Listen, or within 30 s after a call shorter than 5 minutes. The session records these calls too.
+- A second call of the same program that only opens a page in the browser is asked about instead of handed on. "Kayda devam et" before the browser has the microphone can silence the question at the end of that call.
 - Two calls in one recording, when the first was shorter than 5 minutes. A change from Teams to Teams that is over within 5 minutes is not asked about.
 - The user must choose the window in Teams, Webex, Slack, WhatsApp and others, in most Google Meet calls from a calendar, and in Zoom when it changes the title of its meeting window.
 - A window that is minimized at the start gives no picture, and the button must be pressed again.
@@ -339,6 +342,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 **Calendar**
 
+- Listen within 10 minutes before the next event takes that event's title and guests, also when the user joins a call late whose own event began longer ago, because the nearer beginning decides. "Yanlış etkinlik" takes them away again.
 - A calendar that needs more than 10 s for every reading gives no event.
 - Two calendars with the same name and account can be taken for each other after a full sync. The list in Settings shows it.
 - "Yılmaz Demir, Ayşe" stays as the calendar has it, because two words before the comma can be a whole name.
@@ -347,12 +351,14 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 - The question marks go by words. On calls that their author had not read, 3 of 27 right points had one, and 64 percent of the wrong places were noticed.
 - In other languages than Turkish and English there are hardly any question marks, and "und" does not divide two people.
+- When the user is called Mehmet and the page only offers the same name for somebody else, a task "Mehmet: …" becomes the user's.
 - "Teklif: …" or "Jira: …" can pass for a person who does a task. "Siz ve bilinmeyen konuşmacı:" becomes "Siz:".
 - In the PDF and the mail "Siz" stands for the user in the labels only. In a sentence of the report it stays, and the reader can take it for themselves.
 - "Mehmet ne dedi?" right after "Ayşe ne dedi?" still gives half the room to Ayşe.
 
 **Files**
 
+- Meetings can be deleted only on a Mac with an Apple chip.
 - A meeting that was killed before its first copy (up to a minute) loses its sound too.
 - An edit of the text file that is undone while the question about deleting is open lets the file go without a word.
 - Rare errors of the disk reach the user in English, as the system words them (`disk::why`).
