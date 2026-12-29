@@ -286,7 +286,7 @@ mod tests {
         let apart = "Ays\u{327}e I\u{307}nci";
         assert_eq!(clean_name(apart).as_deref(), Some("Ayşe İnci"));
         let mut m = meeting(vec![person(0, Some("Ayşe İnci"), true), person(1, None, false)]);
-        crate::who_spoke::name(&mut m, 1, apart).unwrap();
+        crate::who_spoke::name(&mut m, 1, apart, None).unwrap();
         assert_eq!(m.people.len(), 1);
     }
 

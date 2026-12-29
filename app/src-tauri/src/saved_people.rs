@@ -1,13 +1,20 @@
-//! The people whose voices the user has chosen to remember, in people.json: a name, and what the voice is like as a mean of
-//! 256 numbers (people_worker.rs). It is sensitive personal data, so the file is sealed like the API keys (secret_box.rs).
-//! Nobody else's voice comes in here. A log line has neither a name nor a number of it.
+//! The people whose voices the user has chosen to remember, in people.json: a name, and for each of the last ten meetings what
+//! the voice was like in it, as 256 numbers (people_worker.rs). It is sensitive personal data, so the file is sealed like the
+//! API keys (secret_box.rs). Nobody else's voice comes in here. A log line has neither a name nor a number of it.
+//!
+//! The meetings are kept apart, so that one can never count twice and can be taken off again: a voice that the user has
+//! confirmed by mistake is of somebody who never agreed. A voice is compared with the mean of the prints.
+//!
+//! Event: "changed", when somebody can have come, gone or got another name.
 //!
 //! A file that is no JSON any more is set aside, as disk.rs does it. One that is whole and cannot be opened, because it comes
 //! from another computer or its key is gone, stays where it is: `problem` says so, nobody is recognised, and nothing is
 //! written until the user forgets all of them.
 
+use crate::asr_model::PEOPLE_MODEL;
 use crate::chat::new_id;
 use crate::disk::{self, JsonFile};
+use crate::events::Events;
 use crate::i18n::{lower, t, tv};
 use crate::meetings::now_ms;
 use crate::people_worker::alike;
@@ -29,32 +36,84 @@ pub struct Limits {
 pub const AFTER_A_MEETING: Limits = Limits { least: 0.65, lead: 0.0 };
 /// For one sentence.
 pub const LIVE: Limits = Limits { least: 0.55, lead: 0.1 };
+/// Two voices under the same name that are less alike than this are two people.
+const SAME_NAME: f32 = 0.55;
 const MOST_PEOPLE: usize = 200;
+const MOST_PRINTS: usize = 10;
+/// How long a print is.
+const NUMBERS: usize = 256;
+
+/// What a voice was like in one meeting.
+#[derive(Serialize, Deserialize, Clone)]
+struct Print {
+    meeting: String,
+    /// Prints of two models have nothing to do with each other.
+    model: String,
+    numbers: Vec<f32>,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SavedPerson {
     pub id: String,
     pub name: String,
-    /// From how many meetings the voice is.
-    pub meetings: u32,
     /// When it was saved first, in ms since 1970.
     pub since: f64,
-    /// The mean of its prints. Each of those has the length 1, and their mean is a little shorter.
-    print: Vec<f32>,
+    /// One for each meeting, the newest last.
+    prints: Vec<Print>,
 }
 
 impl SavedPerson {
-    /// As `alike`: 1 for the same voice.
-    fn is_like(&self, print: &[f32]) -> f32 {
-        alike(&self.print, print) / alike(&self.print, &self.print).sqrt().max(f32::MIN_POSITIVE)
+    /// From how many meetings the voice is.
+    pub fn meetings(&self) -> usize {
+        self.prints.len()
     }
 
-    /// Takes the voice of one more meeting into the mean.
-    fn hear(&mut self, print: &[f32]) {
-        let before = self.meetings as f32;
-        self.meetings += 1;
-        self.print.iter_mut().zip(print).for_each(|(mean, new)| *mean = (*mean * before + new) / (before + 1.0));
+    /// As `alike`, with the mean of the prints: 1 for the same voice. None when no print can be compared.
+    fn is_like(&self, print: &[f32]) -> Option<f32> {
+        let mut sum = [0.0; NUMBERS];
+        for heard in self.prints.iter().filter(|heard| heard.model == PEOPLE_MODEL.folder) {
+            sum.iter_mut().zip(&heard.numbers).for_each(|(sum, x)| *sum += x);
+        }
+        // The mean of several is shorter than a print, which makes nobody less alike.
+        let length = alike(&sum, &sum).sqrt();
+        (is_print(print) && length > 0.0).then(|| alike(&sum, print) / length)
     }
+
+    /// The voice in one more meeting, or in the same one once more.
+    fn hear(&mut self, meeting: &str, numbers: Vec<f32>) {
+        self.prints.retain(|heard| heard.meeting != meeting);
+        self.prints.push(Print { meeting: meeting.into(), model: PEOPLE_MODEL.folder.into(), numbers });
+        self.prints.drain(..self.prints.len().saturating_sub(MOST_PRINTS));
+    }
+}
+
+/// Somebody who is saved under another name, and whose voice is so much alike that it can be theirs.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Same {
+    pub id: String,
+    pub name: String,
+}
+
+pub enum Remembered {
+    /// Under this id.
+    Saved(String),
+    /// Nothing is saved yet. The user has to say whether it is them.
+    Same(Same),
+}
+
+fn is_print(numbers: &[f32]) -> bool {
+    let length = alike(numbers, numbers);
+    numbers.len() == NUMBERS && length > 0.0 && length.is_finite()
+}
+
+/// One with a number that is none would cost the whole file: JSON cannot have it.
+fn checked(print: Vec<f32>) -> Result<Vec<f32>, String> {
+    if is_print(&print) { Ok(print) } else { Err(t("The voice could not be heard in the recording.")) }
+}
+
+/// Whoever has this name, with or without the marks of its letters.
+fn named<'a>(people: &'a mut [SavedPerson], name: &str) -> Option<&'a mut SavedPerson> {
+    people.iter_mut().find(|p| is_same_person(&p.name, name))
 }
 
 /// Whose voice it is.
@@ -66,7 +125,7 @@ pub enum Match<'a> {
 }
 
 pub fn best<'a>(people: &'a [SavedPerson], print: &[f32], limits: Limits) -> Match<'a> {
-    let mut all: Vec<_> = people.iter().map(|person| (person.is_like(print), person)).collect();
+    let mut all: Vec<_> = people.iter().filter_map(|person| Some((person.is_like(print)?, person))).collect();
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let reached = all.iter().take_while(|(like, _)| *like >= limits.least).count();
     match all[..] {
@@ -78,7 +137,7 @@ pub fn best<'a>(people: &'a [SavedPerson], print: &[f32], limits: Limits) -> Mat
 }
 
 /// Whether two names are the same but for capital letters and the marks of letters: "Ayse" is typed for "Ayşe".
-fn is_same_person(a: &str, b: &str) -> bool {
+pub fn is_same_person(a: &str, b: &str) -> bool {
     let plain = |name: &str| lower(name).nfd().filter(|c| !is_combining_mark(*c)).map(|c| if c == 'ı' { 'i' } else { c }).collect::<String>();
     plain(a) == plain(b)
 }
@@ -110,17 +169,32 @@ pub struct SavedPeople {
     path: PathBuf,
     safe: Safe,
     kept: Mutex<Kept>,
+    /// Those of `kept` when they are open, for a session that cannot wait until the user has answered the keychain.
+    now: Mutex<Arc<Vec<SavedPerson>>>,
+    pub events: Events,
 }
 
 impl SavedPeople {
     pub fn new(path: PathBuf, safe: Safe) -> SavedPeople {
         let mut file = JsonFile::new(path.clone());
         let voices = file.read::<Stored>().map_or_else(|| Voices::Open(Default::default()), |stored| Voices::Sealed(stored.sealed));
-        SavedPeople { path, safe, kept: Mutex::new(Kept { file, voices }) }
+        SavedPeople { path, safe, kept: Mutex::new(Kept { file, voices }), now: Default::default(), events: Default::default() }
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(&self, kept: &mut Kept, people: Arc<Vec<SavedPerson>>) {
+        *self.now.lock().unwrap() = people.clone();
+        kept.voices = Voices::Open(people);
+    }
+
+    /// Tells it afterwards, when nobody has to wait for the file any more.
+    fn change<T>(&self, change: impl FnOnce(&mut Kept) -> Result<T, String>) -> Result<T, String> {
+        let result = change(&mut self.kept());
+        self.events.emit("changed", &Value::Null);
+        result
     }
 
     /// Where the file went when it could not be read, for the one time that the user is told.
@@ -147,7 +221,7 @@ impl SavedPeople {
         match people {
             Ok(people) => {
                 let people = Arc::new(people);
-                kept.voices = Voices::Open(people.clone());
+                self.open(kept, people.clone());
                 Ok(people)
             }
             Err(e) => {
@@ -168,19 +242,24 @@ impl SavedPeople {
             t("The voice could not be saved, because the system’s keychain is not available.")
         })?;
         kept.file.write(&Stored { sealed }).map_err(|why| format!("{} {why}", t("The saved voices could not be changed.")))?;
-        kept.voices = Voices::Open(Arc::new(people));
+        self.open(kept, Arc::new(people));
         Ok(())
     }
 
     fn delete(&self, kept: &mut Kept) -> Result<(), String> {
         kept.file.delete().map_err(not_changed)?;
-        kept.voices = Voices::Open(Default::default());
+        self.open(kept, Default::default());
         Ok(())
     }
 
     /// Everybody, to compare a voice with. Nobody when they cannot be opened.
     pub fn all(&self) -> Arc<Vec<SavedPerson>> {
         self.opened(&mut self.kept(), false).unwrap_or_default()
+    }
+
+    /// The name of somebody who is saved now, once `all` has opened them. It never waits.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        self.now.lock().unwrap().iter().find(|p| p.id == id).map(|p| p.name.clone())
     }
 
     /// Why nobody is recognised, when they could not be opened.
@@ -191,50 +270,128 @@ impl SavedPeople {
     /// For the page, the first one saved first. An error is a line for the user, like every other one here.
     pub fn list(&self) -> Result<Value, String> {
         let people = self.opened(&mut self.kept(), true)?;
-        Ok(people.iter().map(|p| json!({ "id": p.id, "name": p.name, "meetings": p.meetings, "since": p.since })).collect())
+        Ok(people.iter().map(|p| json!({ "id": p.id, "name": p.name, "meetings": p.meetings(), "since": p.since })).collect())
     }
 
-    /// Saves a voice under a name. Somebody who has this name already is the same person. Gives their id.
-    pub fn remember(&self, name: &str, print: Vec<f32>) -> Result<String, String> {
+    /// Saves a voice under a name. Somebody who has this name already is the same person, unless the voice is clearly another
+    /// one. A voice like that of somebody under another name is only saved `anyway`.
+    pub fn remember(&self, name: &str, meeting: &str, print: Vec<f32>, anyway: bool) -> Result<Remembered, String> {
         let name = clean_name(name).ok_or_else(|| t("Enter a name first."))?;
-        let mut kept = self.kept();
-        let mut people = self.opened(&mut kept, true)?.to_vec();
-        if let Some(person) = people.iter_mut().find(|p| is_same_person(&p.name, &name)) {
-            person.hear(&print);
+        let print = checked(print)?;
+        self.change(|kept| {
+            let mut people = self.opened(kept, true)?.to_vec();
+            if let Some(person) = named(&mut people, &name) {
+                if person.is_like(&print).is_some_and(|like| like < SAME_NAME) {
+                    return Err(t("This name is saved with another voice. Enter a fuller name, with the surname for example."));
+                }
+                person.hear(meeting, print);
+                person.name = name;
+                let id = person.id.clone();
+                return self.store(kept, people).map(|_| Remembered::Saved(id));
+            }
+            let alike = people.iter().filter_map(|p| Some((p.is_like(&print)?, p))).max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, person)) = alike.filter(|(like, _)| !anyway && *like >= AFTER_A_MEETING.least) {
+                return Ok(Remembered::Same(Same { id: person.id.clone(), name: person.name.clone() }));
+            }
+            if people.len() >= MOST_PEOPLE {
+                return Err(tv("{n} voices are saved, and there is no room for more. Forget one in Settings first.", &[("n", MOST_PEOPLE.to_string())]));
+            }
+            let mut person = SavedPerson { id: new_id(), name, since: now_ms(), prints: vec![] };
+            person.hear(meeting, print);
             let id = person.id.clone();
-            return self.store(&mut kept, people).map(|_| id);
-        }
-        if people.len() >= MOST_PEOPLE {
-            return Err(tv("{n} voices are saved, and there is no room for more. Forget one in Settings first.", &[("n", MOST_PEOPLE.to_string())]));
-        }
-        let id = new_id();
-        people.push(SavedPerson { id: id.clone(), name, meetings: 1, since: now_ms(), print });
-        self.store(&mut kept, people).map(|_| id)
+            people.push(person);
+            self.store(kept, people).map(|_| Remembered::Saved(id))
+        })
     }
 
-    /// The voice of one more meeting. Nothing when this person was forgotten.
-    pub fn add(&self, id: &str, print: &[f32]) -> Result<(), String> {
-        let mut kept = self.kept();
-        let mut people = self.opened(&mut kept, false)?.to_vec();
-        let Some(person) = people.iter_mut().find(|p| p.id == id) else { return Ok(()) };
-        person.hear(print);
-        self.store(&mut kept, people)
+    /// The voice of somebody who is saved, in this meeting. Nothing when they were forgotten.
+    pub fn add(&self, id: &str, meeting: &str, print: Vec<f32>) -> Result<(), String> {
+        let print = checked(print)?;
+        self.change(|kept| {
+            let mut people = self.opened(kept, false)?.to_vec();
+            let Some(person) = people.iter_mut().find(|p| p.id == id) else { return Ok(()) };
+            person.hear(meeting, print);
+            self.store(kept, people)
+        })
     }
 
-    /// Nothing of this voice is on the disk after that.
-    pub fn forget(&self, id: &str) -> Result<(), String> {
-        let mut kept = self.kept();
-        let people = self.opened(&mut kept, true)?;
-        if people.iter().any(|p| p.id == id) {
-            self.store(&mut kept, people.iter().filter(|p| p.id != id).cloned().collect())?;
-        }
+    /// Another name for somebody, and with `heard` their voice in one more meeting.
+    pub fn rename(&self, id: &str, name: &str, heard: Option<(&str, Vec<f32>)>) -> Result<(), String> {
+        let name = clean_name(name).ok_or_else(|| t("Enter a name first."))?;
+        let heard = heard.map(|(meeting, print)| Ok::<_, String>((meeting, checked(print)?))).transpose()?;
+        self.change(|kept| {
+            let mut people = self.opened(kept, true)?.to_vec();
+            if named(&mut people, &name).is_some_and(|other| other.id != id) {
+                return Err(t("Somebody else is saved under this name."));
+            }
+            let person = people.iter_mut().find(|p| p.id == id).ok_or_else(|| t("This person has changed in the meantime. Try again."))?;
+            person.name = name;
+            if let Some((meeting, print)) = heard {
+                person.hear(meeting, print);
+            }
+            self.store(kept, people)
+        })
+    }
+
+    /// Takes the voice of one meeting off. With the last one the person goes.
+    pub fn take_back(&self, id: &str, meeting: &str) -> Result<(), String> {
+        self.change(|kept| {
+            let people = self.opened(kept, true)?.to_vec();
+            self.without(kept, people, id, meeting)
+        })
+    }
+
+    fn without(&self, kept: &mut Kept, mut people: Vec<SavedPerson>, id: &str, meeting: &str) -> Result<(), String> {
+        let is_it = |heard: &Print| heard.meeting == meeting;
+        let Some(person) = people.iter_mut().find(|p| p.id == id && p.prints.iter().any(is_it)) else { return Ok(()) };
+        person.prints.retain(|heard| !is_it(heard));
+        people.retain(|p| !p.prints.is_empty());
+        self.store(kept, people)?;
         // One that was damaged once can still have it.
         kept.file.delete_copies().map_err(not_changed)
     }
 
+    /// The user has changed a name in a meeting, from `before`, of somebody who is linked to this saved person. Says whether
+    /// it is still the same person. With `is_theirs` the print of this meeting is of that voice.
+    pub fn follow(&self, id: &str, meeting: &str, is_theirs: bool, before: Option<&str>, name: Option<&str>) -> Result<bool, String> {
+        let is_as_before = before.zip(name).is_some_and(|(before, name)| is_same_person(before, name));
+        self.change(|kept| {
+            // While they are locked nothing can change here, and the user can mend the name all the same.
+            let Ok(people) = self.opened(kept, false) else { return Ok(is_as_before) };
+            let mut people = people.to_vec();
+            let Some(person) = people.iter().find(|p| p.id == id) else { return Ok(false) };
+            let is_from_here_alone = is_theirs && person.prints.iter().all(|heard| heard.meeting == meeting);
+            let is_their_name = |name| is_same_person(&person.name, name);
+            let is_free = |name| !people.iter().any(|p| is_same_person(&p.name, name));
+            match name {
+                Some(name) if person.name == name => Ok(true),
+                Some(name) if is_their_name(name) || (!is_as_before && is_from_here_alone && is_free(name)) => {
+                    people.iter_mut().filter(|p| p.id == id).for_each(|p| p.name = name.into());
+                    self.store(kept, people).map(|_| true)
+                }
+                // They have got a fuller name since.
+                Some(_) if is_as_before => Ok(true),
+                _ if is_theirs => self.without(kept, people, id, meeting).map(|_| false),
+                _ => Ok(false),
+            }
+        })
+    }
+
+    /// Nothing of this voice is on the disk after that.
+    pub fn forget(&self, id: &str) -> Result<(), String> {
+        self.change(|kept| {
+            let people = self.opened(kept, true)?;
+            if people.iter().any(|p| p.id == id) {
+                self.store(kept, people.iter().filter(|p| p.id != id).cloned().collect())?;
+            }
+            // One that was damaged once can still have it.
+            kept.file.delete_copies().map_err(not_changed)
+        })
+    }
+
     /// Also when they cannot be opened.
     pub fn forget_all(&self) -> Result<(), String> {
-        self.delete(&mut self.kept())
+        self.change(|kept| self.delete(kept))
     }
 }
 
@@ -252,7 +409,22 @@ pub(crate) mod tests {
 
     /// A voice of length 1 that is so much like `voice(1.0)`.
     pub(crate) fn voice(like: f32) -> Vec<f32> {
-        vec![like, (1.0 - like * like).sqrt()]
+        let mut print = vec![0.0; NUMBERS];
+        (print[0], print[1]) = (like, (1.0 - like * like).sqrt());
+        print
+    }
+
+    impl SavedPeople {
+        /// One more meeting with this voice, whoever else is like it.
+        pub(crate) fn save(&self, name: &str, print: Vec<f32>) -> Result<String, String> {
+            self.save_from(&new_id(), name, print)
+        }
+        pub(crate) fn save_from(&self, meeting: &str, name: &str, print: Vec<f32>) -> Result<String, String> {
+            match self.remember(name, meeting, print, true)? {
+                Remembered::Saved(id) => Ok(id),
+                Remembered::Same(same) => panic!("{same:?}"),
+            }
+        }
     }
 
     fn people_in(dir: &Path) -> SavedPeople {
@@ -260,11 +432,22 @@ pub(crate) mod tests {
     }
 
     fn someone(name: &str, print: Vec<f32>) -> SavedPerson {
-        SavedPerson { print, ..saved_person(name, name) }
+        let mut person = SavedPerson { id: name.into(), name: name.into(), since: 0.0, prints: vec![] };
+        person.hear("m", print);
+        person
     }
 
     pub(crate) fn saved_person(id: &str, name: &str) -> SavedPerson {
-        SavedPerson { id: id.into(), name: name.into(), meetings: 1, since: 0.0, print: voice(1.0) }
+        SavedPerson { id: id.into(), ..someone(name, voice(1.0)) }
+    }
+
+    /// (name, the meetings that the voice is from) of everybody.
+    fn everybody(people: &SavedPeople) -> Vec<(String, Vec<String>)> {
+        people.all().iter().map(|p| (p.name.clone(), p.prints.iter().map(|print| print.meeting.clone()).collect())).collect()
+    }
+
+    fn is(name: &str, meetings: &[&str]) -> (String, Vec<String>) {
+        (name.into(), meetings.iter().map(|m| m.to_string()).collect())
     }
 
     fn names(found: Match) -> Vec<String> {
@@ -304,50 +487,208 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_more_meeting_counts_as_much_as_each_one_before() {
+    fn each_meeting_counts_once_and_the_ten_newest_make_the_voice() {
         let dir = test_dir("saved");
         let people = people_in(&dir);
-        let id = people.remember("Ayşe", voice(1.0)).unwrap();
-        people.add(&id, &voice(1.0)).unwrap();
-        people.add(&id, &voice(0.0)).unwrap();
-        let ayse = people.all()[0].clone();
-        assert_eq!((ayse.meetings, ayse.print.iter().map(|x| (x * 3.0).round()).collect::<Vec<_>>()), (3, vec![2.0, 1.0]));
-        // The mean is shorter than a print, and that makes nobody less alike.
-        let same = SavedPerson { print: vec![0.2, 0.1], ..ayse.clone() };
-        let print = voice(0.9);
-        assert!((ayse.is_like(&print) - same.is_like(&print)).abs() < 1e-6 && ayse.is_like(&print) > 0.99);
+        let id = people.save_from("m0", "Ayşe", voice(1.0)).unwrap();
+        people.add(&id, "m1", voice(1.0)).unwrap();
+        people.add(&id, "m2", voice(0.0)).unwrap();
+        // The mean is (2/3, 1/3), and that it is shorter than a print makes nobody less alike.
+        let like = |print: Vec<f32>| people.all()[0].is_like(&print).unwrap();
+        assert!((like(voice(1.0)) - 2.0 / 5.0f32.sqrt()).abs() < 1e-5 && (like(voice(0.0)) - 1.0 / 5.0f32.sqrt()).abs() < 1e-5);
+        assert_eq!(everybody(&people), [is("Ayşe", &["m0", "m1", "m2"])]);
+
+        // Once more from the same meeting: the new print takes the place of the old one, by both ways.
+        people.add(&id, "m2", voice(1.0)).unwrap();
+        assert!((like(voice(1.0)) - 1.0).abs() < 1e-5);
+        assert_eq!(people.save_from("m0", "Ayşe", voice(1.0)).unwrap(), id);
+        assert_eq!(everybody(&people), [is("Ayşe", &["m1", "m2", "m0"])]);
+
+        for n in 3..11 {
+            people.add(&id, &format!("m{n}"), voice(1.0)).unwrap();
+        }
+        assert_eq!((people.all()[0].meetings(), everybody(&people)[0].1[0].as_str()), (10, "m2"), "the oldest one goes");
         // Whoever was forgotten meanwhile does not come back.
         people.forget(&id).unwrap();
-        people.add(&id, &voice(1.0)).unwrap();
+        people.add(&id, "m1", voice(1.0)).unwrap();
         assert!(people.all().is_empty());
+    }
+
+    #[test]
+    fn a_print_of_another_model_is_neither_compared_nor_mixed_in() {
+        let mut ayse = someone("Ayşe", voice(1.0));
+        ayse.prints[0].model = "speakrs-of-last-year".into();
+        let old = ayse.clone();
+        assert!(names(best(&[old.clone()], &voice(1.0), LIVE)).is_empty() && names(best(&[old.clone()], &voice(1.0), AFTER_A_MEETING)).is_empty());
+        // It does not count against somebody else either, and a print of today is enough.
+        assert_eq!(names(best(&[old.clone(), someone("Elif", voice(0.9))], &voice(1.0), LIVE)), ["Elif"]);
+        ayse.hear("today", voice(0.0));
+        assert_eq!((ayse.is_like(&voice(0.0)), ayse.meetings()), (Some(1.0), 2));
+
+        // The file says of each print which model it is from.
+        let people = people_in(&test_dir("saved"));
+        people.save("Ayşe", voice(1.0)).unwrap();
+        assert_eq!(people.all()[0].prints[0].model, PEOPLE_MODEL.folder);
+        // With such a print alone nobody can say whether the voice is another one, so the name decides.
+        people.store(&mut people.kept(), vec![old]).unwrap();
+        people.save_from("new", "Ayşe", voice(-1.0)).unwrap();
+        assert_eq!(everybody(&people), [is("Ayşe", &["m", "new"])]);
+    }
+
+    #[test]
+    fn what_is_no_print_is_refused() {
+        let people = people_in(&test_dir("saved"));
+        let id = people.save_from("m", "Ayşe", voice(1.0)).unwrap();
+        let with = |x: f32| [vec![x], voice(1.0)[1..].to_vec()].concat();
+        for print in [with(f32::NAN), with(f32::INFINITY), voice(1.0)[..192].to_vec(), vec![0.0; 256], vec![]] {
+            assert!(people.remember("Ayşe", "x", print.clone(), true).is_err() && people.remember("Elif", "x", print.clone(), true).is_err());
+            assert!(people.add(&id, "x", print.clone()).is_err() && people.rename(&id, "Elif", Some(("x", print.clone()))).is_err());
+            assert!(names(best(&people.all(), &print, AFTER_A_MEETING)).is_empty());
+        }
+        assert_eq!(everybody(&people), [is("Ayşe", &["m"])]);
     }
 
     #[test]
     fn a_name_that_is_saved_already_is_the_same_person() {
         let people = people_in(&test_dir("saved"));
-        let id = people.remember(" Ayşe:  Işık", voice(1.0)).unwrap();
-        for typed in ["ayşe ışık", "AYŞE IŞIK", "Ayse Isik", "Ays\u{327}e Işık"] {
-            assert_eq!(people.remember(typed, voice(1.0)).unwrap(), id, "{typed}");
+        let id = people.save(" Ayşe:  Işık", voice(1.0)).unwrap();
+        for typed in ["ayşe ışık", "AYŞE IŞIK", "Ays\u{327}e Işık", "Ayse Isik"] {
+            assert_eq!(people.save(typed, voice(1.0)).unwrap(), id, "{typed}");
         }
-        assert_ne!(people.remember("Ayşe", voice(1.0)).unwrap(), id);
+        assert_ne!(people.save("Ayşe", voice(1.0)).unwrap(), id);
         let list = people.list().unwrap();
         let told: Vec<_> = list.as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["meetings"].as_u64().unwrap())).collect();
-        assert_eq!(told, [("Ayşe Işık", 5), ("Ayşe", 1)]);
+        assert_eq!(told, [("Ayse Isik", 5), ("Ayşe", 1)], "as the user has written it last");
         assert_eq!(list[0].as_object().unwrap().keys().collect::<Vec<_>>(), ["id", "meetings", "name", "since"], "and nothing of the voice");
-        assert!(people.remember(" : ", voice(1.0)).is_err());
+        assert!(people.save(" : ", voice(1.0)).is_err());
+    }
+
+    #[test]
+    fn a_saved_name_with_a_clearly_different_voice_is_another_person() {
+        let people = people_in(&test_dir("saved"));
+        people.save_from("m", "Ayşe", voice(1.0)).unwrap();
+        for anyway in [false, true] {
+            let why = people.remember("Ayse", "n", voice(0.54), anyway).map(drop).unwrap_err();
+            assert_eq!(why, "This name is saved with another voice. Enter a fuller name, with the surname for example.");
+        }
+        assert_eq!(everybody(&people), [is("Ayşe", &["m"])]);
+        people.save_from("n", "Ayşe", voice(0.56)).unwrap();
+        assert_eq!(everybody(&people), [is("Ayşe", &["m", "n"])]);
+        // Two people of one meeting: the second one does not take the place of the first.
+        assert!(people.save_from("m", "Ayse", voice(-1.0)).is_err());
+        assert_eq!(everybody(&people), [is("Ayşe", &["m", "n"])]);
+    }
+
+    #[test]
+    fn a_voice_that_is_saved_under_another_name_is_asked_about_first() {
+        let people = people_in(&test_dir("saved"));
+        let ayse = people.save_from("m", "Ayşe", voice(1.0)).unwrap();
+        people.save_from("m", "Elif", voice(0.7)).unwrap();
+        let asked = |name: &str, like: f32, anyway| match people.remember(name, "n", voice(like), anyway).unwrap() {
+            Remembered::Same(same) => Some(same),
+            Remembered::Saved(_) => None,
+        };
+        assert_eq!(asked("Zeynep", 0.95, false), Some(Same { id: ayse.clone(), name: "Ayşe".into() }), "the one who is most alike");
+        assert_eq!(everybody(&people), [is("Ayşe", &["m"]), is("Elif", &["m"])], "and nothing is saved yet");
+
+        // It is her, under another name.
+        people.rename(&ayse, " Ayşe:  Işık", Some(("n", voice(0.95)))).unwrap();
+        assert_eq!(everybody(&people), [is("Ayşe Işık", &["m", "n"]), is("Elif", &["m"])]);
+        people.rename(&ayse, "AYŞE IŞIK", None).unwrap();
+        assert_eq!(people.rename(&ayse, "elif", None), Err("Somebody else is saved under this name.".into()));
+        assert!(people.rename(&ayse, " ", None).is_err() && people.rename("nobody", "Can", None).is_err());
+        assert_eq!(everybody(&people), [is("AYŞE IŞIK", &["m", "n"]), is("Elif", &["m"])]);
+        // It is somebody else.
+        assert_eq!(asked("Zeynep", 0.95, true), None);
+        assert_eq!(everybody(&people)[2], is("Zeynep", &["n"]));
+        assert_eq!(asked("Can", -0.9, false), None, "nobody has a voice like that");
+    }
+
+    #[test]
+    fn one_meeting_is_taken_off_a_voice_and_with_the_last_one_the_person_goes() {
+        let dir = test_dir("saved");
+        let people = people_in(&dir);
+        let id = people.save_from("m", "Ayşe", voice(1.0)).unwrap();
+        people.add(&id, "n", voice(0.0)).unwrap();
+        let copy = dir.join("people.json.damaged-2026-12-28-101500");
+        std::fs::write(&copy, std::fs::read(dir.join("people.json")).unwrap()).unwrap();
+        people.take_back(&id, "n").unwrap();
+        assert_eq!((everybody(&people), people.all()[0].is_like(&voice(1.0)), copy.exists()), (vec![is("Ayşe", &["m"])], Some(1.0), false));
+        people.take_back(&id, "n").unwrap();
+        people.take_back("nobody", "m").unwrap();
+        assert_eq!(everybody(&people_in(&dir)), [is("Ayşe", &["m"])]);
+        people.take_back(&id, "m").unwrap();
+        assert!(!people.is_anybody() && people.all().is_empty());
+    }
+
+    #[test]
+    fn a_saved_person_follows_a_mended_name_and_not_another_person() {
+        let saved = |all: &[(&str, &str)]| {
+            let people = people_in(&test_dir("saved"));
+            all.iter().for_each(|(meeting, name)| drop(people.save_from(meeting, name, voice(1.0)).unwrap()));
+            let id = people.all()[0].id.clone();
+            (people, id)
+        };
+        // Another spelling, for a guess too.
+        for is_theirs in [true, false] {
+            let (people, id) = saved(&[("m", "Ayse"), ("n", "Ayse")]);
+            assert_eq!((people.follow(&id, "m", is_theirs, Some("Ayse"), Some("Ayşe")), everybody(&people)), (Ok(true), vec![is("Ayşe", &["m", "n"])]));
+        }
+        // Another name, and the voice is from this meeting alone.
+        let (people, id) = saved(&[("m", "Ayşe"), ("n", "Elif")]);
+        assert_eq!((people.follow(&id, "m", true, Some("Ayşe"), Some("Zeynep")), everybody(&people)), (Ok(true), vec![is("Zeynep", &["m"]), is("Elif", &["n"])]));
+        // That name is somebody else's.
+        assert_eq!((people.follow(&id, "m", true, Some("Zeynep"), Some("elif")), everybody(&people)), (Ok(false), vec![is("Elif", &["n"])]));
+        // There are prints of other meetings, and only the one of this meeting goes. Also when the name is taken away.
+        for name in [Some("Zeynep"), None] {
+            let (people, id) = saved(&[("m", "Ayşe"), ("n", "Ayşe")]);
+            assert_eq!((people.follow(&id, "m", true, Some("Ayşe"), name), everybody(&people)), (Ok(false), vec![is("Ayşe", &["n"])]));
+            // A guess that was wrong has given nothing. The voice is from this meeting alone, by somebody else in it.
+            assert_eq!((people.follow(&id, "n", false, Some("Ayşe"), name), everybody(&people)), (Ok(false), vec![is("Ayşe", &["n"])]));
+        }
+        // She has got a fuller name meanwhile, and the old meeting has the old one.
+        let (people, id) = saved(&[("m", "Ayşe")]);
+        people.rename(&id, "Ayşe Işık", None).unwrap();
+        assert_eq!((people.follow(&id, "m", true, Some("Ayse"), Some("Ayşe")), everybody(&people)), (Ok(true), vec![is("Ayşe Işık", &["m"])]));
+        assert_eq!(people.follow("nobody", "m", true, Some("Ayşe"), Some("Ayşe")), Ok(false));
+    }
+
+    #[test]
+    fn a_name_can_be_mended_while_the_voices_are_locked() {
+        let dir = test_dir("saved");
+        let id = people_in(&dir).save("Ayşe", voice(1.0)).unwrap();
+        let elsewhere = SavedPeople::new(dir.join("people.json"), Safe::Key([8; 32]));
+        assert_eq!(elsewhere.follow(&id, "m", true, Some("Ayse"), Some("Ayşe")), Ok(true));
+        assert_eq!(elsewhere.follow(&id, "m", true, Some("Ayşe"), Some("Zeynep")), Ok(false));
+        assert_eq!(people_in(&dir).all().len(), 1);
+    }
+
+    #[test]
+    fn whoever_listens_knows_at_once_who_is_saved() {
+        let people = Arc::new(people_in(&test_dir("saved")));
+        let told = Arc::new(Mutex::new(vec![]));
+        let (log, me) = (told.clone(), Arc::downgrade(&people));
+        // The file is free again by then.
+        people.events.on("changed", move |_| log.lock().unwrap().push(me.upgrade().unwrap().all().iter().map(|p| p.name.clone()).collect::<Vec<_>>()));
+        let id = people.save("Ayşe", voice(1.0)).unwrap();
+        assert_eq!(people.name_of(&id).as_deref(), Some("Ayşe"));
+        people.rename(&id, "Elif", None).unwrap();
+        assert_eq!(people.name_of(&id).as_deref(), Some("Elif"));
+        people.forget(&id).unwrap();
+        assert_eq!((people.name_of(&id), told.lock().unwrap().clone()), (None, vec![vec!["Ayşe".to_string()], vec!["Elif".into()], vec![]]));
     }
 
     #[test]
     fn the_file_has_neither_a_name_nor_a_number_in_clear() {
         let dir = test_dir("saved");
         let people = people_in(&dir);
-        people.remember("Zeynep", vec![0.123_456_7; 256]).unwrap();
+        people.save("Zeynep", vec![0.123_456_7; 256]).unwrap();
         let content = std::fs::read_to_string(dir.join("people.json")).unwrap();
         assert!(!content.contains("Zeynep") && !content.contains("0.123"), "{content}");
         assert_eq!(serde_json::from_str::<serde_json::Map<_, _>>(&content).unwrap().keys().collect::<Vec<_>>(), ["sealed"]);
         // The next run has all of it.
         let next = people_in(&dir);
-        assert_eq!((next.list(), next.all()[0].print.clone()), (people.list(), vec![0.123_456_7; 256]));
+        assert_eq!((next.list(), next.all()[0].prints[0].numbers.clone()), (people.list(), vec![0.123_456_7; 256]));
     }
 
     #[test]
@@ -359,26 +700,26 @@ pub(crate) mod tests {
         let aside = people.take_set_aside().unwrap();
         assert!(aside.file_name().unwrap().to_string_lossy().starts_with("people.json.damaged-"));
         assert!(people.all().is_empty() && people.problem().is_none() && !people.is_anybody());
-        people.remember("Ayşe", voice(1.0)).unwrap();
+        people.save("Ayşe", voice(1.0)).unwrap();
         assert!(aside.exists() && people.is_anybody());
     }
 
     #[test]
     fn what_cannot_be_opened_stays_as_it_is_until_the_user_forgets_all() {
         let dir = test_dir("saved");
-        people_in(&dir).remember("Ayşe", voice(1.0)).unwrap();
+        people_in(&dir).save("Ayşe", voice(1.0)).unwrap();
         let file = dir.join("people.json");
         let sealed = std::fs::read(&file).unwrap();
         let elsewhere = SavedPeople::new(file.clone(), Safe::Key([8; 32]));
         assert_eq!((elsewhere.problem(), elsewhere.take_set_aside()), (None, None), "nobody has looked yet");
         assert!(elsewhere.all().is_empty() && elsewhere.is_anybody());
         let why = elsewhere.problem().unwrap();
-        assert_eq!([elsewhere.list().map(drop), elsewhere.remember("Mehmet", voice(1.0)).map(drop), elsewhere.forget("x"), elsewhere.add("x", &voice(1.0))].map(Result::unwrap_err), [why.clone(), why.clone(), why.clone(), why]);
+        assert_eq!([elsewhere.list().map(drop), elsewhere.save("Mehmet", voice(1.0)).map(drop), elsewhere.forget("x"), elsewhere.add("x", "m", voice(1.0)), elsewhere.rename("x", "Can", None), elsewhere.take_back("x", "m")].map(Result::unwrap_err), std::array::from_fn::<_, 6, _>(|_| why.clone()));
         assert_eq!(std::fs::read(&file).unwrap(), sealed);
 
         elsewhere.forget_all().unwrap();
         assert_eq!((file.exists(), elsewhere.problem()), (false, None));
-        elsewhere.remember("Mehmet", voice(1.0)).unwrap();
+        elsewhere.save("Mehmet", voice(1.0)).unwrap();
         assert_eq!(SavedPeople::new(file, Safe::Key([8; 32])).all().len(), 1);
         // A text that was never sealed is none of ours either.
         let plain = test_dir("saved");
@@ -396,7 +737,7 @@ pub(crate) mod tests {
             names
         };
         let people = people_in(&dir);
-        let (ayse, mehmet) = (people.remember("Ayşe", voice(1.0)).unwrap(), people.remember("Mehmet", voice(0.0)).unwrap());
+        let (ayse, mehmet) = (people.save("Ayşe", voice(1.0)).unwrap(), people.save("Mehmet", voice(0.0)).unwrap());
         let before = std::fs::read(dir.join("people.json")).unwrap();
         // As a damaged file and a kill in the middle of a write leave them.
         for copy in ["people.json.damaged-2026-12-28-101500", "people.json.tmp"] {
@@ -409,7 +750,7 @@ pub(crate) mod tests {
         // The last one takes the file along, so that everything is as if nobody had ever been saved.
         people.forget(&mehmet).unwrap();
         assert!(files().is_empty() && !people.is_anybody());
-        people.remember("Elif", voice(1.0)).unwrap();
+        people.save("Elif", voice(1.0)).unwrap();
         people.forget_all().unwrap();
         assert!(files().is_empty() && people.all().is_empty());
         people.forget_all().unwrap();
@@ -419,14 +760,14 @@ pub(crate) mod tests {
     fn what_the_disk_does_not_take_did_not_happen() {
         let dir = test_dir("saved");
         let people = people_in(&dir);
-        let id = people.remember("Ayşe", voice(1.0)).unwrap();
+        let id = people.save("Ayşe", voice(1.0)).unwrap();
         // As on a full disk, the new copy cannot be made.
         let in_the_way = dir.join("people.json.tmp");
         std::fs::create_dir_all(in_the_way.join("x")).unwrap();
-        assert!(people.remember("Mehmet", voice(0.0)).is_err() && people.add(&id, &voice(0.0)).is_err());
+        assert!(people.save("Mehmet", voice(0.0)).is_err() && people.add(&id, "n", voice(0.0)).is_err());
         std::fs::remove_dir_all(&in_the_way).unwrap();
         let next = people_in(&dir);
-        assert_eq!((next.list(), next.all().len(), next.all()[0].meetings), (people.list(), 1, 1));
+        assert_eq!((next.list(), next.all().len(), next.all()[0].meetings()), (people.list(), 1, 1));
     }
 
     #[test]
@@ -434,9 +775,9 @@ pub(crate) mod tests {
         let people = people_in(&test_dir("saved"));
         let everybody = (0..MOST_PEOPLE).map(|n| someone(&format!("Person {n}"), voice(1.0))).collect();
         people.store(&mut people.kept(), everybody).unwrap();
-        let why = people.remember("Ayşe", voice(1.0)).unwrap_err();
+        let why = people.save("Ayşe", voice(1.0)).unwrap_err();
         assert!(why.contains("200"), "{why}");
-        people.remember("Person 7", voice(0.5)).unwrap();
+        people.save("Person 7", voice(0.6)).unwrap();
         assert_eq!(people.all().len(), MOST_PEOPLE);
     }
 }

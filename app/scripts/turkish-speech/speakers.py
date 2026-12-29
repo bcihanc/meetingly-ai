@@ -366,26 +366,30 @@ def score_remembered(recordings: list[Recording]) -> None:
         print(f"\nVoices as the app saves them, from {min(lengths):.0f} to {max(lengths):.0f} s of sound, half of them in {np.median(times):.0f} ms, against the voices of the other calls: the same person at least {min(same):.2f}, median {np.median(same):.2f} (n={len(same)}); two people at most {max(other):.2f}, median {np.median(other):.2f} (n={len(other)})")
 
 
-def score_alone(recordings: list[Recording]) -> None:
-    """Each sentence by itself against one voice of everybody from another call, as if all of them were saved."""
+def score_alone(recordings: list[Recording], pairs: list, most: int) -> None:
+    """Each sentence by itself against everybody from the other calls, as if all of them were saved: as the mean of their
+    voices from so many calls at most, like the app."""
+    between = {frozenset(((a, v), (b, w))): value for a, v, b, w, value in pairs}
     rows = []
     for number, r in enumerate(recordings):
-        saved: dict[str, tuple[int, int]] = {}
+        saved: dict[str, list[tuple[int, int]]] = {}
         for other, o in enumerate(recordings):
             if o.name != r.name and kind(o.name) == kind(r.name) == "two people":
                 for voice, person in o.person_of.items():
-                    saved.setdefault(o.people[person], (other, voice))
+                    saved.setdefault(o.people[person], []).append((other, voice))
+        saved = {person: voices[:most] for person, voices in saved.items()}
+        length = {person: np.sqrt(sum(1 if a == b else between[frozenset((a, b))] for a in voices for b in voices)) for person, voices in saved.items()}
         for s in r.sentences:
             times = r.times(s["from"], s["to"])
             if not s.get("alone") or not saved or times.sum() == 0:
                 continue
             alike = {(file, voice): value for file, voice, value in s["alone"]["alike"]}
-            ranked = sorted(((alike[where], person) for person, where in saved.items()), reverse=True)
+            ranked = sorted(((sum(alike[where] for where in voices) / length[person], person) for person, voices in saved.items()), reverse=True)
             speakers = [r.people[p] for p in np.argsort(-times) if times[p]]
             rows.append((s["to"] - s["from"], speakers, speakers[0] in saved, times.max() / times.sum(), ranked, s["alone"]["ms"]))
     if not rows:
         return
-    print("\nEach sentence by itself, everybody else saved from another call")
+    print(f"\nEach sentence by itself, everybody else saved from {most} other calls at most")
     for title, chosen in (("one person has at least 90% of it", [x for x in rows if x[3] >= 0.9]), ("all sentences", rows)):
         print(f"  {title}")
         for low, high in ((1, 2), (2, 4), (4, 8), (8, 99)):
@@ -411,9 +415,11 @@ def score(root: str, results: str) -> None:
             print(f"\nSentences of the app, {condition}, {what}")
             score_sentences(part)
             score_words(root, part)
-    score_alike(recordings, [pair for line in lines for pair in line.get("alike", [])])
+    pairs = [pair for line in lines for pair in line.get("alike", [])]
+    score_alike(recordings, pairs)
     score_remembered(recordings)
-    score_alone(recordings)
+    for most in (1, 10):
+        score_alone(recordings, pairs, most)
 
 
 if __name__ == "__main__":

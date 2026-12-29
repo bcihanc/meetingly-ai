@@ -691,7 +691,7 @@ export interface Meeting {
   /** Its text file, and the SHA-256 of what was written there. Rust app only. */
   textFile?: { path: string; print: string }
   /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
-  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; voiceSaved?: boolean; offered?: string[] }[]
+  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; offered?: string[] }[]
   /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
   reported?: { names: string[]; print: string }
   createdAt: number
@@ -759,7 +759,7 @@ export interface MeetingPerson {
 export interface SavedPerson {
   id: string
   name: string
-  /** From how many meetings the voice is. */
+  /** From how many meetings the voice is, 10 at most: older ones make room. */
   meetings: number
   /** When it was saved first. */
   since: number
@@ -771,8 +771,8 @@ export interface RecognisedLine {
   seg: number
   /** `from` of its session:transcript event. Its channel is "them". */
   from: number
-  /** With its question mark. It is not translated. */
-  name: string
+  /** With its question mark. It is not translated. Null when the name goes, because the user has forgotten that person. */
+  name: string | null
 }
 
 /** What deleting a meeting does to its text file. */

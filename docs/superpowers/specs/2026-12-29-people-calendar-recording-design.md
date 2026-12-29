@@ -110,8 +110,10 @@ Without headphones the microphone hears the other side, and their words are writ
 ### Saved people
 
 - "Remember this voice" next to a name, off each time. Under it stands: a voice print is sensitive personal data, tell the person and get their consent.
-- Saved are the name and one voice print, an average of 256 numbers, in `people.json`, encrypted like the API keys. The sound is not part of it. A voice print of anybody else is never written to the disk: it is worked out again from the kept sound when the user asks to remember a voice.
-- In a later meeting a voice that is at least 0.65 alike gets the name with a question mark until the user confirms or refuses it with one click. A confirmed one improves the average. If two saved people reach 0.65, none is taken and both are offered.
+- Saved are the name and, for each of the last ten meetings, one voice print of 256 numbers with the meeting's id and the model that made it, in `people.json`, encrypted like the API keys. A voice is compared with the mean of the prints. The meetings are kept apart so that none counts twice, and so that the voice of somebody who was confirmed by mistake can be taken out again. The sound is not part of it. A voice print of anybody else is never written to the disk: it is worked out again from the kept sound when the user asks to remember a voice.
+- In a later meeting a voice that is at least 0.65 alike gets the name with a question mark until the user confirms or refuses it with one click. A confirmed one adds the print of that meeting. If two saved people reach 0.65, none is taken and both are offered.
+- "No" takes off the print of this meeting, and with the last one the person goes. Clearing the name does the same. Another name takes the person along when the voice is from this meeting alone, otherwise the print of this meeting goes.
+- A saved name with a voice that is less than 0.55 alike is another person: the user is asked for a fuller name. A voice that is at least 0.65 alike to somebody under another name is saved only after the question whether it is them.
 - Settings lists the saved people, with "Forget" for each and for all. Forgetting removes the voice print; names in old meetings stay.
 
 ### During the meeting

@@ -78,6 +78,7 @@ pub struct App {
     pub people_worker: Arc<PeopleWorker>,
     pub people: Arc<People>,
     pub saved_people: Arc<SavedPeople>,
+    damaged: disk::Told,
     pub autosave: Arc<TranscriptAutosave>,
     pub recordings: Arc<Recordings>,
     /// None where there is no picture to be had.
@@ -514,6 +515,7 @@ impl App {
             people_worker,
             people,
             saved_people,
+            damaged: Default::default(),
             autosave,
             recordings,
             unfinished,
@@ -715,18 +717,27 @@ impl App {
         self.notices.set(Cause::Voices, self.saved_people.problem());
     }
 
+    /// The user has done something with the saved voices. An old file about which there is a line can have gone with one.
+    fn voices_changed(&self) {
+        self.tell_voices();
+        self.notices.set(Cause::Damaged, self.damaged.line());
+    }
+
     /// Damaged files are told at every start until the user has closed the line.
     fn tell_damaged(&self) {
-        let name = |file: PathBuf| [("file", file.file_name().unwrap_or_default().to_string_lossy().into_owned())];
+        let line = |file: Option<PathBuf>, line: fn(&[(&str, String)]) -> String| file.map(|file| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            (file, line(&[("file", name)]))
+        });
         let lines = [
-            self.settings.take_set_aside().map(|file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's own folder: {file}", &name(file))),
-            self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's own folder: {file}", &name(file))),
-            self.unfinished.damaged().map(|file| tv("A meeting that was cut short could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
-            self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
-            self.saved_people.take_set_aside().map(|file| tv("The saved voices could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
+            line(self.settings.take_set_aside(), |file| tv("Your settings could not be read, so all of them are at their defaults, “Keep meetings on this computer” too. The old file is kept in the app's own folder: {file}", file)),
+            line(self.meetings.take_set_aside(), |file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's own folder: {file}", file)),
+            line(self.unfinished.damaged(), |file| tv("A meeting that was cut short could not be read. The old file is kept in the app's own folder: {file}", file)),
+            line(self.documents.take_set_aside(), |file| tv("Your documents could not be read. The old file is kept in the app's own folder: {file}", file)),
+            line(self.saved_people.take_set_aside(), |file| tv("The saved voices could not be read. The old file is kept in the app's own folder: {file}", file)),
         ];
-        let lines: Vec<String> = lines.into_iter().flatten().collect();
-        self.notices.set(Cause::Damaged, (!lines.is_empty()).then(|| lines.join(" ")));
+        self.damaged.set(lines.into_iter().flatten().collect());
+        self.notices.set(Cause::Damaged, self.damaged.line());
     }
 
     /// The line about a model goes when everything is here that the meeting language needs.
@@ -1361,6 +1372,7 @@ impl App {
                         }
                     }
                     _ => {
+                        self.damaged.set(vec![]);
                         self.notices.set(Cause::Damaged, None);
                         if let Err(e) = disk::damaged_seen(&self.user_data) {
                             crate::warn!("app", "the line about a damaged file comes again: {e}");
@@ -1518,7 +1530,7 @@ impl App {
             }
             // Deleting came with the recordings, and so did the people. Both were tried only where sound is recorded, and the
             // page does not show them elsewhere.
-            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" | "meetings:remember" if !CAN_RECORD => {
+            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" | "meetings:remember" | "people:rename" if !CAN_RECORD => {
                 Err(format!("{channel} is not possible on this computer"))
             }
             "meetings:text-file" => {
@@ -1570,9 +1582,17 @@ impl App {
                 ok
             }
             "meetings:remember" => {
-                let remembered = self.people.remember(&s(0), number(&arg(1))?, arg(2) == true).await;
-                self.tell_voices();
-                remembered?;
+                let (id, speaker) = (s(0), number(&arg(1))?);
+                let same = if arg(2) == true { self.people.remember(&id, speaker, arg(3) == true).await } else { self.people.take_back(&id, speaker).map(|_| None) };
+                self.voices_changed();
+                Ok(same?.map_or(Value::Null, |same| json!({ "same": same })))
+            }
+            "people:rename" => {
+                let id = s(2);
+                let heard = if id.is_empty() { None } else { Some((id.as_str(), number(&arg(3))?)) };
+                let renamed = self.people.rename(&s(0), &s(1), heard).await;
+                self.voices_changed();
+                renamed?;
                 ok
             }
             "people:list" => {
@@ -1583,7 +1603,7 @@ impl App {
             "people:forget" | "people:forget-all" => {
                 let who = s(0);
                 let forgotten = self.people.forget((channel == "people:forget").then_some(&*who));
-                self.tell_voices();
+                self.voices_changed();
                 forgotten?;
                 ok
             }

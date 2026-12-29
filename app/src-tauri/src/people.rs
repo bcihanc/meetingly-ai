@@ -27,7 +27,7 @@ use crate::who_spoke::{self, To};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -178,7 +178,10 @@ impl People {
                 }
                 Err(Deaf::Model) => return self.recordings.ended(id, Stage::People),
             };
-            // Before the archive is locked, because the keychain can ask the user first.
+            // Opened before anything is locked, because the keychain can ask the user first. Then nobody is forgotten between
+            // this look at them and the meeting that has their names.
+            drop(self.saved.all());
+            let in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
             let saved = self.saved.all();
             // Onto the stored copy, which is gone when the meeting was deleted. The account is not told who was there.
             let (mut more_lines, mut as_they_are) = (0, 0);
@@ -194,7 +197,7 @@ impl People {
                     who_spoke::recognise(m, number, best(&saved, print, AFTER_A_MEETING));
                 }
             });
-            drop(voices);
+            drop((voices, in_turn));
             let Some(m) = stored else { return };
             crate::info!("people", "{} people on the other side, {more_lines} more lines where they change, {as_they_are} lines up to one without a place left alone, found after {} ms", m.people.len(), began.elapsed().as_millis());
         }
@@ -228,22 +231,28 @@ impl People {
     }
 
     /// The user names somebody, or takes a name away with an empty one.
-    pub fn name(self: &Arc<Self>, id: &str, speaker: i64, name: &str) -> Result<(), String> {
-        let chosen = self.chosen(id, speaker, name);
-        self.mend(id, |m| {
-            if let Some(saved) = &chosen {
-                who_spoke::choose(m, speaker, saved);
-            }
-            who_spoke::name(m, speaker, name)
-        })?;
-        self.learn(id);
+    pub fn name(self: &Arc<Self>, id: &str, speaker: i64, typed: &str) -> Result<(), String> {
+        let name = who_spoke::typed_name(typed)?;
+        let _in_turn = self.in_turn(id)?;
+        // First, so that a voice which has to go is gone when the meeting says so.
+        let linked = self.linked_as(id, speaker, name.as_deref())?;
+        self.change(id, |m| who_spoke::name(m, speaker, typed, linked.clone()))?;
+        if let Some(saved) = linked {
+            self.learn(id, saved);
+        }
         Ok(())
     }
 
     /// The user says whether a guess is right.
     pub fn confirm(self: &Arc<Self>, id: &str, speaker: i64, yes: bool) -> Result<(), String> {
-        self.mend(id, |m| who_spoke::confirm(m, speaker, yes))?;
-        self.learn(id);
+        if !yes {
+            return self.name(id, speaker, "");
+        }
+        let linked = self.people_of(id).into_iter().find(|p| p.speaker == speaker).and_then(|p| p.person_id);
+        self.mend(id, |m| who_spoke::confirm(m, speaker))?;
+        if let Some(saved) = linked {
+            self.learn(id, saved);
+        }
         Ok(())
     }
 
@@ -252,9 +261,20 @@ impl People {
         self.mend(id, |m| who_spoke::assign(m, from_seg, to_seg, to))
     }
 
+    /// While it is held, the user changes nothing else, and nobody else works on this meeting.
+    fn in_turn(&self, id: &str) -> Result<(Claim, MutexGuard<'_, ()>), String> {
+        let in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
+        // The claim is let go first. Else whoever comes next would find the meeting still taken.
+        Ok((self.claims.claim(id).ok_or_else(still_finding)?, in_turn))
+    }
+
     fn mend(&self, id: &str, change: impl FnOnce(&mut Meeting) -> Result<(), String>) -> Result<(), String> {
-        let _in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
-        let _claim = self.claims.claim(id).ok_or_else(still_finding)?;
+        let _in_turn = self.in_turn(id)?;
+        self.change(id, change)
+    }
+
+    /// Only with `in_turn`.
+    fn change(&self, id: &str, change: impl FnOnce(&mut Meeting) -> Result<(), String>) -> Result<(), String> {
         let mut result = Err(t("This meeting could not be found."));
         self.meetings.update(id, true, |m| {
             // The other side of a practice is the app itself.
@@ -641,6 +661,16 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn presses_at_once_wait_for_each_other_and_none_is_refused() {
+        let w = world_in(&new_folder());
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| (0..5000).for_each(|_| drop(w.people.in_turn("m").unwrap())));
+            }
+        });
+    }
+
     #[tokio::test]
     async fn a_sound_that_is_gone_is_looked_for_only_once() {
         let dir = new_folder();
@@ -654,8 +684,8 @@ pub(crate) mod tests {
         std::fs::remove_file(w.recordings.files(&id).sound.unwrap()).unwrap();
         let w = world_in(&dir);
         w.begin().await;
-        until("the end of it", || w.recordings.for_later().is_empty()).await;
-        assert!(w.meetings.get(&id).unwrap().people.is_empty() && !w.recordings.folder(&id).unwrap().exists());
+        until("the end of it", || w.recordings.for_later().is_empty() && !w.recordings.folder(&id).unwrap().exists()).await;
+        assert!(w.meetings.get(&id).unwrap().people.is_empty());
     }
 
     #[tokio::test]

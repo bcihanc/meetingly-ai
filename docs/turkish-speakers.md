@@ -222,7 +222,8 @@ The limit of 0.65 for a saved person after the meeting lies in the gap.
 | all | 16 to 370 s | at least 0.79, median 0.91 | at most 0.52 | 0.59 s |
 
 - A whole sentence is taken, so a little more than the limit comes together.
-- With less than 10 s the app refuses. The least that any of these voices had was 16 s, so that limit itself is not measured.
+- With less than 10 s the app refuses. Voices near that limit still reach the 0.65, but only just: 28 of 10 to 14 s, made only of sentences of up to 5 s or of the shortest ones, are like the same person by at least 0.68, median 0.79 (36 pairs), and like somebody else by at most 0.47, median 0.15 (244 pairs).
+- The same name with a voice that is less than 0.55 alike counts as another person. Two people never came above 0.53 here, and one person never below 0.68.
 
 ## One sentence against saved people
 
@@ -237,6 +238,7 @@ Each sentence of at least 1 s of the six calls with two people, by itself, again
 
 - Nobody was ever named who does not speak in the sentence. All 15 wrong names are of the second person in it.
 - The first column was 34.8, 87.5, 94.0 and 100 percent without the noise, and 47.8, 90.6, 96.0 and 100 with one of -65 dBFS. In the first row that is 8, 9 and 11 of 23 sentences.
+- With the mean of a person's voices from all other calls, which are two at most here, the table stays the same or gets a little better: 85.7 percent of the sentences of 2 to 4 s and 84.8 of those of 4 to 8 s are named right, with one more name of the other one in it. A mean of up to ten, as the app makes it, needs more calls of one person than these.
 - With a limit of 0.5 more short sentences are named (56.5 and 96.9 percent in the first two rows), and three times in 287 sentences of one person somebody wrong.
 - A sentence of the app has 0.25 s of sound before and after the speech, so one of 1 to 2 s holds 0.5 to 1.5 s of speech. The first trial cut pieces of pure speech and named 66 percent of those.
 - In 4 of 572 sentences the model heard nobody.

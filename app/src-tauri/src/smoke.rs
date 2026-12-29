@@ -202,10 +202,10 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
     if let Ok(name) = std::env::var("IGPT_SMOKE_REMEMBER") {
         let t0 = Instant::now();
         let remembered = match app.people.name(&saved.id, 0, &name) {
-            Ok(()) => app.people.remember(&saved.id, 0, true).await,
-            failed => failed,
+            Ok(()) => app.people.remember(&saved.id, 0, false).await,
+            Err(e) => Err(e),
         };
-        report["remembered"] = json!(remembered.err());
+        report["remembered"] = remembered.map_or_else(|e| json!(e), |same| json!(same));
         report["rememberMs"] = json!(t0.elapsed().as_millis() as u64);
     }
     // The app packs it by itself. When it does not, the report names the unpacked one.

@@ -709,7 +709,7 @@ mod tests {
         write_transcript_file(&autosave.private_dir, &m, None).unwrap();
         crate::who_spoke::assign(&mut m, 0, 0, crate::who_spoke::To::New).unwrap();
         let speaker = m.people[0].speaker;
-        crate::who_spoke::name(&mut m, speaker, "Ayşe").unwrap();
+        crate::who_spoke::name(&mut m, speaker, "Ayşe", None).unwrap();
         assert!(transcript_text(&m).contains("Ayşe: The price is forty."));
         assert_eq!(asked_and_deleted(&autosave, &m, &archive(&root, &[m.clone()])), (true, None));
         let _ = std::fs::remove_dir_all(root);

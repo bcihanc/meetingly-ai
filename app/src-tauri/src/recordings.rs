@@ -975,7 +975,7 @@ pub(crate) mod tests {
         for way in ["discarded", "nothing was said", "no engine", "a practice"] {
             let dir = test_dir("recordings-gone");
             let socket = LastSocket::default();
-            let engines = if way == "no engine" { Arc::new(|_, _, _| Arc::new(NoEngine) as Arc<dyn TranscriptionSocket>) } else { fake_sockets(socket.clone()) };
+            let engines = if way == "no engine" { Arc::new(|_, _, _, _| Arc::new(NoEngine) as Arc<dyn TranscriptionSocket>) } else { fake_sockets(socket.clone()) };
             let d = run_with(&dir, engines, socket, Arc::new(|_| None));
             let session = d.session.clone();
             let start = tokio::spawn(async move { if way == "a practice" { session.start_practice().await } else { session.start().await.map(|_| ()) } });

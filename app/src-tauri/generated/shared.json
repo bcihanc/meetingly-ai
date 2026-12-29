@@ -472,6 +472,7 @@
     "meetings:confirm",
     "meetings:assign",
     "meetings:remember",
+    "people:rename",
     "people:list",
     "people:forget",
     "people:forget-all",

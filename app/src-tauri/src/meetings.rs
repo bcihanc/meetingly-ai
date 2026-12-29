@@ -46,9 +46,6 @@ pub struct Person {
     /// The saved person whose voice it is (saved_people.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_id: Option<String>,
-    /// The voice of that saved person is from this meeting too.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub voice_saved: bool,
     /// The ids of the saved people whose voice it can be, when there are several. The user has not said yet which one it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offered: Vec<String>,

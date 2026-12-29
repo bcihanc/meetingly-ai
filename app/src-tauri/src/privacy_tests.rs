@@ -18,7 +18,7 @@ use crate::recordings::Recordings;
 use crate::reports::ReportGenerator;
 use crate::saved_people::{tests::KEY, SavedPeople};
 use crate::secret_box::Safe;
-use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, said_between, sounded_between, until, LastSocket};
+use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, said_between, sounded_between, until, FakeSocket, LastSocket};
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
@@ -133,8 +133,13 @@ impl World {
         self.settings.update(&json!({ slot: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
     }
 
+    /// The engine that was opened last.
+    pub fn engine(&self) -> Arc<FakeSocket> {
+        self.socket.lock().unwrap().clone().unwrap()
+    }
+
     pub fn hear(&self, text: &str) {
-        said(&self.socket.lock().unwrap().clone().unwrap(), text, "them", true);
+        said(&self.engine(), text, "them", true);
     }
 
     pub fn saved_file(&self) -> PathBuf {
@@ -143,12 +148,12 @@ impl World {
 
     /// The same with its place in the sound, in ms.
     pub fn hear_between(&self, text: &str, channel: &str, from: f64, to: f64) {
-        said_between(&self.socket.lock().unwrap().clone().unwrap(), text, channel, from, to);
+        said_between(&self.engine(), text, channel, from, to);
     }
 
     /// What a sentence of the other side sounds like, with its place.
     pub fn sounds_like(&self, from: f64, to: f64) {
-        sounded_between(&self.socket.lock().unwrap().clone().unwrap(), from, to);
+        sounded_between(&self.engine(), from, to);
     }
 
     /// Asks in chat; the question must have reached `main`, because chat drops one without a word while it is busy.
@@ -192,8 +197,8 @@ impl World {
         until("the auto-answer", || self.chat.history().len() == 2).await;
         self.ask(main, "What about parental leave?").await;
         // Both sides are in the middle of a sentence, and the engine hands on its last words while the session ends.
-        live_from(&self.socket.lock().unwrap().clone().unwrap(), "So SECRET-42 it is, and when", "them");
-        live_from(&self.socket.lock().unwrap().clone().unwrap(), "I thought SECRET-42 was", "you");
+        live_from(&self.engine(), "So SECRET-42 it is, and when", "them");
+        live_from(&self.engine(), "I thought SECRET-42 was", "you");
         let socket = self.socket.lock().unwrap().clone().unwrap();
         let s = Arc::downgrade(&socket);
         *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "One last thing about SECRET-42", "them", true)));
@@ -521,6 +526,12 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     entries.flat_map(|path| if path.is_dir() { files_in(&path) } else { vec![path] }).collect()
 }
 
+/// What is in it. A new copy that has just taken the place of the old file is read there.
+#[cfg(unix)]
+fn content(file: &Path) -> Vec<u8> {
+    std::fs::read(file).unwrap_or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { vec![] } else { panic!("{file:?}: {e}") })
+}
+
 /// A voice print as somebody would write it down.
 #[cfg(unix)]
 const PRINT_DIGITS: [&str; 2] = ["0.123456", "0.12345"];
@@ -531,7 +542,7 @@ fn no_file_has_a_voice_print(dir: &Path) {
     let files = files_in(dir);
     assert!(files.iter().any(|file| file.ends_with("meetings.json")), "{files:?}");
     for file in files {
-        let content = std::fs::read(&file).unwrap();
+        let content = content(&file);
         let text = String::from_utf8_lossy(&content);
         assert!(!PRINT_DIGITS.iter().any(|digits| text.contains(digits)) && !content.windows(4).any(|four| four == bytes), "a voice print is in {file:?}");
     }
@@ -597,7 +608,7 @@ async fn a_name_goes_where_the_transcript_goes_and_a_voice_print_goes_nowhere() 
 /// The files in which this is, as a text or in its bytes.
 #[cfg(unix)]
 fn files_with(dir: &Path, words: &str) -> Vec<String> {
-    let has = |file: &PathBuf| std::fs::read(file).unwrap().windows(words.len()).any(|part| part == words.as_bytes());
+    let has = |file: &PathBuf| content(file).windows(words.len()).any(|part| part == words.as_bytes());
     files_in(dir).into_iter().filter(has).map(|file| file.file_name().unwrap().to_string_lossy().into_owned()).collect()
 }
 
@@ -620,7 +631,7 @@ async fn a_saved_voice_is_sealed_nobody_elses_is_kept_and_a_forgotten_one_is_gon
         no_file_has_a_voice_print(&dir);
         assert!(files_with(&dir, "sealed").is_empty(), "nobody was chosen");
         w.people.name(&first.id, 0, "Ayşe MACADAMIA").unwrap();
-        w.people.remember(&first.id, 0, true).await.unwrap();
+        w.people.remember(&first.id, 0, false).await.unwrap();
         no_file_has_a_voice_print(&dir);
         assert_eq!(files_with(&dir, "sealed"), ["people.json"]);
         let sealed = std::fs::read(w.saved_file()).unwrap();
@@ -629,11 +640,12 @@ async fn a_saved_voice_is_sealed_nobody_elses_is_kept_and_a_forgotten_one_is_gon
         w.live_ear.prints.lock().unwrap().extend([Ok(Some(a_voice())), Ok(Some(another_voice()))]);
         w.session.start().await.unwrap();
         w.session.send_audio(&[1; 8 * 64_000]);
-        for (from, words) in [(0.0, "I send the offer on Friday."), (4000.0, "Then we decide in May.")] {
+        for (n, from, words) in [(1, 0.0, "I send the offer on Friday."), (2, 4000.0, "Then we decide in May.")] {
             w.hear_between(words, "them", from, from + 3000.0);
             w.sounds_like(from, from + 3000.0);
+            until("the ear", || w.live_ear.alone.lock().unwrap().len() == n).await;
         }
-        until("the names", || w.live_ear.alone.lock().unwrap().len() == 2 && w.session.transcript().contains("MACADAMIA?")).await;
+        until("the name", || w.session.transcript().contains("MACADAMIA?")).await;
         w.unfinished.save().unwrap();
         w.autosave.save();
         w.ask(&main, "Who sends the offer?").await;
@@ -644,17 +656,17 @@ async fn a_saved_voice_is_sealed_nobody_elses_is_kept_and_a_forgotten_one_is_gon
         // And after it, with its report. The guess is right, so that her voice goes into the mean.
         let id = w.long_talk(another_voice(), a_voice()).await.id;
         w.people.confirm(&id, 1, true).unwrap();
-        until("the voice", || w.meetings.get(&id).unwrap().people[1].voice_saved).await;
+        until("the voice", || w.saved.all()[0].meetings() == 2).await;
         no_file_has_a_voice_print(&dir);
         assert_ne!(std::fs::read(w.saved_file()).unwrap(), sealed);
-        assert_eq!(w.saved.all().iter().map(|p| (p.name.as_str(), p.meetings)).collect::<Vec<_>>(), [("Ayşe MACADAMIA", 2)], "nothing of the stranger");
+        assert_eq!(w.saved.all().iter().map(|p| (p.name.as_str(), p.meetings())).collect::<Vec<_>>(), [("Ayşe MACADAMIA", 2)], "nothing of the stranger");
         let (asked, silent) = if is_private { (&private, &main) } else { (&main, &private) };
         assert!(asked.requests().last().unwrap().contains("Ayşe MACADAMIA: Then we decide in May."));
         assert_eq!(silent.requests().len(), usize::from(is_private), "only the question during the meeting");
 
         // What goes wrong with the file, of which the log must not say more either.
         std::fs::create_dir_all(dir.join("people.json.tmp").join("x")).unwrap();
-        assert!(w.people.remember(&first.id, 1, true).await.is_err() && w.saved.remember("Mehmet MACADAMIA", another_voice()).is_err());
+        assert!(w.people.remember(&first.id, 1, false).await.is_err() && w.saved.save("Mehmet MACADAMIA", another_voice()).is_err());
         std::fs::remove_dir_all(dir.join("people.json.tmp")).unwrap();
         let elsewhere = SavedPeople::new(w.saved_file(), Safe::Key([9; 32]));
         crate::log_failure("people:list", &elsewhere.list().unwrap_err());

@@ -2188,7 +2188,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_practice_can_be_given_up_while_the_speech_engine_starts() {
         for way in ["cancel", "End now", "the X"] {
-            let create: CreateSocket = Arc::new(|_, _, _| Arc::new(SlowEngine(Default::default())));
+            let create: CreateSocket = Arc::new(|_, _, _, _| Arc::new(SlowEngine(Default::default())));
             let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Leaked?")], QUICK, Some(create));
             let practice = r.practice.clone();
             let starting = tokio::spawn(async move { practice.start(input("sales", 3)).await });
@@ -2228,7 +2228,7 @@ pub(crate) mod tests {
             fn flush(&self) {}
             fn close(&self) {}
         }
-        let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Leaked?")], QUICK, Some(Arc::new(|_, _, _| Arc::new(Broken))));
+        let r = rehearsal_with(vec![Reply::Text("Leaked?")], vec![Reply::Text("Leaked?")], QUICK, Some(Arc::new(|_, _, _, _| Arc::new(Broken))));
         assert_eq!(r.start(3).await.unwrap_err(), "The speech model took too long to start.");
         assert_eq!((r.practice.state()["phase"].as_str(), r.practice.state()["error"].clone()), (Some("idle"), Value::Null));
         assert!(r.main.requests().is_empty());

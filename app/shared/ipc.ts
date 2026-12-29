@@ -170,11 +170,22 @@ export interface InvokeMap {
   "meetings:assign": (id: string, fromSeg: number, toSeg: number, to: number | "new") => void
   /**
    * "Remember this voice", for somebody whose name is certain. It listens to the recording again, which can take a few
-   * seconds, and fails with a line for the user: without a recording, with less than 10 seconds of the voice alone, or
-   * with 200 voices saved. Somebody who is saved under this name already is the same person. "No" takes it back while the
-   * voice is from this meeting alone. meetings:changed brings the result (`remembered` in MeetingPerson).
+   * seconds, and fails with a line for the user: without a recording, with less than 10 seconds of the voice alone, when the
+   * name is saved with another voice, or with 200 voices saved. The same meeting never counts twice.
+   *
+   * An answer with `same` means that nothing is saved yet: the voice is like that of somebody under another name. When the
+   * user says that it is them, people:rename follows, and when it is somebody else, this once more with `anyway`.
+   *
+   * "No" takes off what this meeting has given to the voice, and works always. meetings:changed brings the result of both
+   * (`remembered` in MeetingPerson).
    */
-  "meetings:remember": (id: string, speaker: number, yes: boolean) => void
+  "meetings:remember": (id: string, speaker: number, yes: boolean, anyway?: boolean) => { same: { id: string; name: string } } | null
+  /**
+   * Another name for somebody who is saved. The names in the meetings stay. With a meeting and a person in it, whose name is
+   * certain, it is them, and their voice there is remembered as well: that listens again, as meetings:remember does. It
+   * fails with a line for the user when somebody else is saved under this name.
+   */
+  "people:rename": (id: string, name: string, meeting?: string, speaker?: number) => void
   /** Everybody whose voice is saved. It fails with a line for the user when they cannot be opened on this computer. */
   "people:list": () => SavedPerson[]
   /** Deletes a voice. The name stays in the meetings that have it. */
@@ -249,7 +260,10 @@ export interface EventMap {
   "session:state": SessionState
   "session:transcript": TranscriptEvent
   "session:utterance": Utterance
-  /** Rust app only: a saved person was recognised in a finished sentence. It comes after the sentence, or never. */
+  /**
+   * Rust app only: a saved person was recognised in a finished sentence. It comes after the sentence, or never. It comes once
+   * more when that person gets another name or is forgotten.
+   */
   "transcript:named": RecognisedLine
   "windows:state": WindowsState
   "panel:tab": PanelTab
@@ -351,6 +365,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:confirm",
   "meetings:assign",
   "meetings:remember",
+  "people:rename",
   "people:list",
   "people:forget",
   "people:forget-all",

@@ -8,6 +8,7 @@ use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Who may read a file. It has these rights from its first moment.
 #[derive(Clone, Copy, PartialEq)]
@@ -235,6 +236,23 @@ pub fn copies_set_aside(dir: &Path, name: &str) -> Vec<PathBuf> {
     all_damaged(dir).into_iter().filter(|aside| aside.starts_with(&begins)).map(|aside| dir.join(aside)).collect()
 }
 
+/// The lines about files that were set aside at this start. Each one is true for as long as its file is there.
+#[derive(Default)]
+pub struct Told(Mutex<Vec<(PathBuf, String)>>);
+
+impl Told {
+    pub fn set(&self, files: Vec<(PathBuf, String)>) {
+        *self.0.lock().unwrap() = files;
+    }
+
+    /// What the user still has to know.
+    pub fn line(&self) -> Option<String> {
+        let mut files = self.0.lock().unwrap();
+        files.retain(|(file, _)| file.exists());
+        (!files.is_empty()).then(|| files.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join(" "))
+    }
+}
+
 /// The user has closed the line about them.
 pub fn damaged_seen(dir: &Path) -> std::io::Result<()> {
     replace(&dir.join(SEEN), &serde_json::to_vec(&all_damaged(dir))?, Access::Private)
@@ -346,6 +364,23 @@ mod tests {
             file.delete().unwrap();
             assert_eq!(names(), ["b.json", "xa.json.damaged-2026-12-28-101500"]);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_line_about_a_damaged_file_goes_with_the_file() {
+        let dir = folder("told");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = ["a", "b"].map(|name| (dir.join(name), format!("{name} is kept."))).into();
+        files.iter().for_each(|(file, _)| std::fs::write(file, "x").unwrap());
+        let told = Told::default();
+        assert_eq!(told.line(), None);
+        told.set(files);
+        assert_eq!(told.line().as_deref(), Some("a is kept. b is kept."));
+        std::fs::remove_file(dir.join("a")).unwrap();
+        assert_eq!(told.line().as_deref(), Some("b is kept."));
+        std::fs::remove_file(dir.join("b")).unwrap();
+        assert_eq!(told.line(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
