@@ -88,7 +88,7 @@ fn name_for(p: &Person, reader: Reader) -> Option<String> {
 }
 
 /// It can end no quotation and is no header. None for one that the model would take for the user or for somebody else.
-fn name_in_a_request(name: &str) -> Option<String> {
+pub(crate) fn name_in_a_request(name: &str) -> Option<String> {
     let plain: String = name.chars().filter(|c| !"\"`*#<>[]{}|\\".contains(*c)).collect();
     let name = clean_name(&plain).filter(|name| !is_data_word(name))?;
     Some(if SECTIONS.iter().any(|(_, header)| *header == name) { name.to_lowercase() } else { name })
@@ -162,11 +162,20 @@ fn is_data_word(name: &str) -> bool {
     ["you", "them", "unknown"].contains(&&*name) || (!digits(&name).is_empty() && name == format!("speaker{}", digits(&name)))
 }
 
-/// Whether a name looks like one of the transcript's own labels, in its data words or as the user reads them.
+/// The transcript's own label that a name looks like, in its data words or as the user reads them: "Speaker 2" for
+/// "speaker2" and for "Konuşmacı 2".
+pub fn data_word(name: &str) -> Option<String> {
+    let n = digits(name);
+    let mut labels: Vec<(String, String)> = ["You", "Them", "Unknown"].map(|word| (word.into(), t(word))).into();
+    if !n.is_empty() {
+        labels.push((format!("Speaker {n}"), tv("Speaker {n}", &[("n", n)])));
+    }
+    labels.into_iter().find(|(word, as_read)| [word, as_read].iter().any(|label| letters(label) == letters(name))).map(|(word, _)| word)
+}
+
+/// Whether a name looks like one of them.
 pub fn is_label(name: &str) -> bool {
-    let as_read = |label: String| letters(&label) == letters(name);
-    let numbered = || !digits(name).is_empty() && as_read(tv("Speaker {n}", &[("n", digits(name))]));
-    is_data_word(name) || [t("You"), t("Them"), t("Unknown")].into_iter().any(as_read) || numbered()
+    data_word(name).is_some()
 }
 
 #[cfg(test)]

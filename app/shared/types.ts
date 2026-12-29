@@ -206,6 +206,11 @@ export interface Settings {
   answerLength: AnswerLength
   /** One of ANSWER_MEMORY_MINUTES. */
   answerMemoryMinutes: number
+  /**
+   * The name by which others call the user in a meeting, or empty. It goes along with the request for a report, so that a task
+   * given to the user by name becomes theirs, and nowhere else. Rust app only. Not synced.
+   */
+  userName: string
   /** Show suggested questions on the left of the panel while listening. */
   suggestions: boolean
   /**
@@ -387,6 +392,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoAnswer: "off",
   answerLength: "auto",
   answerMemoryMinutes: 15,
+  userName: "",
   // Off until turned on (the button left of the panel's close button), so a session can be a plain transcript.
   suggestions: false,
   keepMeetingsLocal: false,
@@ -645,6 +651,17 @@ export function suggestionsVisible(settings: Pick<Settings, "suggestions"> | nul
   return Boolean(settings?.suggestions) && status !== "idle" && !practice
 }
 
+/** The parts of a report that are lists of points. */
+export type ReportList = "keyPoints" | "decisions" | "actionItems" | "nextSteps" | "followUpQuestions" | "topics"
+
+/** Where a point of a report was said. */
+export interface Proof {
+  /** One to three, in the order of the meeting. */
+  places: TranscriptPlace[]
+  /** No word, name or number of the point was found there. Only of decisions, tasks and next steps. */
+  unsure: boolean
+}
+
 export interface MeetingSummary {
   title: string
   overview: string
@@ -654,6 +671,13 @@ export interface MeetingSummary {
   nextSteps: string[]
   followUpQuestions: string[]
   topics: string[]
+  /** For each point of a list what stands behind it, null for nothing. Missing in reports from before it. Rust app only. */
+  evidence?: Record<ReportList, (Proof | null)[]> | null
+  /**
+   * Who does each of `actionItems`: "You", a label such as "Speaker 2", or a name. Null when nobody is named. The task itself
+   * begins with it. Rust app only.
+   */
+  owners?: (string | null)[] | null
   generatedAt: number
   language: LanguageCode
 }

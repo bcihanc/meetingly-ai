@@ -413,7 +413,7 @@ pub(crate) mod tests {
         let id = quick_talk_with_an_answer(&w).await;
         let m = w.reported(&id).await;
         assert_eq!(text(&m), "Speaker 1: I send the offer on Friday.\nYou: Fine with me.\nSpeaker 2: Then we decide in May.");
-        assert!(server.requests()[0].contains("on Friday.\\nYou: Fine with me.\\nSpeaker 2: Then"), "{}", server.requests()[0]);
+        assert!(server.requests()[0].contains("on Friday.\\n[2] You: Fine with me.\\n[3] Speaker 2: Then"), "{}", server.requests()[0]);
         assert!(w.text_file(&id).contains("on Friday.\r\nYou: Fine with me.\r\nSpeaker 2: Then"));
     }
 

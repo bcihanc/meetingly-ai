@@ -20,6 +20,7 @@ pub mod disk;
 pub mod documents;
 pub mod echo;
 pub mod events;
+pub mod evidence;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod film;
 pub mod fit;
@@ -34,6 +35,7 @@ pub mod notices;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod objc;
 pub mod own_key;
+pub mod owners;
 pub mod people;
 pub mod people_worker;
 pub mod plan;

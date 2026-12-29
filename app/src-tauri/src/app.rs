@@ -124,9 +124,9 @@ pub fn user_data_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Meetingly")
 }
 
-const EDITABLE: [&str; 21] = [
+const EDITABLE: [&str; 22] = [
     "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "answerMemoryMinutes",
-    "suggestions",
+    "suggestions", "userName",
     "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
     "noticeCalls", "ignoredPrograms", "remindEvents", "recordScreen",
 ];
@@ -1621,6 +1621,7 @@ mod tests {
             assert_eq!(renderer_settings_patch(&json!({ ours: false })).unwrap(), json!({ ours: false }));
             assert!(renderer_settings_patch(&json!({ ours: "no" })).is_err());
         }
+        assert_eq!(renderer_settings_patch(&json!({ "userName": "Ayşe" })).unwrap(), json!({ "userName": "Ayşe" }));
         assert!(renderer_settings_patch(&json!([1])).is_err());
     }
 
