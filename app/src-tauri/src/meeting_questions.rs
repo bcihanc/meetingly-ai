@@ -9,6 +9,7 @@ use crate::fit::{estimate_tokens, language_in, shorten_to_chars, shorten_to_fit,
 use crate::i18n::t;
 use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
+use crate::owners::with_voices;
 use crate::private_model::PrivateModelService;
 use crate::request_text::{without_addresses, without_marks};
 use crate::search::{rank, ranked};
@@ -559,7 +560,7 @@ impl MeetingQuestions {
         }
         self.while_running(&running, |st| st.thread = Some(thread))?;
         let sources: Vec<Source> = request.passages.into_iter().filter(|s| cited.contains(&s.n)).collect();
-        Ok(json!({ "text": text, "sources": sources, "leftOut": found.left_out }))
+        Ok(json!({ "text": with_voices(&text), "sources": sources, "leftOut": found.left_out }))
     }
 
     /// Changes the state for a question, unless that question has been cancelled.
@@ -1198,6 +1199,17 @@ mod tests {
         w.questions.clear();
         w.ask(about_all("offer 9")).await;
         assert_eq!(messages(w.main.requests().last().unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_voice_is_named_as_the_user_reads_it_and_the_thread_keeps_its_label() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        crate::i18n::in_language("tr", || runtime.block_on(async {
+            let w = world(archive(), vec![Reply::Text("Teklifi Speaker 2’ye siz yollarsınız [1].")], vec![Reply::Text("x")]);
+            assert_eq!(w.questions.ask(about_all("offer 1")).await.unwrap()["text"], "Teklifi Konuşmacı 2’ye siz yollarsınız [1].");
+            w.ask(about_all("offer 2")).await;
+            assert_eq!(messages(w.main.requests().last().unwrap())[1].content, "Teklifi Speaker 2’ye siz yollarsınız.");
+        }));
     }
 
     #[tokio::test]
