@@ -142,7 +142,8 @@ const relabel = (m) => {
   for (const p of m.people) {
     p.clips = m.lines.filter((line) => who[line.seg] === p.speaker).slice(0, 2).map(({ from }) => ({ from, to: from + 3500 }))
   }
-  m.openNames = (m.summary ? m.reported : []).filter((name) => !m.people.some((p) => p.confirmed && p.name.toLowerCase() === name.toLowerCase()))
+  const names = new Map((m.summary ? (m.reported ?? []) : []).map((name) => [name.toLowerCase(), name]))
+  m.openNames = [...names].filter(([lower]) => !m.people.some((p) => p.confirmed && p.name.toLowerCase() === lower)).map(([, name]) => name)
 }
 Object.keys(spoken).forEach((id) => relabel(stored(id)))
 stored("m0").summary = reportOf(stored("m0"))
@@ -389,9 +390,15 @@ const answers = {
     }, !yes),
   "meetings:assign": (id, fromSeg, toSeg, to) =>
     mend(id, (m, person) => {
+      const somebody = (speaker) => ({ speaker, name: null, confirmed: false, remembered: false, saved: null, offered: [], clips: [] })
+      // Nobody was told apart here, so the other side is one person until now.
+      if (to === "new" && !m.people.length) {
+        m.people = [somebody(0)]
+        spoken[id] = m.lines.map((line) => (line.label === "You" ? undefined : 0))
+      }
       const speaker = to === "new" ? Math.max(-1, ...m.people.map((p) => p.speaker)) + 1 : person(to).speaker
-      if (to === "new") m.people.push({ speaker, name: null, confirmed: false, remembered: false, saved: null, offered: [], clips: [] })
-      spoken[id] = (spoken[id] ?? []).map((who, seg) => (who !== undefined && seg >= fromSeg && seg <= toSeg ? speaker : who))
+      if (to === "new") m.people.push(somebody(speaker))
+      spoken[id] = spoken[id].map((who, seg) => (who !== undefined && seg >= fromSeg && seg <= toSeg ? speaker : who))
     }),
   "meetings:remember": async (id, speaker, yes, anyway) => {
     const p = stored(id).people.find((p) => p.speaker === speaker)

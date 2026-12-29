@@ -43,6 +43,11 @@ describe("nameOffers", () => {
     expect(offers(view, ["Elif Şahin-Karaosmanoğlu"], [], "kara")).toEqual([["saved", "Elif Şahin-Karaosmanoğlu"]])
     expect(offers(view, ["Mehmet"], [], "zz")).toEqual([])
   })
+  it("does not offer a name that the user has just refused, until they type it", () => {
+    const groups = (typed: string) => nameOffers({ people: [person(0)] }, ["Ayşe", "Mehmet"], [], 0, typed, "Ayşe").map(({ names }) => names)
+    expect(groups("")).toEqual([["Mehmet"]])
+    expect(groups("ay")).toEqual([["Ayşe"]])
+  })
   it("shows only the first saved and earlier names until something is typed, and says how many more there are", () => {
     const many = Array.from({ length: 12 }, (_, i) => `Name ${i}`)
     const [saved, earlier] = nameOffers({ people: [person(0)] }, many, ["Elif"], 0)
@@ -63,6 +68,13 @@ describe("cleanName", () => {
     expect(cleanName("  Ayşe \n Yılmaz: ")).toBe("Ayşe Yılmaz")
     expect(cleanName(" : ")).toBe("")
     expect(cleanName("a".repeat(70))).toHaveLength(60)
+  })
+  it("has no signs that nobody sees, so that a pasted name is known as the one it is", () => {
+    // Zero width space, soft hyphen, a mark for the direction, and a control character.
+    expect(cleanName("Ay\u200bşe\u00ad\u200f\u0007Yılmaz\ufeff")).toBe("Ayşe Yılmaz")
+    expect(isSameName("Ay\u200bşe", "Ayşe")).toBe(true)
+    // Persian needs this one inside a word. At the end it is nothing.
+    expect(cleanName("علی\u200cرضا\u200c")).toBe("علی\u200cرضا")
   })
 })
 

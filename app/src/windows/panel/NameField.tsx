@@ -25,14 +25,16 @@ const groupName = (group: OfferGroup) =>
   ({ guests: t("Invited to this meeting"), saved: t("People I know"), earlier: t("From earlier meetings"), same: t("The same person as") })[group]
 
 /**
- * The name of somebody on the other side, with suggestions. Enter takes what is typed, or the suggestion that the arrow
- * keys have chosen. Escape leaves the name as it was. `onLeave` is there for a field that can be closed: `byKey` when the user
- * has left it so, and not by going somewhere else.
+ * The name of somebody on the other side. The suggestions come when the user types, clicks into it or presses an arrow key, and
+ * not with the focus, which the page gives too: they lie over the rows below. Enter takes what is typed, or the suggestion that
+ * the arrow keys have chosen. Escape leaves the name as it was. `refused` is what the user has just said they are not called.
+ * `onLeave` is there for a field that can be closed: `byKey` when the user has left it so, and not by going somewhere else.
  */
-export function NameField({ person, view, known, onName, onLeave }: {
+export function NameField({ person, view, known, refused, onName, onLeave }: {
   person: MeetingPerson
   view: { people: MeetingPerson[]; guests?: string[] }
   known: ReturnType<typeof useKnownNames>
+  refused?: string
   onName: (name: string) => void
   onLeave?: (byKey: boolean) => void
 }) {
@@ -43,8 +45,8 @@ export function NameField({ person, view, known, onName, onLeave }: {
   const id = useId()
   const [typed, setTyped] = useState(before)
   const [open, setOpen] = useState(false)
-  // Which of `choices` the keys are at; none is what is typed.
-  const [at, setAt] = useState<number | null>(null)
+  // Which of `choices` the keys are at, by its key, because more names can come. None is what is typed.
+  const [at, setAt] = useState<string | null>(null)
 
   useEffect(() => {
     if (!onLeave) return
@@ -57,11 +59,12 @@ export function NameField({ person, view, known, onName, onLeave }: {
 
   const isTyped = typed !== before
   const own = isTyped ? cleanName(typed) : ""
-  const groups = nameOffers(view, known.saved, known.earlier, speaker, isTyped ? typed : "")
-  const names = groups.flatMap((group) => group.names)
+  const groups = nameOffers(view, known.saved, known.earlier, speaker, isTyped ? typed : "", refused)
   const joins = becomesOneWith(view.people, speaker, own)
-  const choices = own ? [own, ...names] : names
-  const chosen = at ?? (own ? 0 : null)
+  const names = groups.flatMap(({ group, names }) => names.map((name) => ({ key: `${group} ${name}`, name })))
+  const choices = own ? [{ key: "own", name: own }, ...names] : names
+  const kept = choices.findIndex(({ key }) => key === at)
+  const chosen = kept >= 0 ? kept : own ? 0 : null
 
   const take = (name: string) => {
     setOpen(false)
@@ -70,11 +73,18 @@ export function NameField({ person, view, known, onName, onLeave }: {
     if (name === before && (person.confirmed || !name)) return onLeave?.(true)
     onName(name)
   }
+  /** Takes what is typed. That it makes two people one is said in the list, so that comes first. */
+  const save = () => {
+    if (!joins || open) return take(cleanName(typed))
+    input.current?.focus()
+    setOpen(true)
+  }
   const key = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing) return
     if (e.key === "Enter") {
       e.preventDefault()
-      take(open && chosen !== null ? choices[chosen] : cleanName(typed))
+      if (open && chosen !== null) take(choices[chosen].name)
+      else save()
     } else if (e.key === "Escape") {
       if (!open && !isTyped && !onLeave) return
       // Not the panel's own Escape, which would hide it.
@@ -88,7 +98,7 @@ export function NameField({ person, view, known, onName, onLeave }: {
       if (!open) return setOpen(true)
       if (!choices.length) return
       const step = e.key === "ArrowDown" ? 1 : -1
-      setAt(chosen === null ? (step > 0 ? 0 : choices.length - 1) : (chosen + step + choices.length) % choices.length)
+      setAt(choices[chosen === null ? (step > 0 ? 0 : choices.length - 1) : (chosen + step + choices.length) % choices.length].key)
     }
   }
 
@@ -122,10 +132,7 @@ export function NameField({ person, view, known, onName, onLeave }: {
         autoComplete="off"
         spellCheck={false}
         value={typed}
-        onFocus={() => {
-          known.load()
-          setOpen(true)
-        }}
+        onFocus={known.load}
         onClick={() => setOpen(true)}
         onBlur={() => {
           setOpen(false)
@@ -142,16 +149,7 @@ export function NameField({ person, view, known, onName, onLeave }: {
       />
       {/* What is typed is not saved until the user says so, which also shows here. */}
       {isTyped && (
-        <button
-          type="button"
-          title={t("Save")}
-          aria-label={t("Save")}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => take(cleanName(typed))}
-          className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded text-white/70 hover:bg-white/10 hover:text-white focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
-        >
-          <Check className="h-3 w-3" />
-        </button>
+        <SaveName title={joins ? `${t("Save")}. ${t("The two people with this name become one.")}` : t("Save")} onSave={save} />
       )}
       {open && choices.length > 0 && (
         <Popover anchor={input} onClose={() => setOpen(false)} id={id} role="listbox" aria-label={t("Names")} onMouseDown={(e) => e.preventDefault()}>
@@ -171,5 +169,21 @@ export function NameField({ person, view, known, onName, onLeave }: {
         </Popover>
       )}
     </div>
+  )
+}
+
+/** At the end of a field: what is typed there is not saved yet. */
+export function SaveName({ title, onSave }: { title: string; onSave: () => void }) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={onSave}
+      className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded text-white/70 hover:bg-white/10 hover:text-white focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
+    >
+      <Check className="h-3 w-3" />
+    </button>
   )
 }

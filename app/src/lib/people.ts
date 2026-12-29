@@ -8,9 +8,13 @@ const lower = (name: string) => name.normalize("NFC").replaceAll("İ", "i").toLo
 /** Also without the marks of letters: "ayse" is typed for "Ayşe". */
 const plain = (name: string) => lower(name).normalize("NFD").replace(/\p{M}/gu, "")
 
+/** What nobody sees in a pasted name, without the two joiners that some scripts need inside a word. */
+const UNSEEN = /(?![\u200c\u200d])[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu
+
 /** What the app makes of a typed name (clean_name in speakers.rs), so that the page says what will happen with it. */
 export function cleanName(typed: string): string {
-  return [...typed.replace(/[\s:：]+/gu, " ").trim()].slice(0, 60).join("").trim()
+  const plain = typed.replace(UNSEEN, "").normalize("NFC").replace(/[\s\p{Cc}:：]+/gu, " ").trim()
+  return [...plain].slice(0, 60).join("").replace(/^[\s\u200c\u200d]+|[\s\u200c\u200d]+$/gu, "")
 }
 
 /** Whether two names are the same but for capital letters. By this rule the app makes two people of a meeting one. */
@@ -55,13 +59,14 @@ const AT_FIRST = 5
 
 /**
  * Names for the person `speaker`, without the one they have. Each name is there once, compared without capitals and marks.
- * With something typed only those in which a word begins with it. `guests` are those of the calendar event.
+ * With something typed only those in which a word begins with it. `guests` are those of the calendar event. `refused` is a name
+ * that the user has just said is not theirs.
  */
-export function nameOffers(view: { people: MeetingPerson[]; guests?: string[] }, saved: string[], earlier: string[], speaker: number, typed = ""): NameOffers[] {
+export function nameOffers(view: { people: MeetingPerson[]; guests?: string[] }, saved: string[], earlier: string[], speaker: number, typed = "", refused = ""): NameOffers[] {
   const words = (name: string) => plain(name).split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(" ")
   const wanted = words(typed)
   const others = view.people.filter((other) => other.speaker !== speaker && isNamed(other)).map((other) => other.name!)
-  const known = new Set([view.people.find((p) => p.speaker === speaker)?.name ?? "", ...others].map(plain))
+  const known = new Set([view.people.find((p) => p.speaker === speaker)?.name ?? "", wanted ? "" : refused, ...others].map(plain))
   const fresh = (names: string[]) => names.filter((name) => !known.has(plain(name)) && known.add(plain(name)))
   const groups: [OfferGroup, string[]][] = [["guests", fresh(view.guests ?? [])], ["saved", fresh(saved)], ["earlier", fresh(earlier)], ["same", others]]
   return groups
