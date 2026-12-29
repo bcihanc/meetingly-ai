@@ -83,7 +83,7 @@ fn write_new(file: &Path, content: &[u8], access: Access) -> std::io::Result<()>
 
 /// Waits until the file is on the disk. Some network drives cannot tell, and that is no error. The tests do not wait: a
 /// Mac empties the disk's whole cache for it, and many test runs at once then stand in line for seconds.
-fn sync(file: &File) -> std::io::Result<()> {
+pub fn sync(file: &File) -> std::io::Result<()> {
     const ENOTTY: i32 = 25;
     if cfg!(test) {
         return Ok(());
@@ -152,6 +152,11 @@ impl JsonFile {
         })
     }
 
+    /// The file is there and could be neither read nor set aside.
+    pub fn is_in_the_way(&self) -> bool {
+        self.in_the_way
+    }
+
     /// Why the disk does not have the newest state. None when it has.
     pub fn unsaved(&self) -> Option<String> {
         self.unsaved.clone()
@@ -196,7 +201,7 @@ const DAMAGED: &str = ".damaged-";
 const SEEN: &str = "damaged-seen.json";
 
 /// The names of all files that were set aside in this folder.
-fn all_damaged(dir: &Path) -> Vec<String> {
+pub fn all_damaged(dir: &Path) -> Vec<String> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     files.map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.contains(DAMAGED)).collect()
 }

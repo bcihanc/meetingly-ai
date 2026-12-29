@@ -75,6 +75,7 @@ fn world_in(dir: &Path) -> World {
         on_discarded: None,
         on_started: None,
         on_sound: None,
+        on_sound_end: None,
         create_socket: Some(fake_sockets(socket.clone())),
     });
     let draft = Arc::downgrade(&session);

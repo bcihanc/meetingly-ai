@@ -213,6 +213,11 @@ export interface Settings {
   keepMeetingsLocal: boolean
   /** Take the other side's voice out of the microphone, for calls without headphones; Rust app only. Not synced. */
   removeEcho: boolean
+  /**
+   * The sound of a meeting stays in the app's own folder until the user deletes it. Off, it goes when its report has
+   * ended. Rust app only. Not synced.
+   */
+  keepRecordings: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */
   calendarsLeftOut: { ids: string[]; title: string; account: string; beside: string[] }[]
   stealth: boolean
@@ -367,6 +372,7 @@ export const DEFAULT_SETTINGS: Settings = {
   suggestions: false,
   keepMeetingsLocal: false,
   removeEcho: true,
+  keepRecordings: true,
   calendarsLeftOut: [],
   stealth: true,
   autoLaunch: false,
@@ -435,7 +441,8 @@ export interface SessionState {
 
 /** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
 export interface Notices {
-  /** Meetings or settings could not be saved. Tried again every minute. */
+  /** Meetings or settings could not be saved, which is tried again every minute. Or the sound of the meeting has
+   * stopped before its end. */
   storage?: string
   /** The same for a meeting's text file: the meeting itself is saved. */
   textFile?: string

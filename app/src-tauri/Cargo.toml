@@ -68,6 +68,8 @@ objc2-core-audio = { version = "0.3", default-features = false, features = ["std
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDictionary"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSException", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUUID", "NSValue"] }
+# How much room the disk has (recordings.rs). tauri's updater brings it along anyway.
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 # Who spoke when (people_worker.rs), on Core ML. Without its feature "online" it downloads nothing itself: the app does

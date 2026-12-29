@@ -244,8 +244,8 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "people", "calendar"]).
-  "app:features": ["echo", "calendar"],
+  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar"]).
+  "app:features": ["echo", "recordings", "calendar"],
   "calendar:state": () => calendar,
   "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
   "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),

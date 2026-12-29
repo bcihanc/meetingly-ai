@@ -36,6 +36,7 @@ const MAX_EARLY_BYTES: usize = 60 * 16_000 * SAMPLE_BYTES;
 const JOIN_LIMIT: Duration = Duration::from_secs(30);
 
 pub type OnSound = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+pub type OnSoundEnd = Arc<dyn Fn(&str, bool) + Send + Sync>;
 pub type CreateSocket = Arc<dyn Fn(String, String, SocketSink) -> Arc<dyn TranscriptionSocket> + Send + Sync>;
 
 pub struct SessionDeps {
@@ -56,6 +57,9 @@ pub struct SessionDeps {
     /// It may only hand the sound on, for example to a thread that writes it, and must not call the session. Whoever is
     /// next waits for it without a limit: the capture, a change of the engine, Finish, Discard, Quit and a log out.
     pub on_sound: Option<OnSound>,
+    /// Nothing more of this meeting's sound comes. True when it goes into the archive now, false when it never becomes a
+    /// meeting: discarded, nothing was said, or its first engine did not start. The rules of `on_sound` hold here too.
+    pub on_sound_end: Option<OnSoundEnd>,
     /// Injectable for tests.
     pub create_socket: Option<CreateSocket>,
 }
@@ -170,6 +174,11 @@ impl State {
         }
         crate::warn!("session", "a line from {from} to {to} ms, after one that ends at {before} ms, is kept without its times");
         TranscriptEvent { from: None, to: None, ..event }
+    }
+
+    /// Whose sound is handed on. Nobody's in a practice.
+    fn meeting_with_sound(&self) -> Option<String> {
+        (!self.practice).then(|| self.meeting_id.clone())
     }
 
     /// `practice` alone also holds after the practice has ended.
@@ -502,7 +511,7 @@ impl RecordingSession {
                 st.keep_early(sound);
             }
             st.clock += (pcm16.len() / SAMPLE_BYTES) as u64;
-            (ready, st.muted, (!st.practice).then(|| st.meeting_id.clone()))
+            (ready, st.muted, st.meeting_with_sound())
         };
         if let (Some(on_sound), Some(meeting)) = (&self.deps.on_sound, meeting) {
             on_sound(&meeting, pcm16);
@@ -575,7 +584,8 @@ impl RecordingSession {
     /// The last step of Finish and Discard, taken at once: the session is over, and its engine is closed. `storing` is
     /// the meeting that goes into the archive now. True for the one call that ended it.
     fn end(&self, session: u64, keep_words: bool, storing: Option<Meeting>) -> bool {
-        let socket = {
+        let kept = storing.is_some();
+        let (socket, meeting) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_there(session) {
                 return false;
@@ -592,13 +602,22 @@ impl RecordingSession {
                 st.segments.clear();
                 st.pending.clear();
             }
-            st.socket.take()
+            (st.socket.take(), st.meeting_with_sound())
         };
+        self.sound_has_ended(meeting, kept);
         if let Some(s) = socket {
             s.close();
         }
         self.emit_state();
         true
+    }
+
+    fn sound_has_ended(&self, meeting: Option<String>, kept: bool) {
+        // The last piece may still be on its way.
+        drop(self.sound_turn());
+        if let (Some(f), Some(meeting)) = (&self.deps.on_sound_end, meeting) {
+            f(&meeting, kept);
+        }
     }
 
     /// The number of the practice that runs now.
@@ -904,6 +923,7 @@ impl RecordingSession {
             st.opening = true;
         }
         let result = socket.connect().await;
+        let mut never_began = None;
         let (opened, generation) = {
             let mut st = self.state.lock().unwrap();
             if st.generation != generation || !st.runs(session) {
@@ -930,6 +950,7 @@ impl RecordingSession {
                         }
                         if on_failure == OnFailure::End {
                             st.started_at = None;
+                            never_began = st.meeting_with_sound();
                         }
                         (Opened::Failed(e), st.generation)
                     }
@@ -945,6 +966,7 @@ impl RecordingSession {
             }
             Opened::Failed(e) => {
                 crate::warn!("session", "could not open the speech engine: {e}");
+                self.sound_has_ended(never_began, false);
                 socket.close();
                 self.emit_state();
                 if on_failure == OnFailure::Reconnect {
@@ -1226,6 +1248,9 @@ pub(crate) mod tests {
 
     impl SlowEngines {
         fn setup() -> (Arc<RecordingSession>, SlowEngines, Arc<MeetingStore>) {
+            SlowEngines::setup_ending(None)
+        }
+        fn setup_ending(on_sound_end: Option<OnSoundEnd>) -> (Arc<RecordingSession>, SlowEngines, Arc<MeetingStore>) {
             let engines = SlowEngines::default();
             let opened = engines.clone();
             let create: CreateSocket = Arc::new(move |_d, _l, sink| {
@@ -1236,7 +1261,7 @@ pub(crate) mod tests {
             });
             let kept = engines.2.clone();
             let on_sound: OnSound = Arc::new(move |id, pcm16| kept.lock().unwrap().push((id.into(), pcm16.to_vec())));
-            let (session, meetings) = setup_engines(None, None, Some(on_sound), create);
+            let (session, meetings) = setup_sound(None, None, Some(on_sound), on_sound_end, create);
             *engines.1.lock().unwrap() = Arc::downgrade(&session);
             (session, engines, meetings)
         }
@@ -1289,6 +1314,10 @@ pub(crate) mod tests {
     }
 
     fn setup_engines(on_started: Hook, on_discarded: Hook, on_sound: Option<OnSound>, create_socket: CreateSocket) -> (Arc<RecordingSession>, Arc<MeetingStore>) {
+        setup_sound(on_started, on_discarded, on_sound, None, create_socket)
+    }
+
+    fn setup_sound(on_started: Hook, on_discarded: Hook, on_sound: Option<OnSound>, on_sound_end: Option<OnSoundEnd>, create_socket: CreateSocket) -> (Arc<RecordingSession>, Arc<MeetingStore>) {
         let dir = crate::test_dir::test_dir("session");
         let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "win32".into(), locale: "en".into() }));
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
@@ -1303,6 +1332,7 @@ pub(crate) mod tests {
             on_discarded,
             on_started,
             on_sound,
+            on_sound_end,
             create_socket: Some(create_socket),
         });
         (session, meetings)
@@ -2462,6 +2492,7 @@ pub(crate) mod tests {
             on_discarded: None,
             on_started: None,
             on_sound: None,
+            on_sound_end: None,
             create_socket: Some(fake_sockets(socket.clone())),
         });
         let engine = || socket.lock().unwrap().clone().unwrap();
@@ -2712,6 +2743,77 @@ pub(crate) mod tests {
         assert!(engines.2.lock().unwrap().is_empty());
         session.end_practice();
         assert_eq!(session.practised_from(0)[0].from, Some(4000.0));
+    }
+
+    #[tokio::test]
+    async fn whoever_keeps_the_sound_hears_of_every_end_of_a_meeting_once() {
+        // The meeting, whether it is kept, whether the archive had it by then, and how many pieces had come.
+        type Ends = Arc<Mutex<Vec<(String, bool, bool, usize)>>>;
+        let ends = Ends::default();
+        let (log, engines, archive) = (ends.clone(), Arc::new(Mutex::new(SlowEngines::default())), Arc::new(Mutex::new(None::<Arc<MeetingStore>>)));
+        let (sound, meetings_now) = (engines.clone(), archive.clone());
+        let on_sound_end: OnSoundEnd = Arc::new(move |id, kept| {
+            let stored = meetings_now.lock().unwrap().as_ref().unwrap().get(id).is_some();
+            let pieces = sound.lock().unwrap().2.lock().unwrap().iter().filter(|(of, _)| of == id).count();
+            log.lock().unwrap().push((id.to_string(), kept, stored, pieces));
+        });
+        let (session, e, meetings) = SlowEngines::setup_ending(Some(on_sound_end));
+        *engines.lock().unwrap() = e.clone();
+        *archive.lock().unwrap() = Some(meetings.clone());
+        let id = || session.state.lock().unwrap().meeting_id.clone();
+
+        // Finish.
+        e.recording(&session).await;
+        capture(&session, 0..1);
+        said_at(&e.get(0), 0.0, 500.0);
+        let first = id();
+        assert!(ends.lock().unwrap().is_empty());
+        session.finish().await.unwrap();
+        assert_eq!(std::mem::take(&mut *ends.lock().unwrap()), [(first, true, false, 10)], "its file is closed before the archive has it");
+
+        // Finish when nothing was said, and Discard, also before the engine is ready.
+        for way in ["nothing was said", "discarded", "discarded early"] {
+            let start = e.connecting(&session, false).await;
+            if way != "discarded early" {
+                e.ready().await;
+            }
+            capture(&session, 0..1);
+            if way == "nothing was said" { assert_eq!(session.finish().await, None) } else { drop(session.cancel()) }
+            if way == "discarded early" {
+                e.ready().await;
+            }
+            start.await.unwrap().unwrap();
+            assert_eq!(std::mem::take(&mut *ends.lock().unwrap()), [(id(), false, false, 10)], "{way}");
+        }
+
+        // The first engine does not start.
+        let start = e.connecting(&session, false).await;
+        capture(&session, 0..1);
+        e.report(e.count() - 1, Err("no model".into())).await;
+        start.await.unwrap().unwrap_err();
+        assert_eq!(std::mem::take(&mut *ends.lock().unwrap()), [(id(), false, false, 10)], "the first engine");
+
+        // A later one: the meeting goes on.
+        e.recording(&session).await;
+        capture(&session, 0..1);
+        session.pause();
+        e.lose();
+        let before = e.count();
+        session.resume();
+        until("the next engine", || e.count() > before).await;
+        e.report(before, Err("no model".into())).await;
+        assert_eq!((session.status().as_str(), ends.lock().unwrap().len()), ("paused", 0));
+        session.cancel();
+        ends.lock().unwrap().clear();
+
+        // A practice, whose sound nobody got.
+        for fails in [true, false] {
+            let start = e.connecting(&session, true).await;
+            e.report(e.count() - 1, if fails { Err("no model".into()) } else { Ok(()) }).await;
+            assert_eq!(start.await.unwrap().is_err(), fails);
+            session.cancel();
+        }
+        assert!(ends.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

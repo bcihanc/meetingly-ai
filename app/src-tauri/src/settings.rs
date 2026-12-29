@@ -84,6 +84,7 @@ pub struct Settings {
     pub suggestions: bool,
     pub keep_meetings_local: bool,
     pub remove_echo: bool,
+    pub keep_recordings: bool,
     pub calendars_left_out: Vec<LeftOutCalendar>,
     pub stealth: bool,
     pub auto_launch: bool,
@@ -197,7 +198,7 @@ pub fn normalize(s: &Value) -> Settings {
     let known = [
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
-        "suggestions", "keepMeetingsLocal", "removeEcho", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
+        "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
         "calendarsLeftOut",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
@@ -220,6 +221,7 @@ pub fn normalize(s: &Value) -> Settings {
         suggestions: !matches!(s.get("suggestions"), Some(Value::Bool(false))),
         keep_meetings_local: matches!(s.get("keepMeetingsLocal"), Some(Value::Bool(true))),
         remove_echo: !matches!(s.get("removeEcho"), Some(Value::Bool(false))),
+        keep_recordings: !matches!(s.get("keepRecordings"), Some(Value::Bool(false))),
         calendars_left_out,
         stealth: !matches!(s.get("stealth"), Some(Value::Bool(false))),
         auto_launch: matches!(s.get("autoLaunch"), Some(Value::Bool(true))),
@@ -684,15 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn the_echo_is_removed_until_the_user_switches_that_off() {
-        // A profile from before this setting has no value for it.
+    fn the_echo_is_removed_and_recordings_stay_until_the_user_switches_that_off() {
+        // A profile from before these settings has no value for them.
         let file = tmp("echo");
         std::fs::write(&file, r#"{"__v":4,"answerLength":"short"}"#).unwrap();
         let store = SettingsStore::new(file.clone(), meta());
-        assert!(store.get().remove_echo);
+        assert!(store.get().remove_echo && store.get().keep_recordings);
         store.update(&json!({ "removeEcho": false }), Origin::Local);
-        assert!(!store.remove_echo() && !SettingsStore::new(file, meta()).get().remove_echo);
-        assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "removeEcho"), "it is about this computer, so it is not synced");
+        assert!(!store.remove_echo() && !SettingsStore::new(file.clone(), meta()).get().remove_echo);
+        store.update(&json!({ "removeEcho": true, "keepRecordings": false }), Origin::Local);
+        let again = SettingsStore::new(file, meta()).get();
+        assert!(again.remove_echo && !again.keep_recordings);
+        for ours in ["removeEcho", "keepRecordings"] {
+            assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == ours), "{ours} is about this computer, so it is not synced");
+        }
     }
 
     #[test]

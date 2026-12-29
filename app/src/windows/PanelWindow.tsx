@@ -685,6 +685,11 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
         >
           <Toggle checked={settings.keepMeetingsLocal} onChange={(on) => void update({ keepMeetingsLocal: on })} label={t("Keep meetings on this computer")} />
         </SettingRow>
+        {features.includes("recordings") && (
+          <SettingRow label={t("Keep recordings of meetings")} hint={t("The sound stays on this computer, in the app's own folder. When this is off, it is deleted after the meeting, once the report is done.")}>
+            <Toggle checked={settings.keepRecordings} onChange={(on) => void update({ keepRecordings: on })} label={t("Keep recordings of meetings")} />
+          </SettingRow>
+        )}
         <PrivateModelRow current={settings.privateModel} />
         {features.includes("calendar") && <CalendarSettings />}
         <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Try it before you rely on it.")}>
