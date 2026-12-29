@@ -257,6 +257,14 @@ struct Files {
     deleted: HashSet<String>,
 }
 
+/// Why nothing became of a text file, in words for the user. A Mac keeps the app out of Documents until the user lets it in,
+/// and after a "no" it never asks again.
+fn why(e: &std::io::Error, in_documents: bool) -> String {
+    let why = disk::why(e);
+    let user_can_help = cfg!(target_os = "macos") && in_documents && e.kind() == std::io::ErrorKind::PermissionDenied;
+    if user_can_help { format!("{why} {}", t("Allow Meetingly in System Settings → Privacy & Security → Files & Folders.")) } else { why }
+}
+
 pub struct TranscriptAutosave {
     pub dir: PathBuf,
     private_dir: PathBuf,
@@ -398,7 +406,7 @@ impl TranscriptAutosave {
             }
             Err(e) => {
                 crate::warn!("session", "could not save the transcript so far: {e}");
-                st.failed = Some(disk::why(&e));
+                st.failed = Some(why(&e, !m.is_local_only()));
             }
         }
     }
@@ -418,7 +426,7 @@ impl TranscriptAutosave {
                     Self::after(&st, &next, both)
                 }
                 Err(e) => {
-                    st.unwritten.push((m.clone(), before.map(Path::to_path_buf), disk::why(&e)));
+                    st.unwritten.push((m.clone(), before.map(Path::to_path_buf), why(&e, !m.is_local_only())));
                     return Err(e);
                 }
             }
@@ -467,6 +475,7 @@ impl TranscriptAutosave {
             }
             st.behind.iter().any(|(behind, _)| behind == id)
         };
+        let in_documents = m.as_ref().is_some_and(|m| !m.is_local_only());
         let done = m.map_or(Ok(()), |m| self.replace_text(&m, &meetings));
         let mut st = self.state.lock().unwrap();
         st.behind.retain(|(behind, _)| behind != id);
@@ -474,7 +483,7 @@ impl TranscriptAutosave {
             if !was_behind {
                 crate::warn!("session", "the text file of a meeting could not be written again: {e}");
             }
-            st.behind.push((id.into(), disk::why(&e)));
+            st.behind.push((id.into(), why(&e, in_documents)));
         }
     }
 
@@ -545,7 +554,7 @@ impl TranscriptAutosave {
     fn look(&self, m: &Meeting, meetings: &MeetingStore, is_deleted: bool) -> Result<Fate, String> {
         let refused = |e: std::io::Error| {
             crate::warn!("session", "the text file of a meeting could not be read: {e}");
-            format!("{} {}", t("The meeting's text file could not be read."), disk::why(&e))
+            format!("{} {}", t("The meeting's text file could not be read."), why(&e, !m.is_local_only() || m.text_file.is_none()))
         };
         let name = |file: &Path| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let stays = |line: String| Ok(Fate { going: vec![], stays: Some(line) });
@@ -589,7 +598,7 @@ impl TranscriptAutosave {
         for file in going {
             disk::gone(&file).map_err(|e| {
                 crate::warn!("session", "the text file of a meeting could not be deleted: {e}");
-                format!("{} {}", t("The meeting's text file could not be deleted."), disk::why(&e))
+                format!("{} {}", t("The meeting's text file could not be deleted."), why(&e, file.starts_with(&self.dir)))
             })?;
             st.deleted.insert(m.id.clone());
         }
@@ -1244,7 +1253,7 @@ mod tests {
             meetings.update(id, true, |m| m.people = with_people().people);
             autosave.write_again(id);
             autosave.save();
-            assert_eq!(autosave.problem().as_deref(), Some("The meeting's text file could not be saved. The system refused access."));
+            assert!(autosave.problem().unwrap().starts_with("The meeting's text file could not be saved. The system refused access."));
             rights(0o700);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
             file
@@ -1667,7 +1676,11 @@ mod tests {
         rights(0o500);
         let refused = autosave.delete_of(&m, &archive(&root, &[]));
         rights(0o700);
-        assert_eq!(refused, Err("The meeting's text file could not be deleted. The system refused access.".into()));
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("The meeting's text file could not be deleted. The system refused access."), "{refused}");
+        // On a Mac only the user can change that, and nothing else says where.
+        assert_eq!(refused.contains("System Settings"), cfg!(target_os = "macos"));
+        assert_eq!(why(&std::io::ErrorKind::PermissionDenied.into(), false), "The system refused access.", "the app's own folder");
         assert!(!crate::logger::lines().iter().any(|line| line.contains("HAZELNUT")));
         assert_eq!((autosave.delete_of(&m, &archive(&root, &[])), texts(&autosave.dir)), (Ok(None), vec![]));
         let _ = std::fs::remove_dir_all(root);
