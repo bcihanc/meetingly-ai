@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Meetingly transcribes your meetings from the microphone.</string>
+  <string>Meetingly uses the microphone to transcribe and record your meetings.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Meetingly can transcribe the other side of the call from system audio.</string>
+  <string>Meetingly uses the sound of this computer to transcribe and record the other side of a call.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Meetingly can analyze what is on your screen when you ask it to, and record the window of a call.</string>
   <key>NSCalendarsFullAccessUsageDescription</key>
