@@ -1078,7 +1078,8 @@ async fn a_text_file_that_waits_for_macos_when_the_app_ends_is_written_by_the_ne
     w.autosave.write_apart();
     let question = Question::about(&dir.join("Documents"));
     let id = w.session.finish().await.unwrap().id;
-    until("the thread of the text files", || question.waiting() == 1).await;
+    // The look of the press on Listen can wait too, when its thread began late.
+    until("the thread of the text files", || question.waiting() > 0).await;
     // The profile as it is now, without this run.
     let next = new_folder();
     std::fs::create_dir_all(&next).unwrap();
