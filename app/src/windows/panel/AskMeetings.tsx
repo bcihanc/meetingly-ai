@@ -105,6 +105,7 @@ export function Answers({ asking, hidden, onSource }: { asking: Asking; hidden: 
               if (source) onSource(source)
             }}
           />
+          {answer.cut && <p className="break-words text-[11px] leading-snug text-amber-200">{t("This answer is not complete: it was cut off.")}</p>}
           {answer.sources.length > 0 && (
             <ul className="border-t border-white/10 pt-1">
               {answer.sources.map((source) => {

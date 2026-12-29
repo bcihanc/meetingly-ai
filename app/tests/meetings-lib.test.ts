@@ -147,7 +147,13 @@ describe("reportAgain", () => {
     expect(again({ summary: null, status: "failed", reportError: "why" })).toBeNull()
   })
   it("offers to write one again that is older than the names or the transcript", () => {
-    expect(again({ reportOutdated: true })).toEqual({ writing: false, outdated: true, error: null, label: "Write the report again", missing: null })
+    expect(again({ reportOutdated: true })).toEqual({ writing: false, outdated: true, cut: null, error: null, label: "Write the report again", missing: null })
+  })
+  it("says of one that was cut off that it is not whole, and what can be done", () => {
+    const cut = { ...report, cut: true }
+    expect(again({ summary: cut })).toMatchObject({ cut: "This report is not complete: the model's answer was cut off. Trying again can help.", outdated: false, label: "Write the report again" })
+    expect(again({ summary: cut, localOnly: true }, "localhost:11434")?.cut).toMatch(/cut off\. The model's context size is too small, or it thinks before it writes\./)
+    expect(again({ summary: cut, status: "processing" })?.cut, "the next one is on its way").toBeNull()
   })
   it("says that it is being written, and why that has failed", () => {
     // The button stays in its place meanwhile, so that the report under it does not move.

@@ -182,6 +182,7 @@ pub fn html(m: &Meeting, user: &str) -> String {
     // The first note says it already about those that are in the report.
     let is_other_guess = m.people.iter().any(|p| !p.confirmed && p.name.as_deref().is_some_and(|name| !open.contains(&name)));
     let notes: String = [
+        (report["cut"] == true, t("This report is not complete: the model's answer was cut off.")),
         (!open.is_empty(), tv("This report uses names that nobody has confirmed: {names}", &[("names", open.join(", "))])),
         (!open.is_empty(), t("When the names are right, the report can be written again.")),
         (is_other_guess, t("Nobody has confirmed yet that a name with a question mark is right.")),

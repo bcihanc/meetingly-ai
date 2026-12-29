@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { MailDraft, MeetingSummary } from "../shared/types"
 import { answerDraft, arrived, asked, doubts, failed, isTyped, NO_MAIL, restOfMail, tasksOf, typed, type Mail } from "../src/lib/after-meeting"
 
-const draft = (body: string, more: Partial<MailDraft> = {}): MailDraft => ({ subject: "The offer", body, to: [], report: 5, ...more })
+const draft = (body: string, more: Partial<MailDraft> = {}): MailDraft => ({ subject: "The offer", body, to: [], report: 5, cut: false, ...more })
 
 describe("the mail in the box", () => {
   const first = arrived(asked(NO_MAIL), draft("Hello, one."))
@@ -47,7 +47,7 @@ describe("the mail in the box", () => {
 })
 
 describe("names that may be wrong in the draft", () => {
-  const written = (generatedAt: number, openNames: string[]) => ({ summary: { generatedAt } as MeetingSummary, openNames })
+  const written = (generatedAt: number, openNames: string[]) => ({ summary: { generatedAt } as MeetingSummary, openNames, localOnly: false })
   const mail: Mail = arrived(NO_MAIL, draft("Ayşe sends it.", { report: 5 }))
 
   it("are those that are open in its report, until the user confirms them", () => {
@@ -60,6 +60,13 @@ describe("names that may be wrong in the draft", () => {
     expect(doubts(mail, written(6, ["Mehmet"])), "and the names of that one are not in it").toHaveLength(1)
     const next = arrived(asked(mail), draft("Elif sends it.", { report: 6 }))
     expect(doubts(next, written(6, []))).toEqual([])
+  })
+  it("name a draft that is not whole, and one from a report that is not", () => {
+    const half = written(5, [])
+    const of = (cut: boolean, summary: object = {}) => doubts(arrived(NO_MAIL, draft("Hello", { cut })), { ...half, summary: { ...half.summary!, ...summary } })
+    expect(of(true)).toEqual(["This mail is not complete: the model's answer was cut off. Trying again can help."])
+    expect(of(false, { cut: true })).toEqual(["This report is not complete: the model's answer was cut off."])
+    expect(of(true, { cut: true })).toHaveLength(2)
   })
   it("are nowhere without a draft", () => {
     expect(doubts(NO_MAIL, written(5, ["Ayşe"]))).toEqual([])

@@ -689,6 +689,8 @@ export interface MeetingSummary {
    * itself begins with who does it, as the model has written it. Rust app only.
    */
   owners?: (string | null)[] | null
+  /** The model ran out of room in the middle of it, or of the notes behind it. Missing in a whole one. Rust app only. */
+  cut?: boolean
   generatedAt: number
   language: LanguageCode
 }
@@ -812,6 +814,8 @@ export interface MailDraft {
   to: string[]
   /** `generatedAt` of the report that it was written from. */
   report: number
+  /** The model ran out of room in the middle of it. */
+  cut: boolean
 }
 
 /** What of a mail has reached the mail program. */
@@ -975,6 +979,8 @@ export interface MeetingAnswer {
   sources: { n: number; meetingId: string; title: string; startTime: number; place: TranscriptPlace }[]
   /** Private meetings that were not looked at, because includePrivate was off. */
   leftOut: number
+  /** The model ran out of room in the middle of it. */
+  cut: boolean
 }
 
 /** A document whose text goes along with questions as background; the file itself is not kept. */

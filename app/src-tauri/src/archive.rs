@@ -240,6 +240,9 @@ fn report(m: &Meeting) -> Value {
     let (evidence, owners) = evidence::stored(stored);
     out.insert("evidence".into(), evidence);
     out.insert("owners".into(), owners);
+    if stored["cut"] == true {
+        out.insert("cut".into(), json!(true));
+    }
     Value::Object(out)
 }
 
@@ -913,6 +916,9 @@ pub(crate) mod tests {
         assert_eq!(v["reminded"], json!([0, 2]));
         assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["feedback"].clone()), (json!(true), json!(true), Value::Null));
         assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr", "evidence": null, "owners": null }));
+        // Only one that was cut off has a word about it.
+        m.summary = Some(json!({ "decisions": ["Ship it"], "cut": true }));
+        assert_eq!(view(&m)["summary"]["cut"], true);
         // Otherwise it is the language the report was written in, not the one that was spoken.
         m.summary = Some(json!({ "decisions": ["Ship it"], "language": "de" }));
         assert_eq!(view(&m)["summary"]["language"], "de");

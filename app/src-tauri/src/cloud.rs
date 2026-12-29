@@ -1002,6 +1002,7 @@ mod tests {
         let mut summary = texts.clone();
         summary["evidence"] = json!({ "decisions": [{ "places": [{ "n": 0, "seg": 0, "from": 1.0, "you": true }], "unsure": false }], "actionItems": [null] });
         summary["owners"] = json!(["You"]);
+        summary["cut"] = json!(true);
         meetings.save(Meeting { id: "m".into(), title: "Plan".into(), status: "completed".into(), full_transcript_text: "x".into(), summary: Some(summary.clone()), reminded: vec![0], ..Default::default() }, false);
         let sent = Arc::new(Mutex::new(vec![]));
         let log = sent.clone();

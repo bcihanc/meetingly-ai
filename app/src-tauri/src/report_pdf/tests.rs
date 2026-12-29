@@ -95,6 +95,15 @@ fn only_marks_that_are_there_are_explained() {
     assert!(!html(&m, "").contains("class=\"notes\"") && !html(&m, "").contains("No source"));
 }
 
+#[test]
+fn others_read_that_a_report_is_not_whole() {
+    let mut m = meeting();
+    let told = |m: &Meeting| in_language("tr", || read(&html(m, ""))).contains("Bu rapor eksik: modelin yanıtı yarıda kesildi.");
+    assert!(!told(&m));
+    m.summary.as_mut().unwrap()["cut"] = true.into();
+    assert!(told(&m));
+}
+
 /// After a "No" or another name nobody in the meeting has the old one, but the texts of the report still do.
 #[test]
 fn a_name_that_was_rejected_or_changed_is_named_as_long_as_the_report_has_it() {

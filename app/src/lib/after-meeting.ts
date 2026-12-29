@@ -1,6 +1,6 @@
 import type { MailDraft, MailHandover, MeetingView } from "@shared/types"
 import { t } from "@shared/i18n"
-import { reportPoints } from "./meetings"
+import { againstCut, reportPoints } from "./meetings"
 
 /** The mail about one meeting. The app stores none, so what is typed here is nowhere else. */
 export interface Mail {
@@ -46,12 +46,14 @@ export function answerDraft(mail: Mail, take: boolean): Mail {
   return take && mail.waiting ? inBox(mail.waiting) : { ...mail, waiting: null }
 }
 
-/** Why the names in the draft may be wrong. `openNames` are those of the report that the meeting has now. */
-export function doubts({ draft }: Mail, { summary, openNames }: Pick<MeetingView, "summary" | "openNames">): string[] {
+/** Why the draft may be wrong or not whole. `summary` and `openNames` are those of the report that the meeting has now. */
+export function doubts({ draft }: Mail, { summary, openNames, localOnly }: Pick<MeetingView, "summary" | "openNames" | "localOnly">): string[] {
   if (!draft) return []
-  if (draft.report !== summary?.generatedAt) return [t("The report has been written again since this draft.")]
-  if (!openNames.length) return []
-  return [t("This report uses names that nobody has confirmed: {names}", { names: openNames.join(", ") }), t("When the names are right, the report can be written again.")]
+  const cut = draft.cut ? [`${t("This mail is not complete: the model's answer was cut off.")} ${againstCut(localOnly)}`] : []
+  if (draft.report !== summary?.generatedAt) return [...cut, t("The report has been written again since this draft.")]
+  if (summary.cut) cut.push(t("This report is not complete: the model's answer was cut off."))
+  if (!openNames.length) return cut
+  return [...cut, t("This report uses names that nobody has confirmed: {names}", { names: openNames.join(", ") }), t("When the names are right, the report can be written again.")]
 }
 
 /** What the user has to do in the mail program themselves. Null when everything has gone along. */

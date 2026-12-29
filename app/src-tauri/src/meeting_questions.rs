@@ -11,6 +11,7 @@ use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::owners::with_voices;
 use crate::private_model::PrivateModelService;
+use crate::reports::without_torn_end;
 use crate::request_text::{without_addresses, without_marks};
 use crate::search::{rank, ranked};
 use crate::settings::SettingsStore;
@@ -514,7 +515,7 @@ impl MeetingQuestions {
         st.thread.take_if(|thread| thread.meetings.contains(id));
     }
 
-    /// Answers with { text, sources, leftOut } (MeetingAnswer in shared/types.ts). It cancels the question before it.
+    /// Answers with { text, sources, leftOut, cut } (MeetingAnswer in shared/types.ts). It cancels the question before it.
     pub async fn ask(&self, ask: Ask) -> Result<Value, String> {
         let ask = Ask { question: ask.question.trim().to_string(), ..ask };
         if ask.question.is_empty() {
@@ -548,7 +549,8 @@ impl MeetingQuestions {
         };
         // An error that comes together with the cancel is no news to anybody.
         let reply = self.while_running(&running, |_| reply)?.map_err(|e| describe_relay_error(&e))?;
-        let (text, cited) = citations(&reply.text, request.passages.len());
+        let whole = if reply.cut { without_torn_end(&reply.text) } else { &reply.text };
+        let (text, cited) = citations(whole, request.passages.len());
         if text.is_empty() {
             return Err(t("(empty reply)"));
         }
@@ -560,7 +562,7 @@ impl MeetingQuestions {
         }
         self.while_running(&running, |st| st.thread = Some(thread))?;
         let sources: Vec<Source> = request.passages.into_iter().filter(|s| cited.contains(&s.n)).collect();
-        Ok(json!({ "text": with_voices(&text), "sources": sources, "leftOut": found.left_out }))
+        Ok(json!({ "text": with_voices(&text), "sources": sources, "leftOut": found.left_out, "cut": reply.cut }))
     }
 
     /// Changes the state for a question, unless that question has been cancelled.
@@ -1118,13 +1120,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_that_was_cut_off_is_kept_and_says_so() {
+        let w = world(archive(), vec![Reply::Cut("It is 80 units [2], as they [1"), Reply::Cut("<think>The user")], vec![Reply::Text("x")]);
+        let answer = w.ask(about_all("What is the offer?")).await;
+        assert_eq!((&answer["text"], &answer["cut"], answer["sources"].as_array().unwrap().len()), (&json!("It is 80 units [2], as they"), &json!(true), 1));
+        assert_eq!(w.questions.ask(about_all("What is the offer?")).await.unwrap_err(), "(empty reply)");
+    }
+
+    #[tokio::test]
     async fn private_meetings_and_practices_are_left_out_and_only_the_first_are_counted() {
         let w = world(archive(), vec![Reply::Text("It is 80 units [2], not less [7].")], vec![Reply::Text("x")]);
         let answer = w.ask(about_all("What is the offer?")).await;
         assert_eq!(answer, json!({
             "text": "It is 80 units [2], not less.",
             "sources": [{ "n": 2, "meetingId": "a", "title": "Title a", "startTime": at(1, 14), "place": { "n": 1, "seg": 1, "from": null, "you": true } }],
-            "leftOut": 1
+            "leftOut": 1, "cut": false
         }));
         assert_eq!(w.counts(), (1, 0));
         assert_nothing_private(&w.main.requests());

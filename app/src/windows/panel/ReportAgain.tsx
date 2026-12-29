@@ -8,8 +8,8 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 
 /**
- * Above a report: the names in it that may be wrong, and that it is older than the meeting, with the button that writes it
- * again. That costs a request, so the app never does it by itself.
+ * Above a report: the names in it that may be wrong, and that it is not whole or older than the meeting, with the button that
+ * writes it again. That costs a request, so the app never does it by itself.
  */
 export function ReportAgain({ meeting }: { meeting: MeetingView }) {
   const [settings] = useSettings()
@@ -45,6 +45,7 @@ export function ReportAgain({ meeting }: { meeting: MeetingView }) {
   return (
     <div role="group" aria-label={t("About this report")} className="space-y-1 rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-snug text-amber-100">
       {openNames.length > 0 && <p className="break-words">{t("This report uses names that nobody has confirmed: {names}", { names: openNames.join(", ") })}</p>}
+      {again?.cut && <p className="break-words">{again.cut}</p>}
       {again?.outdated && !again.writing && <p className="break-words">{t("The names or the transcript have changed since this report was written.")}</p>}
       {again?.writing && <p role="status" className="animate-pulse">{t("Making the report… A local model can take a few minutes.")}</p>}
       {error && !again?.writing && <p role="alert" className="break-words text-rose-300">{error}</p>}

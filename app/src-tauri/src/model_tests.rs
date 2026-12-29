@@ -181,7 +181,7 @@ async fn mails() {
             let writer = app.reports.writer(&meeting).unwrap();
             let began = Instant::now();
             let mail = mail_draft::write(&writer, &meeting, "tr", &user).await;
-            let (subject, body, error) = mail.map_or_else(|why| (String::new(), String::new(), why), |(subject, body)| (subject, body, String::new()));
+            let (subject, body, error) = mail.map_or_else(|why| (String::new(), String::new(), why), |(subject, body, _)| (subject, body, String::new()));
             write(&format!("mail-{name}-{n}.json"), &json!({ "seconds": began.elapsed().as_secs_f64(), "user": user, "subject": subject, "body": body, "error": error, "summary": meeting.summary }));
         }
     })

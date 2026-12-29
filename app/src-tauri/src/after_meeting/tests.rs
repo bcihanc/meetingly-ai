@@ -110,7 +110,7 @@ async fn the_model_gets_the_report_and_nothing_else_of_the_meeting() {
     let w = world();
     w.set("ownKey", &main);
     let draft = w.after.write_mail("m").await.unwrap();
-    assert_eq!(draft, json!({ "subject": "Bütçe kararı", "body": "Merhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,\nCihan Cengiz", "to": [], "report": 1.0 }));
+    assert_eq!(draft, json!({ "subject": "Bütçe kararı", "body": "Merhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,\nCihan Cengiz", "to": [], "report": 1.0, "cut": false }));
     let request = main.requests().remove(0);
     for text in ["Yeni yılın bütçesi konuşuldu.", "Bütçe onaylandı", "You: teklifi gönder", "Cihan Cengiz", "Respond in Turkish"] {
         assert!(request.contains(text), "{text}: {request}");
@@ -189,6 +189,17 @@ async fn the_mail_about_a_private_meeting_comes_from_the_private_model_alone() {
     w.after.settings.update(&json!({ "privateModel": { "baseUrl": private.url, "model": "m", "key": "", "contextTokens": 2048 } }), Origin::Local);
     assert!(w.after.write_mail("m").await.unwrap_err().contains("context size is too small"));
     assert_eq!((main.requests().len(), private.requests().len()), (0, 1));
+}
+
+#[tokio::test]
+async fn a_draft_that_was_cut_off_is_kept_and_says_so() {
+    let server = TestServer::start(vec![Reply::Cut("**SUBJECT:**\nBütçe\n\n**MAIL:**\nMerhaba, bütçe"), Reply::Text("**SUBJECT:**\nBütçe\n\n**MAIL:**\nMerhaba"), Reply::Cut("**SUBJECT:**\nBü")]);
+    let w = world();
+    w.set("ownKey", &server);
+    let cut = w.after.write_mail("m").await.unwrap();
+    assert!(cut["body"].as_str().unwrap().starts_with("Merhaba, bütçe") && cut["cut"] == true, "{cut}");
+    assert_eq!(w.after.write_mail("m").await.unwrap()["cut"], false);
+    assert_eq!(w.after.write_mail("m").await.unwrap_err(), "The model wrote no mail. Try again, or use another model.");
 }
 
 #[tokio::test]

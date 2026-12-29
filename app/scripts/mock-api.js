@@ -29,8 +29,8 @@ let settings = {
 // of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
 // Meeting 0 has two people on the other side, Ayşe, which is a guess that its report has too, and one without a name. 1 has
 // one person, 3 has three, 7 two whom nobody can hear any more, 10 ten, and in 13 all three have a certain name. In all others
-// nobody was told apart. window.mock.failReport = true makes the next report fail. The report of 0 knows where its points were said, and so
-// does every one that is made here. Those of the others are from before that. window.mock.find("m0") tells them apart once more, in 5 s.
+// nobody was told apart. window.mock.failReport = true makes the next report fail, and window.mock.cut = true cuts off every
+// new report, mail and answer. The report of 0 knows where its points were said, and so does every one that is made here. Those of the others are from before that. window.mock.find("m0") tells them apart once more, in 5 s.
 // The voices of Ayşe, Mehmet and Elif are saved. That is how the guess in 0 was made, and in 3 the second person can be Mehmet
 // or Elif. Meetingly cannot remember a voice of 1, which is too short, nor of one without a recording. The second person in 0
 // sounds like Mehmet: remembered under another name, the answer is the question whether it is him. With the name of Ayşe or
@@ -301,7 +301,8 @@ const answerFor = ({ meetingId, includePrivate }) => ({
     ...Array.from({ length: 6 }, (_, i) => `Point ${i + 1}: the team talked through the pricing, the discount for renewals and who takes the follow-up.\n`)
   ].join("\n"),
   sources: meetingId ? [source(1, meetingId, 2), source(3, meetingId, 6)] : [source(1, "m0", 1), source(3, "m3", 90)],
-  leftOut: meetingId || includePrivate ? 0 : 1
+  leftOut: meetingId || includePrivate ? 0 : 1,
+  cut: window.mock.cut === true
 })
 // A PDF with "scan" in its name has no text, one with "slow" takes 3 seconds; text files read as they are.
 let documents = []
@@ -379,7 +380,8 @@ const mailAbout = (m) => ({
   subject: `${m.title}: what we decided`,
   body: `Hello,\n\nthank you for your time (draft ${++mailsWritten}). ${m.summary.overview}\n\nWe have decided:\n${m.summary.decisions.map((d) => `- ${d}`).join("\n")}\n\nBest regards`,
   to: (m.event?.guests ?? []).flatMap((g) => g.mail ?? []),
-  report: m.summary.generatedAt
+  report: m.summary.generatedAt,
+  cut: window.mock.cut === true
 })
 const finishReport = (m) => {
   if (window.mock.failReport) {
@@ -392,7 +394,7 @@ const finishReport = (m) => {
   const next = m.kind === "practice" ? null : reportOf(m)
   m.reminded = next ? next.actionItems.flatMap((task, i) => (added.includes(task) ? [i] : [])) : []
   m.reported = m.people.filter((p) => p.name).map((p) => p.name)
-  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: next }) })
+  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: { ...next, cut: window.mock.cut === true } }) })
   if (m.people.length) relabel(m)
   emit("meetings:changed")
 }

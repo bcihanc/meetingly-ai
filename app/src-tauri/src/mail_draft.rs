@@ -94,8 +94,9 @@ fn system(language: &str) -> String {
     )
 }
 
-/// Asks the model for the mail about the report of this meeting: its subject and its text. An error is in words for the user.
-pub(crate) async fn write(writer: &Writer, meeting: &Meeting, language: &str, user: &str) -> Result<(String, String), String> {
+/// Asks the model for the mail about the report of this meeting: its subject, its text, and whether that was cut off. An error is
+/// in words for the user.
+pub(crate) async fn write(writer: &Writer, meeting: &Meeting, language: &str, user: &str) -> Result<(String, String, bool), String> {
     let report = meeting.summary.as_ref().unwrap_or(&Value::Null);
     let source = source(report);
     if writer.room.is_some_and(|room| estimate_tokens(&source) > room) {
@@ -108,7 +109,8 @@ pub(crate) async fn write(writer: &Writer, meeting: &Meeting, language: &str, us
         crate::error!("mail", "no draft: {}", err.for_log());
         describe_without_quotes(&err)
     })?;
-    read(&reply.text, report["title"].as_str().unwrap_or(""), user).ok_or_else(|| {
+    let mail = read(&reply.text, report["title"].as_str().unwrap_or(""), user).map(|(subject, body)| (subject, body, reply.cut));
+    mail.ok_or_else(|| {
         crate::warn!("mail", "no draft: the model wrote no text");
         t("The model wrote no mail. Try again, or use another model.")
     })

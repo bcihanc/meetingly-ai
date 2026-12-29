@@ -122,6 +122,11 @@ export function reportSections(summary: MeetingSummary): { title: string; text?:
   ].filter((section) => section.text || section.list?.length)
 }
 
+/** What helps against a text that the model has not finished. */
+export function againstCut(localOnly: boolean): string {
+  return localOnly ? t("The model's context size is too small, or it thinks before it writes. Give it a larger context size, or turn the thinking off.") : t("Trying again can help.")
+}
+
 /**
  * What is said above a report when it can be written again, or null. `host` is where the private model is: null without one,
  * and undefined as long as nobody knows.
@@ -133,6 +138,8 @@ export function reportAgain(
   /** The old one stays until the new one is there. */
   writing: boolean
   outdated: boolean
+  /** That it is not whole, and what can be done. */
+  cut: string | null
   error: string | null
   /** Of the button. Null as long as nobody knows it. */
   label: string | null
@@ -140,12 +147,13 @@ export function reportAgain(
   missing: string | null
 } | null {
   const writing = status === "processing"
-  if (!summary || !(writing || reportOutdated || reportError)) return null
+  if (!summary || !(writing || reportOutdated || reportError || summary.cut)) return null
   const known = !localOnly || host !== undefined
   const label = localOnly && host ? t("Write the report again with {host}", { host }) : t("Write the report again")
   return {
     writing,
     outdated: reportOutdated,
+    cut: summary.cut && !writing ? `${t("This report is not complete: the model's answer was cut off.")} ${againstCut(localOnly)}` : null,
     error: writing ? null : reportError,
     label: known ? label : null,
     missing: localOnly && host === null ? t("Set a private model first.") : null

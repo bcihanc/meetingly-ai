@@ -63,11 +63,11 @@ pub fn stored(report: &Value) -> (Value, Value) {
     (or_null("evidence", SECTIONS[2..].iter().all(|(section, _)| fits(section))), or_null("owners", owners))
 }
 
-/// The report without them, as the account has always got it.
+/// The report without them and without the note that it is not whole, as the account has always got it.
 pub fn texts_only(report: &Value) -> Value {
     let mut texts = report.clone();
     if let Some(fields) = texts.as_object_mut() {
-        fields.retain(|field, _| !["evidence", "owners"].contains(&field.as_str()));
+        fields.retain(|field, _| !["evidence", "owners", "cut"].contains(&field.as_str()));
     }
     texts
 }

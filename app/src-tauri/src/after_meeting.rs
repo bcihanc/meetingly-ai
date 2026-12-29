@@ -90,11 +90,11 @@ impl AfterMeeting {
         let meeting = self.reported(id)?;
         let writer = self.reports.writer(&meeting)?;
         let settings = self.settings.get();
-        let (subject, body) = mail_draft::write(&writer, &meeting, &settings.output_language, &settings.user_name).await?;
+        let (subject, body, cut) = mail_draft::write(&writer, &meeting, &settings.output_language, &settings.user_name).await?;
         crate::info!("mail", "a draft of {} characters", body.chars().count());
         // Of the report that it was written from, not of one that has come meanwhile.
         let report = written_at(meeting.summary.as_ref().unwrap_or(&Value::Null));
-        Ok(json!({ "subject": subject, "body": body, "to": recipients(&self.reported(id)?), "report": report }))
+        Ok(json!({ "subject": subject, "body": body, "to": recipients(&self.reported(id)?), "report": report, "cut": cut }))
     }
 
     /// Hands the draft to the mail program, as the user has changed it. The recipients are the guests of the meeting, and
