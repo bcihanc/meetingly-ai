@@ -708,10 +708,13 @@ pub(crate) mod tests {
     #[ignore = "is killed"]
     fn a_film_that_is_killed() {
         let Ok(file) = std::env::var(KILLED) else { return };
-        let began = Instant::now();
-        let clock: Clock = Arc::new(move || Some(began.elapsed().as_millis() as u64));
+        // It stands until the encoder is there, which takes seconds on a busy computer.
+        let start = Arc::new(std::sync::OnceLock::<Instant>::new());
+        let started = start.clone();
+        let clock: Clock = Arc::new(move || Some(started.get().map_or(0, |began| began.elapsed().as_millis() as u64)));
         let film = Film::begin(Path::new(&file), SMALL, clock, || {}).unwrap();
         let show = film.projector();
+        let began = *start.get_or_init(Instant::now);
         for n in 0.. {
             // It stands still in the middle.
             if !(20..40).contains(&n) {
