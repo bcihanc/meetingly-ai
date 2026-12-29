@@ -702,7 +702,9 @@ async fn switching_the_setting_off_ends_what_has_begun_because_of_it() {
 #[tokio::test]
 async fn no_title_of_a_window_comes_into_the_log() {
     let w = world();
-    *w.screen.windows.lock().unwrap() = vec![window(7, ZOOM, "Meeting with WALNUTSON")];
+    const FACETIME: &str = "com.apple.FaceTime";
+    w.calls.is(Some(FACETIME));
+    *w.screen.windows.lock().unwrap() = vec![window(7, FACETIME, "WALNUTSON")];
     w.session(2).await;
     w.recorder.start().await;
     w.hear(1).await;

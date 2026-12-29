@@ -144,9 +144,9 @@ Without headphones the microphone hears the other side, and their words are writ
 - A button on the toolbar while listening, and the setting "Record the call's window in every meeting", off.
 - **What is recorded:** the window of the call, but only when it is certain which one that is. Otherwise the choice of windows that macOS itself has. Never the whole screen, unless it is chosen there. Certain is
   - a title that is the call window's own: the one that Zoom gives a meeting or a webinar in each of its languages, or a browser's page of Meet, Teams, Zoom or Webex, and not a search, a mail or an article about them,
-  - or the only large window of a program without chats (Zoom, FaceTime, Webex). Windows in full screen on another space and minimized ones count too.
+  - or the only large window of FaceTime, which has no chats. Windows in full screen on another space and minimized ones count too.
 
-  Teams, Slack, Discord, WhatsApp and Telegram always lead to the choice. A word such as "meeting", "call", "toplantı" or "arama" in a title proves nothing.
+  Zoom without such a title leads to the choice: "Zoom Workplace" alone is where its chats are. Webex, Teams, Slack, Discord, WhatsApp and Telegram always do. A word such as "meeting", "call", "toplantı" or "arama" in a title proves nothing.
 - **Which call:** the one that the question about calls knows, with its 5 seconds and without the ignored programs, also when that question is switched off. After a press on the button a program counts at once.
 - ScreenCaptureKit gives the pictures, 10 a second and at most 1920 pixels on the long side, and `AVAssetWriter` writes them as HEVC without sound into parts. `SCRecordingOutput` is not used: a kill would leave a file that nothing can read. The writer puts a piece on the disk every 2 seconds, and a kill loses no more than that.
 - Every picture is placed where the clock of the meeting is when it comes. The clock counts the sound that was heard, so nothing has to be stretched afterwards. A part begins where the one before has ended and is black until its first picture, so the film has no gaps. All parts of a meeting have the size of the first one.

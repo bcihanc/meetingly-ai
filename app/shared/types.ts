@@ -222,15 +222,16 @@ export interface Settings {
    */
   keepRecordings: boolean
   /**
-   * Record the window of the call in every meeting, as soon as a program has had the microphone for 5 seconds, also when
-   * noticeCalls is off. Off, only after a press on the toolbar's button. Rust app only. Not synced.
+   * Record the window of the call in every meeting, as soon as a program has had the microphone for 5 seconds. Off, only
+   * after a press on the toolbar's button. Rust app only. Not synced.
    */
   recordScreen: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */
   calendarsLeftOut: { ids: string[]; title: string; account: string; beside: string[] }[]
   /**
    * Look which program uses the microphone, and ask whether to record its call and whether to finish when it has ended.
-   * Off, nobody looks. Rust app only. Not synced.
+   * Off, nobody is asked. But during a meeting the app looks all the same, because the picture belongs to a call and ends
+   * with it, also one that a press has begun. Rust app only. Not synced.
    */
   noticeCalls: boolean
   /** Ids of CALL_PROGRAMS whose calls the app does not ask about. Rust app only. Not synced. */
