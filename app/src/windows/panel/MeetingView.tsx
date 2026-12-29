@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 import { ArrowDown, ArrowLeft, Check, Copy, FolderOpen } from "lucide-react"
 import type { MeetingLine, MeetingView as Meeting, PracticeFeedback, TranscriptPlace } from "@shared/types"
 import { t } from "@shared/i18n"
@@ -37,6 +37,8 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   // `fromAnswer`: a citation led there, so Back goes to the answer and not to the list. Every new object scrolls
   // there again, also to the same sentence.
   const [opened, setOpened] = useState<Place & { fromAnswer: boolean }>({ ...place, fromAnswer: false })
+  // The time in the report that led there, as its `data-source`. It is newer than the answer, so Back goes there first.
+  const [source, setSource] = useState<string | null>(null)
   const [settings] = useSettings()
   // undefined while loading, null when there is no such meeting.
   const [meeting, setMeeting] = useState<Meeting | null | undefined>(undefined)
@@ -63,15 +65,15 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   // Whether the line that is heard is kept in view, and where the last scroll of our own ended.
   const follows = useRef(false)
   const scrolledTo = useRef(0)
-  /** Scrolls to a line, when it is out of sight or `always`. False when there is nothing to scroll yet. */
-  const bring = (line: number, always: boolean) => {
+  /** Scrolls to a line or a time of the report, when it is out of sight or `always`. Null when there is nothing to scroll yet. */
+  const bring = (what: number | string, always: boolean) => {
     const el = box.current
-    const target = el?.querySelector(`[data-line="${line}"]`)
-    if (!el || !target || !el.clientHeight) return false
+    const target = el?.querySelector<HTMLElement>(typeof what === "number" ? `[data-line="${what}"]` : `[data-source="${what}"]`)
+    if (!el || !target || !el.clientHeight) return null
     const [frame, row] = [el.getBoundingClientRect(), target.getBoundingClientRect()]
     if (always || row.top < frame.top || row.bottom > frame.bottom) el.scrollTop += row.top - frame.top - el.clientHeight / 3
     scrolledTo.current = el.scrollTop
-    return true
+    return target
   }
 
   // The address of a film that could not be played.
@@ -110,6 +112,8 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
       const line = wanted.current
       if (line && !bring(line.n, true)) return
       observer.disconnect()
+      // From here Enter leads back at once, and Tab goes on.
+      if (line && source) el.querySelector<HTMLElement>("[data-back]")?.focus({ preventScroll: true })
       // A line can hold several sentences, and the place is one of them.
       if (opened.play && played && line) playFrom({ from: opened.at?.from ?? line.from })
     })
@@ -124,13 +128,31 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   // An opened line is read first, also when there is an answer.
   const answering = conversation && opened.at === null
   const backToAnswer = conversation && opened.fromAnswer
-  const back = backToAnswer ? () => setOpened({ at: null, fromAnswer: false }) : onBack
+  /** What is not opened from the report takes the way back to it away. */
+  const open = (next: Place, fromAnswer: boolean) => {
+    setSource(null)
+    setOpened({ ...next, fromAnswer })
+  }
+  // The line stays marked and the sound goes on, but the page does not follow it any more.
+  const backToReport = (source: string) => {
+    follows.current = false
+    setSource(null)
+    const time = bring(source, false)
+    if (time) time.focus({ preventScroll: true })
+    // The report has been written again since.
+    else box.current?.scrollTo({ top: 0 })
+  }
+  // Without the line there is nothing to come back from.
+  const cameFrom = openedLine === null ? null : source
+  const [back, backLabel] = cameFrom !== null
+    ? [() => backToReport(cameFrom), t("Back to the report")]
+    : backToAnswer ? [() => open({ at: null }, false), t("Back to the answer")] : [onBack, t("Back to the list")]
   const host = settings?.privateModel?.destination
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-start gap-1 border-b border-white/10 p-1.5">
-        <Button variant="ghost" size="icon-sm" onClick={back} title={backToAnswer ? t("Back to the answer") : t("Back to the list")}>
+        <Button variant="ghost" size="icon-sm" onClick={back} title={backLabel}>
           <ArrowLeft className="h-3.5 w-3.5" />
         </Button>
         {meeting && (
@@ -170,18 +192,25 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
           {meeting.findingPeople && <p role="status" className="animate-pulse text-white/45">{t("Finding out who spoke…")}</p>}
-          <Report meeting={meeting} length={length} onPlace={(at) => setOpened(({ fromAnswer }) => ({ at, play: true, fromAnswer }))} />
+          <Report
+            meeting={meeting}
+            length={length}
+            onPlace={(at, source) => {
+              setSource(source)
+              setOpened(({ fromAnswer }) => ({ at, play: true, fromAnswer }))
+            }}
+          />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
-              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={length} onPlay={playFrom} />
+              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={length} onPlay={playFrom} source={cameFrom} onBack={backToReport} />
             </section>
           )}
         </div>
       )}
       {meeting && (
         <>
-          <Answers asking={asking} hidden={!answering} onSource={(source) => setOpened({ at: source.place, fromAnswer: true })} />
+          <Answers asking={asking} hidden={!answering} onSource={({ place }) => open({ at: place }, true)} />
           <AskBox
             asking={asking}
             scope={id}
@@ -189,7 +218,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
             includePrivate={false}
             disabled={meeting.localOnly && !host}
             onScreen={answering}
-            onAsk={() => setOpened({ at: null, fromAnswer: false })}
+            onAsk={() => open({ at: null }, false)}
           >
             {/* Nothing is said about the private model before the settings are here. */}
             {meeting.localOnly && settings && (
@@ -214,7 +243,8 @@ function Report({ meeting, length, onPlace }: {
   meeting: Meeting
   /** Of the sound, as in Transcript: a place that is opened is played, too. */
   length: number | null | undefined
-  onPlace: (place: TranscriptPlace) => void
+  /** `source` names the time that was clicked, as long as the report stays the same. */
+  onPlace: (place: TranscriptPlace, source: string) => void
 }) {
   const [settings] = useSettings()
   const [asking, setAsking] = useState(false)
@@ -223,13 +253,14 @@ function Report({ meeting, length, onPlace }: {
   const practice = meeting.kind === "practice"
   if (meeting.feedback) return <Feedback feedback={meeting.feedback} />
   if (meeting.summary) {
+    const { generatedAt } = meeting.summary
     const sections = reportSections(meeting.summary)
     return (
       <div className="space-y-2">
         {sections.some(({ list }) => list?.some((point) => point.unsure)) && (
           <p className="break-words text-[11px] leading-snug text-white/45">{t("A time with a question mark: none of the words in the point were found there. Check it before you rely on it.")}</p>
         )}
-        {sections.map(({ title, text, list }) => (
+        {sections.map(({ title, text, list }, section) => (
           <section key={title}>
             <h3 className={HEADING}>{title}</h3>
             {list ? (
@@ -237,7 +268,7 @@ function Report({ meeting, length, onPlace }: {
                 {list.map((point, i) => (
                   <li key={i}>
                     {point.text}
-                    <Source point={point} lines={meeting.lines} length={length} onPlace={onPlace} />
+                    <Source id={`${generatedAt}-${section}-${i}`} point={point} lines={meeting.lines} length={length} onPlace={onPlace} />
                   </li>
                 ))}
               </ul>
@@ -295,30 +326,44 @@ function Report({ meeting, length, onPlace }: {
 }
 
 /** Where a point of the report was said, or that a promise has no source. None of it is copied along with the text. */
-function Source({ point, lines, length, onPlace }: { point: ReportPoint; lines: MeetingLine[]; length: number | null | undefined; onPlace: (place: TranscriptPlace) => void }) {
-  if (point.unsourced) return <span className="ml-1.5 select-none text-[10.5px] text-amber-200/80">{t("No source found in the transcript")}</span>
+function Source({ id, point, lines, length, onPlace }: {
+  id: string
+  point: ReportPoint
+  lines: MeetingLine[]
+  length: number | null | undefined
+  onPlace: (place: TranscriptPlace, source: string) => void
+}) {
+  if (point.unsourced) return <span className="select-none text-[10.5px] text-amber-200/80"> {t("No source found in the transcript")}</span>
   const why = point.unsure ? t("None of the words in this point were found at this place.") : null
-  return point.places.map((place, i) => {
-    const time = placeTime(lines, place)
-    const what = length !== undefined && playable(place, length) ? t("Play this place") : t("Show this place in the transcript")
-    return (
-      <button
-        key={i}
-        type="button"
-        onClick={() => onPlace(place)}
-        title={why ? `${why} ${what}` : what}
-        aria-label={[time, what, why].filter(Boolean).join(". ")}
-        className={cn(
-          "ml-1 inline-flex min-h-[17px] select-none items-center whitespace-nowrap rounded px-1 text-[10.5px] tabular-nums transition-colors",
-          "focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50",
-          point.unsure ? "bg-amber-300/15 text-amber-200 hover:bg-amber-300/25" : "bg-white/[0.08] text-sky-200 hover:bg-white/15"
-        )}
-      >
-        {time ?? <ArrowDown className="h-2.5 w-2.5" />}
-        {point.unsure && "?"}
-      </button>
-    )
-  })
+  return (
+    <span className="select-none">
+      {point.places.map((place, i) => {
+        const time = placeTime(lines, place)
+        const what = length !== undefined && playable(place, length) ? t("Play this place") : t("Show this place in the transcript")
+        return (
+          <Fragment key={i}>
+            {" "}
+            <button
+              type="button"
+              data-source={`${id}-${i}`}
+              onClick={() => onPlace(place, `${id}-${i}`)}
+              title={why ? `${why} ${what}` : what}
+              aria-label={[time, what, why].filter(Boolean).join(". ")}
+              className={cn(
+                "inline-flex min-h-[17px] items-center whitespace-nowrap rounded px-1 text-[10.5px] tabular-nums transition-colors",
+                // Also after a click: whoever comes back sees where they were.
+                "focus:outline-none focus:ring-1 focus:ring-white/50",
+                point.unsure ? "bg-amber-300/15 text-amber-200 hover:bg-amber-300/25" : "bg-white/[0.08] text-sky-200 hover:bg-white/15"
+              )}
+            >
+              {time ?? <ArrowDown className="h-2.5 w-2.5" />}
+              {point.unsure && "?"}
+            </button>
+          </Fragment>
+        )
+      })}
+    </span>
+  )
 }
 
 /** What the model said about a practice: the points, then every question with what was said and a stronger answer. */

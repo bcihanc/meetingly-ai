@@ -1,5 +1,8 @@
-import { memo, useRef } from "react"
+import { Fragment, memo, useRef } from "react"
+import { ArrowUp } from "lucide-react"
+import { t } from "@shared/i18n"
 import type { MeetingLine } from "@shared/types"
+import { Button } from "@/components/ui/button"
 import { isYou, lineSpeaker } from "@/lib/meetings"
 import { playable } from "@/lib/player"
 import { cn } from "@/lib/utils"
@@ -15,13 +18,16 @@ const selecting = () => getSelection()?.isCollapsed === false
  * then the lines are only text. Memoized: the place in the sound changes several times a second.
  */
 export const Transcript = memo(
-  function Transcript({ lines, opened, heard, length, onPlay }: {
+  function Transcript({ lines, opened, heard, length, onPlay, source, onBack }: {
     lines: MeetingLine[]
     /** The line that the meeting was opened at, and the one that is heard now, by their `n`. */
     opened: number | null
     heard: number | null
     length: number | null | undefined
     onPlay: (line: MeetingLine) => void
+    /** The time in the report that led to the opened line, which then has the way back to it. */
+    source: string | null
+    onBack: (source: string) => void
   }) {
     const waiting = useRef(0)
     const plays = (line: MeetingLine) => length !== undefined && playable(line, length)
@@ -43,26 +49,33 @@ export const Transcript = memo(
     }
 
     return lines.map((line, i) => (
-      <div
-        key={line.n}
-        data-line={line.n}
-        aria-current={line.n === heard || undefined}
-        className={cn(
-          "rounded px-1 py-0.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-white/50",
-          plays(line) && "cursor-pointer hover:bg-white/[0.07]",
-          line.n === opened && "bg-amber-300/15 ring-1 ring-inset ring-amber-300/40",
-          line.n === heard && "bg-sky-400/20 hover:bg-sky-400/20"
+      <Fragment key={line.n}>
+        <div
+          data-line={line.n}
+          aria-current={line.n === heard || undefined}
+          className={cn(
+            "rounded px-1 py-0.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-white/50",
+            plays(line) && "cursor-pointer hover:bg-white/[0.07]",
+            line.n === opened && "bg-amber-300/15 ring-1 ring-inset ring-amber-300/40",
+            line.n === heard && "bg-sky-400/20 hover:bg-sky-400/20"
+          )}
+          {...(plays(line) && { tabIndex: line === stop ? 0 : -1, onClick: (e) => click(e, line), onKeyDown: (e) => key(e, line) })}
+        >
+          {/* Two voices can have the same name as long as one of them is a guess. */}
+          {line.label && (line.label !== lines[i - 1]?.label || line.speaker !== lines[i - 1]?.speaker) && (
+            <span className={cn("mt-1 block text-[10.5px] font-medium", isYou(line) ? "text-sky-300/70" : "text-white/40")}>{lineSpeaker(line)}</span>
+          )}
+          <p className="break-words text-white/80">{line.text}</p>
+        </div>
+        {source !== null && line.n === opened && (
+          <Button data-back variant="outline" size="sm" className="my-1 h-6 select-none px-2 text-[11px]" onClick={() => onBack(source)}>
+            <ArrowUp className="h-3 w-3" />
+            {t("Back to the report")}
+          </Button>
         )}
-        {...(plays(line) && { tabIndex: line === stop ? 0 : -1, onClick: (e) => click(e, line), onKeyDown: (e) => key(e, line) })}
-      >
-        {/* Two voices can have the same name as long as one of them is a guess. */}
-        {line.label && (line.label !== lines[i - 1]?.label || line.speaker !== lines[i - 1]?.speaker) && (
-          <span className={cn("mt-1 block text-[10.5px] font-medium", isYou(line) ? "text-sky-300/70" : "text-white/40")}>{lineSpeaker(line)}</span>
-        )}
-        <p className="break-words text-white/80">{line.text}</p>
-      </div>
+      </Fragment>
     ))
   },
-  // `onPlay` is another one at every render, and does the same.
-  (a, b) => a.lines === b.lines && a.opened === b.opened && a.heard === b.heard && a.length === b.length
+  // `onPlay` and `onBack` are others at every render, and do the same.
+  (a, b) => a.lines === b.lines && a.opened === b.opened && a.heard === b.heard && a.length === b.length && a.source === b.source
 )
