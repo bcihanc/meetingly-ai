@@ -79,7 +79,7 @@ fn meeting(id: &str) -> Meeting {
         transcript: vec![said("DÖKÜM: bütçeyi onaylayalım mı")],
         text_file: Some(TextFile { path: "/Users/x/Documents/DÖKÜM.txt".into(), print: String::new() }),
         people: vec![Person { speaker: 0, name: Some("Ayşe Yılmaz".into()), confirmed: false, ..Default::default() }],
-        reported: Some(Reported { names: vec!["Ayşe Yılmaz".into()], print: String::new() }),
+        reported: Some(Reported { names: vec!["Ayşe Yılmaz".into()], guests: vec![], print: String::new() }),
         summary: Some(report()),
         ..Default::default()
     }
@@ -145,13 +145,13 @@ async fn somebody_else_with_the_name_of_the_user_does_not_become_the_writer_of_t
     let main = TestServer::start(vec![Reply::Text("SUBJECT: Bütçe\nMAIL:\nMerhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,")]);
     let w = world();
     w.set("ownKey", &main);
-    w.after.settings.update(&json!({ "userName": "ayşe yılmaz" }), Origin::Local);
-    for confirmed in [false, true] {
+    for (user, confirmed) in [("ayşe yılmaz", false), ("ayşe yılmaz", true), ("ayşe", true)] {
+        w.after.settings.update(&json!({ "userName": user }), Origin::Local);
         w.change(|m| m.people[0].confirmed = confirmed);
         let draft = w.after.write_mail("m").await.unwrap();
         let request = main.requests().pop().unwrap();
-        assert!(request.contains("without a name and without a placeholder") && !request.contains("ayşe yılmaz"), "{request}");
-        assert!(draft["body"].as_str().unwrap().ends_with("Saygılarımla,\nayşe yılmaz"), "the app signs it: {draft}");
+        assert!(request.contains("without a name and without a placeholder") && !request.contains(user), "{request}");
+        assert!(draft["body"].as_str().unwrap().ends_with(&format!("Saygılarımla,\n{user}")), "the app signs it: {draft}");
     }
 }
 

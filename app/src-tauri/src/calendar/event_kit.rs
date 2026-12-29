@@ -11,7 +11,7 @@
 //! some. So nothing here touches the store without the full permission.
 
 use super::guests::{self, Invited};
-use super::{links, Access, Answer, CalendarInfo, Diary, Event};
+use super::{links, Access, Answer, CalendarInfo, Diary, Event, ANSWERS_WITHIN};
 use crate::objc;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{autoreleasepool, Retained};
@@ -20,14 +20,11 @@ use objc2::msg_send;
 use objc2_core_graphics::{kCGColorSpaceSRGB, CGColor, CGColorRenderingIntent, CGColorSpace};
 use objc2_event_kit::{EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStatus, EKEventStore, EKParticipant, EKParticipantStatus, EKParticipantType};
 use objc2_foundation::{NSArray, NSDate, NSError, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-/// A reading takes far less when all is well. But a late answer is no use to the next question, which reads again, so a
-/// slow calendar gets its time. Whoever cannot wait so long puts a limit of their own around the question.
-pub(crate) const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 /// For the user, who may be away while macOS asks.
 const USER_ANSWERS_WITHIN: Duration = Duration::from_secs(300);
 /// So much earlier than asked for. Apple does not say whether an event that began before the time is among those that
@@ -44,31 +41,34 @@ fn careful<A>(what: &str, read: impl FnOnce() -> A) -> Option<A> {
 }
 
 type Question<T> = Box<dyn FnOnce(&T) + Send>;
+/// Whoever holds it is the only one whose question is on its way.
+type Turn = tokio::sync::OwnedMutexGuard<()>;
 
 /// Something that belongs to one thread, and that thread. Both begin with the first question. The reminders have one of
 /// their own (reminders/event_kit.rs).
 pub(crate) struct Desk<T> {
     /// Of the thread, and of its lines in the log.
     name: &'static str,
-    questions: OnceLock<mpsc::Sender<Question<T>>>,
+    questions: OnceLock<mpsc::Sender<(Question<T>, Turn)>>,
+    /// A question that hangs keeps its turn also when nobody waits for its answer any more. So none piles up behind it.
+    turn: Arc<tokio::sync::Mutex<()>>,
     make: fn() -> T,
 }
 
 impl<T: 'static> Desk<T> {
     pub(crate) fn new(name: &'static str, make: fn() -> T) -> Desk<T> {
-        Desk { name, questions: OnceLock::new(), make }
+        Desk { name, questions: OnceLock::new(), turn: Default::default(), make }
     }
 
     /// None when the answer does not come in time.
     pub(crate) async fn ask<A: Send + 'static>(&self, within: Duration, question: impl FnOnce(&T) -> A + Send + 'static) -> Option<A> {
         let (answer, answered) = oneshot::channel();
-        let asked: Question<T> = Box::new(move |thing| {
-            // After it has hung, the questions that nobody waits for any more are left out.
-            if !answer.is_closed() {
-                let _ = answer.send(question(thing));
-            }
-        });
-        let _ = self.questions.get_or_init(|| self.begin()).send(asked);
+        let asked: Question<T> = Box::new(move |thing| drop(answer.send(question(thing))));
+        let answered = async {
+            let turn = self.turn.clone().lock_owned().await;
+            let _ = self.questions.get_or_init(|| self.begin()).send((asked, turn));
+            answered.await
+        };
         match timeout(within, answered).await {
             // Without an answer the question has failed, and `careful` has said why.
             Ok(answer) => answer.ok(),
@@ -79,12 +79,12 @@ impl<T: 'static> Desk<T> {
         }
     }
 
-    fn begin(&self) -> mpsc::Sender<Question<T>> {
-        let (send, questions) = mpsc::channel::<Question<T>>();
+    fn begin(&self) -> mpsc::Sender<(Question<T>, Turn)> {
+        let (send, questions) = mpsc::channel::<(Question<T>, Turn)>();
         let (name, make) = (self.name, self.make);
         let work = move || {
             let mut thing = None;
-            for question in questions {
+            for (question, turn) in questions {
                 // The pool frees what EventKit handed out for this question.
                 autoreleasepool(|_| {
                     if thing.is_none() {
@@ -94,6 +94,7 @@ impl<T: 'static> Desk<T> {
                         objc::careful(name, "a question", || question(thing));
                     }
                 });
+                drop(turn);
             }
         };
         if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
@@ -344,10 +345,17 @@ mod tests {
         let (go_on, hangs) = mpsc::channel::<()>();
         let began = Instant::now();
         assert_eq!(desk.ask(SOON, move |_| hangs.recv().is_ok()).await, None);
-        assert_eq!(desk.ask(SOON, |n| n.set(100)).await, None, "it waits behind the first");
+        let on_its_way = Arc::new(());
+        let second = on_its_way.clone();
+        let ask = desk.ask(SOON, move |n| {
+            n.set(100);
+            drop(second);
+        });
+        assert_eq!(ask.await, None, "it waits for the first");
+        assert_eq!(Arc::strong_count(&on_its_way), 1, "and it has not been put behind that one");
         assert!(began.elapsed() < LONG);
         go_on.send(()).unwrap();
-        assert_eq!(desk.ask(LONG, |n| n.get()).await, Some(0), "it answers again, and the question given up was left out");
+        assert_eq!(desk.ask(LONG, |n| n.get()).await, Some(0), "it answers again, and the question given up was never asked");
     }
 
     /// EventKit reports some faults like this. It is no panic, and Rust alone cannot catch it. Its reason says what was

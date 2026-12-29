@@ -290,6 +290,7 @@ impl People {
             // The other side of a practice is the app itself.
             if !m.is_practice() {
                 result = change(m);
+                meeting_event::guess(m);
             }
         });
         result?;

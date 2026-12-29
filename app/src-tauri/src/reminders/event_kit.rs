@@ -2,7 +2,8 @@
 //! its own, so a calendar that hangs does not hold it up.
 
 use super::{List, Reminder, Reminders};
-use crate::calendar::event_kit::{access, ask_permission, Desk, ANSWERS_WITHIN};
+use crate::calendar::event_kit::{access, ask_permission, Desk};
+use crate::calendar::ANSWERS_WITHIN;
 use crate::calendar::Access;
 use objc2::rc::Retained;
 use objc2_event_kit::{EKCalendar, EKEntityType, EKEventStore, EKReminder};

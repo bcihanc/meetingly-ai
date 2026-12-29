@@ -2,11 +2,13 @@
 //! No state and no I/O. The full transcript leaves only through `view`, one meeting at a time.
 
 use crate::evidence;
+use crate::meeting_event;
 use crate::meetings::{Meeting, Person, Segment};
 use crate::owners::as_read;
-use crate::reports::{print_of_source, SECTIONS};
+use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
 use crate::speakers::{has_speakers, is_same_name, label, who, Reader, Who};
+use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -275,15 +277,23 @@ pub fn names_given(all: &[Meeting]) -> Vec<&str> {
     names
 }
 
-/// Whether the transcript says something else by now than the one that the report was written from, or other people are known
-/// to be invited.
+/// Whether the transcript says something else by now than the one that the report was written from, or a guest whom it knows
+/// has nothing to do with the meeting any more. An event that is chosen later asks for no new report, and neither does the
+/// guess that comes with it.
 fn report_outdated(m: &Meeting) -> bool {
-    has_report(m)
-        && match &m.reported {
-            Some(reported) => reported.print != print_of_source(m),
-            // From before a report could know who spoke. One person without a name is "Them", as before.
-            None => m.people.len() > 1 || m.people.iter().any(|p| p.name.is_some()),
-        }
+    if !has_report(m) {
+        return false;
+    }
+    let without_guess = meeting_event::without_guess(m);
+    let Some(reported) = &m.reported else {
+        // From before a report could know who spoke. One person without a name is "Them", as before.
+        return m.people.len() > 1 || without_guess.people.iter().any(|p| p.name.is_some());
+    };
+    let is_in_it = |m: &Meeting| reported.print == print_of(m.text(Reader::Model).as_bytes());
+    let mut names = meeting_event::names_for_the_report(m);
+    names.extend(m.people.iter().filter_map(|p| p.name.clone()));
+    let is_there = |guest: &String| names.iter().any(|name| is_same_name(name, guest));
+    !(is_in_it(m) || is_in_it(&without_guess)) || !reported.guests.iter().all(is_there)
 }
 
 /// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, the people on the other
@@ -425,7 +435,6 @@ pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::transcript_files::print_of;
     use serde_json::json;
 
     fn said(channel: &str, text: &str, at: f64) -> Segment {
@@ -563,7 +572,7 @@ pub(crate) mod tests {
     fn a_name_that_a_saved_voice_has_suggested_is_open_as_any_other_guess() {
         let person = |name: &str, confirmed: bool, saved: Option<&str>| Person { name: Some(name.into()), confirmed, person_id: saved.map(String::from), ..Default::default() };
         let in_report = |names: &[&str], people: Vec<Person>| {
-            let reported = Some(crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), print: String::new() });
+            let reported = Some(crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), guests: vec![], print: String::new() });
             let summary = Some(json!({ "overview": "Plan" }));
             open_names(&Meeting { summary, reported, people, ..Default::default() }).into_iter().map(String::from).collect::<Vec<_>>()
         };
@@ -637,7 +646,7 @@ pub(crate) mod tests {
     }
 
     fn reported(m: &Meeting, names: &[&str]) -> crate::meetings::Reported {
-        crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), print: print_of(m.text(Reader::Model).as_bytes()) }
+        crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), guests: vec![], print: print_of(m.text(Reader::Model).as_bytes()) }
     }
 
     #[test]

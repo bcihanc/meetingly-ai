@@ -227,7 +227,12 @@ pub fn assign(m: &mut Meeting, from: usize, to: usize, whom: To) -> Result<(), S
         }
     };
     m.transcript[from..=to].iter_mut().filter(|s| is_other_side(s)).for_each(|s| s.speaker = Some(speaker));
+    let refused: Vec<i64> = m.people.iter().filter(|p| p.refused).map(|p| p.speaker).collect();
     without_the_silent(m);
+    // The user has said no to a name for whoever says these lines, whatever number that one has now.
+    let goes_along = refused.iter().any(|one| !m.people.iter().any(|p| p.speaker == *one));
+    let p = person(m, speaker)?;
+    p.refused |= goes_along && p.name.is_none();
     Ok(())
 }
 

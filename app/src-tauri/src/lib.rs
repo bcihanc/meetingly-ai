@@ -55,6 +55,7 @@ pub mod refine_queue;
 pub mod reminders;
 pub mod report_pdf;
 pub mod reports;
+pub mod request_text;
 pub mod saved_people;
 pub mod screen_capture;
 pub mod screen_recorder;

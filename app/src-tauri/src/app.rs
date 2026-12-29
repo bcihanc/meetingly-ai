@@ -1565,7 +1565,17 @@ impl App {
                 Ok(view)
             }
             "meetings:events-near" => self.which_event.near(&s(0)).await,
-            "meetings:event" => self.which_event.choose(&s(0), arg(1).as_str()).await.map(|_| Value::Null),
+            "meetings:event" => {
+                let file = || Some(PathBuf::from(self.meetings.get(&s(0))?.text_file?.path));
+                let before = file();
+                self.which_event.choose(&s(0), arg(1).as_str()).await?;
+                // The text file can have another name now.
+                let mut last = self.last_transcript.lock().unwrap();
+                if last.is_some() && *last == before {
+                    *last = file();
+                }
+                Ok(Value::Null)
+            }
             // Deleting came with the recordings, and so did the people. Both were tried only where sound is recorded, and the
             // page does not show them elsewhere.
             "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" | "meetings:remember" | "people:rename" if !CAN_RECORD => {

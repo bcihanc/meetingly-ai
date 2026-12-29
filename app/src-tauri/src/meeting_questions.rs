@@ -8,9 +8,9 @@ use crate::archive::{self, Line};
 use crate::fit::{estimate_tokens, language_in, shorten_to_chars, shorten_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
-use crate::meeting_event::without_addresses;
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::private_model::PrivateModelService;
+use crate::request_text::{without_addresses, without_marks};
 use crate::search::{rank, ranked};
 use crate::settings::SettingsStore;
 use crate::speakers::{label, Reader, Who};
@@ -179,13 +179,6 @@ pub(crate) fn date(ms: f64) -> String {
 /// Without square brackets: every number in them is a passage of the request that is being built.
 fn without_brackets(text: &str) -> String {
     text.replace(['[', '【', '［'], "(").replace([']', '】', '］'], ")")
-}
-
-/// A text as a request quotes it: on one line and without the capitalised `marks` that the request is built from, so
-/// that it cannot pass for another part of the request.
-pub(crate) fn without_marks(text: &str, marks: &[&str]) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    marks.iter().fold(line, |line, mark| line.replace(mark, &mark.to_lowercase()))
 }
 
 /// A text of a meeting, which can pass neither for another passage nor for the user's question.

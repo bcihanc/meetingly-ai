@@ -8,14 +8,11 @@
 
 use crate::calendar::{Event, Guest};
 use crate::fit::estimate_tokens;
-use crate::meeting_questions::without_marks;
 use crate::meetings::{Meeting, MeetingEvent};
-use crate::owners::in_order;
 use crate::reports::SECTIONS;
-use crate::speakers::{clean_name, is_label, is_same_name, name_in_a_request, visible};
+use crate::request_text::{without_addresses, without_marks};
+use crate::speakers::{clean_name, is_label, is_same_name, name_in_a_request};
 use crate::title::title_from_transcript;
-use regex::Regex;
-use std::sync::LazyLock;
 
 const MOST_GUESTS: usize = 100;
 const TITLE_CHARS: usize = 200;
@@ -24,7 +21,7 @@ const NAMES_IN_A_REQUEST: usize = 30;
 impl MeetingEvent {
     /// `user` is the name that the user goes by, or empty. The calendar does not always know which guest that is.
     pub fn of(event: &Event, user: &str) -> MeetingEvent {
-        let is_user = |guest: &Guest| !user.is_empty() && [guest.name.clone(), in_order(&guest.name)].iter().any(|name| is_same_name(name, user));
+        let is_user = |guest: &Guest| !user.is_empty() && is_same_name(&guest.name, user);
         let title: String = event.title.chars().take(TITLE_CHARS).collect();
         MeetingEvent { id: event.id.clone(), title: title.trim().into(), guests: event.guests.iter().filter(|guest| !is_user(guest)).take(MOST_GUESTS).cloned().collect() }
     }
@@ -50,12 +47,8 @@ pub fn title_without_it(m: &Meeting) -> String {
     of_report.map_or_else(|| title_from_transcript(&words()), String::from)
 }
 
-/// Gives the meeting this event, or takes the one away that it has. The title follows, and so does a guess that only the
-/// event stands behind.
+/// Gives the meeting this event, or takes the one away that it has. The title and the guess follow.
 pub fn put(m: &mut Meeting, event: Option<MeetingEvent>) {
-    for p in m.people.iter_mut().filter(|p| p.invited && !p.confirmed) {
-        (p.name, p.invited) = (None, false);
-    }
     let without = title_without_it(m);
     m.event = event;
     m.title = m.event.as_ref().map(|event| &event.title).filter(|title| !title.is_empty()).cloned().unwrap_or(without);
@@ -63,13 +56,24 @@ pub fn put(m: &mut Meeting, event: Option<MeetingEvent>) {
 }
 
 /// One person on the other side, and one guest: it is probably them. A voice that was recognised says more than an
-/// invitation, and the user says more than both.
+/// invitation, and the user says more than both. Whatever changes the event or the people of a stored meeting ends with this:
+/// it takes a guess back as well.
 pub fn guess(m: &mut Meeting) {
-    let is_alone = m.event.as_ref().is_some_and(|event| event.guests.len() == 1);
-    let ([name], [person]) = (&names(m)[..], &mut m.people[..]) else { return };
-    if is_alone && person.name.is_none() && person.offered.is_empty() && !person.refused {
-        (person.name, person.invited) = (Some(name.clone()), true);
+    let is_alone = m.people.len() == 1 && m.event.as_ref().is_some_and(|event| event.guests.len() == 1);
+    let guest = names(m).pop().filter(|_| is_alone);
+    for p in m.people.iter_mut().filter(|p| p.invited && !p.confirmed) {
+        (p.name, p.invited) = (None, false);
     }
+    for p in m.people.iter_mut().filter(|p| guest.is_some() && p.name.is_none() && p.offered.is_empty() && !p.refused) {
+        (p.name, p.invited) = (guest.clone(), true);
+    }
+}
+
+/// The meeting as it would be without the guess.
+pub fn without_guess(m: &Meeting) -> Meeting {
+    let mut m = Meeting { event: None, ..m.clone() };
+    guess(&mut m);
+    m
 }
 
 /// The guests by whose names somebody in the meeting can be called.
@@ -81,15 +85,6 @@ pub fn names(m: &Meeting) -> Vec<String> {
         names.extend(name.filter(|name| !names.iter().any(|known| is_same_name(known, name))));
     }
     names
-}
-
-/// The text without mail addresses, on one line. What only looks a little like one goes too.
-pub(crate) fn without_addresses(text: &str) -> String {
-    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[<(\[]?\s*(?:mailto:)?[^\s<>()\[\],;:]*(?:[@＠﹫]|%40)[^\s<>()\[\],;]*\s*[>)\]]?").unwrap());
-    let text = visible(text);
-    let rest = ADDRESS.replace_all(&text, " ");
-    let line = rest.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",");
-    if rest == text { line } else { line.trim_matches([' ', ',', ';', ':', '-', '–', '|']).into() }
 }
 
 /// A text of the event as a request quotes it: on one line, and it can neither end the quotation nor pass for another part
@@ -109,7 +104,7 @@ pub fn names_for_the_report(m: &Meeting) -> Vec<String> {
 pub fn for_the_report(m: &Meeting, most: Option<usize>) -> String {
     // Also when the archive was changed by hand.
     let title = m.event.as_ref().map_or(String::new(), |event| quoted(&event.title).chars().take(TITLE_CHARS).collect());
-    // Not with commas: "Yılmaz, Ayşe" is one guest.
+    // Not with commas: "Ayşe Yılmaz, PhD" is one guest.
     let names = names_for_the_report(m);
     let part = |n: usize| {
         let lines = [("Title", title.clone()), ("Invited", names[..n].join("; "))];
@@ -126,7 +121,7 @@ pub(crate) mod tests {
     use crate::fit::estimate_tokens;
     use crate::meetings::{Person, Segment};
     use crate::saved_people::{tests::saved_person, Match};
-    use crate::who_spoke;
+    use crate::who_spoke::{self, To};
     use serde_json::{json, Value};
 
     pub fn guest(name: &str, mail: &str) -> Guest {
@@ -163,7 +158,7 @@ pub(crate) mod tests {
     fn the_user_is_no_guest_and_what_is_kept_has_an_end() {
         let of = |guests: Vec<Guest>, user: &str| MeetingEvent::of(&Event { guests, ..event("weekly", 0.0) }, user);
         let names = |event: MeetingEvent| event.guests.into_iter().map(|guest| guest.name).collect::<Vec<_>>();
-        let invited = || vec![guest("Cihan Cengiz", "c@example.com"), guest("CENGİZ, CİHAN", ""), guest("Cihan Can", ""), guest("", "ayse@example.com")];
+        let invited = || vec![guest("Cihan Cengiz", "c@example.com"), guest("CİHAN CENGİZ", ""), guest("Cihan Can", ""), guest("", "ayse@example.com")];
         assert_eq!(names(of(invited(), "Cihan Cengiz")), ["Cihan Can", ""]);
         assert_eq!(names(of(invited(), "")).len(), 4, "without a name of the user nobody is left out, also not whom nobody knows by name");
         assert_eq!(of((0..300).map(|n| guest(&format!("G{n}"), "")).collect(), "").guests.len(), 100);
@@ -273,6 +268,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_guess_goes_when_one_person_becomes_two_and_comes_when_two_become_one() {
+        let ayse = || for_event("a", vec![guest("Ayşe", "")]);
+        let give = |m: &mut Meeting, line: usize, to: To| {
+            who_spoke::assign(m, line, line, to).unwrap();
+            guess(m);
+        };
+        let mut m = with(ayse());
+        give(&mut m, 1, To::New);
+        assert_eq!(m.people, [Person::default(), Person { speaker: 1, ..Default::default() }]);
+        let split = m.clone();
+        put(&mut m, Some(ayse()));
+        assert_eq!(m, split, "choosing the same event again changes nothing");
+        // It does not matter who of the two stays.
+        for (line, stays) in [(1, 0), (0, 1)] {
+            let mut m = split.clone();
+            give(&mut m, line, To::Person(stays));
+            assert_eq!(m.people, [Person { speaker: stays, name: Some("Ayşe".into()), invited: true, ..Default::default() }]);
+        }
+
+        // What the user has said about the name counts for whoever has the lines then.
+        let mut m = with(ayse());
+        who_spoke::name(&mut m, 0, "", None).unwrap();
+        give(&mut m, 1, To::New);
+        give(&mut m, 0, To::Person(1));
+        assert_eq!(person(&m), (None, false), "no is no");
+        let mut m = with(ayse());
+        who_spoke::confirm(&mut m, 0).unwrap();
+        give(&mut m, 1, To::New);
+        assert_eq!(person(&m), (Some("Ayşe"), true));
+        // Somebody whose voice is known is no guess of the invitation.
+        let mut m = split;
+        who_spoke::recognise(&mut m, 0, Match::One(&saved_person("v", "Mehmet")));
+        give(&mut m, 1, To::Person(0));
+        assert_eq!(person(&m), (Some("Mehmet"), false));
+    }
+
+    #[test]
     fn a_name_that_the_user_has_answered_is_never_touched() {
         let one = |name: &str| for_event("a", vec![guest(name, "")]);
         // Refused: neither the same guest nor another one comes back by itself.
@@ -311,26 +343,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_address_is_found_however_it_is_written() {
-        for (said, left) in [
-            ("Görüşme ayse@firma.com", "Görüşme"),
-            ("Görüşme: ayse@firma.com", "Görüşme"),
-            ("Görüşme (ayse@firma.com) 3. çeyrek", "Görüşme 3. çeyrek"),
-            ("Ayşe Yılmaz <ayse.yilmaz@firma.com.tr>, Can", "Ayşe Yılmaz, Can"),
-            ("mailto:ayse@firma.com görüşmesi", "görüşmesi"),
-            ("ayse＠firma.com ve can%40firma.com", "ve"),
-            ("ay\u{200b}se@\u{200b}firma.com", ""),
-            ("Bütçe 12.000 @ 14:30", "Bütçe 12.000 14:30"),
-            ("Bütçe – 3. çeyrek", "Bütçe – 3. çeyrek"),
-        ] {
-            assert_eq!(without_addresses(said), left, "{said}");
-        }
-    }
-
-    #[test]
     fn the_report_gets_the_title_and_the_names() {
-        let m = with(for_event("Haftalık görüşme", vec![guest("Ayşe Yılmaz", "ayse@example.com"), guest("Işık, Mehmet", ""), guest("", "can@example.com"), group("Satış Ekibi", "satis@example.com")]));
-        assert_eq!(for_the_report(&m, None), "Title: Haftalık görüşme\nInvited: Ayşe Yılmaz; Işık, Mehmet");
+        let m = with(for_event("Haftalık görüşme", vec![guest("Ayşe Yılmaz", "ayse@example.com"), guest("Mehmet Işık, PhD", ""), guest("", "can@example.com"), group("Satış Ekibi", "satis@example.com")]));
+        assert_eq!(for_the_report(&m, None), "Title: Haftalık görüşme\nInvited: Ayşe Yılmaz; Mehmet Işık, PhD");
         assert_eq!(for_the_report(&with(for_event("Haftalık", vec![])), None), "Title: Haftalık");
         assert_eq!(for_the_report(&with(for_event("", vec![guest("Ayşe", "")])), None), "Invited: Ayşe");
         assert_eq!(for_the_report(&with(for_event("ayse@example.com", vec![guest("", "can@example.com")])), None), "");

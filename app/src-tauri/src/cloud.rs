@@ -942,7 +942,7 @@ mod tests {
         let ayse = crate::meetings::Person { name: Some("Ayşe".into()), confirmed: true, person_id: Some("saved".into()), ..Default::default() };
         let people = vec![ayse, crate::meetings::Person { speaker: 1, offered: vec!["saved".into(), "saved-2".into()], ..Default::default() }];
         let summary = Some(json!({ "actionItems": ["You: call", "send it"] }));
-        let reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], print: "0".into() });
+        let reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], guests: vec!["Can".into()], print: "0".into() });
         meetings.save(Meeting { id: "m".into(), status: "completed".into(), full_transcript_text: "Them: hello".into(), transcript: vec![said], people, reported, summary: summary.clone(), reminded: vec![1], ..Default::default() }, false);
         let before = meetings.get("m").unwrap();
         let sent = Arc::new(Mutex::new(vec![]));

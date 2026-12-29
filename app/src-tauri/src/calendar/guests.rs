@@ -1,6 +1,13 @@
 //! Who is invited to an event, out of what the calendar tells about each of them.
 
 use super::{Answer, Guest};
+use crate::i18n::lower;
+use crate::speakers::is_same_name;
+
+/// What can stand behind a name and a comma and is no first name. Without dots and in small letters.
+const TITLES: [&str; 26] = [
+    "dr", "prof", "doç", "av", "öğr", "gör", "üyesi", "uzm", "phd", "md", "dds", "mba", "msc", "bsc", "ma", "ba", "jr", "sr", "esq", "inc", "ltd", "llc", "gmbh", "corp", "aş", "şti",
+];
 
 /// Somebody or something in an invitation.
 #[derive(Clone, Debug)]
@@ -28,7 +35,9 @@ pub fn guests(organizer: Option<Invited>, invited: Vec<Invited>) -> Vec<Guest> {
     let user: Vec<Guest> = organizer.iter().chain(&invited).filter(|one| one.is_user).map(guest).collect();
     let mut all: Vec<Guest> = vec![];
     for one in organizer.iter().chain(&invited).filter(|one| one.is_person && !one.is_user).map(guest) {
-        if user.iter().any(|user| is_same(user, &one)) || one.name.is_empty() && one.mail.is_none() {
+        // By the name too: the calendar does not know every address of the user.
+        let is_user = |user: &Guest| is_same(user, &one) || !user.name.is_empty() && is_same_name(&user.name, &one.name);
+        if user.iter().any(is_user) || one.name.is_empty() && one.mail.is_none() {
             continue;
         }
         match all.iter_mut().find(|known| is_same(known, &one)) {
@@ -54,10 +63,25 @@ fn is_same(a: &Guest, b: &Guest) -> bool {
     }
 }
 
-/// Without the mail address that some servers write into the name, or in its place.
+/// Without the mail address that some servers write into the name, or in its place, and as people say it: "Ayşe Yılmaz".
 fn name(one: &Invited) -> String {
     let words: Vec<&str> = one.name.as_deref().unwrap_or_default().split_whitespace().filter(|word| !word.contains('@')).collect();
-    words.join(" ").trim_matches(['"', '\'', ' ']).into()
+    let name = words.join(" ");
+    let name = name.trim_matches(['"', '\'', ' ']);
+    if one.is_group { name.into() } else { first_name_first(name) }
+}
+
+/// "Yılmaz, Ayşe (Satış)", as a company's directory has it, is "Ayşe Yılmaz (Satış)". Only with one comma, and not when a title
+/// or the kind of a company follows it.
+fn first_name_first(name: &str) -> String {
+    let Some((last, first)) = name.split_once(',').map(|(last, first)| (last.trim(), first.trim())) else { return name.into() };
+    let is_title = |word: &str| TITLES.contains(&&*lower(word).replace('.', ""));
+    let is_in_a_note = last.matches('(').count() > last.matches(')').count();
+    if first.contains(',') || is_in_a_note || !first.is_empty() && first.split(' ').all(is_title) {
+        return name.into();
+    }
+    let (first, note) = first.split_once(" (").map_or((first, String::new()), |(first, note)| (first, format!(" ({note}")));
+    format!("{first} {last}{note}").trim().into()
 }
 
 fn mail(one: &Invited) -> Option<String> {
@@ -124,13 +148,49 @@ mod tests {
             ("'ayse@example.com'", ""),
             ("Ayşe Yılmaz (ayse@example.com)", "Ayşe Yılmaz"),
             ("Ayşe Yılmaz <ayse@example.com>", "Ayşe Yılmaz"),
-            ("\"Yılmaz, Ayşe\"", "Yılmaz, Ayşe"),
+            ("\"Yılmaz, Ayşe\"", "Ayşe Yılmaz"),
             ("  Ayşe\n Yılmaz ", "Ayşe Yılmaz"),
         ] {
             assert_eq!(list(None, vec![person(said, "mailto:ayse@example.com")]), [(name.to_string(), "ayse@example.com".to_string())], "{said}");
         }
         assert!(list(None, vec![person("ayse@example.com", "urn:uuid:7")]).is_empty(), "nothing is left to call them by");
         assert_eq!(list(None, vec![Invited { name: None, url: None, ..person("", "") }]), []);
+    }
+
+    #[test]
+    fn the_last_name_does_not_stay_before_the_first_one() {
+        let shown = |name: &str, is_group: bool| list(None, vec![Invited { is_group, ..person(name, "mailto:a@example.com") }]).remove(0).0;
+        for (said, name) in [
+            ("Yılmaz, Ayşe", "Ayşe Yılmaz"),
+            ("Yılmaz Demir, Ayşe Nur", "Ayşe Nur Yılmaz Demir"),
+            ("Yılmaz, Ayşe (Satış)", "Ayşe Yılmaz (Satış)"),
+            ("Yılmaz, Ayşe (Satış) (ayse@example.com)", "Ayşe Yılmaz (Satış)"),
+            ("Yılmaz, Dr. Ayşe", "Dr. Ayşe Yılmaz"),
+            // Nobody can tell what stands where, or it is no first name.
+            ("Yılmaz, Ayşe, Dr.", "Yılmaz, Ayşe, Dr."),
+            ("Ayşe Yılmaz, PhD", "Ayşe Yılmaz, PhD"),
+            ("Ayşe Yılmaz, Ph.D.", "Ayşe Yılmaz, Ph.D."),
+            ("Ayşe Yılmaz, Dr.", "Ayşe Yılmaz, Dr."),
+            ("Ayşe Yılmaz, Prof. Dr.", "Ayşe Yılmaz, Prof. Dr."),
+            ("Ayşe Yılmaz (Satış, Ankara)", "Ayşe Yılmaz (Satış, Ankara)"),
+            ("Acme, Inc.", "Acme, Inc."),
+            ("Acme, A.Ş.", "Acme, A.Ş."),
+            ("Yılmaz,", "Yılmaz"),
+            (", Ayşe", "Ayşe"),
+        ] {
+            assert_eq!(shown(said, false), name, "{said}");
+        }
+        assert_eq!(shown("Satış, Pazarlama", true), "Satış, Pazarlama", "a group has no first name");
+    }
+
+    #[test]
+    fn whoever_has_the_name_of_the_user_is_the_user() {
+        // A second address, which the calendar does not know as the user's.
+        assert!(list(None, vec![user(), person("Cem Ak", "mailto:cem.ak@example.org")]).is_empty());
+        assert!(list(Some(person("AK, CEM", "mailto:cem.ak@example.org")), vec![user()]).is_empty());
+        assert_eq!(list(None, vec![user(), person("Cem Akın", "mailto:akin@example.com")]).len(), 1);
+        // The user has no name there, and neither has the guest.
+        assert_eq!(list(None, vec![Invited { name: None, ..user() }, person("", "mailto:ayse@example.com")]).len(), 1);
     }
 
     #[test]

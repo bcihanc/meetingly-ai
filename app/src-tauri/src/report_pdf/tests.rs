@@ -91,7 +91,7 @@ fn only_marks_that_are_there_are_explained() {
 fn a_name_that_was_rejected_or_changed_is_named_as_long_as_the_report_has_it() {
     let warns = |name: Option<&str>, confirmed: bool| {
         let mut m = meeting();
-        m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe Yılmaz".into(), "Mehmet Işık".into()], print: String::new() });
+        m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe Yılmaz".into(), "Mehmet Işık".into()], guests: vec![], print: String::new() });
         m.people = vec![Person { speaker: 0, name: name.map(String::from), confirmed, ..Default::default() }, Person { speaker: 1, name: Some("mehmet ışık".into()), confirmed: true, ..Default::default() }];
         let text = read(&html(&m, ""));
         // Mehmet is confirmed, and a capital letter makes no other name.
@@ -146,6 +146,8 @@ fn the_user_is_you_when_somebody_else_in_the_meeting_has_the_name() {
         let people = if confirmed { "Kişiler: Siz, Ayşe Yılmaz, Konuşmacı 2\n" } else { "Kişiler: Siz, Ayşe Yılmaz?, Konuşmacı 2\n" };
         assert!(text.contains(people) && text.contains("\nSiz: teklifi gönder (") && text.contains("\nAyşe Yılmaz: salonu ayırtır ("), "{text}");
         assert!(!text.contains("ayşe yılmaz"), "{text}");
+        // Neither could a first name and the whole one of somebody else.
+        assert_eq!(in_language("tr", || read(&html(&m, "Ayşe"))), text);
     }
 }
 

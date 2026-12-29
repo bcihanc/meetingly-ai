@@ -17,6 +17,7 @@ use crate::settings::{LeftOutCalendar, Origin, SettingsStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// `CalendarAccess` in shared/types.ts.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
@@ -99,6 +100,10 @@ pub trait Diary: Send + Sync {
     /// Every event that has a part between these two times, in no order, also those of calendars that are left out.
     async fn events(&self, from: f64, to: f64) -> Option<Vec<Event>>;
 }
+
+/// A reading takes far less when all is well. But a late answer is no use to the next question, which reads again, so a
+/// slow calendar gets its time. Whoever cannot wait so long puts a limit of their own around the question.
+pub(crate) const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// An event that begins later than this is not the one that a meeting is for.
 pub const BEGINS_WITHIN: f64 = 10.0 * 60_000.0;
@@ -240,12 +245,12 @@ impl Calendar {
         Some(events)
     }
 
-    /// The event of a meeting that begins `now`. None also when nobody knows, because the calendar does not answer.
-    pub async fn event_at(&self, now: f64) -> Option<Event> {
+    /// The event of a meeting that begins `now`, or Some(None) when there is none. None when the calendar does not answer.
+    pub async fn event_at(&self, now: f64) -> Option<Option<Event>> {
         if !self.is_connected() {
-            return None;
+            return Some(None);
         }
-        pick(&self.events(now, now + BEGINS_WITHIN).await?, now, &[]).cloned()
+        Some(pick(&self.events(now, now + BEGINS_WITHIN).await?, now, &[]).cloned())
     }
 
     /// Those that a meeting between these two times can have been for, the earliest first. An answer to an invitation does not
@@ -354,7 +359,7 @@ pub(crate) mod tests {
         pub says: Access,
         pub calendars: Mutex<Option<Vec<CalendarInfo>>>,
         pub events: Mutex<Option<Vec<Event>>>,
-        /// Each answer about events takes one of these.
+        /// Each answer about events takes one of these. Without one it does not come in time, as with the real calendar.
         pub answers_now: tokio::sync::Semaphore,
         pub asked: AtomicUsize,
         pub read: AtomicUsize,
@@ -387,7 +392,7 @@ pub(crate) mod tests {
 
         async fn events(&self, _from: f64, _to: f64) -> Option<Vec<Event>> {
             self.read.fetch_add(1, SeqCst);
-            self.answers_now.acquire().await.unwrap().forget();
+            tokio::time::timeout(ANSWERS_WITHIN, self.answers_now.acquire()).await.ok()?.unwrap().forget();
             self.events.lock().unwrap().clone()
         }
     }
@@ -504,7 +509,7 @@ pub(crate) mod tests {
         for access in [Access::NotAsked, Access::Refused, Access::Restricted, Access::Absent] {
             let (diary, calendar, _) = calendar(MadeUp::with(access));
             assert_eq!(calendar.state().await, json!({ "access": access, "calendars": [], "lost": false }));
-            assert_eq!(calendar.event_at(NOW).await, None);
+            assert_eq!(calendar.event_at(NOW).await, Some(None));
             assert_eq!((diary.asked.load(SeqCst), diary.read.load(SeqCst)), (0, 0), "{access:?}");
         }
     }
@@ -665,11 +670,12 @@ pub(crate) mod tests {
         let events = vec![Event { calendar: "home".into(), ..event("private", 0.0) }, event("runs", -20.0), event("comes", 5.0)];
         let (diary, calendar, _) = calendar(MadeUp { events: Mutex::new(Some(events)), ..MadeUp::with(Access::Connected) });
         calendar.state().await;
-        assert_eq!(calendar.event_at(NOW).await.unwrap().id, "private");
+        let id = |event: Option<Option<Event>>| event.expect("an answer").map(|event| event.id);
+        assert_eq!(id(calendar.event_at(NOW).await).as_deref(), Some("private"));
         calendar.choose("home", false).unwrap();
-        assert_eq!(calendar.event_at(NOW).await.unwrap().id, "comes");
-        assert_eq!(calendar.event_at(NOW - 10.0 * MINUTE).await.unwrap().id, "runs");
-        assert_eq!(calendar.event_at(NOW + 40.0 * MINUTE).await, None);
+        assert_eq!(id(calendar.event_at(NOW).await).as_deref(), Some("comes"));
+        assert_eq!(id(calendar.event_at(NOW - 10.0 * MINUTE).await).as_deref(), Some("runs"));
+        assert_eq!(id(calendar.event_at(NOW + 40.0 * MINUTE).await), None);
         // Without an answer about one of the two nobody knows.
         let all = diary.calendars.lock().unwrap().take();
         assert_eq!(calendar.event_at(NOW).await, None);

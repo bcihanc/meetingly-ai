@@ -1,9 +1,9 @@
 //! Which event of the calendar a meeting is for. Looked for when the meeting begins, and chosen or taken away by the user on
 //! the stored one. What the meeting then has of it is in meeting_event.rs.
 //!
-//! A meeting begins at once, and the calendar is asked beside it: the answer can take 20 seconds. It counts as long as this
-//! session is there, also while Finish waits for the last sentence, and nothing waits for it. The event is the one that
-//! `pick` chooses for the moment at which the meeting began.
+//! A meeting begins at once, and the calendar is asked beside it: the answer can take 20 seconds, and one that does not come
+//! in time is asked for again (`PAUSES`). It counts as long as this session is there, also while Finish waits for the last
+//! sentence, and nothing waits for it. The event is the one that `pick` chooses for the moment at which the meeting began.
 //!
 //! No line of the log has a title, a name, an address or an id of an event.
 
@@ -18,6 +18,10 @@ use crate::transcript_files::TranscriptAutosave;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// So long after a question without an answer comes the next one, and after the last of them none.
+const PAUSES: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(2 * 60), Duration::from_secs(5 * 60)];
 
 pub struct WhichEvent {
     pub calendar: Arc<Calendar>,
@@ -43,11 +47,28 @@ impl WhichEvent {
         // Everything beside it, also the question to macOS whether the calendar may be read.
         tauri::async_runtime::spawn(async move {
             me.tell_when_it_is_lost();
-            let Some(event) = me.calendar.event_at(now).await.map(|event| me.kept(&event)) else { return };
-            let guests = event.guests.len();
-            let takes = me.session.set_event(session, event);
-            crate::info!("calendar", "the meeting has an event with {guests} guests, after {:.0} ms{}", now_ms() - now, if takes { "" } else { ", but it is over" });
+            me.look_for_the_event(session, now).await;
         });
+    }
+
+    /// The event of a session that has begun `now`. A calendar that does not answer is asked again, as long as the session is
+    /// there. The question stays the same: which event was it then.
+    async fn look_for_the_event(&self, session: u64, now: f64) {
+        let mut pauses = PAUSES.into_iter();
+        let event = loop {
+            if let Some(event) = self.calendar.event_at(now).await {
+                break event;
+            }
+            let Some(pause) = pauses.next() else { return };
+            tokio::time::sleep(pause).await;
+            if !self.session.going_on().is_some_and(|now| now.number == session) {
+                return;
+            }
+        };
+        let Some(event) = event.map(|event| self.kept(&event)) else { return };
+        let guests = event.guests.len();
+        let takes = self.session.set_event(session, event);
+        crate::info!("calendar", "the meeting has an event with {guests} guests, after {:.0} ms{}", now_ms() - now, if takes { "" } else { ", but it is over" });
     }
 
     fn kept(&self, event: &Event) -> MeetingEvent {
@@ -101,8 +122,14 @@ impl WhichEvent {
         crate::info!("calendar", "{}", event.as_ref().map_or("the user has taken the event of a meeting away".into(), |event| format!("the user has chosen an event with {} guests", event.guests.len())));
         // Quietly, because the account gets nothing of it. The saved voices have nothing to follow (`settle` in
         // people/remember.rs): a name that is certain stays.
-        self.meetings.update(id, true, |m| meeting_event::put(m, event)).ok_or_else(|| t("This meeting could not be found."))?;
-        self.autosave.write_again(id);
+        let mut before = String::new();
+        let change = |m: &mut Meeting| {
+            before = m.title.clone();
+            meeting_event::put(m, event);
+        };
+        let now = self.meetings.update(id, true, change).ok_or_else(|| t("This meeting could not be found."))?;
+        // Its file must not keep the title of an event that it was not for.
+        if now.title == before { self.autosave.write_again(id) } else { self.autosave.write_under_its_title(id) }
         Ok(())
     }
 
@@ -141,8 +168,9 @@ mod tests {
     use crate::settings::Origin;
     use crate::speakers::Reader;
     use crate::test_server::{Reply, TestServer};
+    use crate::who_spoke::To;
     use std::sync::atomic::Ordering::SeqCst;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const MINUTE: f64 = 60_000.0;
 
@@ -255,6 +283,59 @@ mod tests {
         assert_eq!(w.session.finish().await.unwrap().title, "Haftalık görüşme");
     }
 
+    /// A session that has begun without a look at the calendar, and the moment at which it did. From here on nobody waits for
+    /// the clock: it goes on as soon as everybody does.
+    async fn begun(w: &World) -> (u64, f64) {
+        *w.diary.access.lock().unwrap() = Access::NotAsked;
+        w.session.start().await.unwrap();
+        w.one_person_speaks();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *w.diary.access.lock().unwrap() = Access::Connected;
+        w.diary.answers_now.forget_permits(1000);
+        tokio::time::pause();
+        (w.session.going_on().unwrap().number, now_ms())
+    }
+
+    #[tokio::test]
+    async fn a_calendar_that_takes_too_long_is_asked_again_for_the_same_moment() {
+        let w = world(Access::Connected, vec![]);
+        let (session, now) = begun(&w).await;
+        // It has ended by the time that the calendar answers, and another one runs then.
+        *w.diary.events.lock().unwrap() = Some(vec![Event { end: now + 1.0, ..weekly() }, from_now("Bütçe", 1.0, 30.0, vec![])]);
+        let began = tokio::time::Instant::now();
+        let answers = async {
+            // The first question was given up after 10 seconds, and the second one came half a minute later.
+            tokio::time::sleep(Duration::from_secs(55)).await;
+            assert_eq!(w.diary.read.load(SeqCst), 2);
+            w.diary.answers_now.add_permits(1);
+        };
+        tokio::join!(w.which_event.look_for_the_event(session, now), answers);
+        assert_eq!((w.diary.read.load(SeqCst), began.elapsed().as_secs()), (3, 10 + 30 + 10 + 120));
+        assert_eq!(w.session.draft().unwrap().title, "Haftalık görüşme");
+    }
+
+    #[tokio::test]
+    async fn nobody_asks_a_calendar_for_ever_and_nobody_for_a_meeting_that_is_over() {
+        let w = world(Access::Connected, vec![weekly()]);
+        let (session, now) = begun(&w).await;
+        let began = tokio::time::Instant::now();
+        w.which_event.look_for_the_event(session, now).await;
+        assert_eq!((w.diary.read.load(SeqCst), began.elapsed().as_secs()), (4, 4 * 10 + 30 + 120 + 300));
+        w.diary.answers_now.add_permits(1000);
+        // An answer that there is none is an answer.
+        *w.diary.events.lock().unwrap() = Some(vec![]);
+        w.which_event.look_for_the_event(session, now).await;
+        assert_eq!(w.diary.read.load(SeqCst), 5);
+
+        w.diary.answers_now.forget_permits(1000);
+        let over = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            w.session.cancel();
+        };
+        tokio::join!(w.which_event.look_for_the_event(session, now), over);
+        assert_eq!(w.diary.read.load(SeqCst), 6);
+    }
+
     #[tokio::test]
     async fn with_the_event_of_a_reminder_nothing_is_looked_for() {
         let w = world(Access::Connected, vec![weekly()]);
@@ -299,7 +380,9 @@ mod tests {
             assert_eq!((m.title.as_str(), &m.event, m.text(Reader::Page).as_str()), ("I send the offer on Friday", &None, "Them: I send the offer on Friday."));
             let (name, text) = w.file(&id);
             assert!(text.starts_with("I send the offer on Friday\r\n") && !text.contains("Ayşe"), "{text}");
-            assert!(name.ends_with(" Haftalık görüşme.txt"), "a stored meeting that gets another title keeps the name of its file: {name}");
+            assert!(name.ends_with(" I send the offer on Friday.txt"), "{name}");
+            let files = || std::fs::read_dir(w.dir.join(if private { "transcripts" } else { "Documents" })).unwrap().count();
+            assert_eq!(files(), 1, "the one with the name of the wrong event has gone");
             let view = w.page(&id);
             assert_eq!((&view["event"], &view["guests"], &view["canChooseEvent"]), (&Value::Null, &json!([]), &json!(true)));
 
@@ -309,8 +392,36 @@ mod tests {
             w.which_event.choose(&id, near[1]["id"].as_str()).await.unwrap();
             let m = w.meetings.get(&id).unwrap();
             assert_eq!((m.title.as_str(), m.people[0].name.as_deref(), m.people[0].confirmed), ("Bütçe", Some("Can Işık"), false));
-            assert!(w.file(&id).1.starts_with("Bütçe\r\n"));
+            let (name, text) = w.file(&id);
+            assert!(name.ends_with(" Bütçe.txt") && text.starts_with("Bütçe\r\n") && files() == 1, "{name}: {text}");
+            // An event without a title changes none, and so the file keeps its name, also when the report has one of its own.
+            w.meetings.update(&id, true, |m| {
+                m.title = "The offer".into();
+                m.event = None;
+            });
+            w.diary.events.lock().unwrap().as_mut().unwrap().push(Event { id: "untitled".into(), ..from_now("", 5.0, 30.0, vec![]) });
+            w.which_event.choose(&id, Some("untitled")).await.unwrap();
+            assert!(w.file(&id).0.ends_with(" Bütçe.txt"));
         }
+    }
+
+    #[tokio::test]
+    async fn the_guess_follows_the_lines_that_the_user_gives_to_somebody() {
+        let w = world(Access::Connected, vec![weekly()]);
+        w.session.start().await.unwrap();
+        w.one_person_speaks();
+        w.hear_between("And the contract on Monday.", "them", 1500.0, 2900.0);
+        w.has_event().await;
+        let id = w.session.finish().await.unwrap().id;
+        w.settled(&id).await;
+        let names = || w.meetings.get(&id).unwrap().people.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names(), [Some("Ayşe Yılmaz".to_string())]);
+        w.people.assign(&id, 1, 1, To::New).unwrap();
+        assert_eq!(names(), [None, None]);
+        assert!(!w.file(&id).1.contains("Ayşe Yılmaz"));
+        w.people.assign(&id, 1, 1, To::Person(0)).unwrap();
+        assert_eq!(names(), [Some("Ayşe Yılmaz".to_string())]);
+        assert!(w.file(&id).1.contains("Ayşe Yılmaz?"));
     }
 
     #[tokio::test]

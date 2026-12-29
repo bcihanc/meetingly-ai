@@ -75,8 +75,12 @@ pub struct MeetingEvent {
 pub struct Reported {
     /// The names that went along with the request.
     pub names: Vec<String>,
-    /// The SHA-256 of what it was written from (`print_of_source` in reports.rs). When it has another one, somebody was named
-    /// since, lines went to somebody else, or the meeting is for another event.
+    /// The guests of the event that the request had. When the meeting has one of them no more, the report can name somebody who
+    /// had nothing to do with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guests: Vec<String>,
+    /// The SHA-256 of the transcript as the model has read it. When it has another one, somebody was named since, or lines
+    /// went to somebody else.
     pub print: String,
 }
 

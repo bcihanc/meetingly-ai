@@ -725,8 +725,8 @@ export interface Meeting {
   textFile?: { path: string; print: string }
   /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
   people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; offered?: string[]; invited?: boolean; refused?: boolean }[]
-  /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
-  reported?: { names: string[]; print: string }
+  /** The names that went into the report, the guests that it knew, and the SHA-256 of its transcript. Rust app only. */
+  reported?: { names: string[]; guests?: string[]; print: string }
   /** Which `summary.actionItems` are in the user's reminders. Rust app only. */
   reminded?: number[]
   /** The event of the calendar that it is for. Rust app only. It is not sent to the account. */
@@ -771,7 +771,7 @@ export interface MeetingView extends MeetingItem {
   findingPeople: boolean
   /** Names in the report that nobody in the meeting certainly has: guesses, and those that the user has taken away since. */
   openNames: string[]
-  /** Somebody was named, or lines went to somebody else, since the report was written. */
+  /** Somebody was named, lines went to somebody else, or a guest whom it knows is none any more, since the report was written. */
   reportOutdated: boolean
   /** Which `summary.actionItems` are in the user's reminders already. */
   reminded: number[]

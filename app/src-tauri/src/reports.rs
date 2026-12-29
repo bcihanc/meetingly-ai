@@ -12,10 +12,11 @@ use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
 use crate::meeting_event;
-use crate::meeting_questions::{date, without_marks};
+use crate::meeting_questions::date;
 use crate::meetings::{now_ms, Meeting, MeetingStore, Reported};
 use crate::owners;
 use crate::private_model::PrivateModelService;
+use crate::request_text::without_marks;
 use crate::reminders::follow;
 use crate::settings::SettingsStore;
 use crate::speakers::{label, name_in_a_request, Reader, Who};
@@ -405,11 +406,15 @@ impl ReportGenerator {
             return;
         }
         let settings = self.settings.get();
-        match report(&meeting, &writer, &settings.output_language, &settings.user_name).await {
+        // What was said needs the room of a small model more: the calendar has a quarter of it, with the words around it.
+        let most = writer.room.map(|room| (room / 4).saturating_sub(estimate_tokens(&calendar_part(" "))));
+        let calendar = meeting_event::for_the_report(&meeting, most);
+        match report(&meeting, &writer, &calendar, &settings.output_language, &settings.user_name).await {
             Ok(summary) => {
                 let title = summary["title"].as_str().unwrap_or("").to_string();
                 let names = names(&meeting).into_iter().map(|(name, _)| name).collect();
-                let reported = Reported { names, print: print_of_source(&meeting) };
+                let guests = meeting_event::names_for_the_report(&meeting).into_iter().filter(|name| calendar.contains(name)).collect();
+                let reported = Reported { names, guests, print: print_of(transcript.as_bytes()) };
                 // Written onto the stored copy, never an old snapshot (sync may have changed it meanwhile).
                 self.meetings.update(id, false, |m| {
                     // The only place where a report renames its meeting. A title that somebody has given must stay.
@@ -447,13 +452,6 @@ impl ReportGenerator {
     }
 }
 
-/// Tells what a report is written from: the transcript, and the names of the guests, as the model reads them.
-pub(crate) fn print_of_source(m: &Meeting) -> String {
-    let guests = meeting_event::names_for_the_report(m).join("; ");
-    let transcript = m.text(Reader::Model);
-    print_of(if guests.is_empty() { transcript } else { format!("{transcript}\n\n{guests}") }.as_bytes())
-}
-
 /// Every request of one report goes through here, to the writer's model.
 async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, LlmError> {
     let system = format!(
@@ -464,21 +462,18 @@ async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, 
     writer.model.chat(messages, None, Task::Report, None).await.map(|reply| reply.text)
 }
 
-async fn report(meeting: &Meeting, writer: &Writer, language: &str, user: &str) -> Result<Value, LlmError> {
+async fn report(meeting: &Meeting, writer: &Writer, calendar: &str, language: &str, user: &str) -> Result<Value, LlmError> {
     let lines = lines(meeting, Reader::Model);
-    let user = owners::name_of_user(user, meeting);
-    // What was said needs the room of a small model more: the calendar has a quarter of it, with the words around it.
-    let calendar = meeting_event::for_the_report(meeting, writer.room.map(|room| (room / 4).saturating_sub(estimate_tokens(&calendar_part(" ")))));
-    let room = writer.room.map(|room| room.saturating_sub(estimate_tokens(&calendar_part(&calendar))));
+    let room = writer.room.map(|room| room.saturating_sub(estimate_tokens(&calendar_part(calendar))));
     let notes = notes(&lines, writer, room, language).await?;
-    let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), &calendar, user)).await?;
+    let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), calendar, owners::name_of_user(user, meeting))).await?;
     let mut parsed = parse_report(&reply, lines.len());
     if let Some(notes) = &notes {
         // The model has seen no other lines.
         let known = evidence::known(notes, lines.len());
         parsed.lists.iter_mut().flat_map(|(_, points)| points).for_each(|(_, cited)| cited.retain(|n| known.contains(n)));
     }
-    let summary = summary(parsed, meeting, &lines, language, user);
+    let summary = summary(parsed, meeting, &lines, language, owners::own_name(user, meeting));
     if is_report(&reply, &summary) { Ok(summary) } else { Err(LlmError::message(t("The model's answer was not a report. Try again, or use another model."))) }
 }
 
@@ -787,15 +782,63 @@ mod tests {
         let outdated = || crate::archive::view(&p.meetings.get("m1").unwrap())["reportOutdated"].clone();
         let change = |event: Option<MeetingEvent>| drop(p.meetings.update("m1", true, |m| meeting_event::put(m, event)));
         p.report().await;
+        for event in [for_event("Haftalık", vec![]), weekly()] {
+            change(Some(event));
+            assert_eq!(outdated(), false, "nothing in it is wrong because somebody chooses an event later");
+        }
+        p.report().await;
         assert_eq!(outdated(), false);
-        change(Some(for_event("Haftalık", vec![])));
-        assert_eq!(outdated(), false, "a title alone changes nothing in it");
-        change(Some(weekly()));
+        let more = MeetingEvent { guests: [weekly().guests, vec![guest("Zeynep Kılıç", "")]].concat(), ..for_event("Bütçe", vec![]) };
+        change(Some(more));
+        assert_eq!(outdated(), false, "everybody whom it knows is still invited");
+        change(Some(for_event("Bütçe", vec![guest("AYŞE YILMAZ", ""), guest("Zeynep Kılıç", "")])));
+        assert_eq!(outdated(), true, "Can Işık had nothing to do with it");
+        // He was there all the same: the user says so.
+        let named = |name: Option<&str>| drop(p.meetings.update("m1", true, |m| m.people.push(crate::meetings::Person { speaker: 9, name: name.map(String::from), confirmed: true, ..Default::default() })));
+        named(Some("Can Işık"));
+        assert_eq!(outdated(), false);
+        p.meetings.update("m1", true, |m| drop(m.people.pop()));
+        change(None);
         assert_eq!(outdated(), true);
         p.report().await;
         assert_eq!(outdated(), false);
+    }
+
+    #[tokio::test]
+    async fn a_guess_of_an_invitation_asks_for_a_new_report_only_when_it_was_in_the_old_one() {
+        let p = private("event-guess", "", 4096, vec![Reply::Text("**TITLE:**\nThe budget")]);
+        p.meetings.update("m1", true, |m| {
+            turkish(m, &p.settings, &CALL);
+            m.people = vec![Default::default()];
+        });
+        let outdated = || crate::archive::view(&p.meetings.get("m1").unwrap())["reportOutdated"].clone();
+        let change = |event: Option<MeetingEvent>| drop(p.meetings.update("m1", true, |m| meeting_event::put(m, event)));
+        let confirm = || drop(p.meetings.update("m1", true, |m| crate::who_spoke::confirm(m, 0).unwrap()));
+        let ayse = || Some(for_event("Haftalık", vec![guest("Ayşe Yılmaz", "")]));
+        p.report().await;
+        change(ayse());
+        assert_eq!((p.meetings.get("m1").unwrap().people[0].name.as_deref(), outdated()), (Some("Ayşe Yılmaz"), json!(false)), "a guess, and nobody has asked for it");
+        let from_before = Meeting { reported: None, ..p.meetings.get("m1").unwrap() };
+        assert_eq!(crate::archive::view(&from_before)["reportOutdated"], false, "a report that does not know what it was written from");
+        confirm();
+        assert_eq!(outdated(), true, "now it is certain who that was, and the report does not say it");
+
+        // The report was written with the guess.
+        p.meetings.update("m1", true, |m| {
+            meeting_event::put(m, None);
+            m.people = vec![Default::default()];
+        });
+        change(ayse());
+        p.report().await;
+        assert_eq!(outdated(), false);
+        change(Some(for_event("Haftalık", vec![guest("Can Işık", "")])));
+        assert_eq!(outdated(), true);
         change(None);
-        assert_eq!(outdated(), true, "it can have the names of people who had nothing to do with it");
+        assert_eq!(outdated(), true);
+        change(ayse());
+        assert_eq!(outdated(), false);
+        confirm();
+        assert_eq!(outdated(), false, "it says so already");
     }
 
     #[tokio::test]
@@ -1411,6 +1454,7 @@ mod tests {
             m.people[0].name = Some("Mehmet Demir".into());
         });
         let report = p.report().await.summary.unwrap();
+        assert!(!p.asked()[0].contains("whose name is"), "it would not say which of the two is the user");
         assert_eq!((&report["actionItems"], &report["owners"]), (&json!(["Mehmet: teklifi cuma günü hazırlayacak"]), &json!(["Mehmet"])));
         assert_eq!(proven(&report, "actionItems"), [Some("5".to_string())]);
     }

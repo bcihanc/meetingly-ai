@@ -110,7 +110,7 @@ fn untitled(who: &str) -> &str {
 }
 
 /// "Demir, Mehmet", as Outlook writes the guests of a meeting, in the order in which people say it.
-pub(crate) fn in_order(name: &str) -> String {
+fn in_order(name: &str) -> String {
     name.split_once(AND).map_or(name.into(), |(last, first)| format!("{first} {last}").replace(AND, " "))
 }
 
@@ -121,10 +121,24 @@ fn person(who: &str, m: &Meeting) -> Option<String> {
     m.people.iter().filter_map(|p| p.name.as_deref()).find(|name| is_called(name) || is_called(&in_order(name))).map(in_order)
 }
 
-/// The name of the user, or nothing when somebody else in the meeting has it, also as a guess: then it does not say who the
-/// user is.
-pub fn name_of_user<'a>(user: &'a str, m: &Meeting) -> &'a str {
+/// The name of the user for `assign`, or nothing when somebody else in the meeting has it, also as a guess: then it does not
+/// say who the user is. When it only begins like another one, `assign` leaves it to nobody.
+pub fn own_name<'a>(user: &'a str, m: &Meeting) -> &'a str {
     if person(user, m).is_some() { "" } else { user }
+}
+
+/// The same for a text that others or a model read. There it says nothing either when the name of somebody else begins like it:
+/// "Ayşe" beside "Ayşe Yılmaz".
+pub fn name_of_user<'a>(user: &'a str, m: &Meeting) -> &'a str {
+    let Some(name) = clean_name(user) else { return "" };
+    let is_like_it = |other: String| begins_with(&other, &name) || begins_with(&name, &other);
+    if m.people.iter().filter_map(|p| p.name.as_deref()).map(in_order).any(is_like_it) { "" } else { own_name(user, m) }
+}
+
+/// Whether a name begins with another one, as whole words.
+fn begins_with(name: &str, short: &str) -> bool {
+    let short = format!("{short} ");
+    is_same_name(&name.chars().take(short.chars().count()).collect::<String>(), &short)
 }
 
 /// The user, a voice, or somebody of the meeting.
@@ -141,8 +155,7 @@ fn known(who: &str, m: &Meeting, user: &str) -> Option<String> {
         return Some(word).filter(|word| word != "Unknown");
     }
     // "Ayşe" is short for Ayşe Yılmaz, as long as there is only one. The user can have entered a first name alone.
-    let short = format!("{} ", untitled(&who));
-    let begins = |name: &str| is_same_name(&name.chars().take(short.chars().count()).collect::<String>(), &short);
+    let begins = |name: &str| begins_with(name, untitled(&who));
     let mut called: Vec<String> = m.people.iter().filter_map(|p| p.name.as_deref()).map(in_order).filter(|name| begins(name)).collect();
     // A guess can have the name of somebody else in the meeting.
     called.dedup_by(|a, b| is_same_name(a, b));
@@ -308,6 +321,18 @@ mod tests {
         for task in ["UI/UX: ekranlar değişecek", "R&D: bütçe ayrılacak", "Rapor ve bütçe: cuma günü çıkacak", "Ayşe ile görüşme: salı", "12/05: ara", "C++: sürüm yükseltilecek", "(önemli): ara"] {
             assert_eq!(assign(task.into(), &meeting(SAID), "Cihan Cengiz"), (task.to_string(), None), "{task}");
         }
+    }
+
+    #[test]
+    fn a_name_that_begins_like_that_of_the_user_does_not_say_who_the_user_is() {
+        let with = |name: &str| Meeting { people: vec![Person { name: Some(name.into()), ..Default::default() }], ..Default::default() };
+        for (user, other) in [("Ayşe", "Ayşe Yılmaz"), ("Ayşe Yılmaz", "Ayşe"), ("ayşe yılmaz", "Yılmaz, Ayşe"), ("Ayşe", "Yılmaz, Ayşe"), ("Ayşe Yılmaz", "Ayşe Yılmaz Demir")] {
+            assert_eq!(name_of_user(user, &with(other)), "", "{user} and {other}");
+        }
+        for (user, other) in [("Ayşe", "Ayşegül Yılmaz"), ("Ayşe Yılmaz", "Ayşe Demir"), ("Yılmaz", "Ayşe Yılmaz"), ("Cihan", "Ayşe")] {
+            assert_eq!(name_of_user(user, &with(other)), user, "{user} and {other}");
+        }
+        assert_eq!(name_of_user("", &with("Ayşe")), "");
     }
 
     #[test]

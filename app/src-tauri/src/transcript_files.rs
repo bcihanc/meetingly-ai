@@ -19,7 +19,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// So much of a title is in the name of its file. The app's own titles are not longer (title.rs).
+/// So much of a title is in the name of its file. The app's own titles are not longer (title.rs). That of an event can be, but
+/// no meeting from before a meeting kept the place of its file has one, and only those ask `is_of`.
 const TITLE_CHARS: usize = 60;
 
 /// "2026-10-15 14-05 Weekly sync.txt" (local time; characters no file system accepts are removed).
@@ -206,8 +207,8 @@ struct Files {
     failed: Option<String>,
     /// Finished meetings whose file could not be written: why, and the file of their last minute.
     unwritten: Vec<(Meeting, Option<PathBuf>, String)>,
-    /// Stored meetings whose file could not be written again, and why.
-    behind: Vec<(String, String)>,
+    /// Stored meetings whose file could not be written again, why, and whether it gets another name.
+    behind: Vec<(String, String, bool)>,
     /// Files that should be gone and could not be deleted, and whether their text is private.
     left: Vec<(PathBuf, bool)>,
     /// Meetings whose file `delete_of` has deleted. They can still be there, when something else of them could not be.
@@ -296,8 +297,8 @@ impl TranscriptAutosave {
             self.save_draft(&mut st);
         }
         late.iter().for_each(|(id, written)| self.tell(id, written.text_file()));
-        let behind: Vec<String> = self.state.lock().unwrap().behind.iter().map(|(id, _)| id.clone()).collect();
-        behind.iter().for_each(|id| self.bring_up_to_date(id));
+        let behind = self.state.lock().unwrap().behind.clone();
+        behind.iter().for_each(|(id, _, renames)| self.bring_up_to_date(id, *renames));
     }
 
     /// Never while `state` is locked: whoever hears it changes the archive, and that asks for `problem`.
@@ -358,28 +359,38 @@ impl TranscriptAutosave {
     /// edited, moved or deleted stays as it is. When it cannot be written, `save` tries it again.
     pub fn write_again(&self, id: &str) {
         let _alone = self.again.lock().unwrap();
-        self.bring_up_to_date(id);
+        self.bring_up_to_date(id, false);
+    }
+
+    /// The same, and the file is named after the title that the meeting has now. The user has said that the old one was that of
+    /// something else.
+    pub fn write_under_its_title(&self, id: &str) {
+        let _alone = self.again.lock().unwrap();
+        self.bring_up_to_date(id, true);
     }
 
     /// While `again` is held.
-    fn bring_up_to_date(&self, id: &str) {
+    fn bring_up_to_date(&self, id: &str, renames: bool) {
         let Some(meetings) = self.stored.lock().unwrap().clone() else { return };
         let written = {
             let mut st = self.state.lock().unwrap();
-            let is_first_try = !st.behind.iter().any(|(behind, _)| behind == id);
-            st.behind.retain(|(behind, _)| behind != id);
+            let before = st.behind.iter().position(|(behind, ..)| behind == id).map(|at| st.behind.remove(at));
+            let renames = renames || before.as_ref().is_some_and(|(_, _, renames)| *renames);
             let Some(m) = meetings.get(id) else { return };
             if let Some((waiting, ..)) = st.unwritten.iter_mut().find(|(waiting, ..)| waiting.id == id) {
                 *waiting = m; // `save` writes it as soon as the disk takes it
                 return;
             }
-            match self.replace_text(&m) {
-                Ok(file) => file,
+            match self.replace_text(&m, renames) {
+                Ok(mut written) => {
+                    st.left.extend(written.as_mut().and_then(|written| written.left.take()).map(|file| (file, m.is_local_only())));
+                    written.and_then(|written| written.text_file())
+                }
                 Err(e) => {
-                    if is_first_try {
+                    if before.is_none() {
                         crate::warn!("session", "the text file of a meeting could not be written again: {e}");
                     }
-                    st.behind.push((id.into(), disk::why(&e)));
+                    st.behind.push((id.into(), disk::why(&e), renames));
                     return;
                 }
             }
@@ -388,15 +399,19 @@ impl TranscriptAutosave {
     }
 
     /// None when there is no file, it is not as it was written, or it says the same already.
-    fn replace_text(&self, m: &Meeting) -> std::io::Result<Option<TextFile>> {
+    fn replace_text(&self, m: &Meeting, renames: bool) -> std::io::Result<Option<Written>> {
         let Some(TextFile { path, print }) = &m.text_file else { return Ok(None) };
         let (file, text) = (PathBuf::from(path), transcript_text(m));
         let new_print = print_of(text.as_bytes());
-        if new_print == *print || self.is_as_written(&file, print)? != Some(true) {
+        let renames = renames && !is_name_or_copy(&file, &transcript_file_name(m.start_time, &m.title));
+        if (new_print == *print && !renames) || self.is_as_written(&file, print)? != Some(true) {
             return Ok(None);
         }
+        if let Some(dir) = file.parent().filter(|_| renames) {
+            return write_transcript_file(dir, m, Some(&file)).map(Some);
+        }
         disk::replace(&file, text.as_bytes(), access(m))?;
-        Ok(Some(TextFile { path: path.clone(), print: new_print }))
+        Ok(Some(Written { file, print: new_print, left: None }))
     }
 
     pub fn discard(&self) {
@@ -465,7 +480,7 @@ impl TranscriptAutosave {
         }
         // Or the next minute would write it.
         st.unwritten.retain(|(waiting, ..)| waiting.id != m.id);
-        st.behind.retain(|(behind, _)| *behind != m.id);
+        st.behind.retain(|(behind, ..)| *behind != m.id);
         Ok(stays)
     }
 
@@ -528,7 +543,7 @@ impl TranscriptAutosave {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
             return Some(tv("The text file of a private or discarded meeting could not be deleted: {file}", &[("file", name)]));
         }
-        let why = st.unwritten.first().map(|(_, _, why)| why).or(st.behind.first().map(|(_, why)| why)).or(st.failed.as_ref())?;
+        let why = st.unwritten.first().map(|(_, _, why)| why).or(st.behind.first().map(|(_, why, _)| why)).or(st.failed.as_ref())?;
         Some(format!("{} {why}", t("The meeting's text file could not be saved.")))
     }
 }
@@ -640,6 +655,91 @@ mod tests {
             autosave.write_again("nobody");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    /// A stored meeting with its text file, and the names of all files in the folder.
+    fn stored(name: &str, private: Option<bool>) -> (PathBuf, Arc<TranscriptAutosave>, Arc<MeetingStore>, impl Fn() -> Vec<String>) {
+        let root = crate::test_dir::test_dir(&format!("tx-{name}"));
+        let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
+        let meetings = Arc::new(MeetingStore::new(root.join("meetings.json")));
+        autosave.follow(&meetings);
+        let m = Meeting { title: "Interview".into(), local_only: private, ..with_people() };
+        meetings.save(m.clone(), false);
+        autosave.finish(&m).unwrap();
+        let folder = if private == Some(true) { root.join("private") } else { root.join("documents") };
+        let names = move || {
+            let mut names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().file_name().to_string_lossy()[17..].to_string()).collect();
+            names.sort();
+            names
+        };
+        (root, autosave, meetings, names)
+    }
+
+    fn call(meetings: &MeetingStore, title: &str) -> PathBuf {
+        meetings.update("m", true, |m| m.title = title.into()).unwrap().text_file.unwrap().path.into()
+    }
+
+    #[test]
+    fn a_file_gets_another_name_only_as_long_as_it_is_as_the_app_wrote_it() {
+        for private in [None, Some(true)] {
+            let (root, autosave, meetings, names) = stored("renamed", private);
+            let old = call(&meetings, "Bütçe: 2027");
+            autosave.write_under_its_title("m");
+            let m = meetings.get("m").unwrap();
+            let file = PathBuf::from(&m.text_file.as_ref().unwrap().path);
+            assert_eq!((names(), old.exists(), file.exists()), (vec!["Bütçe 2027.txt".to_string()], false, true));
+            assert!(std::fs::read_to_string(&file).unwrap().starts_with("Bütçe: 2027\r\n"));
+            assert!(autosave.fate_of(&m, &meetings).unwrap().goes(), "it still goes with its meeting");
+            // Once more: it has this name already.
+            autosave.write_under_its_title("m");
+            assert_eq!(names(), ["Bütçe 2027.txt"]);
+
+            // The user has written into it, or it is not there.
+            std::fs::write(&file, "My notes").unwrap();
+            call(&meetings, "Interview");
+            autosave.write_under_its_title("m");
+            assert_eq!((names(), std::fs::read_to_string(&file).unwrap()), (vec!["Bütçe 2027.txt".to_string()], "My notes".into()));
+            std::fs::rename(&file, file.with_file_name("1970-01-01 02-00 Mine.txt")).unwrap();
+            autosave.write_under_its_title("m");
+            assert_eq!(names(), ["Mine.txt"]);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_file_with_another_name_takes_the_place_of_no_other() {
+        let (root, autosave, meetings, names) = stored("renamed-beside", None);
+        let old = call(&meetings, "Bütçe");
+        let theirs = old.with_file_name(transcript_file_name(meetings.get("m").unwrap().start_time, "Bütçe"));
+        std::fs::write(&theirs, "Another meeting").unwrap();
+        autosave.write_under_its_title("m");
+        assert_eq!((names(), std::fs::read_to_string(&theirs).unwrap()), (vec!["Bütçe (2).txt".to_string(), "Bütçe.txt".into()], "Another meeting".into()));
+        // The first one is free now, and "(2)" is still a name of this title.
+        std::fs::remove_file(&theirs).unwrap();
+        autosave.write_under_its_title("m");
+        assert_eq!(names(), ["Bütçe (2).txt"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_the_disk_did_not_take_comes_a_minute_later() {
+        let (root, autosave, meetings, names) = stored("renamed-late", None);
+        let rights = |mode| std::fs::set_permissions(&autosave.dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        rights(0o500);
+        call(&meetings, "Bütçe");
+        autosave.write_under_its_title("m");
+        assert!(autosave.problem().is_some());
+        // Somebody gets a name meanwhile, and that alone renames no file.
+        meetings.update("m", true, |m| m.people[0].confirmed = true);
+        autosave.write_again("m");
+        rights(0o700);
+        assert_eq!(names(), ["Interview.txt"]);
+        autosave.save();
+        assert_eq!((names(), autosave.problem()), (vec!["Bütçe.txt".to_string()], None));
+        let text = std::fs::read_to_string(meetings.get("m").unwrap().text_file.unwrap().path).unwrap();
+        assert!(text.starts_with("Bütçe\r\n") && text.contains("Ayşe: Başlayalım mı?"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
