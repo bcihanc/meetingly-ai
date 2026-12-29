@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { setLocale } from "../shared/i18n"
 import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, TranscriptPlace } from "../shared/types"
 import {
-  deafMicrophone, fileRefusal, groupByDay, meetingStatus, practiceArrival, practiceControls, practiceModel, reportSections, reportText,
+  deafMicrophone, fileRefusal, groupByDay, meetingStatus, practiceArrival, practiceControls, practiceModel, reportAgain, reportSections, reportText,
   startsNewSession, transcriptText
 } from "../src/lib/meetings"
 
@@ -59,7 +59,7 @@ const report: MeetingSummary = {
   followUpQuestions: [], topics: ["release"], generatedAt: 0, language: "en"
 }
 const view = (more: Partial<MeetingView> = {}): MeetingView => ({
-  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, namesOpen: false, reportOutdated: false, reminded: [], lines: [], ...more
+  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, openNames: [], reportOutdated: false, reminded: [], lines: [], ...more
 })
 
 describe("reportText", () => {
@@ -129,6 +129,33 @@ describe("reportSections", () => {
 })
 
 const line = (n: number, label: string, isName = false): MeetingLine => ({ n, seg: n, lastSeg: n, label, isName, speaker: null, text: `t${n}`, at: 0, from: null, parts: [] })
+
+describe("reportAgain", () => {
+  type Told = Parameters<typeof reportAgain>[0]
+  const again = (more: Partial<Told>, ...host: [string | null | undefined] | []) =>
+    reportAgain({ summary: report, status: "completed", localOnly: false, reportOutdated: false, reportError: null, ...more }, host.length ? host[0] : null)
+
+  it("has nothing to say of a report that is as the meeting is, and without one", () => {
+    expect(again({})).toBeNull()
+    expect(again({ summary: null, status: "failed", reportError: "why" })).toBeNull()
+  })
+  it("offers to write one again that is older than the names or the transcript", () => {
+    expect(again({ reportOutdated: true })).toEqual({ writing: false, outdated: true, error: null, label: "Write the report again", missing: null })
+  })
+  it("says that it is being written, and why that has failed", () => {
+    // The button stays in its place meanwhile, so that the report under it does not move.
+    expect(again({ reportOutdated: true, status: "processing", reportError: "old" })).toMatchObject({ writing: true, label: "Write the report again", error: null })
+    expect(again({ reportError: "no answer" })).toMatchObject({ outdated: false, error: "no answer", label: "Write the report again" })
+  })
+  it("says of a private meeting where its text goes, or that there is no model that may read it", () => {
+    const secret = { reportOutdated: true, localOnly: true }
+    expect(again(secret, "localhost:11434")).toMatchObject({ label: "Write the report again with localhost:11434", missing: null })
+    expect(again(secret, null)).toMatchObject({ label: "Write the report again", missing: "Set a private model first." })
+    // Nobody knows yet which of the two it is.
+    expect(again(secret, undefined)).toMatchObject({ label: null, missing: null })
+    expect(again({ reportOutdated: true }, undefined)).toMatchObject({ label: "Write the report again" })
+  })
+})
 
 describe("transcriptText", () => {
   it("writes one plain line each, with the speaker where the meeting has one", () => {

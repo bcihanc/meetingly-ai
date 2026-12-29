@@ -450,8 +450,7 @@ async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, 
 
 async fn report(meeting: &Meeting, writer: &Writer, language: &str, user: &str) -> Result<Value, LlmError> {
     let lines = lines(meeting, Reader::Model);
-    // Somebody else has this name in the transcript, so it does not say who the user is.
-    let user = if owners::person(user, meeting).is_some() { "" } else { user };
+    let user = owners::name_of_user(user, meeting);
     let notes = notes(&lines, writer, language).await?;
     let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), user)).await?;
     let mut parsed = parse_report(&reply, lines.len());
@@ -980,7 +979,7 @@ mod tests {
         assert!(p.asked()[0].contains("TRANSCRIPT:\n\"\"\"\n[1] Ayşe: I send the offer\n[2] Speaker 2: Good\n\"\"\""), "{}", p.asked()[0]);
         assert_eq!(meeting.reported.as_ref().unwrap().names, ["Ayşe"]);
         let view = crate::archive::view(&meeting);
-        assert_eq!((&view["namesOpen"], &view["reportOutdated"]), (&json!(true), &json!(false)));
+        assert_eq!((&view["openNames"], &view["reportOutdated"]), (&json!(["Ayşe"]), &json!(false)));
     }
 
     #[tokio::test]
@@ -1335,13 +1334,13 @@ mod tests {
         let m = p.report().await;
         assert!(p.asked()[0].contains("[4] Elif: Olur") && p.asked()[0].contains("[6] Speaker 3: Evet") && !p.asked()[0].contains("saved-"), "{}", p.asked()[0]);
         assert_eq!((&m.summary.as_ref().unwrap()["owners"], &m.reported.as_ref().unwrap().names), (&json!(["Ayşe", "Elif", "Speaker 3"]), &vec!["Ayşe".to_string(), "Elif".into()]));
-        let told = |m: &Meeting| (crate::archive::view(m)["namesOpen"] == true, crate::archive::view(m)["reportOutdated"] == true);
-        assert_eq!(told(&m), (true, false), "the guess is open");
+        let told = |m: &Meeting| (crate::archive::view(m)["openNames"].clone(), crate::archive::view(m)["reportOutdated"] == true);
+        assert_eq!(told(&m), (json!(["Elif"]), false), "the guess is open");
         let mut right = m.clone();
         crate::who_spoke::confirm(&mut right, 1).unwrap();
-        assert_eq!(told(&right), (false, false));
+        assert_eq!(told(&right), (json!([]), false));
         crate::who_spoke::name(&mut right, 2, "Mehmet", Some("saved-2".into())).unwrap();
-        assert_eq!((told(&right), &right.summary), ((false, true), &m.summary), "the page offers to write it again");
+        assert_eq!((told(&right), &right.summary), ((json!([]), true), &m.summary), "the page offers to write it again");
     }
 
     #[tokio::test]

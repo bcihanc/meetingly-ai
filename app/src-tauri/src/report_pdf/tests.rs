@@ -134,6 +134,21 @@ fn others_read_the_name_of_the_user_and_not_you() {
     assert!(text.contains("People: Cihan Cengiz, Ayşe Yılmaz?, Speaker 2") && text.contains("Cihan Cengiz: teklifi gönder (12:30?)"), "{text}");
 }
 
+/// Two people with one name could not be told apart.
+#[test]
+fn the_user_is_you_when_somebody_else_in_the_meeting_has_the_name() {
+    for confirmed in [false, true] {
+        let mut m = meeting();
+        m.people[0].confirmed = confirmed;
+        m.summary.as_mut().unwrap()["actionItems"][1] = json!("Ayşe Yılmaz: salonu ayırtır");
+        m.summary.as_mut().unwrap()["owners"][1] = json!("Ayşe Yılmaz");
+        let text = in_language("tr", || read(&html(&m, "ayşe yılmaz")));
+        let people = if confirmed { "Kişiler: Siz, Ayşe Yılmaz, Konuşmacı 2\n" } else { "Kişiler: Siz, Ayşe Yılmaz?, Konuşmacı 2\n" };
+        assert!(text.contains(people) && text.contains("\nSiz: teklifi gönder (") && text.contains("\nAyşe Yılmaz: salonu ayırtır ("), "{text}");
+        assert!(!text.contains("ayşe yılmaz"), "{text}");
+    }
+}
+
 #[test]
 fn people_without_a_name_are_no_list() {
     let mut m = meeting();

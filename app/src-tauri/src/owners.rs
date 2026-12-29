@@ -115,10 +115,16 @@ fn in_order(name: &str) -> String {
 }
 
 /// Somebody of the meeting by the whole name, which can be a guess.
-pub fn person(who: &str, m: &Meeting) -> Option<String> {
+fn person(who: &str, m: &Meeting) -> Option<String> {
     let who = clean_name(who)?;
     let is_called = |name: &str| is_same_name(name, untitled(&who));
     m.people.iter().filter_map(|p| p.name.as_deref()).find(|name| is_called(name) || is_called(&in_order(name))).map(in_order)
+}
+
+/// The name of the user, or nothing when somebody else in the meeting has it, also as a guess: then it does not say who the
+/// user is.
+pub fn name_of_user<'a>(user: &'a str, m: &Meeting) -> &'a str {
+    if person(user, m).is_some() { "" } else { user }
 }
 
 /// The user, a voice, or somebody of the meeting.
@@ -205,8 +211,8 @@ pub fn as_read<'a>(task: &'a str, owners: Option<&str>) -> Cow<'a, str> {
     as_others_read(task, owners, "")
 }
 
-/// The same for a text that others read, too: "You" would be the reader there. So the name of the user stands in its place,
-/// once they have entered one.
+/// The same for a text that others read, too: "You" would be the reader there. So `user` stands in its place, unless it is
+/// empty.
 pub fn as_others_read<'a>(task: &'a str, owners: Option<&str>, user: &str) -> Cow<'a, str> {
     each_label(task, owners, |label| match label.strip_prefix("Speaker ") {
         Some(n) => tv("Speaker {n}", &[("n", n.into())]),

@@ -7,11 +7,11 @@ mod page_numbers;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod web_view;
 
-use crate::archive::{lines, unconfirmed_names, Line, Place};
+use crate::archive::{lines, open_names, Line, Place};
 use crate::evidence::{self, Proof};
 use crate::i18n::{locale, t, tv};
 use crate::meetings::Meeting;
-use crate::owners::as_others_read;
+use crate::owners::{as_others_read, name_of_user};
 use crate::reports::PROMISES;
 use crate::speakers::{label, Reader, Who};
 use crate::transcript_files::{date, speaker, transcript_file_name};
@@ -152,6 +152,9 @@ pub fn html(m: &Meeting, user: &str) -> String {
     let nothing = Value::Null;
     let report = m.summary.as_ref().unwrap_or(&nothing);
     let (lines, language) = (lines(m, Reader::Page), locale());
+    // Two people with one name could not be told apart.
+    let you = t("You");
+    let user = if name_of_user(user, m).is_empty() && !user.is_empty() { &you } else { user };
     let paragraph = |class: &str, text: &str| format!("<p{class} dir=\"auto\">{}</p>\n", escaped(text));
 
     let overview = report["overview"].as_str().unwrap_or("").lines().map(str::trim).filter(|text| !text.is_empty());
@@ -175,12 +178,12 @@ pub fn html(m: &Meeting, user: &str) -> String {
         names if names.is_empty() => String::new(),
         names => paragraph(" class=\"about\"", &format!("{}: {}", t("People"), names.join(", "))),
     };
-    let unconfirmed = unconfirmed_names(m);
+    let open = open_names(m);
     // The first note says it already about those that are in the report.
-    let is_other_guess = m.people.iter().any(|p| !p.confirmed && p.name.as_deref().is_some_and(|name| !unconfirmed.contains(&name)));
+    let is_other_guess = m.people.iter().any(|p| !p.confirmed && p.name.as_deref().is_some_and(|name| !open.contains(&name)));
     let notes: String = [
-        (!unconfirmed.is_empty(), tv("This report uses names that nobody has confirmed: {names}", &[("names", unconfirmed.join(", "))])),
-        (!unconfirmed.is_empty(), t("When the names are right, the report can be written again.")),
+        (!open.is_empty(), tv("This report uses names that nobody has confirmed: {names}", &[("names", open.join(", "))])),
+        (!open.is_empty(), t("When the names are right, the report can be written again.")),
         (is_other_guess, t("Nobody has confirmed yet that a name with a question mark is right.")),
         (marks.times, t("The time behind a point says when it was said, counted from the beginning of the recording.")),
         (marks.unsure, t("A time with a question mark: none of the words in the point were found there. Check it before you rely on it.")),

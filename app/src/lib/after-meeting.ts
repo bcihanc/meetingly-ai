@@ -1,4 +1,4 @@
-import type { MailDraft, MailHandover, MeetingPerson, MeetingView } from "@shared/types"
+import type { MailDraft, MailHandover, MeetingView } from "@shared/types"
 import { t } from "@shared/i18n"
 import { reportPoints } from "./meetings"
 
@@ -46,16 +46,12 @@ export function answerDraft(mail: Mail, take: boolean): Mail {
   return take && mail.waiting ? inBox(mail.waiting) : { ...mail, waiting: null }
 }
 
-/** As the app compares names (is_same_name in speakers.rs): without capital letters, and with one i for both. */
-const folded = (name: string) => name.toLocaleLowerCase("tr").replaceAll("ı", "i")
-
-/**
- * The names that the draft can have and nobody confirmed in the meeting has now: a guess, one that the user has called wrong
- * since, and one from before another name.
- */
-export function unconfirmed({ draft }: Mail, people: MeetingPerson[]): string[] {
-  const confirmed = people.flatMap((person) => (person.confirmed && person.name ? [folded(person.name)] : []))
-  return (draft?.names ?? []).filter((name) => !confirmed.includes(folded(name)))
+/** Why the names in the draft may be wrong. `openNames` are those of the report that the meeting has now. */
+export function doubts({ draft }: Mail, { summary, openNames }: Pick<MeetingView, "summary" | "openNames">): string[] {
+  if (!draft) return []
+  if (draft.report !== summary?.generatedAt) return [t("The report has been written again since this draft.")]
+  if (!openNames.length) return []
+  return [t("This report uses names that nobody has confirmed: {names}", { names: openNames.join(", ") }), t("When the names are right, the report can be written again.")]
 }
 
 /** What the user has to do in the mail program themselves. Null when everything has gone along. */

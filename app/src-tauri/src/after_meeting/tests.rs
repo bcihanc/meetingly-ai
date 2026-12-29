@@ -109,7 +109,7 @@ async fn the_model_gets_the_report_and_nothing_else_of_the_meeting() {
     let w = world();
     w.set("ownKey", &main);
     let draft = w.after.write_mail("m").await.unwrap();
-    assert_eq!(draft, json!({ "subject": "Bütçe kararı", "body": "Merhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,\nCihan Cengiz", "to": [], "names": ["Ayşe Yılmaz"] }));
+    assert_eq!(draft, json!({ "subject": "Bütçe kararı", "body": "Merhaba,\n\nBütçe onaylandı.\n\nSaygılarımla,\nCihan Cengiz", "to": [], "report": 1.0 }));
     let request = main.requests().remove(0);
     for text in ["Yeni yılın bütçesi konuşuldu.", "Bütçe onaylandı", "You: teklifi gönder", "Cihan Cengiz", "Respond in Turkish"] {
         assert!(request.contains(text), "{text}: {request}");
@@ -136,17 +136,17 @@ async fn somebody_else_with_the_name_of_the_user_does_not_become_the_writer_of_t
     }
 }
 
-/// The mail is written from the texts of the report. So the page gets every name in them, and warns about those that no
-/// confirmed person has: also after a "No", and after another name.
+/// The page shows the names that are open in the report. A draft that was written from an older one can have others.
 #[tokio::test]
-async fn a_draft_comes_with_every_name_of_its_report_whatever_was_said_since() {
+async fn a_draft_says_which_report_it_was_written_from() {
     let main = TestServer::start(vec![Reply::Text(MAIL)]);
     let w = world();
     w.set("ownKey", &main);
-    for name in [None, Some("Elif Kaya"), Some("Ayşe Yılmaz")] {
-        w.change(|m| m.people[0] = Person { speaker: 0, name: name.map(String::from), confirmed: name.is_some(), ..Default::default() });
-        assert_eq!(w.after.write_mail("m").await.unwrap()["names"], json!(["Ayşe Yılmaz"]));
-    }
+    // The model has the report already when a new one takes its place.
+    let (draft, _) = tokio::join!(w.after.write_mail("m"), async { w.change(|m| m.summary.as_mut().unwrap()["generatedAt"] = json!(2)) });
+    assert_eq!((&draft.unwrap()["report"], main.requests().len()), (&json!(1.0), 1));
+    let page = crate::archive::view(&w.after.meetings.get("m").unwrap());
+    assert_eq!(w.after.write_mail("m").await.unwrap()["report"], page["summary"]["generatedAt"]);
 }
 
 #[tokio::test]

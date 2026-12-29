@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
-import type { MailDraft, MeetingPerson, MeetingSummary } from "../shared/types"
-import { answerDraft, arrived, asked, failed, isTyped, NO_MAIL, restOfMail, tasksOf, typed, unconfirmed, type Mail } from "../src/lib/after-meeting"
+import type { MailDraft, MeetingSummary } from "../shared/types"
+import { answerDraft, arrived, asked, doubts, failed, isTyped, NO_MAIL, restOfMail, tasksOf, typed, type Mail } from "../src/lib/after-meeting"
 
-const draft = (body: string, more: Partial<MailDraft> = {}): MailDraft => ({ subject: "The offer", body, to: [], names: [], ...more })
+const draft = (body: string, more: Partial<MailDraft> = {}): MailDraft => ({ subject: "The offer", body, to: [], report: 5, ...more })
 
 describe("the mail in the box", () => {
   const first = arrived(asked(NO_MAIL), draft("Hello, one."))
@@ -46,22 +46,23 @@ describe("the mail in the box", () => {
   })
 })
 
-describe("names that nobody has confirmed", () => {
-  const person = (name: string | null, confirmed: boolean): MeetingPerson => ({ speaker: 0, name, confirmed, remembered: false, offered: [], clips: [] })
-  const mail: Mail = arrived(NO_MAIL, draft("Ayşe sends it.", { names: ["Ayşe", "Mehmet"] }))
+describe("names that may be wrong in the draft", () => {
+  const written = (generatedAt: number, openNames: string[]) => ({ summary: { generatedAt } as MeetingSummary, openNames })
+  const mail: Mail = arrived(NO_MAIL, draft("Ayşe sends it.", { report: 5 }))
 
-  it("stand above the draft until the user confirms them", () => {
-    expect(unconfirmed(mail, [person("Ayşe", false), person("Mehmet", false)])).toEqual(["Ayşe", "Mehmet"])
-    expect(unconfirmed(mail, [person("Ayşe", true), person("Mehmet", false)])).toEqual(["Mehmet"])
+  it("are those that are open in its report, until the user confirms them", () => {
+    expect(doubts(mail, written(5, ["Ayşe", "Mehmet"]))[0]).toMatch(/nobody has confirmed: Ayşe, Mehmet$/)
+    expect(doubts(mail, written(5, []))).toEqual([])
   })
-  it("stay there when the user has said that a name is wrong: the draft still has it", () => {
-    expect(unconfirmed(mail, [person(null, false), person("Mehmet", true)])).toEqual(["Ayşe"])
-    expect(unconfirmed(NO_MAIL, [])).toEqual([])
+  // The user said no to "Ayşe", and the new report is without that name. The draft still has it.
+  it("are not cleared by a report that was written again since", () => {
+    expect(doubts(mail, written(6, []))).toEqual(["The report has been written again since this draft."])
+    expect(doubts(mail, written(6, ["Mehmet"])), "and the names of that one are not in it").toHaveLength(1)
+    const next = arrived(asked(mail), draft("Elif sends it.", { report: 6 }))
+    expect(doubts(next, written(6, []))).toEqual([])
   })
-  it("stay there when the user has given another name, and not when it only has other capital letters", () => {
-    expect(unconfirmed(mail, [person("Elif", true), person("Mehmet", true)])).toEqual(["Ayşe"])
-    const isik: Mail = arrived(NO_MAIL, draft("", { names: ["ışık"] }))
-    expect(unconfirmed(isik, [person("Işık", true)])).toEqual([])
+  it("are nowhere without a draft", () => {
+    expect(doubts(NO_MAIL, written(5, ["Ayşe"]))).toEqual([])
   })
 })
 

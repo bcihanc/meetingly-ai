@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Check, Copy, FileDown, ListTodo, LoaderCircle, Mail as MailIcon } from "lucide-react"
 import type { MeetingView } from "@shared/types"
 import { t } from "@shared/i18n"
-import { answerDraft, arrived, asked, failed, NOTHING_DONE, restOfMail, tasksOf, typed, unconfirmed, type After, type Line, type Mail } from "@/lib/after-meeting"
+import { answerDraft, arrived, asked, doubts, failed, NOTHING_DONE, restOfMail, tasksOf, typed, type After, type Line, type Mail } from "@/lib/after-meeting"
 import { api } from "@/lib/api"
 import { useFeatures, useSettings } from "@/lib/hooks"
 import { cn, copyText } from "@/lib/utils"
@@ -143,7 +143,7 @@ const FIELD = "w-full rounded-md border border-white/[0.12] bg-white/5 px-2 text
 
 /** The draft, which the user can change, copy and hand to their mail program. */
 function MailBox({ meeting, after }: { meeting: MeetingView; after: AfterMeetings }) {
-  const { id, localOnly, people } = meeting
+  const { id, localOnly } = meeting
   const { mail, lines } = after.of(id)
   const [settings] = useSettings()
   const [copied, setCopied] = useState(false)
@@ -165,16 +165,9 @@ function MailBox({ meeting, after }: { meeting: MeetingView; after: AfterMeeting
       </Box>
     )
   }
-  const names = unconfirmed(mail, people)
   return (
     <Box news={[mail.waiting ? "waiting" : "", mail.error, lines.mail?.text].join("\n")}>
-      {names.length > 0 && (
-        <p className={cn(LINE, "text-amber-200")}>
-          {t("This report uses names that nobody has confirmed: {names}", { names: names.join(", ") })}
-          <br />
-          {t("When the names are right, the report can be written again.")}
-        </p>
-      )}
+      {doubts(mail, meeting).map((doubt) => <p key={doubt} className={cn(LINE, "text-amber-200")}>{doubt}</p>)}
       {mail.draft.to.length > 0 && <p className={cn(LINE, "selectable text-white/55")}>{t("To: {names}", { names: mail.draft.to.join(", ") })}</p>}
       <input type="text" value={mail.subject} onChange={(e) => after.editMail(id, (mail) => typed(mail, { subject: e.target.value }))} aria-label={t("Subject")} placeholder={t("Subject")} className={cn(FIELD, "h-7")} />
       <textarea value={mail.body} onChange={(e) => after.editMail(id, (mail) => typed(mail, { body: e.target.value }))} aria-label={t("Text of the mail")} rows={9} className={cn(FIELD, "scroll block resize-y py-1.5 leading-relaxed")} />

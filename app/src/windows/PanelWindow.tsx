@@ -43,6 +43,7 @@ import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
 import { RecordingSettings } from "./panel/RecordingSettings"
+import { SavedPeople } from "./panel/SavedPeople"
 import { SettingRow } from "./panel/SettingRow"
 import { ShortcutList } from "./panel/Shortcuts"
 
@@ -184,6 +185,7 @@ export function PanelWindow() {
                 suggestions={settings?.suggestions ?? false}
                 onSuggestions={(on) => void update({ suggestions: on })}
                 tellsOthers={settings && !session.practice && features.includes("calls") ? settings.audioLanguage : null}
+                names={features.includes("people")}
               />
             </div>
             <div className={cn("min-h-0 flex-1 flex-col", tab === "meetings" ? "flex" : "hidden")}>
@@ -530,7 +532,7 @@ function Message({ message }: { message: ChatMessage }) {
 interface Turn {
   side: "you" | "them" | "other"
   label: string
-  texts: string[]
+  lines: { text: string; name: string | null }[]
 }
 
 /** Consecutive lines from the same side become one turn, like a chat. */
@@ -540,8 +542,8 @@ function toTurns(lines: TranscriptLine[]): Turn[] {
     const side = l.channel ?? "other"
     const label = segmentLabel(l) || ""
     const last = turns[turns.length - 1]
-    if (last && last.side === side && last.label === label) last.texts.push(l.text)
-    else turns.push({ side, label, texts: [l.text] })
+    if (last && last.side === side && last.label === label) last.lines.push(l)
+    else turns.push({ side, label, lines: [l] })
   }
   return turns
 }
@@ -561,8 +563,10 @@ function Transcript(props: {
   onSuggestions: (on: boolean) => void
   /** The language of the sentence for the chat of the call. Null without a call. */
   tellsOthers: LanguageCode | null
+  /** People can be recognised by their voice on this computer. */
+  names: boolean
 }) {
-  const { status, connected, source, notice, lines, interim, onSource, deviceId, onDevice, suggestions, onSuggestions, tellsOthers } = props
+  const { status, connected, source, notice, lines, interim, onSource, deviceId, onDevice, suggestions, onSuggestions, tellsOthers, names } = props
   const ref = useRef<HTMLDivElement>(null)
   const [copied, setCopied] = useState(false)
   const live = [interim.them, interim.you, interim.other].filter(Boolean).join(" ")
@@ -571,7 +575,8 @@ function Transcript(props: {
   }, [lines.length, live])
 
   const turns = toTurns(lines)
-  const text = turns.map((turn) => (turn.label ? `${speakerText(turn.label)}: ${turn.texts.join(" ")}` : turn.texts.join(" "))).join("\n")
+  const said = (turn: Turn) => turn.lines.map((line) => line.text).join(" ")
+  const text = turns.map((turn) => (turn.label ? `${speakerText(turn.label)}: ${said(turn)}` : said(turn))).join("\n")
   const copy = async () => {
     if (await copyText(text)) {
       setCopied(true)
@@ -592,10 +597,10 @@ function Transcript(props: {
         </div>
       ) : (
         <div ref={ref} className="scroll selectable min-h-0 flex-1 space-y-2 px-2.5 py-2 text-[12.5px] leading-relaxed">
-          {turns.map((turn, i) => <TurnView key={i} turn={turn} />)}
+          {turns.map((turn, i) => <TurnView key={i} turn={turn} room={names} />)}
           {(["them", "other", "you"] as const).map((side) => {
             const words = interim[side]
-            return words ? <TurnView key={`live-${side}`} turn={{ side, label: "", texts: [words] }} live /> : null
+            return words ? <TurnView key={`live-${side}`} turn={{ side, label: "", lines: [{ text: words, name: null }] }} live room={names} /> : null
           })}
           {!text && !live && <p className="text-white/40">{connected ? t("Listening…") : t("Starting…")}</p>}
         </div>
@@ -707,6 +712,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
           </SettingRow>
         )}
         {features.includes("recordings") && <RecordingSettings />}
+        <SavedPeople />
         <PrivateModelRow current={settings.privateModel} />
         {features.includes("calls") && <CallSettings settings={settings} update={update} />}
         {features.includes("calendar") && <CalendarSettings reminds={settings.remindEvents} onReminds={(on) => void update({ remindEvents: on })} />}
@@ -824,8 +830,11 @@ function MicPicker({ value, onChange, className }: { value: string; onChange: (i
   )
 }
 
-/** The other side on the left, you on the right; unlabelled (cloud) speakers on the left with their label. */
-function TurnView({ turn, live }: { turn: Turn; live?: boolean }) {
+/**
+ * The other side on the left, you on the right; unlabelled (cloud) speakers on the left with their label. A name comes after
+ * its sentence is there, so it stands beside it, where the bubbles leave `room` from the start: nothing that is read moves.
+ */
+function TurnView({ turn, live, room }: { turn: Turn; live?: boolean; room: boolean }) {
   const mine = turn.side === "you"
   return (
     <div className={cn("flex flex-col", mine ? "items-end" : "items-start")}>
@@ -834,12 +843,29 @@ function TurnView({ turn, live }: { turn: Turn; live?: boolean }) {
         className={cn(
           "max-w-[88%] space-y-1 rounded-lg px-2.5 py-1.5",
           mine ? "rounded-br-sm bg-sky-500/15 text-sky-50/90" : "rounded-bl-sm bg-white/[0.06] text-white/90",
+          room && turn.side === "them" && "max-w-[calc(100%-84px)]",
           live && "italic opacity-70"
         )}
       >
-        {turn.texts.map((line, i) => <p key={i}>{line}</p>)}
+        {turn.lines.map(({ text, name }, i) => (
+          <p key={i} className="relative">
+            {text}
+            {name && <LiveName name={name} />}
+          </p>
+        ))}
       </div>
     </div>
+  )
+}
+
+/** Somebody whose voice the app knows. A long name is cut, and its question mark is not. */
+function LiveName({ name }: { name: string }) {
+  const guess = name.endsWith("?")
+  return (
+    <span title={name} className="absolute bottom-0 left-full ml-4 flex max-w-[72px] select-none text-[10.5px] text-white/50">
+      <span className="truncate">{guess ? name.slice(0, -1) : name}</span>
+      {guess && "?"}
+    </span>
   )
 }
 

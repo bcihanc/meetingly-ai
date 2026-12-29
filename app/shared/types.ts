@@ -759,8 +759,8 @@ export interface MeetingView extends MeetingItem {
   people: MeetingPerson[]
   /** The people are being told apart right now, and the report waits for that. */
   findingPeople: boolean
-  /** The report has a name in it that nobody has confirmed. */
-  namesOpen: boolean
+  /** Names in the report that nobody in the meeting certainly has: guesses, and those that the user has taken away since. */
+  openNames: string[]
   /** Somebody was named, or lines went to somebody else, since the report was written. */
   reportOutdated: boolean
   /** Which `summary.actionItems` are in the user's reminders already. */
@@ -775,8 +775,8 @@ export interface MailDraft {
   body: string
   /** The mail addresses of the guests. */
   to: string[]
-  /** The names that the report was written with, confirmed or not. */
-  names: string[]
+  /** `generatedAt` of the report that it was written from. */
+  report: number
 }
 
 /** What of a mail has reached the mail program. */

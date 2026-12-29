@@ -3,6 +3,7 @@ import type { Channel, SessionState } from "@shared/types"
 import { api, log } from "@/lib/api"
 import { startAudioCapture, type AudioCapture, type AudioLevels } from "@/lib/audio"
 import { useEvent } from "@/lib/hooks"
+import { withName } from "@/lib/people"
 import { captureFor, startsOver } from "@/lib/sessions"
 
 const NO_LEVELS: AudioLevels = { microphone: null, system: null }
@@ -12,6 +13,10 @@ export interface TranscriptLine {
   speaker: number | null
   /** "you" (microphone) / "them" (system audio) when transcribed per channel. */
   channel: Channel | null
+  /** Where it was heard, in ms. Null when nobody knows. */
+  from: number | null
+  /** Whose voice it is like, with a question mark. It comes after the text, or never. */
+  name: string | null
 }
 
 /** Words still being recognized, per side; both people can be mid-sentence at once. */
@@ -80,18 +85,19 @@ export function useLiveTranscript(session: SessionState): { lines: TranscriptLin
   const [interim, setInterim] = useState<Interim>({})
 
   useEffect(() => {
-    void api.invoke("session:transcript").then((t) => setLines(t ? [{ text: t, speaker: null, channel: null }] : []))
+    void api.invoke("session:transcript").then((t) => setLines(t ? [{ text: t, speaker: null, channel: null, from: null, name: null }] : []))
   }, [])
   useEvent("session:transcript", (e) => {
     const side = e.channel ?? "other"
     if (e.isFinal) {
       // One line per finished utterance; the view groups consecutive lines from the same side.
-      setLines((prev) => [...prev, { text: e.text, speaker: e.speaker, channel: e.channel ?? null }])
+      setLines((prev) => [...prev, { text: e.text, speaker: e.speaker, channel: e.channel ?? null, from: e.from ?? null, name: null }])
       setInterim((cur) => ({ ...cur, [side]: "" }))
     } else {
       setInterim((cur) => ({ ...cur, [side]: e.text }))
     }
   })
+  useEvent("transcript:named", (named) => setLines((prev) => withName(prev, named)))
   const shown = useRef<number | null>(null)
   useEffect(() => {
     if (startsOver(shown.current, session)) {

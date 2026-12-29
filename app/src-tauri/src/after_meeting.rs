@@ -2,7 +2,7 @@
 //! its tasks into the Reminders app (reminders.rs). Each begins with a press, and nothing here happens by itself. A practice
 //! has none of it, and neither has a meeting without a report.
 
-use crate::archive::has_report;
+use crate::archive::{has_report, written_at};
 use crate::calendar::Access;
 use crate::desktop::Desktop;
 use crate::disk;
@@ -92,9 +92,9 @@ impl AfterMeeting {
         let settings = self.settings.get();
         let (subject, body) = mail_draft::write(&writer, &meeting, &settings.output_language, &settings.user_name).await?;
         crate::info!("mail", "a draft of {} characters", body.chars().count());
-        // Of the report that it was written from. The page says which of them nobody has confirmed by now.
-        let names: Vec<&String> = meeting.reported.iter().flat_map(|reported| &reported.names).collect();
-        Ok(json!({ "subject": subject, "body": body, "to": recipients(&self.reported(id)?), "names": names }))
+        // Of the report that it was written from, not of one that has come meanwhile.
+        let report = written_at(meeting.summary.as_ref().unwrap_or(&Value::Null));
+        Ok(json!({ "subject": subject, "body": body, "to": recipients(&self.reported(id)?), "report": report }))
     }
 
     /// Hands the draft to the mail program, as the user has changed it. The recipients are the guests of the meeting, and

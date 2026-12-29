@@ -233,12 +233,17 @@ fn report(m: &Meeting) -> Value {
         };
         out.insert(key.to_string(), value);
     }
-    out.insert("generatedAt".into(), json!(stored["generatedAt"].as_f64().unwrap_or(0.0)));
+    out.insert("generatedAt".into(), json!(written_at(stored)));
     out.insert("language".into(), json!(stored["language"].as_str().unwrap_or(&m.language)));
     let (evidence, owners) = evidence::stored(stored);
     out.insert("evidence".into(), evidence);
     out.insert("owners".into(), owners);
     Value::Object(out)
+}
+
+/// When a report was written, which also tells it from the next one.
+pub fn written_at(report: &Value) -> f64 {
+    report["generatedAt"].as_f64().unwrap_or(0.0)
 }
 
 /// A meeting in the list.
@@ -249,18 +254,26 @@ pub fn item(m: &Meeting) -> Value {
     })
 }
 
-/// Whether a name went into the report that the user has not confirmed yet.
-fn names_open(m: &Meeting) -> bool {
-    let in_report = |name: &String| m.reported.as_ref().is_some_and(|reported| reported.names.contains(name));
-    has_report(m) && m.people.iter().any(|p| !p.confirmed && p.name.as_ref().is_some_and(in_report))
+/// The names in the report that nobody in the meeting certainly has now: a guess, and also a name that the user has taken
+/// away or changed since. Only a new report is without them.
+pub fn open_names(m: &Meeting) -> Vec<&str> {
+    // As the request had them, and so the report.
+    let certain: Vec<String> = m.people.iter().filter(|p| p.confirmed).map(|p| label(m, Who::Named(p.speaker), Reader::Model).text).collect();
+    let in_report = m.reported.iter().filter(|_| has_report(m)).flat_map(|reported| &reported.names);
+    in_report.filter(|name| !certain.iter().any(|known| is_same_name(known, name))).map(String::as_str).collect()
 }
 
-/// The names in the report that nobody confirmed in this meeting has now: a guess, one that the user has called wrong since,
-/// and one from before another name. Only a new report is without them.
-pub fn unconfirmed_names(m: &Meeting) -> Vec<&str> {
-    let is_confirmed = |name: &str| m.people.iter().any(|p| p.confirmed && p.name.as_ref().is_some_and(|now| is_same_name(now, name)));
-    let names = m.reported.iter().flat_map(|reported| &reported.names).map(String::as_str);
-    names.filter(|name| !is_confirmed(name)).collect()
+/// The names that the user has confirmed in these meetings, each once, that of the newest meeting first.
+pub fn names_given(all: &[Meeting]) -> Vec<&str> {
+    let mut newest: Vec<&Meeting> = all.iter().collect();
+    newest.sort_by(|a, b| b.start_time.total_cmp(&a.start_time));
+    let mut names: Vec<&str> = vec![];
+    for name in newest.into_iter().flat_map(|m| &m.people).filter(|p| p.confirmed).filter_map(|p| p.name.as_deref()) {
+        if !names.iter().any(|known| is_same_name(known, name)) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Whether the transcript says something else by now than the one that the report was written from.
@@ -286,7 +299,7 @@ pub fn view(m: &Meeting) -> Value {
     out["findingPeople"] = json!(false);
     let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "remembered": false, "offered": [], "clips": clips(m, p.speaker) });
     out["people"] = m.people.iter().map(person).collect();
-    out["namesOpen"] = json!(names_open(m));
+    out["openNames"] = json!(open_names(m));
     out["reportOutdated"] = json!(report_outdated(m));
     out["reminded"] = json!(m.reminded);
     out["lines"] = json!(lines(m, Reader::Page));
@@ -544,11 +557,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_name_in_the_report_is_unconfirmed_until_somebody_in_the_meeting_certainly_has_it() {
+    fn a_name_that_a_saved_voice_has_suggested_is_open_as_any_other_guess() {
         let person = |name: &str, confirmed: bool, saved: Option<&str>| Person { name: Some(name.into()), confirmed, person_id: saved.map(String::from), ..Default::default() };
         let in_report = |names: &[&str], people: Vec<Person>| {
             let reported = Some(crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), print: String::new() });
-            unconfirmed_names(&Meeting { reported, people, ..Default::default() }).into_iter().map(String::from).collect::<Vec<_>>()
+            let summary = Some(json!({ "overview": "Plan" }));
+            open_names(&Meeting { summary, reported, people, ..Default::default() }).into_iter().map(String::from).collect::<Vec<_>>()
         };
         // A saved voice only suggests a name, until the user says yes.
         assert_eq!(in_report(&["Ayşe", "Elif"], vec![person("Ayşe", true, None), person("Elif", false, Some("1"))]), ["Elif"]);
@@ -558,6 +572,8 @@ pub(crate) mod tests {
         // The saved person got another name, which an open guess follows, or was forgotten. The report has the old one.
         assert_eq!(in_report(&["Elif"], vec![person("Elif Kaya", false, Some("1"))]), ["Elif"]);
         assert_eq!(in_report(&["Elif"], vec![Person { offered: vec!["1".into(), "2".into()], ..Default::default() }]), ["Elif"]);
+        // Nobody can tell which i a capital I is.
+        assert_eq!(in_report(&["ışık"], vec![person("Işık", true, None)]), [""; 0]);
         // A second voice that is taken for somebody who is certainly there.
         assert_eq!(in_report(&["Ayşe"], vec![person("Ayşe", true, Some("1")), person("Ayşe", false, Some("1"))]), [""; 0]);
     }
@@ -598,25 +614,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_page_hears_which_names_of_a_report_are_open_and_when_it_is_behind() {
+    fn the_page_hears_when_a_report_is_behind_the_meeting() {
         let mut m = with_people();
-        let told = |m: &Meeting| (view(m)["namesOpen"].clone(), view(m)["reportOutdated"].clone());
-        let (yes, no) = (json!(true), json!(false));
-        assert_eq!(told(&m), (no.clone(), no.clone()), "without a report");
+        let told = |m: &Meeting| view(m)["reportOutdated"] == true;
+        assert!(!told(&m), "without a report");
         m.summary = Some(json!({ "overview": "Ayşe'nin planı" }));
-        assert_eq!(told(&m), (no.clone(), yes.clone()), "one from before this was kept knows nobody");
-        let one = Meeting { people: vec![Person::default()], ..m.clone() };
-        assert_eq!(told(&one), (no.clone(), no.clone()), "and one person without a name changes nothing");
-        assert_eq!(told(&Meeting { people: vec![], ..m.clone() }), (no.clone(), no.clone()));
-        m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], print: print_of(m.text(Reader::Model).as_bytes()) });
-        assert_eq!(told(&m), (yes.clone(), no.clone()));
+        assert!(told(&m), "one from before this was kept knows nobody");
+        assert!(!told(&Meeting { people: vec![Person::default()], ..m.clone() }), "and one person without a name changes nothing");
+        assert!(!told(&Meeting { people: vec![], ..m.clone() }));
+        m.reported = Some(reported(&m, &["Ayşe"]));
+        assert!(!told(&m));
         // Confirming changes nothing in what the report says.
         m.people[0].confirmed = true;
-        assert_eq!(told(&m), (no.clone(), no.clone()));
+        assert!(!told(&m));
         m.people[1].name = Some("Mehmet".into());
-        assert_eq!(told(&m), (no.clone(), yes), "the report does not know this one");
+        assert!(told(&m), "the report does not know this one");
         m.summary = None;
-        assert_eq!(told(&m), (no.clone(), no));
+        assert!(!told(&m));
+    }
+
+    fn reported(m: &Meeting, names: &[&str]) -> crate::meetings::Reported {
+        crate::meetings::Reported { names: names.iter().map(|name| name.to_string()).collect(), print: print_of(m.text(Reader::Model).as_bytes()) }
+    }
+
+    #[test]
+    fn a_name_in_the_report_is_open_until_somebody_certainly_has_it() {
+        let mut m = Meeting { summary: Some(json!({ "overview": "Ayşe'nin planı" })), ..with_people() };
+        let told = |m: &Meeting| view(m)["openNames"].clone();
+        assert_eq!(told(&m), json!([]), "of a report from before this nobody knows");
+        m.reported = Some(reported(&m, &["Ayşe", "Mehmet"]));
+        m.people[1] = Person { speaker: 1, name: Some("Mehmet".into()), confirmed: true, ..Default::default() };
+        assert_eq!(told(&m), json!(["Ayşe"]), "a guess");
+        let with = |name: Option<&str>, confirmed| {
+            let mut m = m.clone();
+            (m.people[0].name, m.people[0].confirmed) = (name.map(String::from), confirmed);
+            told(&m)
+        };
+        assert_eq!(with(Some("Ayşe"), true), json!([]));
+        assert_eq!(with(Some("ayşe"), true), json!([]), "it is the same name");
+        // The report still says it.
+        assert_eq!(with(None, false), json!(["Ayşe"]), "the user has said no");
+        assert_eq!(with(Some("Elif"), true), json!(["Ayşe"]));
+        let gone = Meeting { people: vec![m.people[1].clone()], ..m.clone() };
+        assert_eq!(told(&gone), json!(["Ayşe"]), "all lines went to somebody else");
+        assert_eq!(told(&Meeting { summary: None, ..m.clone() }), json!([]));
+        // The request has a name without the signs that could end a quotation, and so has the report.
+        m.people[0] = Person { name: Some("Ayşe \"Ayş\" Işık".into()), confirmed: true, ..Default::default() };
+        m.reported = Some(reported(&m, &["Ayşe Ayş Işık"]));
+        assert_eq!(told(&m), json!([]));
+    }
+
+    #[test]
+    fn names_that_the_user_has_given_are_offered_again() {
+        let person = |name: &str, confirmed| Person { name: Some(name.into()), confirmed, ..Default::default() };
+        let held = |id: &str, start: f64, people: Vec<Person>| Meeting { people, ..meeting(id, start, vec![]) };
+        let all = [
+            held("old", 1.0, vec![person("AYŞE", true), person("Zeynep", true)]),
+            held("new", 3.0, vec![person("Mehmet", true), Person::default(), person("Elif", false)]),
+            held("between", 2.0, vec![person("Ayşe", true), person("Ayse", true)]),
+        ];
+        assert_eq!(names_given(&all), ["Mehmet", "Ayşe", "Ayse", "Zeynep"], "a guess is nobody's word");
+        assert!(names_given(&[]).is_empty());
     }
 
     #[test]

@@ -94,8 +94,8 @@ pub(crate) async fn write(writer: &Writer, meeting: &Meeting, language: &str, us
     if writer.room.is_some_and(|room| estimate_tokens(&source) > room) {
         return Err(t("The private model's context size is too small for this meeting."));
     }
-    // Somebody else in the report has this name, so it does not say who the user is. The app signs the mail then.
-    let name = if owners::person(user, meeting).is_some() { "" } else { user };
+    // Without it the app signs the mail.
+    let name = owners::name_of_user(user, meeting);
     let messages = vec![Message::new("system", system(language)), Message::new("user", build_prompt(&source, meeting.start_time, name))];
     let reply = writer.model.chat(messages, None, Task::Report, None).await.map_err(|err| {
         crate::error!("mail", "no draft: {}", err.for_log());

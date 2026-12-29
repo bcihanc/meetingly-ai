@@ -12,7 +12,9 @@ import { Button } from "@/components/ui/button"
 import { AfterMeeting, type AfterMeetings } from "./AfterMeeting"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
 import { DeleteButton, DeleteChoices, useDeleting } from "./DeleteMeeting"
+import { People } from "./People"
 import { Player, usePlayer } from "./Player"
+import { ReportAgain } from "./ReportAgain"
 import { Transcript } from "./Transcript"
 
 /** Where a meeting is opened: at a sentence, or at the top without one, and played from there. */
@@ -124,7 +126,11 @@ export function MeetingView({ id, place, notice, asking, after, onBack, onDelete
   }, [loaded, opened])
 
   // Deleting came with the recordings, and the app refuses it where they are not possible.
-  const canDelete = useFeatures().includes("recordings")
+  const features = useFeatures()
+  const canDelete = features.includes("recordings")
+  // Names that a meeting has can be mended also while the model is not there. Without it nothing else of this is shown.
+  const tellsApart = features.includes("people")
+  const canMend = canDelete && meeting && meeting.kind !== "practice" && !meeting.findingPeople && (tellsApart || meeting.people.some((p) => p.name))
   const deleting = useDeleting(meeting, asking.shows(id) || asking.shows(""), onDeleted)
   const conversation = asking.shows(id)
   // An opened line is read first, also when there is an answer.
@@ -194,6 +200,8 @@ export function MeetingView({ id, place, notice, asking, after, onBack, onDelete
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
           {meeting.findingPeople && <p role="status" className="animate-pulse text-white/45">{t("Finding out who spoke…")}</p>}
+          {canMend && meeting.people.length > 0 && <People meeting={meeting} player={played ? player : null} remember={tellsApart} onClip={() => (follows.current = false)} />}
+          <ReportAgain meeting={meeting} />
           <Report
             meeting={meeting}
             length={length}
@@ -206,7 +214,7 @@ export function MeetingView({ id, place, notice, asking, after, onBack, onDelete
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
-              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={length} onPlay={playFrom} source={cameFrom} onBack={backToReport} />
+              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={length} onPlay={playFrom} source={cameFrom} onBack={backToReport} people={canMend ? meeting.people : null} onGive={(line, to) => api.invoke("meetings:assign", id, line.seg!, line.lastSeg!, to)} />
             </section>
           )}
         </div>
