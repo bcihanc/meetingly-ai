@@ -1106,7 +1106,7 @@ impl App {
             "app:features" => Ok(json!(features(&self.people))),
             "calendar:state" => Ok(self.calendar.state().await),
             "calendar:connect" => self.calendar.connect().await,
-            "calendar:set" => self.calendar.choose(&s(0), arg(1) == true).await,
+            "calendar:set" => self.calendar.choose(&s(0), arg(1) == true),
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
                 if s(0) == "sound" {

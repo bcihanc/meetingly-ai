@@ -10,10 +10,12 @@ const WRAPPED: usize = 5;
 
 /// The first link of a call in these texts.
 pub fn call_link<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)https://[^\s<>"]+"#).unwrap());
-    // Some calendars hand out their notes as HTML, where & is written like this.
-    let texts: Vec<String> = texts.into_iter().map(|text| text.replace("&amp;", "&")).collect();
-    let mut links = texts.iter().flat_map(|text| LINK.find_iter(text)).map(|link| link.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'']));
+    // Without the brackets and quotes that stand around a link in a text or in Markdown.
+    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)https://[^\s<>\[\]()"“”„«»‘’]+"#).unwrap());
+    // Some calendars hand out their notes as HTML.
+    let plain = |text: &str| [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&amp;", "&")].iter().fold(text.to_string(), |text, (html, sign)| text.replace(html, sign));
+    let texts: Vec<String> = texts.into_iter().map(plain).collect();
+    let mut links = texts.iter().flat_map(|text| LINK.find_iter(text)).map(|link| link.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?', '}', '\'', '*']));
     links.find_map(|link| unwrapped(Url::parse(link).ok()?).filter(is_call)).map(String::from)
 }
 
@@ -131,6 +133,9 @@ mod tests {
         assert_eq!(found(teams).as_deref(), Some("https://teams.microsoft.com/meet/2345?p=aB3"));
         assert_eq!(found("Bağlantı (https://zoom.us/j/12345).").as_deref(), Some("https://zoom.us/j/12345"));
         assert_eq!(found("HTTPS://ZOOM.US/j/12345, sonra").as_deref(), Some("https://zoom.us/j/12345"));
+        for text in ["&lt;https://zoom.us/j/12345&gt;", "“https://zoom.us/j/12345”", "[https://zoom.us/j/12345](https://zoom.us/j/12345)", "[Katıl](https://zoom.us/j/12345)", "**https://zoom.us/j/12345**", "https://zoom.us/j/12345’den", "&quot;https://zoom.us/j/12345&quot;"] {
+            assert_eq!(found(text).as_deref(), Some("https://zoom.us/j/12345"), "{text}");
+        }
         // Some calendars hand out their notes as HTML.
         assert_eq!(found(r#"<a href="https://zoom.us/j/1?pwd=a&amp;from=b">Katıl</a>"#).as_deref(), Some("https://zoom.us/j/1?pwd=a&from=b"));
     }

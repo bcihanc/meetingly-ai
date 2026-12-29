@@ -21,28 +21,33 @@ pub fn answer(invited: &[Invited]) -> Answer {
 
 /// The other people, each once, the one who invited first.
 pub fn guests(organizer: Option<Invited>, invited: Vec<Invited>) -> Vec<Guest> {
-    // The organizer is not always marked as the user, although the same address is.
-    let own: Vec<String> = organizer.iter().chain(&invited).filter(|one| one.is_user).filter_map(mail).collect();
+    let guest = |one: &Invited| Guest { name: name(one), mail: mail(one) };
+    // The organizer is not always marked as the user, although the same attendee is.
+    let user: Vec<Guest> = organizer.iter().chain(&invited).filter(|one| one.is_user).map(guest).collect();
     let mut all: Vec<Guest> = vec![];
-    for one in organizer.iter().chain(&invited).filter(|one| one.is_person && !one.is_user) {
-        let guest = Guest { name: name(one), mail: mail(one) };
-        let is_own = guest.mail.as_ref().is_some_and(|mail| own.iter().any(|own| own.eq_ignore_ascii_case(mail)));
-        if is_own || guest.name.is_empty() && guest.mail.is_none() {
+    for one in organizer.iter().chain(&invited).filter(|one| one.is_person && !one.is_user).map(guest) {
+        if user.iter().any(|user| is_same(user, &one)) || one.name.is_empty() && one.mail.is_none() {
             continue;
         }
-        match all.iter_mut().find(|known| is_same(known, &guest)) {
-            Some(known) if known.name.is_empty() => known.name = guest.name,
-            Some(_) => {}
-            None => all.push(guest),
+        match all.iter_mut().find(|known| is_same(known, &one)) {
+            // One entry can have what the other lacks.
+            Some(known) => {
+                if known.name.is_empty() {
+                    known.name = one.name;
+                }
+                known.mail = known.mail.take().or(one.mail);
+            }
+            None => all.push(one),
         }
     }
     all
 }
 
+/// By the address, or by the name when one of them has no address.
 fn is_same(a: &Guest, b: &Guest) -> bool {
     match (&a.mail, &b.mail) {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => a.name == b.name,
+        _ => !a.name.is_empty() && a.name == b.name,
     }
 }
 
@@ -86,6 +91,9 @@ mod tests {
         assert_eq!(list(Some(user()), vec![user(), room, person("Ayşe Yılmaz", "mailto:ayse@example.com")]), [("Ayşe Yılmaz".to_string(), "ayse@example.com".to_string())]);
         // The organizer can be the user without the calendar knowing it there.
         assert!(list(Some(Invited { is_user: false, ..user() }), vec![user()]).is_empty());
+        assert!(list(Some(person("Cem Ak", "/aMjA3/principal/")), vec![user()]).is_empty(), "known by the name when there is no address");
+        // Without a name and an address nothing says that two are the same.
+        assert_eq!(list(None, vec![Invited { name: None, url: None, ..user() }, person("", "mailto:ayse@example.com")]).len(), 1);
     }
 
     #[test]
@@ -95,6 +103,8 @@ mod tests {
         assert_eq!(list(Some(ayse()), vec![person("", "MAILTO:Ayse@Example.com"), user()]), [("Ayşe Yılmaz".to_string(), "ayse@example.com".to_string())]);
         // The name can be in the second entry only.
         assert_eq!(list(Some(person("", "mailto:ayse@example.com")), vec![ayse()])[0].0, "Ayşe Yılmaz");
+        // The address too.
+        assert_eq!(list(None, vec![person("Can", "/aMjA3/principal/"), person("Can", "mailto:can@example.com")]), [("Can".to_string(), "can@example.com".to_string())]);
         // Two people with one name are two, unless there is nothing else to tell them apart.
         assert_eq!(list(None, vec![person("Can", "mailto:can1@example.com"), person("Can", "mailto:can2@example.com")]).len(), 2);
         assert_eq!(list(None, vec![person("Can", "mailto:can1@example.com"), person("Can", "/principals/7")]).len(), 1);

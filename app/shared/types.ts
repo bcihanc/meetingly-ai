@@ -213,8 +213,8 @@ export interface Settings {
   keepMeetingsLocal: boolean
   /** Take the other side's voice out of the microphone, for calls without headphones; Rust app only. Not synced. */
   removeEcho: boolean
-  /** The ids of the calendars whose events are no meetings; calendar:set changes them. Rust app only. Not synced. */
-  calendarsLeftOut: string[]
+  /** The calendars whose events are no meetings; calendar:set changes them. Rust app only. Not synced. */
+  calendarsLeftOut: Pick<CalendarItem, "id" | "title" | "account">[]
   stealth: boolean
   autoLaunch: boolean
   prompts: Prompt[]

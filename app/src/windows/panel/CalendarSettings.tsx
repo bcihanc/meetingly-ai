@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import type { CalendarState } from "@shared/types"
+import type { CalendarAccess, CalendarState } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { byAccount } from "@/lib/calendar"
@@ -12,8 +12,10 @@ export function CalendarSettings() {
   const [state, setState] = useState<CalendarState | null>(null)
   const [asking, setAsking] = useState(false)
   const [open, setOpen] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  // It stays to be read until the next press, or until the permission is another one.
+  const [error, setError] = useState<{ text: string; access?: CalendarAccess } | null>(null)
 
+  const look = () => void api.invoke("calendar:state").then(setState)
   const run = async (question: () => Promise<CalendarState>) => {
     setError(null)
     try {
@@ -21,17 +23,17 @@ export function CalendarSettings() {
       setState(answer)
       return answer
     } catch (err) {
-      setError((err as Error).message)
+      setError({ text: (err as Error).message, access: state?.access })
+      // A choice counts also when the disk did not take it.
+      look()
       return null
     }
   }
-  const look = () =>
-    void api.invoke("calendar:state").then((now) => {
-      setState(now)
-      // What went wrong while macOS asked stays to be read, until it is answered.
-      if (now.access !== "not-asked") setError(null)
-    })
-  // Again when the user comes back: from System Settings, or from the Calendar app with another account.
+  const again = () => {
+    setState(null)
+    look()
+  }
+  // Also when the user comes back: from System Settings, or from the Calendar app with another account.
   useEffect(() => {
     look()
     window.addEventListener("focus", look)
@@ -51,7 +53,7 @@ export function CalendarSettings() {
     <Button variant="secondary" size="sm" className="h-6 shrink-0 px-2 text-[11px]" onClick={onClick} {...more}>{label}</Button>
   )
   const connected = () => {
-    if (!state?.calendars) return { detail: t("The Calendar app does not answer."), control: button(t("Try again"), look) }
+    if (!state?.calendars) return { detail: t("The Calendar app does not answer."), control: button(t("Try again"), again) }
     if (!calendars.length) return { detail: t("There are no calendars in the Calendar app.") }
     return {
       detail: t("{used} of {total} calendars are used", { used: calendars.filter((c) => !c.leftOut).length, total: calendars.length }),
@@ -70,6 +72,7 @@ export function CalendarSettings() {
       default:
         return {
           hint: t("Meetings get their title and guests from the Calendar app. Meetingly only reads it."),
+          ...(!state && { detail: t("Reading the calendars…") }),
           ...(state?.access === "connected" && connected()),
           ...(state?.access === "not-asked" && { control: button(asking ? t("macOS is asking…") : t("Connect"), () => void connect(), { disabled: asking }) })
         }
@@ -80,7 +83,7 @@ export function CalendarSettings() {
   return (
     <div>
       <SettingRow label={t("Calendar")} {...texts}>{control}</SettingRow>
-      {error && <p role="alert" className="selectable break-words pb-1.5 text-[11px] text-rose-300">{error}</p>}
+      {error && error.access === state?.access && <p role="alert" className="selectable break-words pb-1.5 text-[11px] text-rose-300">{error.text}</p>}
       {open && calendars.length > 0 && (
         <div className="space-y-1.5 pb-2">
           {byAccount(calendars, getLocale()).map((group) => (
@@ -97,8 +100,10 @@ export function CalendarSettings() {
               </ul>
             </section>
           ))}
-          <p className="text-[10.5px] leading-snug text-white/40">{t("Microsoft 365 calendars may stop updating in the Calendar app by April 2027, and then they stop here too.")}</p>
         </div>
+      )}
+      {state?.access === "connected" && (
+        <p className="pb-1.5 text-[10.5px] leading-snug text-white/40">{t("If events of a work account such as Microsoft 365 are missing, check whether the Calendar app shows them.")}</p>
       )}
     </div>
   )

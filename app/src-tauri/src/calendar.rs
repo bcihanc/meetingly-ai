@@ -13,7 +13,7 @@ mod guests;
 mod links;
 
 use crate::i18n::t;
-use crate::settings::{Origin, SettingsStore};
+use crate::settings::{LeftOutCalendar, Origin, SettingsStore};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -80,8 +80,8 @@ pub struct Event {
     pub calendar: String,
 }
 
-/// The calendar can hang, for example over an account that is offline. So every question has a time limit, and None is
-/// the answer that did not come.
+/// The calendar can hang, for example over an account that is offline. So every question has a limit of some seconds, and
+/// None is the answer that did not come. Whoever cannot wait so long gives it less: a question can be given up.
 #[async_trait::async_trait]
 pub trait Diary: Send + Sync {
     /// Asks the user nothing.
@@ -98,18 +98,24 @@ pub trait Diary: Send + Sync {
 /// An event that begins later than this is not the one that a meeting is for.
 pub const BEGINS_WITHIN: f64 = 10.0 * 60_000.0;
 
-/// The event that a meeting is for when it begins `now`. One with guests or a call goes before one without, then one that
-/// runs before one that comes, and then the nearest beginning decides.
+/// The event that a meeting is for when it begins `now`, of those that run or begin soon. One with guests or a call goes
+/// before one without. Then the nearest beginning decides, before now or after. `left_out` has the ids of the calendars
+/// that do not count, from `Calendar::left_out`.
 pub fn pick<'a>(events: &'a [Event], now: f64, left_out: &[String]) -> Option<&'a Event> {
     let fits = |e: &&Event| {
         let in_time = if e.start <= now { now < e.end } else { e.start - now <= BEGINS_WITHIN };
         in_time && !e.all_day && !e.cancelled && e.answer != Answer::Declined && !left_out.contains(&e.calendar)
     };
-    let rank = |e: &Event| (e.guests.is_empty() && e.link.is_none(), e.start > now);
+    let is_alone = |e: &Event| e.guests.is_empty() && e.link.is_none();
+    let doubt = |e: &Event| match e.answer {
+        Answer::None | Answer::Accepted => 0,
+        Answer::Tentative => 1,
+        Answer::Pending | Answer::Declined => 2,
+    };
     events.iter().filter(fits).min_by(|a, b| {
         let nearer = (a.start - now).abs().total_cmp(&(b.start - now).abs());
         // The calendar has no order of its own, and the choice between equals must stay the same.
-        rank(a).cmp(&rank(b)).then(nearer).then_with(|| a.id.cmp(&b.id))
+        is_alone(a).cmp(&is_alone(b)).then(nearer).then(doubt(a).cmp(&doubt(b))).then_with(|| a.id.cmp(&b.id))
     })
 }
 
@@ -155,6 +161,23 @@ impl Diary for NoDiary {
     }
 }
 
+/// The calendars that are left out, as they are now. Apple says that a calendar can lose its id when its account is read in
+/// full again. Then it is the one with the same title in the same account.
+fn follow(left_out: &[LeftOutCalendar], now: &[CalendarInfo]) -> Vec<LeftOutCalendar> {
+    let found = |one: &LeftOutCalendar| {
+        let has_id = now.iter().any(|c| c.id == one.id);
+        let is_it = |c: &&CalendarInfo| if has_id { c.id == one.id } else { c.title == one.title && c.account == one.account };
+        let found: Vec<_> = now.iter().filter(is_it).map(left_out_as).collect();
+        // One that is not there now can come back.
+        if found.is_empty() { vec![one.clone()] } else { found }
+    };
+    left_out.iter().flat_map(found).collect()
+}
+
+fn left_out_as(c: &CalendarInfo) -> LeftOutCalendar {
+    LeftOutCalendar { id: c.id.clone(), title: c.title.clone(), account: c.account.clone() }
+}
+
 /// The calendar with what the user has chosen about it.
 pub struct Calendar {
     pub diary: Arc<dyn Diary>,
@@ -163,60 +186,87 @@ pub struct Calendar {
     open_settings: Box<dyn Fn() + Send + Sync>,
     /// Held while macOS asks. A second press waits for the answer to the first question.
     asking: tokio::sync::Mutex<()>,
-    /// Held for one change of the calendars that are left out, so that two at the same time both count.
-    choosing: Mutex<()>,
+    /// The calendars at the last look. Also held for each change of those that are left out, so that two at the same time
+    /// both count.
+    seen: Mutex<Vec<CalendarInfo>>,
 }
 
 impl Calendar {
     pub fn new(diary: Arc<dyn Diary>, settings: Arc<SettingsStore>, open_settings: impl Fn() + Send + Sync + 'static) -> Calendar {
-        Calendar { diary, settings, open_settings: Box::new(open_settings), asking: Default::default(), choosing: Default::default() }
+        Calendar { diary, settings, open_settings: Box::new(open_settings), asking: Default::default(), seen: Default::default() }
     }
 
     /// `CalendarState` in shared/types.ts.
     pub async fn state(&self) -> Value {
-        let access = self.diary.access();
-        let calendars = if access == Access::Connected { self.diary.calendars().await } else { Some(vec![]) };
+        match self.diary.access() {
+            Access::Connected => self.view(self.look().await),
+            access => json!({ "access": access, "calendars": [] }),
+        }
+    }
+
+    fn view(&self, calendars: Option<Vec<CalendarInfo>>) -> Value {
         let left_out = self.settings.get().calendars_left_out;
         let shown = calendars.map(|all| {
-            let view = |c: CalendarInfo| json!({ "leftOut": left_out.contains(&c.id), "id": c.id, "title": c.title, "account": c.account, "color": c.color });
-            all.into_iter().map(view).collect::<Vec<_>>()
+            let one = |c: CalendarInfo| json!({ "leftOut": left_out.iter().any(|other| other.id == c.id), "id": c.id, "title": c.title, "account": c.account, "color": c.color });
+            all.into_iter().map(one).collect::<Vec<_>>()
         });
-        json!({ "access": access, "calendars": shown })
+        json!({ "access": Access::Connected, "calendars": shown })
+    }
+
+    /// The calendars as they are now. The settings follow those that are left out.
+    async fn look(&self) -> Option<Vec<CalendarInfo>> {
+        let now = self.diary.calendars().await?;
+        let mut seen = self.seen.lock().unwrap();
+        let left_out = self.settings.get().calendars_left_out;
+        let followed = follow(&left_out, &now);
+        if followed != left_out {
+            self.settings.update(&json!({ "calendarsLeftOut": followed }), Origin::Local);
+        }
+        seen.clone_from(&now);
+        Some(now)
+    }
+
+    /// The ids of the calendars that are left out, for `pick`. None when the calendar does not answer: then nobody can
+    /// say which events do not count.
+    pub async fn left_out(&self) -> Option<Vec<String>> {
+        if self.settings.get().calendars_left_out.is_empty() {
+            return Some(vec![]);
+        }
+        self.look().await?;
+        Some(self.settings.get().calendars_left_out.into_iter().map(|c| c.id).collect())
     }
 
     /// Asks for the permission. macOS does that only once, so after a no this opens the place where it can be given.
     pub async fn connect(&self) -> Result<Value, String> {
+        // The button that was pressed. When the answer comes while this waits, the other one was not.
+        let pressed_at = self.diary.access();
         let _one_question = self.asking.lock().await;
-        match self.diary.access() {
-            Access::NotAsked => {
-                self.diary.connect().await?;
-                let access = self.diary.access();
-                crate::info!("calendar", "asked for the permission: {access:?}");
-                if access == Access::NotAsked {
-                    return Err(no_answer());
-                }
+        if pressed_at == Access::Refused {
+            (self.open_settings)();
+        } else if self.diary.access() == Access::NotAsked {
+            self.diary.connect().await?;
+            let access = self.diary.access();
+            crate::info!("calendar", "asked for the permission: {access:?}");
+            if access == Access::NotAsked {
+                return Err(no_answer());
             }
-            Access::Refused => (self.open_settings)(),
-            Access::Connected | Access::Restricted | Access::Absent => {}
         }
         Ok(self.state().await)
     }
 
-    /// Whether the events of this calendar are meetings.
-    pub async fn choose(&self, id: &str, used: bool) -> Result<Value, String> {
-        {
-            let _one_change = self.choosing.lock().unwrap();
-            // The others stay, also those that the calendar does not name now: their account can be offline.
-            let mut left_out = self.settings.get().calendars_left_out;
-            left_out.retain(|other| other != id);
-            if !used {
-                left_out.push(id.into());
-            }
-            self.settings.update(&json!({ "calendarsLeftOut": left_out }), Origin::Local);
+    /// Whether the events of this calendar are meetings. Reads nothing, so the switch in the settings moves at once.
+    pub fn choose(&self, id: &str, used: bool) -> Result<Value, String> {
+        let seen = self.seen.lock().unwrap();
+        // The others stay, also those that the calendar does not name now: their account can be offline.
+        let mut left_out = self.settings.get().calendars_left_out;
+        left_out.retain(|other| other.id != id);
+        if !used {
+            left_out.extend(seen.iter().find(|c| c.id == id).map(left_out_as));
         }
+        self.settings.update(&json!({ "calendarsLeftOut": left_out }), Origin::Local);
         match self.settings.unsaved() {
             Some(why) => Err(format!("{} {why}", t("Your settings could not be saved."))),
-            None => Ok(self.state().await),
+            None => Ok(self.view(Some(seen.clone()))),
         }
     }
 }
@@ -238,7 +288,7 @@ pub(crate) mod tests {
         pub access: Mutex<Access>,
         /// What the user answers when macOS asks.
         pub says: Access,
-        pub calendars: Option<Vec<CalendarInfo>>,
+        pub calendars: Mutex<Option<Vec<CalendarInfo>>>,
         pub events: Option<Vec<Event>>,
         pub asked: AtomicUsize,
         pub read: AtomicUsize,
@@ -247,7 +297,7 @@ pub(crate) mod tests {
     impl MadeUp {
         pub fn with(access: Access) -> MadeUp {
             let calendar = |id: &str, title: &str| CalendarInfo { id: id.into(), title: title.into(), account: "iCloud".into(), color: Some("#1badf8".into()) };
-            MadeUp { access: Mutex::new(access), says: Access::Connected, calendars: Some(vec![calendar("work", "İş"), calendar("home", "Ev")]), events: Some(vec![]), asked: Default::default(), read: Default::default() }
+            MadeUp { access: Mutex::new(access), says: Access::Connected, calendars: Mutex::new(Some(vec![calendar("work", "İş"), calendar("home", "Ev")])), events: Some(vec![]), asked: Default::default(), read: Default::default() }
         }
     }
 
@@ -266,7 +316,7 @@ pub(crate) mod tests {
 
         async fn calendars(&self) -> Option<Vec<CalendarInfo>> {
             self.read.fetch_add(1, SeqCst);
-            self.calendars.clone()
+            self.calendars.lock().unwrap().clone()
         }
 
         async fn events(&self, _from: f64, _to: f64) -> Option<Vec<Event>> {
@@ -294,8 +344,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_running_event_goes_before_one_that_comes() {
-        assert_eq!(picked(&[event("comes", 2.0), event("runs", -20.0)]), Some("runs"));
+    fn of_two_calls_in_a_row_the_one_that_begins_nearer_is_taken() {
+        // One from 10 to 11 and one at 11, looked at some minutes before 11.
+        let at = |minutes_before: f64| {
+            let first = Event { end: NOW + minutes_before * MINUTE, ..event("first", minutes_before - 60.0) };
+            picked(&[first, event("second", minutes_before)]).map(String::from)
+        };
+        // Early for the next is more usual than an hour late, and the app itself offers to join a minute before.
+        assert_eq!([at(1.0), at(5.0)], [Some("second".into()), Some("second".into())]);
+        assert_eq!(at(15.0).as_deref(), Some("first"), "the next is too far away");
+        assert_eq!(picked(&[event("begun", -5.0), event("comes", 8.0)]), Some("begun"));
+        // A duty that others are invited to runs all day behind the calls.
+        assert_eq!(picked(&[Event { end: NOW + 480.0 * MINUTE, ..event("duty", -60.0) }, event("call", 5.0)]), Some("call"));
+    }
+
+    #[test]
+    fn an_event_that_runs_counts_until_it_ends() {
+        assert_eq!(picked(&[event("runs", -29.0)]), Some("runs"));
         assert_eq!(picked(&[event("begins now", 0.0)]), Some("begins now"));
         assert_eq!(picked(&[event("has just ended", -30.0)]), None);
     }
@@ -337,6 +402,10 @@ pub(crate) mod tests {
     fn the_nearest_beginning_wins() {
         assert_eq!(picked(&[event("far", 9.0), event("near", 3.0)]), Some("near"));
         assert_eq!(picked(&[event("long ago", -25.0), event("just begun", -1.0)]), Some("just begun"));
+        // At the same time the user goes to the one that they have accepted.
+        for answer in [Answer::Tentative, Answer::Pending] {
+            assert_eq!(picked(&[Event { answer, ..event("a", 0.0) }, event("b", 0.0)]), Some("b"), "{answer:?}");
+        }
         // The calendar hands them out in no order, and the choice between equals must not change from one look to the next.
         let (a, b) = (event("a", 0.0), event("b", 0.0));
         assert_eq!(picked(&[a.clone(), b.clone()]), picked(&[b, a]));
@@ -396,27 +465,84 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_press_while_macos_asks_only_waits_for_the_answer() {
+        let (diary, calendar, opened) = calendar(MadeUp { says: Access::Refused, ..MadeUp::with(Access::NotAsked) });
+        let (first, second) = tokio::join!(calendar.connect(), calendar.connect());
+        assert_eq!((first.unwrap()["access"].clone(), second.unwrap()["access"].clone()), (json!("refused"), json!("refused")));
+        assert_eq!((diary.asked.load(SeqCst), opened.load(SeqCst)), (1, 0), "nobody pressed on System Settings");
+    }
+
+    #[tokio::test]
     async fn a_question_that_macos_never_asked_is_an_error() {
         let (_, calendar, _) = calendar(MadeUp { says: Access::NotAsked, ..MadeUp::with(Access::NotAsked) });
         assert!(calendar.connect().await.unwrap_err().contains("macOS"));
     }
 
+    fn info(id: &str, title: &str, account: &str) -> CalendarInfo {
+        CalendarInfo { id: id.into(), title: title.into(), account: account.into(), color: None }
+    }
+
+    /// Those that the page shows as left out.
+    fn off(state: &Value) -> Vec<&str> {
+        state["calendars"].as_array().unwrap().iter().filter(|c| c["leftOut"] == true).map(|c| c["id"].as_str().unwrap()).collect()
+    }
+
     #[tokio::test]
     async fn the_calendars_that_are_left_out_stay_so() {
-        let (_, calendar, _) = calendar(MadeUp::with(Access::Connected));
-        let left_out = |state: &Value| state["calendars"].as_array().unwrap().iter().filter(|c| c["leftOut"] == true).map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        // One of an account that is offline now.
-        calendar.choose("offline", false).await.unwrap();
-        assert_eq!(left_out(&calendar.choose("home", false).await.unwrap()), ["home"]);
-        assert_eq!(left_out(&calendar.choose("home", false).await.unwrap()), ["home"]);
-        assert_eq!(calendar.settings.get().calendars_left_out, ["offline", "home"]);
-        assert!(left_out(&calendar.choose("home", true).await.unwrap()).is_empty());
-        assert_eq!(calendar.settings.get().calendars_left_out, ["offline"]);
+        let (diary, calendar, _) = calendar(MadeUp::with(Access::Connected));
+        calendar.state().await;
+        assert_eq!(off(&calendar.choose("home", false).unwrap()), ["home"]);
+        assert_eq!(off(&calendar.choose("home", false).unwrap()), ["home"]);
+        assert_eq!(diary.read.load(SeqCst), 1, "a switch does not wait for the calendar");
+        // The account of one of them is offline for a while.
+        let all = diary.calendars.lock().unwrap().replace(vec![info("work", "İş", "iCloud")]);
+        assert!(off(&calendar.state().await).is_empty());
+        assert_eq!(off(&calendar.choose("work", false).unwrap()), ["work"]);
+        *diary.calendars.lock().unwrap() = all;
+        assert_eq!(off(&calendar.state().await), ["work", "home"]);
+        assert_eq!(calendar.left_out().await.unwrap(), ["home", "work"]);
+        assert_eq!(off(&calendar.choose("work", true).unwrap()), ["home"]);
+    }
+
+    #[tokio::test]
+    async fn a_calendar_that_is_left_out_is_found_again_under_another_id() {
+        let (diary, calendar, _) = calendar(MadeUp::with(Access::Connected));
+        let now = |all: &[CalendarInfo]| *diary.calendars.lock().unwrap() = Some(all.to_vec());
+        calendar.state().await;
+        calendar.choose("home", false).unwrap();
+        // The account was read in full again, and another one has a calendar with the same title.
+        now(&[info("work 2", "İş", "iCloud"), info("home 2", "Ev", "iCloud"), info("other", "Ev", "Google")]);
+        assert_eq!(calendar.left_out().await.unwrap(), ["home 2"], "also when nobody has opened the settings since");
+        assert_eq!(off(&calendar.state().await), ["home 2"]);
+        // From now on it goes by the new id, whatever it is called, and later by its new title.
+        now(&[info("home 2", "Aile", "iCloud"), info("new", "Ev", "iCloud")]);
+        assert_eq!(calendar.left_out().await.unwrap(), ["home 2"]);
+        now(&[info("home 3", "Aile", "iCloud"), info("new", "Ev", "iCloud")]);
+        assert_eq!(calendar.left_out().await.unwrap(), ["home 3"]);
+    }
+
+    #[test]
+    fn a_calendar_goes_by_its_title_only_when_its_id_is_gone() {
+        let left_out = [left_out_as(&info("a", "Takvim", "iCloud"))];
+        let now = |all: &[CalendarInfo]| follow(&left_out, all).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(now(&[info("a", "Takvim", "iCloud"), info("b", "Takvim", "iCloud")]), ["a"], "two of them share a title");
+        // Nothing says which of the two it was. Better one too many is left out than one too few.
+        assert_eq!(now(&[info("c", "Takvim", "iCloud"), info("d", "Takvim", "iCloud")]), ["c", "d"]);
+        assert_eq!(now(&[]), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn without_an_answer_nobody_says_which_events_count() {
+        let (diary, calendar, _) = calendar(MadeUp { calendars: Mutex::new(None), ..MadeUp::with(Access::Connected) });
+        assert_eq!(calendar.left_out().await, Some(vec![]));
+        assert_eq!(diary.read.load(SeqCst), 0, "nothing is left out, so nothing is read for it");
+        calendar.settings.update(&json!({ "calendarsLeftOut": [left_out_as(&info("home", "Ev", "iCloud"))] }), Origin::Local);
+        assert_eq!(calendar.left_out().await, None);
     }
 
     #[tokio::test]
     async fn a_calendar_without_an_answer_is_not_shown_as_empty() {
-        let (_, calendar, _) = calendar(MadeUp { calendars: None, ..MadeUp::with(Access::Connected) });
+        let (_, calendar, _) = calendar(MadeUp { calendars: Mutex::new(None), ..MadeUp::with(Access::Connected) });
         assert_eq!(calendar.state().await, json!({ "access": "connected", "calendars": null }));
     }
 }
