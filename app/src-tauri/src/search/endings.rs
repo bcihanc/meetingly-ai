@@ -127,6 +127,11 @@ impl Word<'_> {
         self.folded.len() >= listed.chars().count() && listed.chars().zip(self.letters()).all(same)
     }
 
+    /// Whether it is this word of a list, as it is written or typed without marks.
+    pub fn is(&self, listed: &str) -> bool {
+        self.folded.chars().count() == listed.chars().count() && self.starts_with(listed)
+    }
+
     /// The one of WHOLE_WORDS that it is, or is a form of.
     fn whole_word(&self) -> Option<&'static str> {
         WHOLE_WORDS.iter().copied().find(|whole| {

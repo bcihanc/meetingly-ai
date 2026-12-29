@@ -318,7 +318,7 @@ mod tests {
         for (name, others) in [("Ayşe", "bunu Ayşe'ye soralım"), ("Umut", "bir umut var")] {
             for share in [10, 30, 50] {
                 let m = hour(name, share, &[(300, YOU, others.into())]);
-                for question in [format!("{name} ne dedi?"), format!("{name} neler söyledi?"), format!("What did {name} say in the meeting?")] {
+                for question in [format!("{name} ne dedi?"), format!("{name} neler söyledi?"), format!("{name} toplantıda ne dedi?"), format!("What did {name} say in the meeting?")] {
                     let asked = Asked::about(&m, &question, true);
                     assert!(asked.rank(others) == 0 && asked.is_sent(others), "{question}");
                     let theirs: Vec<usize> = asked.sent[1..].iter().copied().take_while(|line| asked.is_theirs(*line)).collect();
@@ -336,6 +336,35 @@ mod tests {
         let m = Meeting { people: hour("Ayşe", 0, &[]).people, ..hour("Ayşe", 0, &few) };
         let asked = Asked::about(&m, "Ayşe ile Mehmet ne dedi?", true);
         assert!(asked.is_sent("100. satırda") && asked.is_sent("600. satırda") && asked.sent.len() > 10);
+    }
+
+    #[test]
+    fn the_only_topic_of_a_question_is_found_however_ordinary_the_word_is() {
+        // Hers, with a word that looks like one that asks for nothing ("is", "şu"), or that often does not matter.
+        let said = [
+            ("yeni iş için iki kişi daha lazım", 60), ("iş bu ay hepimize ağır geldi", 610), ("su sabah kesilecekmiş", 130), ("bir sonraki toplantı salı günü olsun", 220),
+            ("özet iki sayfayı geçmesin", 340), ("zaman bizim aleyhimize işliyor", 450), ("IT bütün parolaları yeniledi", 520),
+        ];
+        for share in [10, 30, 50] {
+            let mut m = hour("Ayşe", share, &said.map(|(text, place)| (place, THEY, text.into())));
+            // Or many lines would speak of "iş".
+            m.transcript.iter_mut().for_each(|segment| segment.text = segment.text.replace("taşıma işi", "taşıma planı"));
+            for (questions, answers) in [
+                (&["Ayşe iş hakkında ne dedi?", "Ayşe'nin iş için söylediği neydi?", "Ayse is icin ne dedi?"][..], &[0, 1][..]),
+                (&["Ayşe su için ne dedi?", "ayse su hakkinda ne soyledi"], &[2]),
+                (&["Ayşe toplantı ne zaman dedi?", "Ayşe toplantı için ne dedi?", "Ayse toplanti ne zaman dedi?"], &[3]),
+                (&["Ayşe özet için ne dedi?", "ayse ozet icin ne dedi"], &[4]),
+                (&["Ayşe zaman konusunda ne dedi?"], &[5]),
+                (&["Ayşe IT için ne dedi?", "What did Ayşe say about IT?"], &[6]),
+            ] {
+                for question in questions {
+                    for open in [true, false] {
+                        let asked = Asked::about(&m, question, open);
+                        assert!(answers.iter().all(|i| asked.is_sent(said[*i].0)), "{share} {question}: {:?}", answers.iter().map(|i| asked.rank(said[*i].0)).collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
