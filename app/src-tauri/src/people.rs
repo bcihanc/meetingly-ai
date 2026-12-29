@@ -805,6 +805,7 @@ pub(crate) mod tests {
         w.ear.ready.store(false, Ordering::SeqCst); // so that the disk has the meeting before anybody is found
         let id = w.finished_talk().await.id;
         w.ear.ready.store(true, Ordering::SeqCst);
+        w.reported(&id).await; // from here on nobody writes the archive
         w.recordings.written().await;
         let folder = w.recordings.folder(&id).unwrap();
         std::fs::write(folder.join("people.open"), "").unwrap();
