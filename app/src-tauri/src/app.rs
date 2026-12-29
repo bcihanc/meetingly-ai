@@ -560,18 +560,18 @@ impl App {
         tauri::async_runtime::spawn(async move {
             // Reads the whole archive, so not on the way to the first window.
             me.tell_damaged();
+            if me.saved_people.is_anybody() {
+                // Now, so that the keychain does not ask the user in the middle of a meeting. Nothing here waits for the answer.
+                let me = me.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    me.people.tidy_voices();
+                    me.voices_changed();
+                });
+            }
             // First, because those reports wait for the people.
             me.people.resume();
             me.reports.resume_unfinished().await;
         });
-        if self.saved_people.is_anybody() {
-            // Now, so that the keychain does not ask the user in the middle of a meeting.
-            let me = self.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                me.saved_people.all();
-                me.tell_voices();
-            });
-        }
         let me = self.clone();
         tauri::async_runtime::spawn(async move { me.recordings.tidy(&me.meetings, &me.unfinished).await });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {
@@ -712,14 +712,10 @@ impl App {
         self.notices.set(Cause::Recording, self.recordings.problem());
     }
 
-    /// Says that the saved voices cannot be opened, for as long as that is so.
-    fn tell_voices(&self) {
-        self.notices.set(Cause::Voices, self.saved_people.problem());
-    }
-
-    /// The user has done something with the saved voices. An old file about which there is a line can have gone with one.
+    /// Something was done with the saved voices, or tried. That they cannot be opened is a line for as long as it is so. An old
+    /// file about which there is a line can have gone with a voice.
     fn voices_changed(&self) {
-        self.tell_voices();
+        self.notices.set(Cause::Voices, self.saved_people.problem());
         self.notices.set(Cause::Damaged, self.damaged.line());
     }
 
@@ -1569,16 +1565,22 @@ impl App {
                 ok
             }
             "meetings:name" => {
-                self.people.name(&s(0), number(&arg(1))?, &s(2))?;
+                let named = self.people.name(&s(0), number(&arg(1))?, &s(2));
+                self.voices_changed();
+                named?;
                 ok
             }
             "meetings:confirm" => {
-                self.people.confirm(&s(0), number(&arg(1))?, arg(2) == true)?;
+                let confirmed = self.people.confirm(&s(0), number(&arg(1))?, arg(2) == true);
+                self.voices_changed();
+                confirmed?;
                 ok
             }
             "meetings:assign" => {
                 let to = if arg(3) == "new" { To::New } else { To::Person(number(&arg(3))?) };
-                self.people.assign(&s(0), number(&arg(1))?, number(&arg(2))?, to)?;
+                let assigned = self.people.assign(&s(0), number(&arg(1))?, number(&arg(2))?, to);
+                self.voices_changed();
+                assigned?;
                 ok
             }
             "meetings:remember" => {
@@ -1596,8 +1598,8 @@ impl App {
                 ok
             }
             "people:list" => {
-                let people = self.saved_people.list();
-                self.tell_voices();
+                let people = self.people.list();
+                self.voices_changed();
                 people
             }
             "people:forget" | "people:forget-all" => {

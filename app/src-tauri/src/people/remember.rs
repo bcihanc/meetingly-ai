@@ -5,16 +5,20 @@
 use super::{still_finding, People};
 use crate::asr::history::SAMPLES_PER_MS;
 use crate::i18n::t;
-use crate::meetings::Person;
+use crate::meetings::{Meeting, Person};
 use crate::saved_people::{is_same_person, Remembered, Same, SavedPerson};
 use crate::who_spoke::{self, Clip};
 use serde_json::{json, Value};
-use std::sync::{Arc, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 /// Less of a voice alone is too little, in ms.
 const LEAST: f64 = 10_000.0;
 /// More of it makes the voice no better (docs/turkish-speakers.md).
 const ENOUGH: f64 = 120_000.0;
+
+/// "Remember this voice" for somebody, by the meeting and their number in it.
+pub(super) type Wish = Arc<(String, i64)>;
 
 /// Somebody in a meeting, as they were when the user asked for something.
 #[derive(PartialEq)]
@@ -46,25 +50,18 @@ impl People {
     /// The user wants the voice of somebody who has a name to be recognised in later meetings. When it is like that of
     /// somebody under another name, nothing is saved and the answer is who that is, unless it is to be saved `anyway`.
     pub async fn remember(&self, id: &str, speaker: i64, anyway: bool) -> Result<Option<Same>, String> {
-        let asked = self.certain(id, speaker)?;
-        let print = self.voice_of(id, &asked.sentences).await?;
-        self.keep(id, speaker, &asked, || match self.saved_as(&asked.person) {
+        self.listen_and_keep(id, speaker, |person, print| match self.saved_as(person) {
             Some(saved) => self.saved.add(&saved.id, id, print).map(|_| Remembered::Saved(saved.id)),
-            None => self.saved.remember(asked.person.name.as_deref().unwrap_or_default(), id, print, anyway),
+            None => self.saved.remember(person.name.as_deref().unwrap_or_default(), id, print, anyway),
         })
+        .await
     }
 
     /// The user does not want it any more. What other meetings have given to the voice stays.
     pub fn take_back(&self, id: &str, speaker: i64) -> Result<(), String> {
         let _in_turn = self.in_turn(id)?;
-        let person = self.asked(id, speaker)?.person;
-        if let Some(saved) = &person.person_id {
-            if self.has_given(id, &person) {
-                self.saved.take_back(saved, id)?;
-            }
-            self.without_the_gone(saved);
-        }
-        self.change(id, |m| who_spoke::link(m, speaker, None))
+        self.wishes().retain(|wish| (wish.0.as_str(), wish.1) != (id, speaker));
+        self.change(id, |m| who_spoke::unlink(m, speaker))
     }
 
     /// The user gives a saved person another name. With `heard` it is the one of somebody in a meeting, who is them, and whose
@@ -72,15 +69,68 @@ impl People {
     pub async fn rename(&self, saved: &str, name: &str, heard: Option<(&str, i64)>) -> Result<(), String> {
         let Some((id, speaker)) = heard else {
             let _in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
-            return self.saved.rename(saved, name, None);
+            self.saved.rename(saved, name, None)?;
+            return self.settle();
         };
-        let asked = self.certain(id, speaker)?;
-        if asked.person.person_id.as_deref().is_some_and(|linked| linked != saved) {
-            return Err(has_changed());
+        let keep = |person: &Person, print| {
+            if person.person_id.as_deref().is_some_and(|linked| linked != saved) {
+                return Err(has_changed());
+            }
+            self.saved.rename(saved, name, Some((id, print))).map(|_| Remembered::Saved(saved.into()))
+        };
+        self.listen_and_keep(id, speaker, keep).await.map(drop)
+    }
+
+    /// Everybody who is saved, for the page. This is where they can be opened again after they were locked.
+    pub fn list(&self) -> Result<Value, String> {
+        self.saved.list()?;
+        self.tidy_voices();
+        self.saved.list()
+    }
+
+    /// For the start of the app, and after the voices were locked. It can wait for the user, whom the keychain asks.
+    pub fn tidy_voices(&self) {
+        if !self.saved.is_anybody() {
+            return;
         }
-        let print = self.voice_of(id, &asked.sentences).await?;
-        self.keep(id, speaker, &asked, || self.saved.rename(saved, name, Some((id, print))).map(|_| Remembered::Saved(saved.into())))?;
+        drop(self.saved.all());
+        let _in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(why) = self.settle() {
+            crate::warn!("people", "a voice of nobody stays: {why}");
+        }
+    }
+
+    /// What is always true of the voices and the meetings, after everything that can have changed one of them. Only while
+    /// `mending` is held.
+    ///
+    /// - The print of a meeting belongs to somebody in it who is certainly that saved person. Else it can be the voice of
+    ///   somebody who never agreed, and there is nobody left to say no to. A link is lost when somebody loses all their lines,
+    ///   or when the app is killed before the disk has it. A meeting that is not there says nothing about its prints: the user
+    ///   has deleted it, or the archive could not be read. Neither does one in which nobody was told apart.
+    /// - An open guess has the name that the saved person has now, so that a yes writes that one.
+    pub(super) fn settle(&self) -> Result<(), String> {
+        if self.saved.all().is_empty() {
+            return Ok(()); // or they are locked
+        }
+        let given = |m: &Meeting| m.people.iter().filter(|p| p.confirmed).filter_map(|p| p.person_id.clone()).collect();
+        let given: HashMap<String, Vec<String>> = self.meetings.read(|all| all.iter().filter(|m| !m.people.is_empty()).map(|m| (m.id.clone(), given(m))).collect());
+        let gone = self.saved.keep_only(|saved, meeting| given.get(meeting).is_none_or(|people| people.iter().any(|id| id == saved)))?;
+        let names = self.saved.all().iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let mut renamed = vec![];
+        self.meetings.update_all(true, |m| {
+            let lost = gone.iter().filter(|id| who_spoke::forget(m, Some(id))).count();
+            let follows = who_spoke::guesses_follow(m, &names);
+            if follows {
+                renamed.push(m.id.clone());
+            }
+            lost > 0 || follows
+        });
+        renamed.iter().for_each(|id| self.autosave.write_again(id));
         Ok(())
+    }
+
+    fn wishes(&self) -> MutexGuard<'_, Vec<Wish>> {
+        self.wishes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The saved person to whom somebody still belongs under the name that the user gives them now. The saved person can
@@ -92,22 +142,9 @@ impl People {
         let is_named = |saved: &&String| all.iter().any(|p| p.id == **saved && name.is_some_and(|name| is_same_person(&p.name, name)));
         let offered = || person.offered.iter().find(is_named);
         let Some(saved) = person.person_id.as_ref().or_else(offered) else { return Ok(None) };
-        let stays = self.saved.follow(saved, id, self.has_given(id, &person), person.name.as_deref(), name)?;
-        self.without_the_gone(saved);
+        let is_the_only_one = person.confirmed && !self.people_of(id).iter().any(|p| p.speaker != speaker && p.confirmed && p.person_id == person.person_id);
+        let stays = self.saved.follow(saved, id, is_the_only_one, person.name.as_deref(), name)?;
         Ok(stays.then(|| saved.clone()))
-    }
-
-    /// Whether the print of this meeting is this person's. A guess has given none, and somebody else in the meeting can have.
-    fn has_given(&self, id: &str, person: &Person) -> bool {
-        person.confirmed && !self.people_of(id).iter().any(|p| p.speaker != person.speaker && p.confirmed && p.person_id == person.person_id)
-    }
-
-    /// The last print of somebody can have gone. Then no meeting points to them any more.
-    fn without_the_gone(&self, saved: &str) {
-        let all = self.saved.all();
-        if self.saved.problem().is_none() && !all.iter().any(|p| p.id == saved) {
-            self.meetings.update_all(true, |m| who_spoke::forget(m, Some(saved)));
-        }
     }
 
     /// The user has just said that a name is right, and it is that of a saved person. The voice becomes more certain with this
@@ -186,17 +223,32 @@ impl People {
         Err(not_heard())
     }
 
-    /// Saves what was heard, and the link to it, unless the meeting was deleted or this person is another one by now.
-    fn keep(&self, id: &str, speaker: i64, asked: &Asked, save: impl FnOnce() -> Result<Remembered, String>) -> Result<Option<Same>, String> {
-        let _in_turn = self.in_turn(id)?;
-        if self.asked(id, speaker)? != *asked {
+    /// Listens to somebody in a meeting, saves what was heard with `save`, and links them to it. Nothing is saved when the user
+    /// says no meanwhile, or when the meeting was deleted or this person is another one by then.
+    async fn listen_and_keep(&self, id: &str, speaker: i64, save: impl FnOnce(&Person, Vec<f32>) -> Result<Remembered, String>) -> Result<Option<Same>, String> {
+        let asked = self.certain(id, speaker)?;
+        let wish = Wish::new((id.into(), speaker));
+        self.wishes().push(wish.clone());
+        let print = self.voice_of(id, &asked.sentences).await;
+        let in_turn = self.in_turn(id);
+        let is_wanted = {
+            let mut wishes = self.wishes();
+            let place = wishes.iter().position(|other| Arc::ptr_eq(other, &wish));
+            place.map(|place| wishes.remove(place)).is_some()
+        };
+        if !is_wanted {
+            return Ok(None);
+        }
+        let _in_turn = in_turn?;
+        let print = print?;
+        if self.asked(id, speaker)? != asked {
             return Err(has_changed());
         }
-        match save()? {
+        match save(&asked.person, print)? {
             Remembered::Same(same) => Ok(Some(same)),
             Remembered::Saved(saved) => {
                 self.meetings.update(id, true, |m| drop(who_spoke::link(m, speaker, Some(saved))));
-                Ok(None)
+                self.settle().map(|_| None)
             }
         }
     }
@@ -204,6 +256,10 @@ impl People {
     /// Nothing of this saved person's voice is left after that, or with None of anybody's. The names in the meetings stay.
     pub fn forget(&self, saved: Option<&str>) -> Result<(), String> {
         let _in_turn = self.mending.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = saved.and_then(|id| self.saved.all().iter().find(|p| p.id == id).map(|p| p.name.clone()));
+        let is_them = |p: &Person| p.person_id.as_deref() == saved || p.name.as_ref().zip(name.as_ref()).is_some_and(|(a, b)| is_same_person(a, b));
+        // Neither is the voice saved that the app is still listening to.
+        self.wishes().retain(|wish| saved.is_some() && !self.people_of(&wish.0).iter().any(|p| p.speaker == wish.1 && is_them(p)));
         match saved {
             Some(id) => self.saved.forget(id)?,
             None => self.saved.forget_all()?,
@@ -231,6 +287,8 @@ pub(crate) mod tests {
     use crate::people_worker::{Turn, Voices};
     use crate::privacy_tests::{new_folder, world_in, World};
     use crate::recordings::What;
+    use crate::saved_people::{best, SavedPeople, AFTER_A_MEETING};
+    use crate::secret_box::Safe;
     use crate::session::tests::until;
     use crate::settings::Origin;
     use crate::test_server::{Reply, TestServer};
@@ -583,7 +641,7 @@ pub(crate) mod tests {
             // Nobody was compared in this one yet, as when it was found before she was saved.
             let id = w.long_talk(another_voice(), another_voice()).await.id;
             w.people.name(&id, 0, "Ayşe Işık").unwrap();
-            assert_eq!(w.people.remember(&id, 0, false).await, Ok(Some(Same { id: ayse.clone(), name: "Ayşe".into() })));
+            assert_eq!(w.people.remember(&id, 0, false).await, Ok(Some(Same { id: ayse.clone(), name: "Ayşe".into(), name_taken: false })));
             assert_eq!((w.everybody(), w.view(&id)["people"][0]["remembered"].clone()), (vec![("Ayşe".to_string(), 1)], json!(false)));
             if is_same {
                 w.people.rename(&ayse, "Ayşe Işık", Some((&id, 0))).await.unwrap();
@@ -598,6 +656,315 @@ pub(crate) mod tests {
             w.people.rename(&ayse, "Ayşe Can", None).await.unwrap();
             assert_eq!(w.everybody()[0].0, "Ayşe Can");
             assert!(w.people.rename("nobody", "Can", Some((&id, 1))).await.is_err(), "the second person has no name");
+        }
+    }
+
+    /// The first person of a meeting is not linked any more, as after a crash between the voice and the link.
+    fn lose_the_link(w: &World, id: &str) {
+        w.meetings.update(id, true, |m| m.people[0].person_id = None);
+    }
+
+    #[tokio::test]
+    async fn a_print_goes_with_the_last_one_in_its_meeting_who_belongs_to_it() {
+        type Way = fn(&World, &str);
+        let ways: [(&str, Way); 5] = [
+            ("all lines are somebody else's", |w, id| w.people.assign(id, 0, 4, To::Person(1)).unwrap()),
+            ("a crash, and the next start", |w, id| (lose_the_link(w, id), w.people.tidy_voices()).1),
+            ("a crash, and No", |w, id| (lose_the_link(w, id), w.people.take_back(id, 0).unwrap()).1),
+            ("a crash, and another name", |w, id| (lose_the_link(w, id), w.people.name(id, 0, "Zeynep").unwrap()).1),
+            ("a crash, and the list in Settings", |w, id| (lose_the_link(w, id), assert_eq!(w.people.list(), Ok(json!([])))).1),
+        ];
+        for (what, way) in ways {
+            let w = world();
+            let id = w.talk_with_ayse().await.id;
+            // Nobody was told apart in this one, so nothing says that its voice is nobody's.
+            w.saved.save_from("p", "Elif", another_voice()).unwrap();
+            w.meetings.save(Meeting { id: "p".into(), ..Default::default() }, true);
+            assert_eq!(w.everybody().len(), 2);
+            if what.contains("Settings") {
+                w.people.forget(Some(&w.saved.all()[1].id)).unwrap();
+            }
+            way(&w, &id);
+            assert!(!w.everybody().iter().any(|(name, _)| name == "Ayşe"), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_who_become_one_leave_one_print() {
+        let w = world();
+        let id = w.talk_with_ayse().await.id;
+        w.people.name(&id, 1, "Mehmet").unwrap();
+        w.ear.prints.lock().unwrap().push_back(Ok(Some(another_voice())));
+        w.people.remember(&id, 1, false).await.unwrap();
+        // In Settings Ayşe gets a fuller name, and then the user says that Mehmet is Ayşe. His voice follows the name.
+        w.people.rename(&w.saved.all()[0].id, "Ayşe Işık", None).await.unwrap();
+        w.people.name(&id, 1, "Ayşe").unwrap();
+        assert_eq!((w.everybody(), w.meetings.get(&id).unwrap().people.len()), (vec![("Ayşe Işık".to_string(), 1)], 1));
+    }
+
+    #[tokio::test]
+    async fn a_name_that_was_mended_while_the_voices_were_locked_counts_when_they_are_open_again() {
+        let dir = new_folder();
+        let (file, id) = {
+            let w = world_in(&dir);
+            w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+            let id = w.talk_with_ayse().await.id;
+            w.saved.save_from("another meeting", "Ayşe", a_voice()).unwrap();
+            (w.saved_file(), id)
+        };
+        let sealed = std::fs::read(&file).unwrap();
+        // As on a computer that does not have the key.
+        let elsewhere = new_folder().join("people.json");
+        SavedPeople::new(elsewhere.clone(), Safe::Key([8; 32])).save("Somebody", a_voice()).unwrap();
+        let locked = std::fs::read(elsewhere).unwrap();
+        std::fs::write(&file, &locked).unwrap();
+        let w = world_in(&dir);
+        w.people.tidy_voices();
+        w.people.name(&id, 0, "Zeynep").unwrap();
+        assert!(w.saved.problem().is_some() && std::fs::read(&file).unwrap() == locked, "nothing is written over them");
+        std::fs::write(&file, sealed).unwrap();
+        let w = world_in(&dir);
+        w.people.tidy_voices();
+        assert_eq!((w.everybody(), w.saved.all()[0].heard_in()), (ayse(1), vec!["another meeting"]));
+    }
+
+    #[tokio::test]
+    async fn without_its_meeting_a_print_stays() {
+        let dir = new_folder();
+        let (w, id) = {
+            let w = world_in(&dir);
+            w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+            let id = w.talk_with_ayse().await.id;
+            (w, id)
+        };
+        let archive = std::fs::read(dir.join("meetings.json")).unwrap();
+        // The user has saved her, and only then deleted the meeting.
+        w.meetings.delete(&id);
+        w.people.tidy_voices();
+        assert_eq!((w.everybody(), w.people.list().unwrap()[0]["name"].clone()), (ayse(1), json!("Ayşe")));
+        // The archive cannot be read, so the meetings are missing and not the links. Then one comes back without its people.
+        for damaged in [&archive[..archive.len() / 2], b"", b"[{\"id\": 5}]"] {
+            std::fs::write(dir.join("meetings.json"), damaged).unwrap();
+            let w = world_in(&dir);
+            w.people.tidy_voices();
+            assert_eq!(w.everybody(), ayse(1));
+            w.meetings.save(Meeting { id: id.clone(), ..Default::default() }, true);
+            w.people.tidy_voices();
+            assert_eq!(w.everybody(), ayse(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_guess_has_the_name_that_the_voice_has() {
+        let w = world();
+        let first = w.talk_with_ayse().await.id;
+        let (open, certain) = (w.long_talk(a_voice(), another_voice()).await.id, w.long_talk(a_voice(), another_voice()).await.id);
+        w.people.confirm(&certain, 0, true).unwrap();
+        until("the voice", || w.everybody() == ayse(2)).await;
+        let name = |id: &str| w.meetings.get(id).unwrap().people[0].name.clone().unwrap();
+        // Another spelling, and another name in Settings.
+        w.people.name(&first, 0, "Ayşé").unwrap();
+        assert_eq!([name(&open), name(&certain)], ["Ayşé", "Ayşe"], "a name that is certain stays");
+        w.people.rename(&w.saved.all()[0].id, "Zeynep", None).await.unwrap();
+        assert_eq!([name(&open), name(&certain), name(&first)], ["Zeynep", "Ayşe", "Ayşé"]);
+        let text = std::fs::read_to_string(w.meetings.get(&open).unwrap().text_file.unwrap().path).unwrap();
+        assert!(text.contains("Zeynep?: I send the offer on Friday."), "{text}");
+        // By a voice in another meeting that is theirs under a fuller name.
+        w.people.name(&certain, 1, "Zeynep Can").unwrap();
+        w.people.rename(&w.saved.all()[0].id, "Zeynep Can", Some((&certain, 1))).await.unwrap();
+        assert_eq!(name(&open), "Zeynep Can");
+        w.people.confirm(&open, 0, true).unwrap();
+        until("the voice", || w.everybody() == [("Zeynep Can".to_string(), 3)]).await;
+    }
+
+    #[tokio::test]
+    async fn when_two_in_a_meeting_have_given_to_a_voice_a_no_to_one_counts_for_both() {
+        for way in ["No", "another name", "no name"] {
+            let w = world();
+            let id = w.talk_with_ayse().await.id;
+            let saved = w.saved.all()[0].id.clone();
+            w.saved.add(&saved, "another meeting", a_voice()).unwrap();
+            // The model has heard her as two, and the user has said that the second one is her as well.
+            w.people.name(&id, 1, "Ayşe K.").unwrap();
+            w.people.rename(&saved, "Ayşe K.", Some((&id, 1))).await.unwrap();
+            assert_eq!(w.everybody(), [("Ayşe K.".to_string(), 2)]);
+            match way {
+                "No" => w.people.take_back(&id, 1).unwrap(),
+                "another name" => w.people.name(&id, 1, "Zeynep").unwrap(),
+                _ => w.people.name(&id, 1, "").unwrap(),
+            }
+            let linked: Vec<_> = w.meetings.get(&id).unwrap().people.iter().map(|p| p.person_id.is_some()).collect();
+            assert_eq!((w.saved.all()[0].heard_in(), linked), (vec!["another meeting"], vec![false, false]), "{way}");
+        }
+        // Nor does the saved person follow one of them to another name, when the voice is from this meeting alone.
+        let w = world();
+        let id = w.talk_with_ayse().await.id;
+        w.meetings.update(&id, true, |m| m.people[1] = Person { speaker: 1, name: Some("Ayse".into()), ..m.people[0].clone() });
+        w.people.name(&id, 1, "Zeynep").unwrap();
+        assert!(!w.saved.is_anybody());
+        // A guess has given nothing, so the other one keeps it.
+        let w = world();
+        let id = w.talk_with_ayse().await.id;
+        let guess = || drop(w.meetings.update(&id, true, |m| m.people[1] = Person { speaker: 1, confirmed: false, ..m.people[0].clone() }));
+        guess();
+        w.people.take_back(&id, 1).unwrap();
+        assert_eq!((w.everybody(), w.view(&id)["people"][0]["remembered"].clone()), (ayse(1), json!(true)));
+        // And a guess alone does not keep it.
+        guess();
+        w.people.take_back(&id, 0).unwrap();
+        assert!(!w.saved.is_anybody());
+    }
+
+    #[tokio::test]
+    async fn a_no_counts_while_the_app_still_listens() {
+        let w = world();
+        let first = w.talk_with_ayse().await.id;
+        let id = w.long_talk(another_voice(), a_voice()).await.id;
+        w.people.name(&id, 0, "Mehmet").unwrap();
+        type Press = fn(&World, &str);
+        let presses: [(&str, bool, Press); 5] = [
+            ("No", false, |w, id| w.people.take_back(id, 0).unwrap()),
+            ("everybody is forgotten", false, |w, _| w.people.forget(None).unwrap()),
+            ("No to somebody else", true, |w, id| w.people.take_back(id, 1).unwrap()),
+            ("somebody else is forgotten", true, |w, _| w.people.forget(Some("nobody")).unwrap()),
+            ("he is forgotten", false, |w, _| w.people.forget(Some(&w.saved.all().iter().find(|p| p.name == "Mehmet").unwrap().id)).unwrap()),
+        ];
+        for (what, is_saved, press) in presses {
+            w.people.forget(None).unwrap();
+            w.people.remember(&first, 0, false).await.unwrap();
+            if what == "he is forgotten" {
+                w.saved.save("Mehmet", another_voice()).unwrap();
+            }
+            let heard = w.ear.alone.lock().unwrap().len();
+            w.ear.answers_now.forget_permits(10_000);
+            w.ear.prints.lock().unwrap().push_back(Ok(Some(another_voice())));
+            let (people, id2) = (w.people.clone(), id.clone());
+            let remembering = tokio::spawn(async move { people.remember(&id2, 0, false).await });
+            until("the model hears it", || w.ear.alone.lock().unwrap().len() == heard + 1).await;
+            press(&w, &id);
+            w.ear.answers_now.add_permits(1000);
+            assert_eq!(remembering.await.unwrap(), Ok(None), "{what}");
+            assert_eq!((w.everybody().iter().any(|(name, _)| name == "Mehmet"), w.view(&id)["people"][0]["remembered"].clone()), (is_saved, json!(is_saved)), "{what}");
+        }
+    }
+
+    /// Whose voice most of a sound is, by the loudness of its seconds in `long_talk`.
+    fn by_its_seconds(sound: &[f32]) -> Vec<f32> {
+        let second = |x: &f32| (x * 32_768.0).round() as i32;
+        let firsts = sound.iter().filter(|x| matches!(second(x), 1..=12 | 27..=32)).count();
+        if firsts * 2 >= sound.len() { a_voice() } else { another_voice() }
+    }
+
+    /// Numbers that are the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % sides
+        }
+    }
+
+    /// What is wrong between the saved voices and the meetings.
+    fn wrong(w: &World) -> Vec<String> {
+        let (saved, meetings) = (w.saved.all(), w.meetings.list());
+        let mut wrong = vec![];
+        for p in saved.iter() {
+            for m in meetings.iter().filter(|m| p.heard_in().contains(&m.id.as_str())) {
+                if !m.people.iter().any(|q| q.confirmed && q.person_id.as_ref() == Some(&p.id)) {
+                    wrong.push(format!("a print of {} belongs to nobody in its meeting", p.name));
+                }
+            }
+            if saved.iter().any(|q| q.id != p.id && is_same_person(&q.name, &p.name)) {
+                wrong.push(format!("two are saved as {}", p.name));
+            }
+        }
+        for m in &meetings {
+            for q in m.people.iter().filter(|q| q.person_id.is_some()) {
+                match saved.iter().find(|p| Some(&p.id) == q.person_id.as_ref()) {
+                    None => wrong.push(format!("{:?} is linked to nobody", q.name)),
+                    Some(p) if !q.confirmed && q.name.as_ref() != Some(&p.name) => wrong.push(format!("{:?} is a guess of {}", q.name, p.name)),
+                    Some(_) => {}
+                }
+            }
+        }
+        wrong
+    }
+
+    /// Whatever the user presses, in whatever order: each print of a meeting is of somebody there who can say no to it.
+    #[tokio::test]
+    async fn the_voices_and_the_meetings_belong_together_after_any_presses() {
+        const NAMES: [&str; 6] = ["Ayşe", "Ayse", "AYŞE", "Elif", "Mehmet", ""];
+        let w = world();
+        *w.ear.hears.lock().unwrap() = Some(by_its_seconds);
+        let first = w.talk_with_ayse().await;
+        let second = w.long_talk(another_voice(), a_voice()).await;
+        let third = w.long_talk(a_voice(), another_voice()).await;
+        let as_found = [first, second, third];
+        let idle = Arc::strong_count(&w.people);
+        let mut dice = Dice(20_261_229);
+        for walk in 0..20 {
+            w.people.forget(None).unwrap();
+            as_found.iter().for_each(|m| drop(w.meetings.update(&m.id, true, |now| (now.people, now.transcript) = (m.people.clone(), m.transcript.clone()))));
+            w.meetings.update_all(true, |m| who_spoke::forget(m, None));
+            // She is saved from the first meeting, and a guess in the other two.
+            w.people.remember(&as_found[0].id, 0, false).await.unwrap();
+            for (m, speaker) in [(1, 1), (2, 0)] {
+                w.meetings.update(&as_found[m].id, true, |m| who_spoke::recognise(m, speaker, best(&w.saved.all(), &a_voice(), AFTER_A_MEETING)));
+            }
+            let mut steps = vec![];
+            for _ in 0..16 {
+                let id = &as_found[dice.roll(3)].id;
+                let people = w.meetings.get(id).unwrap().people;
+                let who = &people[dice.roll(people.len())];
+                let (speaker, name) = (who.speaker, NAMES[dice.roll(NAMES.len())]);
+                let saved = w.saved.all();
+                let somebody = (!saved.is_empty()).then(|| saved[dice.roll(saved.len())].id.clone()).unwrap_or_default();
+                let step = dice.roll(16);
+                steps.push(format!("{step} {} {speaker} {name:?}", as_found.iter().position(|m| m.id == *id).unwrap()));
+                // Many of them are refused, and then nothing may have changed for the worse either.
+                match step {
+                    0..=2 => drop(w.people.name(id, speaker, name)),
+                    3 => drop(w.people.confirm(id, speaker, true)),
+                    4..=9 => {
+                        let is_certain = who.confirmed || w.people.name(id, speaker, if name.is_empty() { "Can" } else { name }).is_ok();
+                        let its_name = |w: &World| w.meetings.get(id).unwrap().people.into_iter().find(|p| p.speaker == speaker).and_then(|p| p.name);
+                        match (step, its_name(&w).filter(|_| is_certain)) {
+                            // The user says of somebody that it is one of those who are saved.
+                            (9, Some(its_name)) => drop(w.people.rename(&somebody, &its_name, Some((id, speaker))).await),
+                            (_, Some(_)) => {
+                                if let Ok(Some(same)) = w.people.remember(id, speaker, false).await {
+                                    match dice.roll(3) {
+                                        0 => drop(w.people.rename(&same.id, &its_name(&w).unwrap(), Some((id, speaker))).await),
+                                        1 => drop(w.people.name(id, speaker, &same.name)),
+                                        _ => drop(w.people.remember(id, speaker, true).await),
+                                    }
+                                }
+                            }
+                            _ => {} // it has become one with somebody else
+                        }
+                    }
+                    10 => {
+                        w.people.take_back(id, speaker).unwrap();
+                        assert!(w.meetings.get(id).unwrap().people.iter().any(|p| p.speaker == speaker && p.person_id.is_none()), "walk {walk}: {steps:#?}");
+                    }
+                    11 | 12 => drop(w.people.rename(&somebody, name, None).await),
+                    13 => {
+                        let to = if dice.roll(3) == 0 { To::New } else { To::Person(people[dice.roll(people.len())].speaker) };
+                        let from = dice.roll(3);
+                        drop(w.people.assign(id, from, from + dice.roll(3), to));
+                    }
+                    14 => drop(w.people.forget(Some(&somebody))),
+                    // A crash before the link is on the disk, and the next start. The guesses were there before.
+                    _ => {
+                        w.meetings.update(id, true, |m| m.people.iter_mut().filter(|p| p.confirmed).for_each(|p| p.person_id = None));
+                        w.people.tidy_voices();
+                    }
+                }
+                // A name that is right teaches in the background.
+                until("the ear", || Arc::strong_count(&w.people) == idle).await;
+                assert_eq!(wrong(&w), Vec::<String>::new(), "walk {walk}: {steps:#?}");
+            }
         }
     }
 

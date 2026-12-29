@@ -173,15 +173,18 @@ export interface InvokeMap {
    * seconds, and fails with a line for the user: without a recording, with less than 10 seconds of the voice alone, when the
    * name is saved with another voice, or with 200 voices saved. The same meeting never counts twice.
    *
-   * An answer with `same` means that nothing is saved yet: the voice is like that of somebody under another name. When the
-   * user says that it is them, people:rename follows, and when it is somebody else, this once more with `anyway`.
+   * An answer with `same` means that nothing is saved yet: the voice is like that of somebody under another name. When it is
+   * somebody else, this follows once more with `anyway`. When it is them, there are two ways. With people:rename they get
+   * the name that was entered. With `nameTaken` that is not possible, because the name is saved for a third person: then
+   * meetings:name gives this person their saved name, and this follows once more.
    *
-   * "No" takes off what this meeting has given to the voice, and works always. meetings:changed brings the result of both
-   * (`remembered` in MeetingPerson).
+   * "No" takes off what this meeting has given to the voice, and works always, also while "yes" is still listening: that
+   * one then ends with null. When two people of the meeting have the same voice, it counts for both. meetings:changed
+   * brings the result of "yes" and "no" (`remembered` in MeetingPerson).
    */
-  "meetings:remember": (id: string, speaker: number, yes: boolean, anyway?: boolean) => { same: { id: string; name: string } } | null
+  "meetings:remember": (id: string, speaker: number, yes: boolean, anyway?: boolean) => { same: { id: string; name: string; nameTaken: boolean } } | null
   /**
-   * Another name for somebody who is saved. The names in the meetings stay. With a meeting and a person in it, whose name is
+   * Another name for somebody who is saved. The names in the meetings stay, but for guesses that are open. With a meeting and a person in it, whose name is
    * certain, it is them, and their voice there is remembered as well: that listens again, as meetings:remember does. It
    * fails with a line for the user when somebody else is saved under this name.
    */

@@ -8,6 +8,7 @@ use crate::meetings::{Meeting, Person, Segment};
 use crate::people_worker::Voices;
 use crate::saved_people::Match;
 use crate::speakers::{clean_name, is_label, is_same_name};
+use std::collections::HashMap;
 
 /// So much of the speech in a sentence is one person's, or it is nobody's (docs/turkish-speakers.md).
 const MOST: f64 = 0.6;
@@ -120,6 +121,27 @@ pub fn recognise(m: &mut Meeting, speaker: i64, found: Match) {
 pub fn link(m: &mut Meeting, speaker: i64, saved: Option<String>) -> Result<(), String> {
     person(m, speaker)?.person_id = saved;
     Ok(())
+}
+
+/// Somebody is not that saved person any more, or the user has said no. What this meeting has given to the voice can be of
+/// anybody in it who is certainly that person, so none of them is linked any longer. A guess has given nothing.
+pub fn unlink(m: &mut Meeting, speaker: i64) -> Result<(), String> {
+    let p = person(m, speaker)?;
+    let (link, has_given) = (p.person_id.take(), p.confirmed);
+    m.people.iter_mut().filter(|p| has_given && p.confirmed && p.person_id == link).for_each(|p| p.person_id = None);
+    Ok(())
+}
+
+/// A guess has the name that the saved person has now, by their id. Whether one has changed.
+pub fn guesses_follow(m: &mut Meeting, names: &HashMap<String, String>) -> bool {
+    let mut changed = false;
+    for p in m.people.iter_mut().filter(|p| !p.confirmed) {
+        if let Some(name) = p.person_id.as_ref().and_then(|id| names.get(id)).filter(|name| p.name.as_ref() != Some(*name)) {
+            p.name = Some(name.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The voice of this saved person is forgotten, or with None everybody's. The names stay. Whether there was anything of it.

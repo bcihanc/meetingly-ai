@@ -35,6 +35,7 @@ use tokio::sync::watch;
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) use remember::sound_of;
+use remember::Wish;
 
 pub struct People {
     ear: Arc<dyn Ear>,
@@ -50,6 +51,8 @@ pub struct People {
     left: Mutex<Vec<String>>,
     /// Two presses of the user at once are done one after the other.
     mending: Mutex<()>,
+    /// Whom the app is listening to, to remember their voice. The user can still say no.
+    wishes: Mutex<Vec<Wish>>,
     pub events: Events,
 }
 
@@ -83,7 +86,7 @@ impl People {
     }
 
     pub(crate) fn with_patience(ear: Arc<dyn Ear>, saved: Arc<SavedPeople>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>, patience: Duration) -> Arc<People> {
-        Arc::new(People { ear, saved, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), events: Default::default() })
+        Arc::new(People { ear, saved, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), wishes: Default::default(), events: Default::default() })
     }
 
     /// From here on every report waits for the people of its meeting.
@@ -234,9 +237,13 @@ impl People {
     pub fn name(self: &Arc<Self>, id: &str, speaker: i64, typed: &str) -> Result<(), String> {
         let name = who_spoke::typed_name(typed)?;
         let _in_turn = self.in_turn(id)?;
-        // First, so that a voice which has to go is gone when the meeting says so.
         let linked = self.linked_as(id, speaker, name.as_deref())?;
-        self.change(id, |m| who_spoke::name(m, speaker, typed, linked.clone()))?;
+        self.change(id, |m| {
+            if linked.is_none() {
+                who_spoke::unlink(m, speaker)?;
+            }
+            who_spoke::name(m, speaker, typed, linked.clone())
+        })?;
         if let Some(saved) = linked {
             self.learn(id, saved);
         }
@@ -284,7 +291,7 @@ impl People {
         });
         result?;
         self.autosave.write_again(id);
-        Ok(())
+        self.settle()
     }
 }
 
@@ -321,13 +328,15 @@ pub(crate) mod tests {
         pub answers_now: Semaphore,
         /// What `print` hears. Without one left it hears `a_voice`.
         pub prints: Mutex<VecDeque<Result<Option<Vec<f32>>, String>>>,
+        /// How it hears a sound for which there is none.
+        pub hears: Mutex<Option<fn(&[f32]) -> Vec<f32>>>,
         /// The sounds that `print` was given.
         pub alone: Mutex<Vec<Vec<f32>>>,
     }
 
     impl FakeEar {
         pub(crate) fn new(ready: bool) -> Arc<FakeEar> {
-            Arc::new(FakeEar { ready: AtomicBool::new(ready), answers: Default::default(), asked: Default::default(), answers_now: Semaphore::new(1000), prints: Default::default(), alone: Default::default() })
+            Arc::new(FakeEar { ready: AtomicBool::new(ready), answers: Default::default(), asked: Default::default(), answers_now: Semaphore::new(1000), prints: Default::default(), hears: Default::default(), alone: Default::default() })
         }
         /// From now on it answers only when it is told to, with `answers_now`.
         fn waits(&self) {
@@ -351,7 +360,8 @@ pub(crate) mod tests {
         async fn print(&self, sound: Vec<f32>) -> Result<Option<Vec<f32>>, String> {
             self.alone.lock().unwrap().push(sound);
             self.answers_now.acquire().await.unwrap().forget();
-            self.prints.lock().unwrap().pop_front().unwrap_or_else(|| Ok(Some(a_voice())))
+            let next = self.prints.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Ok(Some(self.hears.lock().unwrap().map_or_else(a_voice, |hears| hears(self.alone.lock().unwrap().last().unwrap())))))
         }
     }
 
