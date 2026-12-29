@@ -103,7 +103,7 @@ export function SavedPeople() {
         <SettingRow
           label={t("People I know")}
           hint={some || people === null
-            ? t("Meetingly recognises these voices in later meetings. The name stands there with a question mark until you confirm it.")
+            ? t("Meetingly recognises these voices in later meetings. The name stands there with a question mark until you confirm it. During a meeting, the names it recognises go to the AI along with the questions.")
             : t("Nobody yet. Open a meeting, confirm the name of a person and tick “Remember this voice”.")}
           detail={some ? (count === 1 ? t("1 voice is remembered") : t("{n} voices are remembered", { n: count })) : undefined}
         >

@@ -160,6 +160,9 @@ impl WindowManager {
         self.state.lock().unwrap().quitting
     }
 
+    /// Asks the system to leave the windows out of what others see of this screen. It is no promise: macOS 15 and later are
+    /// reported to show them all the same to whoever captures with ScreenCaptureKit, as programs for calls do (issue 14200 of
+    /// Tauri, 48258 of Electron). Nobody has tried it with this app yet, and the hint of the setting says so.
     pub fn set_stealth(&self, enabled: bool) {
         self.state.lock().unwrap().stealth = enabled;
         for k in KINDS.into_iter().chain([ASK]) {
@@ -527,7 +530,7 @@ impl WindowManager {
             .always_on_top(true)
             .visible_on_all_workspaces(true)
             .skip_taskbar(true)
-            .content_protected(stealth)
+            .content_protected(stealth) // no promise, see `set_stealth`
             .focused(false)
             .focusable(sp.focusable)
             // A window that never gets the keyboard would else keep every click to itself.
