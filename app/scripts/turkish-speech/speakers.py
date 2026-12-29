@@ -10,6 +10,7 @@ The recordings come from the six video calls of Real-TurnTurk, which have one ch
                     The channel is exactly zero then, as it is in the app
   rec01-p06         one side alone, as if there were one person on the other side
   rec01+rec04       pieces of two calls in turn, mostly of 4 to 20 s, so that four people take turns
+  rec01-quiet50     both mixed into one, but the second one speaks at -50 dBFS (also 40 and 60; as recorded it is about -20)
 They go to <folder>/people/clean as recorded (only the first and the last kind) and to <folder>/people/call after Opus at
 16 kbit/s.
 Who speaks when is known from the data set's own track (speech_activity.csv), one value in 62.5 ms for each side.
@@ -28,7 +29,8 @@ import numpy as np
 
 from prepare import CALLS, RATE, SIDES, decode, download, save, through_opus
 
-KINDS = ("two people", "two people with pauses", "one person", "four people")
+KINDS = ("two people", "two people with pauses", "one person", "four people", "one of two is quiet")
+QUIET = (40, 50, 60)  # dB below full scale
 IN_TURN = ("rec01+rec04", "rec02+rec03", "rec05+rec04")
 IN_TURN_MINUTES = 8  # of each call
 STEP = 62.5  # ms of a value in the track
@@ -42,7 +44,7 @@ TWO_PEOPLE = 1000  # ms of speech that each of two people has in a sentence of t
 
 
 def kind(name: str) -> str:
-    return KINDS[3 if "+" in name else 1 if name.endswith("-pauses") else 2 if "-" in name else 0]
+    return KINDS[3 if "+" in name else 1 if name.endswith("-pauses") else 4 if "-quiet" in name else 2 if "-" in name else 0]
 
 
 @functools.cache
@@ -114,6 +116,11 @@ def make(root: str) -> None:
         for person, sound in alone.items():
             write("call", f"{call}-{person}", {call: through_opus(sound)})
         write("call", f"{call}-pauses", call_like)
+        first, second = alone.values()
+        speech = second[np.repeat(track(root, call)[sides[1][-3:]], SAMPLES)]
+        for level in QUIET:
+            quieter = second * 10 ** (-level / 20) / np.sqrt((speech**2).mean())
+            write("call", f"{call}-quiet{level}", {call: through_opus(np.clip(first + quieter, -1, 1))})
         print(f"{call}: {length / RATE / 60:.1f} minutes")
     for name in (*SIDES, *IN_TURN):
         write("clean", name, clean)
@@ -151,6 +158,11 @@ class Recording:
 
     def person(self, voice: int) -> int:
         return self.person_of.get(voice, STRANGER)
+
+    def results_of(self, person: int) -> np.ndarray:
+        """How many steps in which only this person speaks have the right person, a wrong one and nobody."""
+        named = self.named[self.solo & self.speaks[person]]
+        return np.array([(named == person).sum(), ((named != person) & (named != NOBODY)).sum(), (named == NOBODY).sum()])
 
     def results(self, start: float = 0, end: float = 1e12, named: int | None = None) -> np.ndarray:
         """How many steps between two moments, of those in which one person speaks, have the right person, a wrong one and
@@ -197,6 +209,17 @@ def score_recordings(recordings: list[Recording]) -> None:
             print(f"  {r.condition:5} {r.name:12} people {len(r.people)} heard {r.voices} {shares} | {parts(r.results())} | {r.minutes:.0f} min in {r.seconds:.1f} s")
         if part:
             print(f"  {condition}, {what}: {parts(sum(r.results() for r in part))}, right number of people in {sum(len(r.people) == r.voices for r in part)} of {len(part)}")
+
+
+def score_quiet(recordings: list[Recording]) -> None:
+    for level in QUIET:
+        part = [r for r in recordings if r.name.endswith(f"-quiet{level}")]
+        if not part:
+            continue
+        quiet = [r.people.index(SIDES[r.name.split("-")[0]][1][-3:]) for r in part]
+        each = ", ".join(f"{r.results_of(p)[0] / r.results_of(p).sum():.0%}" for r, p in zip(part, quiet))
+        print(f"  the one at -{level} dBFS: {parts(sum(r.results_of(p) for r, p in zip(part, quiet)))}; right in each: {each}")
+        print(f"    the other one: {parts(sum(r.results_of(1 - p) for r, p in zip(part, quiet)))}; right number of people in {sum(r.voices == 2 for r in part)} of {len(part)}")
 
 
 def score_sentences(recordings: list[Recording]) -> None:
@@ -280,6 +303,7 @@ def score(root: str, results: str) -> None:
         lines = [json.loads(line) for line in f]
     recordings = [Recording(root, line) for line in lines if "file" in line]
     score_recordings(recordings)
+    score_quiet(recordings)
     for condition, what in itertools.product(("clean", "call"), KINDS):
         part = [r for r in recordings if r.condition == condition and kind(r.name) == what]
         if part:

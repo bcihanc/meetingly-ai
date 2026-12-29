@@ -17,10 +17,10 @@ On the other side of the call are
 | | Two people | Two people, with pauses | One person | Four people in turn |
 |---|---|---|---|---|
 | Recordings with the right number of people | 6 of 6 | 5 of 6 | 11 of 12 | 3 of 3 |
-| Time in which one person speaks, given to the right one | 95.1% | 95.2% | 95.6% | 93.3% |
-| The worst recording | 92.6% | **91.9%** | **90.4%** | **91.5%** |
-| The same time, when each sentence gets one person | 86.3% | 87.4% | 99.1% | 50.8% |
-| The same time, when a sentence is cut where both speak at least 1 s | 97.3% | 97.3% | 99.1% | 95.0% |
+| Time in which one person speaks, given to the right one | 95.1% | 95.2% | 95.5% | 93.3% |
+| The worst recording | 92.5% | **91.3%** | **88.6%** | **91.3%** |
+| The same time, when each sentence gets one person | 86.2% | 87.1% | 99.0% | 50.5% |
+| The same time, when a sentence is cut where both speak at least 1 s | 97.2% | 97.3% | 99.0% | 94.9% |
 | **Sentences with two people of at least 1 s each** | **45.8%** | **38.6%** | 0 | **62.1%** |
 
 All of it is sound after Opus at 16 kbit/s, as in a call. How the recordings are made is under [Method and limits](#method-and-limits).
@@ -30,8 +30,9 @@ All of it is sound after Opus at 16 kbit/s, as in a call. How the recordings are
 - **A quiet noise has to lie under the sound.** The other side's channel is exactly zero while nobody speaks there, and from such a sound the model hears people who do not exist. The worker adds the noise itself, see [Digital silence](#digital-silence).
 - **Sentences have to be cut where the person changes.** Almost half of them hold two people of at least 1 s each. The limit in the plan was 5 percent.
 - **Three of 27 recordings are below the 92 percent that were asked for**, and a fourth one passes only with some noises, see [People and time](#people-and-time).
+- **Somebody who speaks very quietly is often heard as nobody**, with or without the noise: of speech at -60 dBFS 43 percent is right, see [Somebody who speaks quietly](#somebody-who-speaks-quietly).
 - The limits for saved people, 0.55 and 0.1 ahead of the next one, are right for a sentence of one person: of 287 none got a wrong name. A sentence of two can get the name of the second.
-- The worker crashed once in about 400 recordings, see [Time, memory and a crash](#time-memory-and-a-crash). Whoever asks it should ask a second time.
+- The worker crashed once in about 550 recordings, see [Time, memory and a crash](#time-memory-and-a-crash). Whoever asks it should ask a second time.
 
 ## Digital silence
 
@@ -42,14 +43,28 @@ Time in which one person speaks, given to the right one, and the recordings with
 | **None** | 94.9%, 5 of 6 | **83.4%, 0 of 6** | 93.7%, 7 of 12 | 93.4%, 3 of 3 |
 | -55 dBFS, first seed | 94.9%, 5 of 6 | 95.1%, 5 of 6 | 96.1%, 11 of 12 | 93.6%, 3 of 3 |
 | -55 dBFS, second seed | 95.3%, 6 of 6 | 94.9%, 5 of 6 | 95.5%, 9 of 12 | 93.6%, 3 of 3 |
-| **-65 dBFS, first seed (the app)** | 95.1%, 6 of 6 | 95.2%, 5 of 6 | 95.6%, 11 of 12 | 93.3%, 3 of 3 |
+| -65 dBFS, first seed | 95.1%, 6 of 6 | 95.2%, 5 of 6 | 95.6%, 11 of 12 | 93.3%, 3 of 3 |
 | -65 dBFS, second seed | 95.0%, 5 of 6 | 95.2%, 5 of 6 | 95.4%, 10 of 12 | 93.4%, 3 of 3 |
-| -75 dBFS, first seed | 95.1%, 6 of 6 | 95.2%, 5 of 6 | 95.5%, 11 of 12 | 93.3%, 3 of 3 |
+| **-75 dBFS, first seed (the app)** | 95.1%, 6 of 6 | 95.2%, 5 of 6 | 95.5%, 11 of 12 | 93.3%, 3 of 3 |
 | -75 dBFS, second seed | 95.0%, 5 of 6 | 95.1%, 5 of 6 | 95.5%, 11 of 12 | 93.3%, 3 of 3 |
 
-- The noises differ by 0.7 points at most, and two seeds of one level by about as much as two levels. The app takes the middle level, which leaves 10 dB in both directions.
+- The noises differ by 0.7 points at most, and two seeds of one level by about as much as two levels. The app takes the quietest one, because it covers the least of a quiet voice.
 - The seed is fixed, so the same sound always gets the same answer.
 - The noise is only in what the model hears. The gate cuts the sentences on the sound as it is.
+
+### Somebody who speaks quietly
+
+The six calls with two people, and the second one turned down before Opus. As recorded, speech is at about -20 dBFS. Time in which only the quiet one speaks, given to the right one:
+
+| The quiet one speaks at | No noise | -65 dBFS, two seeds | -75 dBFS, two seeds (the app has the first) | Single calls in the app |
+|---|---|---|---|---|
+| -40 dBFS | 94.3% | 94.3%, 94.3% | **94.2%**, 94.2% | 91 to 98% |
+| -50 dBFS | 79.5% | 79.7%, 79.4% | **81.1%**, 81.0% | 62 to 96% |
+| -60 dBFS | 45.0% | 37.4%, 37.4% | **43.2%**, 43.1% | 5 to 74% |
+
+- What is missing goes to nobody: 17 percent at -50 dBFS and 55 at -60. At most 2 percent goes to the other one.
+- The other one loses nothing by it: 95.5 to 96.4 percent right.
+- So a line of somebody very quiet often has no name, but hardly ever a wrong one.
 
 ## People and time
 
@@ -57,45 +72,45 @@ The share is of the time in which one person speaks and the others are silent. T
 
 | Recording | People | Heard | Right | Wrong | Nobody | Right without noise | Right, six runs | Right number, six runs |
 |---|---|---|---|---|---|---|---|---|
-| rec01 | 2 | 2 | 94.8% | 2.8% | 2.4% | 94.3% | 94.5 to 94.8% | 6 |
-| rec02 | 2 | 2 | 96.6% | 2.1% | 1.3% | 96.5% | 96.5 to 96.9% | 6 |
-| rec03 | 2 | 2 | 92.9% | 0.9% | 6.1% | 93.5% | 92.6 to 93.1% | 6 |
-| rec04 | 2 | 2 | 96.1% | 0.7% | 3.1% | 96.2% | 96.0 to 96.4% | 6 |
+| rec01 | 2 | 2 | 94.5% | 3.2% | 2.3% | 94.3% | 94.5 to 94.8% | 6 |
+| rec02 | 2 | 2 | 96.5% | 2.0% | 1.4% | 96.5% | 96.5 to 96.9% | 6 |
+| rec03 | 2 | 2 | 93.1% | 0.9% | 5.9% | 93.5% | 92.6 to 93.1% | 6 |
+| rec04 | 2 | 2 | 96.1% | 0.8% | 3.1% | 96.2% | 96.0 to 96.4% | 6 |
 | rec05 | 2 | 2 | 97.4% | 0.8% | 1.8% | 97.2% | 97.4 to 97.6% | 6 |
-| rec06 | 2 | 2 | 92.6% | 2.4% | 5.0% | 91.1% | **90.6 to 93.0%** | **3** |
-| rec01, pauses | 2 | 2 | 95.8% | 1.7% | 2.5% | 82.1% | 95.4 to 95.8% | 6 |
-| rec02, pauses | 2 | 2 | 96.4% | 2.2% | 1.4% | 83.4% | 96.0 to 96.7% | 6 |
-| rec03, pauses | 2 | 2 | 93.2% | 0.9% | 5.9% | 81.5% | 93.2 to 93.5% | 6 |
-| rec04, pauses | 2 | 2 | 95.8% | 1.0% | 3.2% | 80.1% | 95.4 to 95.8% | 6 |
-| rec05, pauses | 2 | 2 | 97.4% | 0.9% | 1.7% | 89.0% | 97.4 to 97.5% | 6 |
-| rec06, pauses | 2 | **3** | **91.9%** | 3.7% | 4.4% | 81.3% | **90.9 to 91.9%** | **0** |
-| rec01, p03 | 1 | 1 | 94.6% | 0 | 5.4% | 94.9% | 94.4 to 94.8% | 6 |
+| rec06 | 2 | 2 | 92.5% | 2.3% | 5.1% | 91.1% | **90.6 to 93.0%** | **3** |
+| rec01, pauses | 2 | 2 | 95.7% | 1.9% | 2.4% | 82.1% | 95.4 to 95.8% | 6 |
+| rec02, pauses | 2 | 2 | 96.6% | 2.0% | 1.4% | 83.4% | 96.0 to 96.7% | 6 |
+| rec03, pauses | 2 | 2 | 93.5% | 0.7% | 5.8% | 81.5% | 93.2 to 93.5% | 6 |
+| rec04, pauses | 2 | 2 | 95.5% | 1.3% | 3.2% | 80.1% | 95.4 to 95.8% | 6 |
+| rec05, pauses | 2 | 2 | 97.5% | 0.8% | 1.7% | 89.0% | 97.4 to 97.5% | 6 |
+| rec06, pauses | 2 | **3** | **91.3%** | 4.1% | 4.6% | 81.3% | **90.9 to 91.9%** | **0** |
+| rec01, p03 | 1 | 1 | 94.8% | 0 | 5.2% | 94.9% | 94.4 to 94.8% | 6 |
 | rec01, p06 | 1 | 1 | 99.1% | 0 | 0.9% | 94.8% | 98.9 to 99.1% | 6 |
-| rec02, p04 | 1 | 1 | 96.5% | 0 | 3.5% | 95.4% | 92.3 to 97.3% | 5 |
+| rec02, p04 | 1 | 1 | 95.5% | 0 | 4.5% | 95.4% | 92.3 to 97.3% | 5 |
 | rec02, p06 | 1 | 1 | 99.3% | 0 | 0.7% | 95.8% | 99.2 to 99.4% | 6 |
-| rec03, p01 | 1 | 1 | 92.7% | 0 | 7.3% | 92.9% | 92.6 to 92.9% | 6 |
-| rec03, p03 | 1 | 1 | 94.5% | 0 | 5.5% | 93.8% | 94.2 to 95.0% | 6 |
-| rec04, p01 | 1 | 1 | 94.5% | 0 | 5.5% | 84.5% | 94.3 to 95.3% | 6 |
-| rec04, p02 | 1 | **2** | **90.4%** | 7.7% | 1.9% | 84.7% | **88.6 to 97.8%** | **1** |
-| rec05, p05 | 1 | 1 | 95.5% | 0 | 4.5% | 96.0% | 95.5 to 95.9% | 6 |
-| rec05, p06 | 1 | 1 | 99.5% | 0 | 0.5% | 99.6% | 99.4 to 99.6% | 6 |
+| rec03, p01 | 1 | 1 | 92.9% | 0 | 7.1% | 92.9% | 92.6 to 92.9% | 6 |
+| rec03, p03 | 1 | 1 | 94.9% | 0 | 5.1% | 93.8% | 94.2 to 95.0% | 6 |
+| rec04, p01 | 1 | 1 | 94.3% | 0 | 5.7% | 84.5% | 94.3 to 95.3% | 6 |
+| rec04, p02 | 1 | **2** | **88.6%** | 9.7% | 1.7% | 84.7% | **88.6 to 97.8%** | **1** |
+| rec05, p05 | 1 | 1 | 95.9% | 0 | 4.1% | 96.0% | 95.5 to 95.9% | 6 |
+| rec05, p06 | 1 | 1 | 99.6% | 0 | 0.4% | 99.6% | 99.4 to 99.6% | 6 |
 | rec06, p01 | 1 | 1 | 93.9% | 0 | 6.1% | 94.1% | 92.0 to 94.0% | 3 |
-| rec06, p04 | 1 | 1 | 95.3% | 0 | 4.7% | 94.6% | 94.7 to 96.8% | 6 |
-| rec01 and rec04 | 4 | 4 | 93.9% | 2.5% | 3.5% | 94.0% | 93.8 to 94.3% | 6 |
-| rec02 and rec03 | 4 | 4 | **91.5%** | 3.7% | 4.8% | 91.5% | **91.2 to 91.9%** | 6 |
-| rec05 and rec04 | 4 | 4 | 94.7% | 3.0% | 2.4% | 94.8% | 94.5 to 95.0% | 6 |
+| rec06, p04 | 1 | 1 | 94.8% | 0 | 5.2% | 94.6% | 94.7 to 96.8% | 6 |
+| rec01 and rec04 | 4 | 4 | 93.9% | 2.6% | 3.5% | 94.0% | 93.8 to 94.3% | 6 |
+| rec02 and rec03 | 4 | 4 | **91.3%** | 4.0% | 4.7% | 91.5% | **91.2 to 91.9%** | 6 |
+| rec05 and rec04 | 4 | 4 | 94.8% | 2.9% | 2.3% | 94.8% | 94.5 to 95.0% | 6 |
 
 Below 92 percent, and why:
 
-- **rec06 with pauses.** The model hears a third person, who has 24 s or 2.7 percent of the speech. That voice is like one of the two in another call by 0.76, so a saved person's name (from 0.65) would go to it as well. rec06 without pauses gets that third person with three of the six noises.
-- **rec04, p02 alone.** A second voice has 59 s or 10 percent of the speech, and 48 of the 59 s lie where the other person of the call speaks, who is not in this recording. It is not like anybody (0.36 at most), and what is heard there was not looked into. In the recording with both sides it does not appear.
+- **rec06 with pauses.** The model hears a third person, who has 26 s or 2.9 percent of the speech. That voice is like one of the two in another call by 0.78, so a saved person's name (from 0.65) would go to it as well. rec06 without pauses gets that third person with three of the six noises.
+- **rec04, p02 alone.** The model gives 77 s or 13 percent of the speech to a second person, and most of it is p02's own: by the data set's track p02 speaks in 49 of the 77 s. That is the 9.7 percent wrong. In 23 s only the other person of the call speaks, who is not in this recording, and in 5 s nobody. The second voice is like no other by more than 0.44, so a saved name would not mend it. In the recording with both sides it does not appear.
 - **rec02 and rec03 in turn.** All four people are right. The rest is short: every stretch in which the model hears nobody is under 1 s.
 
 A voice too many can be mended by giving it the same name as the right one.
 
 ### Without the call
 
-The same recordings before Opus, with the noise: two people 95.2% (5 of 6 with the right number, 92.2% at least, in rec06), four people 93.6% (3 of 3, 92.5% at least).
+The same recordings before Opus, with the noise of the app: two people 95.3% (5 of 6 with the right number, and **91.9%** in rec06, where the model hears four), four people 93.5% (3 of 3, 92.2% at least).
 
 ## Sentences of the app
 
@@ -114,10 +129,10 @@ Two people of at least 1 s each:
 
 | | By the data set | By the model | Both say so |
 |---|---|---|---|
-| Two people | 262 = 45.8% | 215 = 37.6% | 202 |
-| Two people, with pauses | 273 = 38.6% | 198 = 28.0% | 186 |
-| Four people in turn | 136 = 62.1% | 118 = 53.9% | 114 |
-| Two people, without the call | 260 = 44.8% | 214 = 36.9% | 201 |
+| Two people | 262 = 45.8% | 215 = 37.6% | 200 |
+| Two people, with pauses | 273 = 38.6% | 201 = 28.4% | 191 |
+| Four people in turn | 136 = 62.1% | 118 = 53.9% | 115 |
+| Two people, without the call | 260 = 44.8% | 209 = 36.0% | 198 |
 
 The pieces of the four people follow each other with a pause of about 0.25 s, shorter than between real people who take turns. So there are probably more such sentences than in a real call of four.
 
@@ -128,16 +143,16 @@ The rule: the voice that speaks longest gets the sentence when it has at least 6
 | Sentences in which | | Right | Wrong | None |
 |---|---|---|---|---|
 | one person has 60% | two people (521) | 503 = 96.5% | 0 | 18 = 3.5% |
-| | two people, with pauses (640) | 618 = 96.6% | 4 = 0.6% | 18 = 2.8% |
-| | one person (1378) | 1299 = 94.3% | 49 = 3.6% | 30 = 2.2% |
-| | four people in turn (137) | 128 = 93.4% | 5 = 3.6% | 4 = 2.9% |
-| | two people, without the call (527) | 510 = 96.8% | 1 = 0.2% | 16 = 3.0% |
-| nobody has 60% | two people (51) | 17 | 4 | 30 |
-| | two people, with pauses (68) | 30 | 6 | 32 |
-| | four people in turn (82) | 23 | 2 | 57 |
+| | two people, with pauses (640) | 618 = 96.6% | 3 = 0.5% | 19 = 3.0% |
+| | one person (1378) | 1293 = 93.8% | 52 = 3.8% | 33 = 2.4% |
+| | four people in turn (137) | 128 = 93.4% | 4 = 2.9% | 5 = 3.6% |
+| | two people, without the call (527) | 511 = 97.0% | 0 | 16 = 3.0% |
+| nobody has 60% | two people (51) | 14 | 5 | 32 |
+| | two people, with pauses (68) | 26 | 6 | 36 |
+| | four people in turn (82) | 22 | 2 | 58 |
 | | two people, without the call (53) | 19 | 5 | 29 |
 
-So the name on a line is almost never wrong for most of the line. But the line also holds what others said, and that then stands under the wrong name. The 49 wrong ones of one person are all in rec04, p02.
+So the name on a line is almost never wrong for most of the line. But the line also holds what others said, and that then stands under the wrong name. The 52 wrong ones of one person are all in rec04, p02.
 
 ### When sentences are cut
 
@@ -145,21 +160,21 @@ The rule: a sentence is cut where the person changes, when the stretch before an
 
 | | One person for each sentence: right | wrong | none | Cut: right | wrong | none | Cut sentences | Pieces to write again |
 |---|---|---|---|---|---|---|---|---|
-| Two people | 86.3% | 7.6% | 6.1% | 97.3% | 2.5% | 0.3% | 191 = 33.4% | 470, or 242 in an hour |
-| Two people, with pauses | 87.4% | 6.5% | 6.1% | 97.3% | 2.6% | 0.1% | 183 = 25.8% | 432, or 153 in an hour |
-| One person | 99.1% | 0.6% | 0.3% | 99.1% | 0.6% | 0.3% | 0 | 0 |
-| Four people in turn | 50.8% | 11.9% | 37.3% | 95.0% | 4.9% | 0.2% | 117 = 53.4% | 305, or 425 in an hour |
-| Two people, without the call | 86.2% | 7.5% | 6.3% | 97.1% | 2.7% | 0.2% | 189 = 32.6% | 470, or 242 in an hour |
+| Two people | 86.2% | 7.6% | 6.2% | 97.2% | 2.5% | 0.3% | 192 = 33.6% | 475, or 245 in an hour |
+| Two people, with pauses | 87.1% | 6.1% | 6.8% | 97.3% | 2.5% | 0.1% | 175 = 24.7% | 412, or 146 in an hour |
+| One person | 99.0% | 0.7% | 0.3% | 99.0% | 0.7% | 0.3% | 1 = 0.1% | 2 |
+| Four people in turn | 50.5% | 11.6% | 37.9% | 94.9% | 4.9% | 0.3% | 117 = 53.4% | 301, or 419 in an hour |
+| Two people, without the call | 86.1% | 7.4% | 6.5% | 97.0% | 2.6% | 0.3% | 188 = 32.4% | 467, or 241 in an hour |
 
-- A cut at every change, in the sentences where both have 1 s altogether, gives 97.9 percent right and 2.0 wrong for two people. But it makes 540 pieces an hour, and 386 of the 1049 are shorter than 1 s.
-- Whisper needs 0.6 s for a sentence ([Time and memory](turkish-speech.md#time-and-memory)). By that the pieces of an hour take about 2.4 minutes for two people, and 4.3 for four in turn. That is a calculation, it was not run.
+- A cut at every change, in the sentences where both have 1 s altogether, gives 97.8 percent right and 2.1 wrong for two people. But it makes 555 pieces an hour, and 410 of the 1077 are shorter than 1 s.
+- Whisper needs 0.6 s for a sentence ([Time and memory](turkish-speech.md#time-and-memory)). By that the pieces of an hour take about 2.5 minutes for two people, and 4.2 for four in turn. That is a calculation, it was not run.
 
 ## The same voice in another call
 
 | | Pairs | Similarity, call | Similarity, without the call |
 |---|---|---|---|
-| The same person | 8 | at least 0.89, median 0.91 | at least 0.88, median 0.91 |
-| Two people | 52 | at most 0.49, median 0.24 | at most 0.49, median 0.18 |
+| The same person | 8 | at least 0.89, median 0.91 | at least 0.87, median 0.91 |
+| Two people | 52 | at most 0.50, median 0.24 | at most 0.49, median 0.18 |
 
 The limit of 0.65 for a saved person after the meeting lies in the gap.
 
@@ -169,17 +184,17 @@ Each sentence of at least 1 s of the six calls with two people, by itself, again
 
 | Length of the sentence | One person has 90% of it: named right | All sentences: named right | All: name of the other one in it |
 |---|---|---|---|
-| 1 to 2 s | 47.8% of 23 | 42.9% of 28 | 0 of 31 |
-| 2 to 4 s | 90.6% of 32 | 80.4% of 56 | 0 of 65 |
-| 4 to 8 s | 96.0% of 50 | 84.8% of 99 | 4 of 128 |
-| 8 s and more | 100% of 130 | 95.7% of 300 | 8 of 342 |
+| 1 to 2 s | 39.1% of 23 | 35.7% of 28 | 0 of 31 |
+| 2 to 4 s | 93.8% of 32 | 82.1% of 56 | 0 of 65 |
+| 4 to 8 s | 96.0% of 50 | 82.8% of 99 | 4 of 128 |
+| 8 s and more | 100% of 130 | 94.3% of 300 | 11 of 342 |
 
-- Nobody was ever named who does not speak in the sentence. All 12 wrong names are of the second person in it.
-- Without the noise the first column was 34.8, 87.5, 94.0 and 100 percent.
-- With a limit of 0.5 more short sentences are named (56.5 and 96.9 percent in the first two rows), and twice in 287 sentences of one person somebody wrong.
+- Nobody was ever named who does not speak in the sentence. All 15 wrong names are of the second person in it.
+- The first column was 34.8, 87.5, 94.0 and 100 percent without the noise, and 47.8, 90.6, 96.0 and 100 with one of -65 dBFS. In the first row that is 8, 9 and 11 of 23 sentences.
+- With a limit of 0.5 more short sentences are named (56.5 and 96.9 percent in the first two rows), and three times in 287 sentences of one person somebody wrong.
 - A sentence of the app has 0.25 s of sound before and after the speech, so one of 1 to 2 s holds 0.5 to 1.5 s of speech. The first trial cut pieces of pure speech and named 66 percent of those.
 - In 4 of 572 sentences the model heard nobody.
-- Half of the sentences took less than 0.09 s, 9 of 10 less than 0.14 s.
+- Half of the sentences took less than 0.06 s, 9 of 10 less than 0.09 s.
 
 ## Time, memory and a crash
 
@@ -197,7 +212,7 @@ With the user's other programs and a second measurement running, so an idle comp
 - The memory is what macOS counts for the process, with its buffers on the chips. The resident size shows only a third of it.
 - One window at a time (`CoreMlSegmentationBatch::Single`) instead of 64, the default of speakrs: 1.6 instead of 4.6 GB on 25 minutes, 1.7 times the time, and the same turns.
 - The worker is ready after 0.1 s. The very first time on this Mac it took 34 s, because macOS prepares the models for its chip. It keeps the result for one build of macOS, so it should do that again after an update. The app lets the worker listen to silence once after its start, so that no meeting waits for it: five sounds, because the model has a bundle of its own for each length up to 2 minutes. How long all five take on a Mac that has never seen the model was not measured.
-- **The worker crashed once in the first 170 recordings, and never in the 231 after them.** Core ML threw an exception while it looked for speech (`predictionFromFeatures`, on a thread of speakrs, where nobody can catch it). The computer was busy and short of memory. The same recording went through 45 more times in one process and 10 times in three side by side, so the reason is not known. The app gets an error then, and the next sound gets a new worker.
+- **The worker crashed once in the first 170 recordings, and never in more than 370 after them.** Core ML threw an exception while it looked for speech (`predictionFromFeatures`, on a thread of speakrs, where nobody can catch it). The computer was busy and short of memory. The same recording went through 45 more times in one process and 10 times in three side by side, so the reason is not known. The app gets an error then, and the next sound gets a new worker.
 
 ## Model
 
@@ -230,9 +245,10 @@ The recordings come from six video calls with two people each:
 | Two people | both sides mixed into one, as if both were on the other side |
 | Two people, with pauses | the same, with 3 to 12 s of exact zero put in where nobody speaks, as if the user spoke. The pieces in between are 1 to 55 s long, half of them under 17 s |
 | One person | one side alone, as the data set has it |
+| One of two is quiet | both sides mixed into one, the second one turned down until its speech is at -40, -50 or -60 dBFS |
 | Four people in turn | pieces of two calls in turn, 4 to 47 s long, half of them under 11 s, from the first 8 minutes of each |
 
-- **All of them come from the same six calls with six people.** The sentences of the four kinds are largely the same speech, so they do not confirm each other as new recordings would.
+- **All of them come from the same six calls with six people.** The sentences of all kinds are largely the same speech, so they do not confirm each other as new recordings would.
 - Who really speaks comes from the data set's own track, one value in 62.5 ms for each side, made from two separate microphones.
 - Each voice of the model stands for the person with whom most of the time is right. A voice too many counts as wrong.
 - The gate cut the sentences without the live words. In a meeting, words that rest for a second can end a sentence a little sooner when somebody murmurs in the background.
@@ -251,4 +267,4 @@ target/release/meetingly --people-bench /tmp/turkish/people/call/rec0?.wav > two
 uv run --with numpy python ../scripts/turkish-speech/speakers.py /tmp/turkish two.jsonl
 ```
 
-The other kinds are `*-pauses.wav`, `*-p0?.wav` and `*+*.wav`. With `PEOPLE_BENCH_ALONE=1` in front of the second command each sentence is also compared by itself with the voices of the other recordings. No voice print is written, only how alike two of them are.
+The other kinds are `*-pauses.wav`, `*-p0?.wav`, `*-quiet*.wav` and `*+*.wav`. With `PEOPLE_BENCH_ALONE=1` in front of the second command each sentence is also compared by itself with the voices of the other recordings. No voice print is written, only how alike two of them are.
