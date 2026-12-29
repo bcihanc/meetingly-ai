@@ -21,6 +21,7 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVPixelBuffer};
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString};
 use objc2_screen_capture_kit::*;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -35,8 +36,9 @@ fn is_at_least(major: isize, minor: isize) -> bool {
     NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: major, minorVersion: minor, patchVersion: 0 })
 }
 
+/// Older ones do not say which window or which of several screens the user has chosen, nor that a window was closed.
 pub fn is_possible() -> bool {
-    is_at_least(15, 0)
+    is_at_least(15, 2)
 }
 
 /// An object of ScreenCaptureKit that goes to another thread.
@@ -97,7 +99,6 @@ fn info(window: &SCWindow) -> Option<WindowInfo> {
             id: window.windowID(),
             bundle: program.bundleIdentifier().to_string(),
             title: window.title().map(|title| title.to_string()).unwrap_or_default(),
-            on_screen: window.isOnScreen(),
             width: size.width,
             height: size.height,
         })
@@ -187,8 +188,13 @@ async fn picked(source: &Source) -> Result<Picked, Why> {
                 let filter = careful("screen", "leaving this app out", || without_us(&filter.0, &content.0)).flatten().ok_or(Why::Failed)?;
                 return Ok(Picked { filter: Held(filter), is_screen: true, window: None });
             }
-            let window = || unsafe { is_at_least(15, 2).then(|| filter.0.includedWindows().firstObject()).flatten().map(|window| window.windowID()) };
-            Ok(Picked { filter: Held(filter.0.clone()), is_screen: false, window: careful("screen", "looking at a window", window).flatten() })
+            let window = || unsafe { filter.0.includedWindows().firstObject().map(|window| window.windowID()) };
+            let window = careful("screen", "looking at a window", window).flatten();
+            if window.is_none() {
+                // Then only the stream can tell that it was closed.
+                crate::warn!("screen", "macOS does not say which window was chosen");
+            }
+            Ok(Picked { filter: Held(filter.0.clone()), is_screen: false, window })
         }
     }
 }
@@ -199,11 +205,11 @@ fn without_us(chosen: &SCContentFilter, content: &SCShareableContent) -> Option<
     // Safety: everything in here is from macOS.
     unsafe {
         let displays = content.displays();
-        let display = match displays.len() {
-            1 => displays.firstObject(),
-            _ if is_at_least(15, 2) => chosen.includedDisplays().firstObject(),
-            _ => displays.iter().find(|display| display.frame() == chosen.contentRect()),
-        }?;
+        let display = if displays.len() == 1 { displays.firstObject() } else { chosen.includedDisplays().firstObject() };
+        let Some(display) = display else {
+            crate::warn!("screen", "macOS does not say which of {} screens was chosen", displays.len());
+            return None;
+        };
         let us: Vec<_> = content.applications().iter().filter(|program| program.processID() == std::process::id() as i32).collect();
         if us.is_empty() {
             crate::warn!("screen", "this app is not in the list of programs, so it cannot be left out");
@@ -337,18 +343,65 @@ fn configuration(size: Size, is_screen: bool) -> Retained<SCStreamConfiguration>
     }
 }
 
-/// The picture in what a stream sends. None when nothing has changed, or the window is minimized.
-fn picture_in(sample: &CMSampleBuffer) -> Option<CFRetained<CVPixelBuffer>> {
+fn status_of(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
     // Safety: the header says of what the list of attachments is, and it lives as long as `about`.
     unsafe {
         let about = sample.sample_attachments_array(false)?;
         let about = &*CFRetained::as_ptr(&about).as_ptr().cast::<NSArray<NSDictionary<NSString, AnyObject>>>();
         let status = about.firstObject()?.objectForKey(SCStreamFrameInfoStatus)?.downcast::<NSNumber>().ok()?;
-        (SCFrameStatus(status.integerValue()) == SCFrameStatus::Complete).then(|| sample.image_buffer()).flatten()
+        Some(SCFrameStatus(status.integerValue()))
+    }
+}
+
+/// The picture in what a stream sends, unless macOS says that nothing has changed, or that the window is not to be seen
+/// now. The first one of a stream is `Started`, and of a window that stands still it is the only one.
+fn picture_in(sample: &CMSampleBuffer) -> Option<CFRetained<CVPixelBuffer>> {
+    match status_of(sample) {
+        Some(SCFrameStatus::Idle | SCFrameStatus::Blank | SCFrameStatus::Suspended | SCFrameStatus::Stopped) => None,
+        // Safety: it only looks.
+        _ => unsafe { sample.image_buffer() },
+    }
+}
+
+/// What a stream has sent: how often each status came, and how often with a picture. For the log: when there is no picture,
+/// nothing else says why.
+#[derive(Default)]
+struct Sent(BTreeMap<&'static str, (u32, u32)>);
+
+impl Sent {
+    fn count(&mut self, sample: &CMSampleBuffer) {
+        let status = match status_of(sample) {
+            Some(SCFrameStatus::Complete) => "complete",
+            Some(SCFrameStatus::Idle) => "idle",
+            Some(SCFrameStatus::Blank) => "blank",
+            Some(SCFrameStatus::Suspended) => "suspended",
+            Some(SCFrameStatus::Started) => "started",
+            Some(SCFrameStatus::Stopped) => "stopped",
+            Some(_) => "unknown",
+            None => "without a status",
+        };
+        let (all, with_picture) = self.0.entry(status).or_default();
+        *all += 1;
+        // Safety: it only looks.
+        *with_picture += u32::from(unsafe { sample.image_buffer() }.is_some());
+    }
+}
+
+impl std::fmt::Display for Sent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("nothing");
+        }
+        for (n, (status, (all, with_picture))) in self.0.iter().enumerate() {
+            let (comma, what) = if n == 0 { ("", " with a picture") } else { (", ", "") };
+            write!(f, "{comma}{all} {status} ({with_picture}{what})")?;
+        }
+        Ok(())
     }
 }
 
 struct Outlet {
+    sent: Arc<Mutex<Sent>>,
     picture: Box<dyn Fn(&CVPixelBuffer) + Send + Sync>,
     stopped: Arc<Stopped>,
     is_screen: bool,
@@ -365,6 +418,7 @@ define_class!(
     unsafe impl SCStreamOutput for Receiver {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         unsafe fn picture(&self, _: &SCStream, sample: &CMSampleBuffer, _: SCStreamOutputType) {
+            self.ivars().sent.lock().unwrap().count(sample);
             if let Some(picture) = picture_in(sample) {
                 (self.ivars().picture)(&picture);
             }
@@ -378,7 +432,7 @@ define_class!(
             (self.ivars().stopped)(why(Some(error)));
         }
 
-        /// Since macOS 15.2. Of a screen it would only say that it is empty.
+        /// Of a screen it would only say that it is empty.
         #[unsafe(method(streamDidBecomeInactive:))]
         unsafe fn inactive(&self, _: &SCStream) {
             if !self.ivars().is_screen {
@@ -402,11 +456,13 @@ struct Stream {
     /// The headers do not say that the stream keeps these.
     receiver: Held<Retained<Receiver>>,
     queue: DispatchRetained<DispatchQueue>,
+    sent: Arc<Mutex<Sent>>,
 }
 
 impl Stream {
     fn start(picked: &Picked, size: Size, picture: impl Fn(&CVPixelBuffer) + Send + Sync + 'static, stopped: Arc<Stopped>, started: impl Fn(Result<(), Why>) + 'static) -> Result<Stream, Why> {
-        let receiver = Receiver::new(Outlet { picture: Box::new(picture), stopped, is_screen: picked.is_screen });
+        let sent = Arc::<Mutex<Sent>>::default();
+        let receiver = Receiver::new(Outlet { sent: sent.clone(), picture: Box::new(picture), stopped, is_screen: picked.is_screen });
         let done = RcBlock::new(move |error: *mut NSError| {
             // Safety: it is an error or nil.
             started(match unsafe { error.as_ref() } {
@@ -423,7 +479,7 @@ impl Stream {
             let queue = DispatchQueue::new("screen-recorder", None);
             stream.addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*receiver), SCStreamOutputType::Screen, Some(&queue)).map_err(|e| why(Some(&e)))?;
             stream.startCaptureWithCompletionHandler(Some(&done));
-            Ok(Stream { stream: Held(stream), receiver: Held(receiver), queue })
+            Ok(Stream { stream: Held(stream), receiver: Held(receiver), queue, sent })
         }
     }
 }
@@ -457,10 +513,17 @@ impl Part for MacPart {
         self.window.is_none_or(is_there)
     }
 
-    async fn end(self: Box<Self>, black: bool) -> Result<Option<u64>, String> {
+    fn has_picture(&self) -> bool {
+        self.film.has_picture()
+    }
+
+    async fn end(self: Box<Self>, black: bool) -> Option<u64> {
         let MacPart { film, stream, .. } = *self;
+        let sent = stream.sent.clone();
         drop(stream);
-        film.end(black).await
+        let length = film.end(black).await;
+        crate::info!("screen", "for a part of {} ms macOS has sent: {}", length.unwrap_or(0), sent.lock().unwrap());
+        length
     }
 }
 
@@ -472,19 +535,30 @@ mod tests {
     use objc2::ClassType;
     use objc2_core_media::{kCMTimeInvalid, CMSampleTimingInfo, CMVideoFormatDescriptionCreateForImageBuffer};
     use objc2_core_video::CVPixelBufferCreate;
+    use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+    extern "C" {
+        /// objc2 has it only with a feature that nobody else needs.
+        fn CMSampleBufferCreateReady(allocator: *const c_void, data: *const c_void, format: *const c_void, samples: isize, timings: isize, timing: *const CMSampleTimingInfo, sizes: isize, size: *const c_void, sample: *mut *mut CMSampleBuffer) -> i32;
+    }
+
     /// What a stream would send, with this status.
-    fn sample(status: Option<SCFrameStatus>) -> CFRetained<CMSampleBuffer> {
+    fn sample(status: Option<SCFrameStatus>, with_picture: bool) -> CFRetained<CMSampleBuffer> {
         unsafe {
             let (mut picture, mut format, mut sample) = (std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut());
-            CVPixelBufferCreate(None, 16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, None, NonNull::from(&mut picture));
-            let picture = CFRetained::from_raw(NonNull::new(picture).unwrap());
-            CMVideoFormatDescriptionCreateForImageBuffer(None, &picture, NonNull::from(&mut format));
-            let format = CFRetained::from_raw(NonNull::new(format.cast_mut()).unwrap());
             let mut timing = CMSampleTimingInfo { duration: kCMTimeInvalid, presentationTimeStamp: CMTime::new(0, 1000), decodeTimeStamp: kCMTimeInvalid };
-            CMSampleBuffer::create_ready_with_image_buffer(None, &picture, &format, NonNull::from(&mut timing), NonNull::from(&mut sample));
+            if with_picture {
+                CVPixelBufferCreate(None, 16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, None, NonNull::from(&mut picture));
+                let picture = CFRetained::from_raw(NonNull::new(picture).unwrap());
+                CMVideoFormatDescriptionCreateForImageBuffer(None, &picture, NonNull::from(&mut format));
+                let format = CFRetained::from_raw(NonNull::new(format.cast_mut()).unwrap());
+                CMSampleBuffer::create_ready_with_image_buffer(None, &picture, &format, NonNull::from(&mut timing), NonNull::from(&mut sample));
+            } else {
+                let none = std::ptr::null();
+                CMSampleBufferCreateReady(none, none, none, 1, 1, &timing, 0, none, &mut sample);
+            }
             let sample = CFRetained::from_raw(NonNull::new(sample).unwrap());
             if let Some(status) = status {
                 let about = sample.sample_attachments_array(true).unwrap();
@@ -496,13 +570,31 @@ mod tests {
         }
     }
 
+    use SCFrameStatus as Is;
+
     #[test]
-    fn only_a_sample_with_a_new_picture_is_one() {
-        assert!(picture_in(&sample(Some(SCFrameStatus::Complete))).is_some());
-        for nothing_new in [SCFrameStatus::Idle, SCFrameStatus::Blank, SCFrameStatus::Suspended, SCFrameStatus::Started, SCFrameStatus::Stopped] {
-            assert!(picture_in(&sample(Some(nothing_new))).is_none(), "{nothing_new:?}");
+    fn every_new_picture_is_taken_also_the_first_one_of_a_window_that_stands_still() {
+        // "Started" is the first one of a stream (SCStream.h). When nothing moves, it is the only one.
+        for new in [Some(Is::Complete), Some(Is::Started), None] {
+            assert!(picture_in(&sample(new, true)).is_some(), "{new:?}");
+            assert!(picture_in(&sample(new, false)).is_none(), "{new:?}");
         }
-        assert!(picture_in(&sample(None)).is_none());
+        for nothing_new in [Is::Idle, Is::Blank, Is::Suspended, Is::Stopped] {
+            assert!(picture_in(&sample(Some(nothing_new), true)).is_none(), "{nothing_new:?}");
+        }
+    }
+
+    /// When the first real call has no picture, these numbers are all that says why.
+    #[test]
+    fn the_log_says_what_came_in_numbers_and_kinds() {
+        let mut sent = Sent::default();
+        assert_eq!(sent.to_string(), "nothing");
+        for (status, with_picture, times) in [(Some(Is::Idle), false, 3), (Some(Is::Started), true, 1), (Some(Is::Complete), true, 2), (Some(Is::Complete), false, 1), (None, true, 1), (Some(SCFrameStatus(9)), false, 1)] {
+            for _ in 0..times {
+                sent.count(&sample(status, with_picture));
+            }
+        }
+        assert_eq!(sent.to_string(), "3 complete (2 with a picture), 3 idle (0), 1 started (1), 1 unknown (0), 1 without a status (1)");
     }
 
     #[test]
@@ -549,16 +641,18 @@ mod tests {
         };
         let ends = Arc::new(Mutex::new(vec![]));
         let log = ends.clone();
-        let receiver = Receiver::new(Outlet { picture: Box::new(seen), stopped: Arc::new(Box::new(move |why| log.lock().unwrap().push(why))), is_screen: false });
+        let sent = Arc::<Mutex<Sent>>::default();
+        let receiver = Receiver::new(Outlet { picture: Box::new(seen), sent: sent.clone(), stopped: Arc::new(Box::new(move |why| log.lock().unwrap().push(why))), is_screen: false });
         // No stream is there, and none of these looks at it.
         let none: *const SCStream = std::ptr::null();
         unsafe {
-            for status in [SCFrameStatus::Complete, SCFrameStatus::Idle, SCFrameStatus::Complete] {
-                let _: () = msg_send![&*receiver, stream: none, didOutputSampleBuffer: &*sample(Some(status)), ofType: SCStreamOutputType::Screen];
+            for status in [Is::Started, Is::Idle, Is::Complete] {
+                let _: () = msg_send![&*receiver, stream: none, didOutputSampleBuffer: &*sample(Some(status), true), ofType: SCStreamOutputType::Screen];
             }
             let _: () = msg_send![&*receiver, stream: none, didStopWithError: &*NSError::new(-3817, SCStreamErrorDomain)];
             let _: () = msg_send![&*receiver, streamDidBecomeInactive: none];
         }
+        assert_eq!(sent.lock().unwrap().to_string(), "1 complete (1 with a picture), 1 idle (1), 1 started (1)");
         assert_eq!((pictures.load(SeqCst), &ends.lock().unwrap()[..]), (2, &[Why::ByUser, Why::Closed][..]));
     }
 }

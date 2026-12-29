@@ -123,6 +123,21 @@ impl Calls {
         self.held.iter().any(|held| !held.is_call)
     }
 
+    /// The program that has the microphone and took it last, also when that is no call yet.
+    pub fn newest_holder(&self) -> Option<Program> {
+        self.held.iter().filter(|held| Some(held.last) == self.looked).map(|held| held.program).last()
+    }
+
+    /// Somebody who knows it says that this one is in a call, so it need not wait to be one.
+    pub fn is_a_call(&mut self, program: Program) {
+        self.held.iter_mut().filter(|held| held.program == program).for_each(|held| held.is_call = true);
+    }
+
+    /// Whether this program is in a call. It is until that has ended (`CallEvent::Ended`).
+    pub fn has(&self, program: Program) -> bool {
+        self.held.iter().any(|held| held.is_call && held.program == program)
+    }
+
     /// The calls that had the microphone at the last look, each with the moment when it took it. The first one first.
     pub fn going_on(&self) -> impl Iterator<Item = (Program, Instant)> + '_ {
         self.held.iter().filter(|held| held.is_call && Some(held.last) == self.looked).map(|held| (held.program, held.since))

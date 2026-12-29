@@ -471,9 +471,8 @@ impl App {
             handle: handle.clone(),
             user_data,
             screen: screen_recorder::of_this_computer().filter(|_| CAN_RECORD).map(|screen| {
-                let (session, asks) = (session.clone(), asks.clone());
-                let program = move || asks.call().or_else(|| calls::of_this_computer().holders().iter().find_map(|bundle| calls::program(bundle)));
-                ScreenRecorder::new(screen, move || session.heard(), program, recordings.clone(), settings.clone())
+                let session = session.clone();
+                ScreenRecorder::new(screen, move || session.heard(), asks.clone(), recordings.clone(), settings.clone())
             }),
             settings,
             meetings,
@@ -1600,7 +1599,7 @@ mod tests {
     #[tokio::test]
     async fn the_interface_hears_what_this_computer_can_do_and_again_when_a_model_has_come() {
         let (mut without, mut and_people) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { (vec!["echo", "recordings", "calendar", "calls"], vec!["echo", "recordings", "people", "calendar", "calls"]) } else { (vec![], vec!["people"]) };
-        // Only since macOS 15.
+        // Only since macOS 15.2.
         if screen_recorder::of_this_computer().is_some() {
             [&mut without, &mut and_people].into_iter().for_each(|all| all.push("screen"));
         }

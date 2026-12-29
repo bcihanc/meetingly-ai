@@ -7,12 +7,16 @@
 //! One thread looks at the microphones every two seconds, and another at the clock: Core Audio can hang, and questions must
 //! go away all the same. The calendar is read ahead of time, because it can take seconds, and the question must not wait
 //! for the title. Nothing of an event goes into the log.
+//!
+//! The picture of a meeting belongs to a call too (screen_recorder.rs, `InCall`). So while a meeting goes on the microphones
+//! are looked at also when nobody wants to be asked about calls.
 //! Event: "changed", when there is another question, or none any more.
 
 use crate::calendar::{self, Access, Calendar, Event, BEGINS_WITHIN};
 use crate::calls::{CallEvent, Calls, Microphones, Program};
 use crate::events::Events;
 use crate::meetings::now_ms;
+use crate::screen_recorder::InCall;
 use crate::session::GoingOn;
 use crate::settings::{Origin, SettingsStore};
 use serde::Deserialize;
@@ -87,6 +91,8 @@ impl Reading {
 #[derive(Default)]
 struct State {
     calls: Calls,
+    /// The same calls for the picture of the meeting, which has one of them also when nobody wants to be asked.
+    pictured: Calls,
     question: Option<Question>,
     /// The id of the newest question.
     asked: u64,
@@ -132,7 +138,7 @@ impl State {
                 };
                 // Whoever presses Listen while a call is asked about means that one.
                 let wanted = self.wanted.take().or(asked.map(Wanted::Call));
-                self.session = Some(Session::new(session, wanted, self.newest_call(ignored), now));
+                self.session = Some(Session::new(session, wanted, newest(&self.calls, ignored), now));
                 // A question that has to go without an answer comes again, unless this is its call.
                 self.waiting.extend(asked);
                 self.leave_the_recorded_call();
@@ -151,11 +157,6 @@ impl State {
                 self.ask_about_the_next_call(now, wall);
             }
         }
-    }
-
-    /// The call that somebody is in: of several the one that began last.
-    fn newest_call(&self, ignored: &[String]) -> Option<Program> {
-        self.calls.going_on().map(|(program, _)| program).filter(|program| !is_ignored(ignored, *program)).last()
     }
 
     /// Nobody has to be asked about the call that the session has, neither now nor afterwards.
@@ -266,6 +267,11 @@ impl State {
     }
 }
 
+/// The call that somebody is in: of several the one that began last.
+fn newest(calls: &Calls, ignored: &[String]) -> Option<Program> {
+    calls.going_on().map(|(program, _)| program).filter(|program| !is_ignored(ignored, *program)).last()
+}
+
 fn is_ignored(ignored: &[String], program: Program) -> bool {
     ignored.iter().any(|id| id == program.id)
 }
@@ -325,13 +331,6 @@ impl Asks {
         }
     }
 
-    /// The program that the user has a call with now: the one that is recorded, else the one that began last. None while
-    /// calls are not noticed.
-    pub fn call(&self) -> Option<Program> {
-        let state = self.state.lock().unwrap();
-        state.session.as_ref().and_then(Session::call).or_else(|| state.newest_call(&[]))
-    }
-
     /// Changes the state, and tells when the question is another one.
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let (result, is_new) = {
@@ -349,12 +348,20 @@ impl Asks {
     /// `wall` is the time of the calendar, in ms since 1970. `now` stands still while the computer sleeps.
     fn look_at_the_microphones(&self, now: Instant, wall: f64) {
         let settings = self.settings.get();
-        if !settings.notice_calls {
-            return self.change(State::forget_calls);
+        let of_a_meeting = || (self.session)().is_some_and(|session| !session.practice);
+        if !settings.notice_calls && !of_a_meeting() {
+            return self.change(|state| {
+                state.forget_calls();
+                state.pictured = Calls::default();
+            });
         }
         // Before the lock, because it can hang.
         let holders = self.microphones.holders();
         self.change(|state| {
+            state.pictured.look(now, &holders);
+            if !settings.notice_calls {
+                return state.forget_calls();
+            }
             state.follow((self.session)(), &settings.ignored_programs, now, wall);
             state.notice(&holders, &settings.ignored_programs, now, wall);
         });
@@ -423,5 +430,25 @@ impl Asks {
     }
 }
 
+impl InCall for Asks {
+    /// The call that the session records comes first.
+    fn call(&self) -> Option<Program> {
+        let ignored = self.settings.get().ignored_programs;
+        let state = self.state.lock().unwrap();
+        state.session.as_ref().and_then(Session::call).or_else(|| newest(&state.pictured, &ignored))
+    }
+
+    fn call_after_press(&self) -> Option<Program> {
+        let mut state = self.state.lock().unwrap();
+        let program = state.session.as_ref().and_then(Session::call).or_else(|| state.pictured.newest_holder())?;
+        state.pictured.is_a_call(program);
+        Some(program)
+    }
+
+    fn goes_on(&self, program: Program) -> bool {
+        self.state.lock().unwrap().pictured.has(program)
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

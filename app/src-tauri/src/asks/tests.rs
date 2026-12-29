@@ -1,4 +1,5 @@
 use super::*;
+use crate::calls;
 use crate::calendar::tests::{event, MadeUp, NOW};
 use crate::settings::Meta;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -18,8 +19,8 @@ impl Microphones for MadeUpMicrophones {
 }
 
 /// The app around the questions. Its clock is a number of seconds, and the calendar's time is NOW at 0.
-struct World {
-    asks: Arc<Asks>,
+pub(crate) struct World {
+    pub asks: Arc<Asks>,
     microphones: Arc<MadeUpMicrophones>,
     diary: Arc<MadeUp>,
     settings: Arc<SettingsStore>,
@@ -50,7 +51,7 @@ fn with_calendar(diary: MadeUp) -> World {
     World { asks, microphones, diary, settings, session, sessions: AtomicU64::new(0), start: Instant::now(), second: AtomicU64::new(0), told }
 }
 
-fn world() -> World {
+pub(crate) fn world() -> World {
     with_calendar(MadeUp::with(Access::NotAsked))
 }
 
@@ -71,7 +72,7 @@ impl World {
     }
 
     /// One look while these hold the microphone, and the question after it.
-    fn look(&self, second: u64, holders: &[&str]) -> String {
+    pub fn look(&self, second: u64, holders: &[&str]) -> String {
         *self.microphones.holders.lock().unwrap() = holders.iter().map(|id| id.to_string()).collect();
         let (now, wall) = self.time(second);
         self.asks.look_at_the_microphones(now, wall);
@@ -80,7 +81,7 @@ impl World {
     }
 
     /// A look every two seconds in this time, and the question at its end.
-    fn pass(&self, seconds: std::ops::Range<u64>, holders: &[&str]) -> String {
+    pub fn pass(&self, seconds: std::ops::Range<u64>, holders: &[&str]) -> String {
         seconds.step_by(2).map(|second| self.look(second, holders)).last().unwrap()
     }
 
@@ -109,7 +110,7 @@ impl World {
         self.asks.session_changed_at(now, wall);
     }
 
-    fn begins(&self, second: u64) {
+    pub fn begins(&self, second: u64) {
         let number = self.sessions.fetch_add(1, SeqCst) + 1;
         self.session(second, Some(GoingOn { number, practice: false, ending: false }));
     }
@@ -1093,7 +1094,7 @@ async fn the_log_names_the_program_and_nothing_of_the_event() {
 }
 
 #[test]
-fn while_the_switch_is_off_nobody_looks() {
+fn while_the_switch_is_off_nobody_is_asked_and_without_a_meeting_nobody_looks() {
     let w = world();
     w.settings.update(&json!({ "noticeCalls": false }), Origin::Local);
     w.quiet(0..60, &[ZOOM]);
@@ -1113,6 +1114,89 @@ fn while_the_switch_is_off_nobody_looks() {
     w.settings.update(&json!({ "noticeCalls": true }), Origin::Local);
     w.quiet(100..200, &[CHROME]);
     assert_eq!(w.pass(200..212, &[]), "over chrome");
+}
+
+/// The call that a picture may have without a press, and with one.
+fn pictured(w: &World) -> (Option<&'static str>, Option<&'static str>) {
+    let id = |program: Option<Program>| program.map(|program| program.id);
+    (id(w.asks.call()), id(w.asks.call_after_press()))
+}
+
+#[test]
+fn a_picture_begins_by_itself_only_with_a_call_and_after_a_press_also_a_moment_earlier() {
+    // Also when nobody wants to be asked about calls: the setting for the picture is another one.
+    for notices in [true, false] {
+        let w = world();
+        w.settings.update(&json!({ "noticeCalls": notices }), Origin::Local);
+        w.look(0, &[]);
+        w.begins(1);
+        // A voice message, or a page that tries the microphone out.
+        w.look(2, &[WHATSAPP]);
+        w.look(6, &[WHATSAPP]);
+        assert_eq!(w.asks.call(), None, "four seconds are no call");
+        w.look(8, &[]);
+        assert_eq!(pictured(&w), (None, None));
+        w.look(10, &[WHATSAPP]);
+        w.look(14, &[WHATSAPP]);
+        w.look(16, &[WHATSAPP]);
+        assert_eq!(pictured(&w), (Some("whatsapp"), Some("whatsapp")), "notices: {notices}");
+        w.pass(18..40, &[]);
+        // The user presses the button in the first seconds of the call, so it is one.
+        w.look(40, &[ZOOM]);
+        assert_eq!(pictured(&w), (None, Some("zoom")));
+        assert_eq!(w.asks.call().map(|program| program.id), Some("zoom"));
+        // And nobody else is.
+        w.look(42, &["com.apple.VoiceMemos", ZOOM]);
+        assert_eq!(pictured(&w), (Some("zoom"), Some("zoom")));
+    }
+}
+
+#[test]
+fn a_program_that_is_ignored_has_no_picture_without_a_press() {
+    for notices in [true, false] {
+        let w = world();
+        w.settings.update(&json!({ "noticeCalls": notices, "ignoredPrograms": ["discord"] }), Origin::Local);
+        w.begins(0);
+        w.pass(0..60, &[DISCORD]);
+        assert_eq!(pictured(&w), (None, Some("discord")), "the user means what they are in");
+        w.pass(60..70, &[DISCORD, ZOOM]);
+        assert_eq!(pictured(&w), (Some("zoom"), Some("zoom")));
+        w.pass(70..80, &[DISCORD]);
+        assert_eq!(w.asks.call(), None);
+    }
+}
+
+/// The question about the end and the end of the picture come at the same look.
+#[test]
+fn a_call_goes_on_for_its_picture_until_it_counts_as_over() {
+    for notices in [true, false] {
+        let w = world();
+        let zoom = calls::program(ZOOM).unwrap();
+        w.settings.update(&json!({ "noticeCalls": notices }), Origin::Local);
+        assert!(!w.asks.goes_on(zoom));
+        w.begins(0);
+        w.pass(0..60, &[ZOOM]);
+        assert!(w.asks.goes_on(zoom));
+        for second in (60..68).step_by(2) {
+            assert_eq!(w.look(second, &[]), "");
+            assert!(w.asks.goes_on(zoom), "it lets go of the microphone for a moment");
+        }
+        let question = w.look(68, &[]);
+        assert_eq!((question.as_str(), w.asks.goes_on(zoom)), (if notices { "over zoom" } else { "" }, false));
+        // The switch for the questions has nothing to do with the call.
+        w.pass(70..80, &[ZOOM]);
+        w.settings.update(&json!({ "noticeCalls": !notices }), Origin::Local);
+        w.look(80, &[ZOOM]);
+        assert!(w.asks.goes_on(zoom));
+        // Without the switch and without a meeting nobody looks, so nobody knows of a call. The next meeting begins anew.
+        w.settings.update(&json!({ "noticeCalls": false }), Origin::Local);
+        w.session(82, None);
+        w.look(82, &[ZOOM]);
+        assert!(!w.asks.goes_on(zoom));
+        w.begins(84);
+        w.look(84, &[ZOOM]);
+        assert_eq!(w.asks.call(), None);
+    }
 }
 
 /// Numbers that look random and are the same in every run.
