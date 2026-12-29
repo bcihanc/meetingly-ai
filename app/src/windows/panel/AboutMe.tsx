@@ -5,7 +5,7 @@ import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/fields"
+import { Input, Textarea } from "@/components/ui/fields"
 import { DocumentList, DocumentReview, useDocuments } from "./AboutDocuments"
 
 /** Whether the page is open, and the question it asks before unsaved text on it is thrown away. */
@@ -41,12 +41,12 @@ export function useAboutPage() {
 export type AboutPage = ReturnType<typeof useAboutPage>
 
 /** What is typed and differs from the stored prompt `id`. A field not typed in follows the settings. */
-type Draft = { id?: string; content?: string; notes?: string }
+type Draft = { id?: string; content?: string; notes?: string; name?: string }
 
 const promptOf = (settings: SettingsView, id: string | undefined): Prompt =>
   settings.prompts.find((p) => p.id === id) ?? settings.prompts.find((p) => p.id === settings.activePromptId) ?? settings.prompts[0]
 
-/** The instructions and background notes of the active prompt, and the documents that go along with answers. */
+/** The name of the user, the instructions and background notes of the active prompt, and the documents that go along with answers. */
 export function AboutMe({ page, settings, update }: {
   page: AboutPage
   settings: SettingsView
@@ -60,12 +60,13 @@ export function AboutMe({ page, settings, update }: {
 
   // The draft's own prompt, so that a change of the active one from outside cannot move typed text to another.
   const prompt = promptOf(settings, draft.id)
-  const stored = { content: prompt.content, notes: prompt.notes ?? "" }
+  const stored = { content: prompt.content, notes: prompt.notes ?? "", name: settings.userName }
   const content = draft.content ?? stored.content
   const notes = draft.notes ?? stored.notes
-  const changed = content !== stored.content || notes !== stored.notes
+  const name = draft.name ?? stored.name
+  const changed = content !== stored.content || notes !== stored.notes || name !== stored.name
 
-  const edit = (field: "content" | "notes", value: string) => {
+  const edit = (field: "content" | "notes" | "name", value: string) => {
     setSaved(false)
     setDraft((d) => {
       const next: Draft = { ...d, [field]: value === stored[field] ? undefined : value }
@@ -96,11 +97,12 @@ export function AboutMe({ page, settings, update }: {
       const now = await api.invoke("settings:get")
       const id = promptOf(now, draft.id).id
       const sent = draft
-      await update({ prompts: now.prompts.map((p) => (p.id === id ? { ...p, content: sent.content ?? p.content, notes: sent.notes ?? p.notes } : p)) })
+      const prompts = now.prompts.map((p) => (p.id === id ? { ...p, content: sent.content ?? p.content, notes: sent.notes ?? p.notes } : p))
+      await update({ prompts, userName: sent.name ?? now.userName })
       // What was typed while saving stays.
       setDraft((d) => {
-        const next: Draft = { id: d.id, content: d.content === sent.content ? undefined : d.content, notes: d.notes === sent.notes ? undefined : d.notes }
-        return next.content === undefined && next.notes === undefined ? {} : next
+        const next: Draft = { content: d.content === sent.content ? undefined : d.content, notes: d.notes === sent.notes ? undefined : d.notes, name: d.name === sent.name ? undefined : d.name }
+        return next.content === undefined && next.notes === undefined ? { name: next.name } : { ...next, id: d.id }
       })
       setSaved(true)
     } catch (err) {
@@ -121,6 +123,9 @@ export function AboutMe({ page, settings, update }: {
       {documents.extracted && <DocumentReview documents={documents} extracted={documents.extracted} />}
       {/* Stays mounted under a file's text, so the page is at the same place afterwards. */}
       <div className={cn("scroll min-h-0 flex-1 space-y-3 px-2.5 py-2", documents.extracted && "hidden")}>
+        <Field label={t("Your name")} hint={t("A task that somebody gives you by name is then yours in the report. Your name goes only to the model that writes the report.")}>
+          <Input value={name} maxLength={60} autoComplete="off" spellCheck={false} onChange={(e) => edit("name", e.target.value)} aria-label={t("Your name")} className="h-8 px-2 py-1 text-[12px]" />
+        </Field>
         <Field label={t("Instructions")} hint={t("How answers should sound and what to look out for.")}>
           <Textarea value={content} onChange={(e) => edit("content", e.target.value)} aria-label={t("Instructions")} className={cn(TEXT, "min-h-[104px]")} />
           <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" disabled={content === DEFAULT_SYSTEM_PROMPT} onClick={() => edit("content", DEFAULT_SYSTEM_PROMPT)}>

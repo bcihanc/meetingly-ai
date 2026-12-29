@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, Check, Copy, FolderOpen } from "lucide-react"
+import { ArrowDown, ArrowLeft, Check, Copy, FolderOpen } from "lucide-react"
 import type { MeetingLine, MeetingView as Meeting, PracticeFeedback, TranscriptPlace } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
 import { useEvent, useFeatures, useSettings } from "@/lib/hooks"
-import { meetingDuration, reportSections, reportText, transcriptText } from "@/lib/meetings"
-import { lineOf, playedLine, playedOf } from "@/lib/player"
+import { meetingDuration, reportSections, reportText, transcriptText, type ReportPoint } from "@/lib/meetings"
+import { lineOf, placeTime, playable, playedLine, playedOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
@@ -88,11 +88,14 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   useEffect(() => {
     if (heard !== null && follows.current) bring(heard, false)
   }, [heard])
-  const playFrom = ({ from }: MeetingLine) => {
-    if (from === null) return
+  const playFrom = ({ from }: Pick<MeetingLine, "from">) => {
+    if (from === null || !playable({ from }, player.length)) return
     follow(from / 1000)
     player.playFrom(from / 1000)
   }
+
+  // Undefined when nothing can be played, null as long as nobody knows it.
+  const length = played && !player.listening ? player.length : undefined
 
   const loaded = Boolean(meeting)
   // Looked for in every new version of the meeting: people who are found put its lines together in another way.
@@ -107,7 +110,8 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
       const line = wanted.current
       if (line && !bring(line.n, true)) return
       observer.disconnect()
-      if (opened.play && played && line) playFrom(line)
+      // A line can hold several sentences, and the place is one of them.
+      if (opened.play && played && line) playFrom({ from: opened.at?.from ?? line.from })
     })
     observer.observe(el)
     return () => observer.disconnect()
@@ -166,11 +170,11 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
           {meeting.findingPeople && <p role="status" className="animate-pulse text-white/45">{t("Finding out who spoke…")}</p>}
-          <Report meeting={meeting} />
+          <Report meeting={meeting} length={length} onPlace={(at) => setOpened(({ fromAnswer }) => ({ at, play: true, fromAnswer }))} />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
-              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={played && !player.listening ? player.length : undefined} onPlay={playFrom} />
+              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={length} onPlay={playFrom} />
             </section>
           )}
         </div>
@@ -206,7 +210,12 @@ const HEADING = "text-[10.5px] font-medium uppercase tracking-wide text-white/35
  * The report, or why there is none, with the button that makes it; of a practice the same for its feedback. Only the
  * private model may read a meeting kept on this computer, so that button says where its text goes.
  */
-function Report({ meeting }: { meeting: Meeting }) {
+function Report({ meeting, length, onPlace }: {
+  meeting: Meeting
+  /** Of the sound, as in Transcript: a place that is opened is played, too. */
+  length: number | null | undefined
+  onPlace: (place: TranscriptPlace) => void
+}) {
   const [settings] = useSettings()
   const [asking, setAsking] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -214,14 +223,23 @@ function Report({ meeting }: { meeting: Meeting }) {
   const practice = meeting.kind === "practice"
   if (meeting.feedback) return <Feedback feedback={meeting.feedback} />
   if (meeting.summary) {
+    const sections = reportSections(meeting.summary)
     return (
       <div className="space-y-2">
-        {reportSections(meeting.summary).map(({ title, text, list }) => (
+        {sections.some(({ list }) => list?.some((point) => point.unsure)) && (
+          <p className="break-words text-[11px] leading-snug text-white/45">{t("A time with a question mark: none of the words in the point were found there. Check it before you rely on it.")}</p>
+        )}
+        {sections.map(({ title, text, list }) => (
           <section key={title}>
             <h3 className={HEADING}>{title}</h3>
             {list ? (
-              <ul className="ml-4 list-disc text-white/90">
-                {list.map((entry, i) => <li key={i}>{entry}</li>)}
+              <ul className="ml-4 list-disc break-words text-white/90">
+                {list.map((point, i) => (
+                  <li key={i}>
+                    {point.text}
+                    <Source point={point} lines={meeting.lines} length={length} onPlace={onPlace} />
+                  </li>
+                ))}
               </ul>
             ) : (
               <p className="text-white/90">{text}</p>
@@ -274,6 +292,33 @@ function Report({ meeting }: { meeting: Meeting }) {
       {error && <p className="min-w-0 flex-1 text-[11px] text-rose-300">{error}</p>}
     </div>
   )
+}
+
+/** Where a point of the report was said, or that a promise has no source. None of it is copied along with the text. */
+function Source({ point, lines, length, onPlace }: { point: ReportPoint; lines: MeetingLine[]; length: number | null | undefined; onPlace: (place: TranscriptPlace) => void }) {
+  if (point.unsourced) return <span className="ml-1.5 select-none text-[10.5px] text-amber-200/80">{t("No source found in the transcript")}</span>
+  const why = point.unsure ? t("None of the words in this point were found at this place.") : null
+  return point.places.map((place, i) => {
+    const time = placeTime(lines, place)
+    const what = length !== undefined && playable(place, length) ? t("Play this place") : t("Show this place in the transcript")
+    return (
+      <button
+        key={i}
+        type="button"
+        onClick={() => onPlace(place)}
+        title={why ? `${why} ${what}` : what}
+        aria-label={[time, what, why].filter(Boolean).join(". ")}
+        className={cn(
+          "ml-1 inline-flex min-h-[17px] select-none items-center whitespace-nowrap rounded px-1 text-[10.5px] tabular-nums transition-colors",
+          "focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50",
+          point.unsure ? "bg-amber-300/15 text-amber-200 hover:bg-amber-300/25" : "bg-white/[0.08] text-sky-200 hover:bg-white/15"
+        )}
+      >
+        {time ?? <ArrowDown className="h-2.5 w-2.5" />}
+        {point.unsure && "?"}
+      </button>
+    )
+  })
 }
 
 /** What the model said about a practice: the points, then every question with what was said and a stronger answer. */

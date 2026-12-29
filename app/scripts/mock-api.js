@@ -28,7 +28,8 @@ let settings = {
 // All have a sound, 1 also a picture, 8 one that is not put together, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
 // of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
 // Meeting 0 has two people on the other side, Ayşe, which is a guess that its report has too, and one without a name. 1 has
-// one person and 3 has three. In all others nobody was told apart. window.mock.find("m0") tells them apart once more, in 5 s.
+// one person and 3 has three. The report of 0 knows where its points were said, and so does every one that is made here. Those
+// of the others are from before that. In all others nobody was told apart. window.mock.find("m0") tells them apart once more, in 5 s.
 const SECONDS_A_LINE = 4
 const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
 const SAID = ["Shall we start with the pricing?", "I can send the offer on Friday.", "The release moves to next week.", "Who takes the follow-up?"]
@@ -44,6 +45,24 @@ const REPORT = {
   generatedAt: Date.now(),
   language: "en"
 }
+// With one place, three, an unsure one and none.
+const reportOf = (m) => {
+  const from = (...lines) => ({ places: lines.map((n) => placeOf(m.lines[n])), unsure: false })
+  return {
+    ...REPORT,
+    actionItems: ["You: write the offer", "Ayşe: update the release notes", "Speaker 2: book a room", "Look for a second date"],
+    owners: ["You", "Ayşe", "Speaker 2", null],
+    evidence: {
+      keyPoints: [from(0), null],
+      decisions: [{ ...from(2), unsure: true }, from(1, 5, 7)],
+      actionItems: [from(1), null, { ...from(3, 6), unsure: true }, from(4)],
+      nextSteps: [null],
+      followUpQuestions: [from(0)],
+      topics: [null, from(2)]
+    }
+  }
+}
+const placeOf = ({ n, seg, from, label }) => ({ n, seg, from, you: label === "You" })
 const stored = (id) => meetings.find((m) => m.id === id)
 const meetings = Array.from({ length: 200 }, (_, i) => {
   const status = i === 4 ? "processing" : i === 5 ? "failed" : i > 5 && i % 9 === 0 ? "failed" : "completed"
@@ -106,6 +125,7 @@ const relabel = (m) => {
   m.namesOpen = Boolean(m.summary) && m.people.some((p) => p.name === "Ayşe" && !p.confirmed)
 }
 Object.keys(spoken).forEach((id) => relabel(stored(id)))
+stored("m0").summary = reportOf(stored("m0"))
 // Changes the people of a meeting as the user has asked for it, and tells the page.
 const mend = (id, change, saysSomethingElse = true) => {
   const m = stored(id)
@@ -186,7 +206,6 @@ HTMLMediaElement.prototype.setAttribute = function (name, value) {
   Element.prototype.setAttribute.call(this, name, name === "src" && value.startsWith("recording:") ? toneOf(value) : value)
 }
 // A question with "slow" in it takes 8 seconds, one with "fail" is rejected. The sources' numbers have a gap.
-const placeOf = ({ n, seg, from, label }) => ({ n, seg, from, you: label === "You" })
 const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, place: placeOf(stored(id).lines[line]) })
 const answerFor = ({ meetingId, includePrivate }) => ({
   text: [
@@ -231,7 +250,7 @@ const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
-  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: REPORT }) })
+  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: reportOf(m) }) })
   emit("meetings:changed")
 }
 

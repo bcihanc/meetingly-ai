@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { MeetingLine, MeetingView, TextFate, TranscriptPlace } from "../shared/types"
 import { deletions } from "../src/lib/deletion"
-import { clock, lineOf, playable, playedLine, playedOf, recordingAddress } from "../src/lib/player"
+import { clock, lineOf, placeTime, playable, playedLine, playedOf, recordingAddress } from "../src/lib/player"
 
 /** Lines that begin at these places in the recording, in ms. */
 const beginning = (...from: (number | null)[]): MeetingLine[] =>
@@ -74,6 +74,20 @@ describe("lineOf", () => {
     expect(lineOf(transcript(["Them", part(0, null)]), place(3, 3, null))).toBeNull()
     expect(lineOf(gone, place(0, null, null))).toBeNull()
     expect(lineOf([], places[0])).toBeNull()
+  })
+})
+
+describe("placeTime", () => {
+  const lines = beginning(0, 65_000).map((line) => ({ ...line, at: new Date(2026, 11, 7, 14, 5).getTime() }))
+  const place = (more: Partial<TranscriptPlace>): TranscriptPlace => ({ n: 1, seg: 1, from: null, you: false, ...more })
+  it("is the time in the recording, also of a sentence in the middle of a line", () => {
+    expect(placeTime(lines, place({ from: 65_000 }))).toBe("1:05")
+    expect(placeTime(lines, place({ from: 67_900 }))).toBe("1:07")
+  })
+  it("is the time of day in a meeting without places in the sound, and nothing when nobody knows it", () => {
+    expect(placeTime(lines, place({}))).toMatch(/0?2:05/)
+    expect(placeTime(lines, place({ seg: 7 }))).toBeNull()
+    expect(placeTime(lines, place({ seg: null }))).toBeNull()
   })
 })
 

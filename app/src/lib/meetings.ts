@@ -1,5 +1,5 @@
 import { getLocale, t } from "@shared/i18n"
-import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, SettingsView } from "@shared/types"
+import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, ReportList, SettingsView, TranscriptPlace } from "@shared/types"
 import { formatDuration } from "./format"
 
 /** Whether a divider goes above this message: it is the first on screen of a later recording session. */
@@ -63,24 +63,52 @@ export function meetingStatus(item: MeetingItem): string {
   return item.localOnly ? t("private") : ""
 }
 
+/** A point of a report as it is shown. */
+export interface ReportPoint {
+  text: string
+  /** Where it was said, three places at most. */
+  places: TranscriptPlace[]
+  /** None of its words were found there. */
+  unsure: boolean
+  /** A decision, a task or a next step that nothing in the transcript stands behind. */
+  unsourced: boolean
+}
+
+/** A task begins with who does it. The user and the voices without a name are data words there, as in the transcript. */
+function taskText(task: string, owner: string | null | undefined): string {
+  const isLabel = owner && /^(You|Them|Speaker \d+)$/.test(owner)
+  return isLabel && task.startsWith(`${owner}:`) ? speakerText(owner) + task.slice(owner.length) : task
+}
+
 /** The report's sections that have something in them, in reading order. */
-export function reportSections(summary: MeetingSummary): { title: string; text?: string; list?: string[] }[] {
+export function reportSections(summary: MeetingSummary): { title: string; text?: string; list?: ReportPoint[] }[] {
+  const points = (section: ReportList, isPromise = false): ReportPoint[] =>
+    summary[section].map((text, i) => {
+      // Undefined in a report from before there was evidence: nobody knows then whether it has a source.
+      const proof = summary.evidence?.[section][i]
+      return {
+        text: section === "actionItems" ? taskText(text, summary.owners?.[i]) : text,
+        places: proof?.places ?? [],
+        unsure: proof?.unsure ?? false,
+        unsourced: isPromise && proof === null
+      }
+    })
   return [
     { title: t("Summary"), text: summary.overview.trim() },
-    { title: t("Decisions"), list: summary.decisions },
-    { title: t("Action items"), list: summary.actionItems },
-    { title: t("Next steps"), list: summary.nextSteps },
-    { title: t("Key points"), list: summary.keyPoints },
-    { title: t("Follow-up questions"), list: summary.followUpQuestions },
-    { title: t("Topics"), list: summary.topics }
+    { title: t("Decisions"), list: points("decisions", true) },
+    { title: t("Action items"), list: points("actionItems", true) },
+    { title: t("Next steps"), list: points("nextSteps", true) },
+    { title: t("Key points"), list: points("keyPoints") },
+    { title: t("Follow-up questions"), list: points("followUpQuestions") },
+    { title: t("Topics"), list: points("topics") }
   ].filter((section) => section.text || section.list?.length)
 }
 
-/** The report, or the feedback of a practice, as plain text to paste elsewhere. */
+/** The report, or the feedback of a practice, as plain text to paste elsewhere: without the times and the marks. */
 export function reportText(view: MeetingView): string {
   const sections = view.feedback
     ? feedbackSections(view.feedback)
-    : view.summary && reportSections(view.summary).map(({ title, text, list }) => [title, ...(list ? list.map((line) => `- ${line}`) : [text])].join("\n"))
+    : view.summary && reportSections(view.summary).map(({ title, text, list }) => [title, ...(list ? list.map((point) => `- ${point.text}`) : [text])].join("\n"))
   return sections ? [view.title, ...sections].join("\n\n") : ""
 }
 

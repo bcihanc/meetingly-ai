@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { setLocale } from "../shared/i18n"
-import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState } from "../shared/types"
+import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, TranscriptPlace } from "../shared/types"
 import {
-  deafMicrophone, fileRefusal, groupByDay, meetingStatus, practiceArrival, practiceControls, practiceModel, reportText,
+  deafMicrophone, fileRefusal, groupByDay, meetingStatus, practiceArrival, practiceControls, practiceModel, reportSections, reportText,
   startsNewSession, transcriptText
 } from "../src/lib/meetings"
 
@@ -70,6 +70,51 @@ describe("reportText", () => {
   })
   it("is empty without a report", () => {
     expect(reportText(view())).toBe("")
+  })
+})
+
+const at: TranscriptPlace = { n: 3, seg: 3, from: 12_000, you: false }
+const sourced: MeetingSummary = {
+  ...report,
+  keyPoints: ["Rain", "Snow"],
+  actionItems: ["You: call Ann", "Speaker 2: write", "Ayşe: read", "Look"],
+  owners: ["You", "Speaker 2", "Ayşe Yılmaz", null],
+  evidence: {
+    keyPoints: [{ places: [at], unsure: false }, null],
+    decisions: [{ places: [at, { ...at, n: 9 }], unsure: true }],
+    actionItems: [{ places: [at], unsure: false }, null, null, null],
+    nextSteps: [null],
+    followUpQuestions: [],
+    topics: [null]
+  }
+}
+
+describe("reportSections", () => {
+  const points = (summary: MeetingSummary) => Object.fromEntries(reportSections(summary).map(({ title, list }) => [title, list]))
+  it("has with each point where it was said, and says of a promise when nothing stands behind it", () => {
+    const { Decisions, "Action items": tasks, "Next steps": steps, "Key points": key, Topics } = points(sourced)
+    expect(Decisions).toEqual([{ text: "Ship Friday", places: [at, { ...at, n: 9 }], unsure: true, unsourced: false }])
+    expect(tasks!.map((task) => task.unsourced)).toEqual([false, true, true, true])
+    expect(steps).toEqual([{ text: "Call Ann", places: [], unsure: false, unsourced: true }])
+    expect([...key!, ...Topics!].map((point) => [point.places.length, point.unsourced])).toEqual([[1, false], [0, false], [0, false]])
+  })
+  it("says nothing about the sources of a report from before them", () => {
+    for (const evidence of [undefined, null]) {
+      const all = reportSections({ ...sourced, evidence }).flatMap(({ list }) => list ?? [])
+      expect(all.some((point) => point.places.length || point.unsure || point.unsourced)).toBe(false)
+    }
+  })
+  it("names the user and a voice in the language of the interface, and leaves names and old reports alone", () => {
+    setLocale("tr")
+    const tasks = (summary: MeetingSummary) => reportSections(summary).find(({ list }) => list?.some((point) => point.text === "Look"))!.list!.map((task) => task.text)
+    expect(tasks(sourced)).toEqual(["Siz: call Ann", "Konuşmacı 2: write", "Ayşe: read", "Look"])
+    expect(tasks({ ...sourced, owners: null })).toEqual(sourced.actionItems)
+    // Together with somebody else it stays as the model has written it.
+    expect(tasks({ ...sourced, actionItems: ["You and Ann: call", "Look"], owners: ["You", null] })).toEqual(["You and Ann: call", "Look"])
+    setLocale("en")
+  })
+  it("leaves times and marks out of a copied report", () => {
+    expect(reportText(view({ summary: sourced }))).toContain("Decisions\n- Ship Friday\n\nAction items\n- You: call Ann\n- Speaker 2: write\n- Ayşe: read\n- Look\n\nNext steps")
   })
 })
 
