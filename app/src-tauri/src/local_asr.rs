@@ -8,6 +8,7 @@ use crate::asr::{refine_payload, worker_command, write_frame, FRAME_AUDIO, FRAME
 use crate::asr_model::{AsrModel, RefineOptions};
 use crate::i18n::{t, tv};
 use crate::refine_queue::{FinalText, RefineQueue};
+use crate::sound_file::SECOND_BYTES;
 use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket, Voice};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -15,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,9 +37,14 @@ pub fn native_lib_dir() -> PathBuf {
     LIB_DIR.get().cloned().unwrap_or_else(|| PathBuf::from("vendor/transcribe"))
 }
 
+/// A minute of sound waits for a live worker that hangs. Then it is ended, and another one begins.
+const MOST_WAITING: usize = 60 * SECOND_BYTES as usize;
+
 /// A worker process: frames go to it through a writer thread, so audio capture never waits on the pipe.
 pub(crate) struct Worker {
     tx: mpsc::Sender<(u8, Vec<u8>)>,
+    /// How many bytes the worker has not taken yet.
+    waiting: Arc<AtomicUsize>,
     child: Arc<Mutex<Child>>,
 }
 
@@ -57,11 +63,14 @@ impl Worker {
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let child = Arc::new(Mutex::new(child));
         let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
+        let waiting = Arc::<AtomicUsize>::default();
+        let left = waiting.clone();
         std::thread::spawn(move || {
             for (kind, payload) in rx {
                 if write_frame(&mut stdin, kind, &payload).is_err() {
                     break;
                 }
+                left.fetch_sub(payload.len(), Ordering::SeqCst);
             }
         });
         let waiter = child.clone();
@@ -75,10 +84,11 @@ impl Worker {
             let code = waiter.lock().unwrap().wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             on_exit(code);
         });
-        Ok(Worker { tx, child })
+        Ok(Worker { tx, waiting, child })
     }
 
     pub(crate) fn send(&self, kind: u8, payload: Vec<u8>) {
+        self.waiting.fetch_add(payload.len(), Ordering::SeqCst);
         let _ = self.tx.send((kind, payload));
     }
 
@@ -556,9 +566,15 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         if !self.ready.load(Ordering::SeqCst) {
             return;
         }
-        if let Some(w) = self.child.lock().unwrap().as_ref() {
-            // Whole stereo frames only (16-bit L/R pairs).
-            let even = pcm16.len() - pcm16.len() % 4;
+        // Whole stereo frames only (16-bit L/R pairs).
+        let even = pcm16.len() - pcm16.len() % 4;
+        let mut child = self.child.lock().unwrap();
+        if child.as_ref().is_some_and(|w| w.waiting.load(Ordering::SeqCst) + even > MOST_WAITING) {
+            crate::warn!("asr", "the live worker is a minute behind, so another one begins");
+            // The session hears of its end, tells the user, and opens the next one.
+            return child.take().into_iter().for_each(|w| w.kill());
+        }
+        if let Some(w) = child.as_ref() {
             self.given.fetch_add(even as u64 / 4, Ordering::SeqCst);
             w.send(FRAME_AUDIO, pcm16[..even].to_vec());
         }
@@ -789,9 +805,10 @@ mod tests {
 
         /// The live worker takes in sound of this length.
         fn is_given(self: &Arc<Self>, ms: usize) {
-            self.child.lock().unwrap().get_or_insert_with(|| Worker { tx: mpsc::channel().0, child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
+            self.child.lock().unwrap().get_or_insert_with(|| Worker { tx: mpsc::channel().0, waiting: Arc::default(), child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
             self.ready.store(true, Ordering::SeqCst);
             self.send_audio(&vec![0; ms * 16 * 4]);
+            self.child.lock().unwrap().as_ref().unwrap().waiting.store(0, Ordering::SeqCst); // this one takes it at once
         }
     }
 
@@ -935,7 +952,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_worker_that_hangs_is_killed_after_its_time() {
-        let hanging = Worker { tx: mpsc::channel().0, child: Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap())) };
+        let hanging = Worker { tx: mpsc::channel().0, waiting: Arc::default(), child: Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap())) };
         hanging.kill_after(Duration::from_millis(200));
         assert!(hanging.child.lock().unwrap().try_wait().unwrap().is_none(), "not at once");
         let began = Instant::now();
@@ -943,6 +960,30 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(5), "it still runs");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// It takes no sound at all. The session does the rest: it tells the user, and opens the next engine.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_worker_that_takes_no_sound_for_a_minute_is_ended() {
+        let (asr, _) = engine(|_| {});
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let hangs = |_: &Path| {
+            let mut command = Command::new("sleep");
+            command.arg("30").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            command
+        };
+        *asr.child.lock().unwrap() = Some(Worker::spawn("speech recognition", hangs, |_| {}, |code| end.send(code).unwrap()).unwrap());
+        asr.ready.store(true, Ordering::SeqCst);
+        let second = vec![0; SECOND_BYTES as usize];
+        for _ in 0..60 {
+            asr.send_audio(&second);
+        }
+        assert!(asr.child.lock().unwrap().is_some(), "a slow computer may need a while");
+        asr.send_audio(&second);
+        asr.send_audio(&second);
+        assert!(asr.child.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the session hears of the end").unwrap();
     }
 
     fn turkish() -> Option<RefineOptions> {
@@ -995,7 +1036,7 @@ mod tests {
     #[cfg(unix)]
     fn with_refiner(asr: &Arc<LocalAsrSocket>) -> mpsc::Receiver<(u8, Vec<u8>)> {
         let (tx, frames) = mpsc::channel();
-        *asr.refiner.lock().unwrap() = Some(Worker { tx, child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
+        *asr.refiner.lock().unwrap() = Some(Worker { tx, waiting: Arc::default(), child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
         asr.refiner_ready.store(true, Ordering::SeqCst);
         frames
     }
@@ -1108,7 +1149,7 @@ mod tests {
     async fn a_second_worker_that_never_gets_ready_is_given_up() {
         let (asr, out) = engine_with(turkish(), |_| {});
         let hanging = Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap()));
-        *asr.refiner.lock().unwrap() = Some(Worker { tx: mpsc::channel().0, child: hanging.clone() });
+        *asr.refiner.lock().unwrap() = Some(Worker { tx: mpsc::channel().0, waiting: Arc::default(), child: hanging.clone() });
         asr.give_up_refiner_after(Duration::from_millis(100));
         cut(&asr, 1, "");
         cut(&asr, 1, "tamam cuma");
