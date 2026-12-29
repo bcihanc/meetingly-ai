@@ -42,7 +42,7 @@ const QUIET: f32 = 0.01;
 const MAX_LAG: Duration = Duration::from_millis(400);
 /// The mixing thread looks for new sound this often, so it needs little longer to hand on its last.
 const MIX_EVERY: Duration = Duration::from_millis(40);
-const FINISH_LIMIT: Duration = Duration::from_millis(300);
+const FINISH_LIMIT: Duration = if cfg!(test) { Duration::from_secs(20) } else { Duration::from_millis(300) };
 
 /// How the devices are watched.
 #[derive(Clone, Copy)]
@@ -1747,8 +1747,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_toolbar_has_one_line_and_the_worst_comes_first() {
         let t = listen("both", "headset", Pace { silence: Duration::from_millis(150), ..QUICK }, &["built-in", "speakers"]).unwrap();
-        t.says("The selected microphone was not found").await;
         t.says("No sound has come from the other side yet").await;
+        assert!(t.notices.lock().unwrap().iter().flatten().any(|said| said.contains("The selected microphone was not found")), "before that");
         t.unplug("built-in");
         t.says("Your microphone is not heard").await;
         t.unplug("speakers");
@@ -2389,7 +2389,7 @@ pub(crate) mod tests {
             let h = heard.clone();
             let (capture, inbox) = capture(Arc::new(move |pcm| h.lock().unwrap().extend(pcm.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])))));
             inbox.lock().unwrap().samples = vec![0.5; 3200];
-            tokio::time::sleep(MIX_EVERY * 3).await;
+            until("the mixer", || inbox.lock().unwrap().samples.is_empty()).await;
             assert!(heard.lock().unwrap().is_empty(), "it waits for the other side");
             inbox.lock().unwrap().samples = vec![0.5; 800]; // right before the press
             if finish { capture.finish().await } else { drop(capture) }

@@ -795,8 +795,10 @@ async fn the_mark_is_red_only_while_there_is_a_picture() {
     assert_eq!((w.recorder.state(), w.parts().len()), ("starting", 1), "macOS has begun, and nothing has come yet");
     w.screen.is_blank.store(false, SeqCst);
     w.look(1).await;
-    told.lock().unwrap().dedup();
-    assert_eq!((w.recorder.state(), &told.lock().unwrap()[..]), ("on", &["starting", "on"][..]), "the page hears of it");
+    // What the recorder has said about the beginning of the session can come late.
+    let mut heard: Vec<_> = told.lock().unwrap().iter().copied().skip_while(|state| *state == "off").collect();
+    heard.dedup();
+    assert_eq!((w.recorder.state(), &heard[..]), ("on", &["starting", "on"][..]), "the page hears of it");
 
     // The same after a pause.
     w.hear(1).await;
@@ -809,6 +811,8 @@ async fn the_mark_is_red_only_while_there_is_a_picture() {
     until("the end of the red mark", || w.recorder.state() == "starting").await;
     w.screen.is_slow.store(false, SeqCst);
     until("the next part", || w.parts().len() == 2).await;
+    // Until the recorder has it, a look does not count for it.
+    w.recorder.settled().await;
     w.look(1).await;
     assert_eq!((w.recorder.state(), *told.lock().unwrap().last().unwrap()), ("starting", "starting"));
     w.look(FIRST_WITHIN - 1).await;

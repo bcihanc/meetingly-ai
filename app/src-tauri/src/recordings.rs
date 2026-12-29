@@ -190,6 +190,8 @@ pub struct Recordings {
     /// One sound at a time is packed or unpacked, and no picture is put together meanwhile.
     converts: tokio::sync::Mutex<()>,
     join: Join,
+    /// Everything that goes on in the background has one of these.
+    at_work: Arc<()>,
     pub events: Arc<Events>,
 }
 
@@ -207,11 +209,11 @@ impl Recordings {
         let shared = Arc::<Shared>::default();
         let writer = Writer::new(dir.clone(), settings, shared.clone(), room.clone());
         std::thread::spawn(move || writer.work(todo));
-        let me = Arc::new(Recordings { dir, jobs, events: shared.events.clone(), shared, room, converts: Default::default(), join });
+        let me = Arc::new(Recordings { dir, jobs, events: shared.events.clone(), shared, room, converts: Default::default(), join, at_work: Default::default() });
         let weak = Arc::downgrade(&me);
         me.events.on("settled", move |id| {
             if let (Some(me), Some(id)) = (weak.upgrade(), id.as_str().map(String::from)) {
-                tauri::async_runtime::spawn(async move { me.join(&id).await });
+                me.clone().in_background(async move { me.join(&id).await });
             }
         });
         me
@@ -259,8 +261,22 @@ impl Recordings {
     pub fn after_meeting(self: &Arc<Self>, id: &str, leaving: bool) {
         if !leaving {
             let (me, id) = (self.clone(), id.to_string());
-            tauri::async_runtime::spawn(async move { me.pack(&id).await });
+            self.in_background(async move { me.pack(&id).await });
         }
+    }
+
+    /// A test holds it to have a deletion wait.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.shared.files.lock().unwrap()
+    }
+
+    fn in_background(&self, work: impl Future<Output = Result<(), String>> + Send + 'static) {
+        let at_work = self.at_work.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = work.await;
+            drop(at_work);
+        });
     }
 
     /// Takes the next piece of a meeting's sound, as 16 kHz stereo PCM16. Returns at once, whatever the disk does.
@@ -951,8 +967,8 @@ pub(crate) mod tests {
         assert_eq!((r.shared.waiting.load(Ordering::SeqCst), r.problem(), *told.lock().unwrap()), (0, None, 1));
     }
 
-    /// An engine that does not start, but only after sound has come.
-    struct NoEngine;
+    /// An engine that does not start, but only after sound has come: when the test says so.
+    struct NoEngine(Arc<tokio::sync::Semaphore>);
 
     #[async_trait::async_trait]
     impl TranscriptionSocket for NoEngine {
@@ -963,7 +979,7 @@ pub(crate) mod tests {
             true
         }
         async fn connect(&self) -> Result<(), String> {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(self.0.acquire().await);
             Err("no model".into())
         }
         fn send_audio(&self, _pcm16: &[u8]) {}
@@ -975,7 +991,9 @@ pub(crate) mod tests {
         for way in ["discarded", "nothing was said", "no engine", "a practice"] {
             let dir = test_dir("recordings-gone");
             let socket = LastSocket::default();
-            let engines = if way == "no engine" { Arc::new(|_, _, _, _| Arc::new(NoEngine) as Arc<dyn TranscriptionSocket>) } else { fake_sockets(socket.clone()) };
+            let sound_is_there = Arc::new(tokio::sync::Semaphore::new(0));
+            let fails = sound_is_there.clone();
+            let engines = if way == "no engine" { Arc::new(move |_, _, _, _| Arc::new(NoEngine(fails.clone())) as Arc<dyn TranscriptionSocket>) } else { fake_sockets(socket.clone()) };
             let d = run_with(&dir, engines, socket, Arc::new(|_| None));
             let session = d.session.clone();
             let start = tokio::spawn(async move { if way == "a practice" { session.start_practice().await } else { session.start().await.map(|_| ()) } });
@@ -985,6 +1003,7 @@ pub(crate) mod tests {
                 d.recordings.written().await;
                 assert_eq!(names(&dir.join("recordings")).len(), 1, "{way}");
             }
+            sound_is_there.add_permits(1);
             assert_eq!(start.await.unwrap().is_err(), way == "no engine");
             match way {
                 "nothing was said" => assert_eq!(d.session.finish().await, None),

@@ -645,13 +645,7 @@ mod tests {
     }
 
     async fn until(what: impl Fn() -> bool) {
-        for _ in 0..500 {
-            if what() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("it did not happen");
+        crate::session::tests::until("the report", what).await;
     }
 
     #[tokio::test]
@@ -1240,8 +1234,10 @@ mod tests {
                     tokio::spawn(async move { reports.resume_unfinished().await });
                 }
             }
+            // The page says that it comes.
+            until(|| meetings.get("m1").unwrap().status == "processing").await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            assert_eq!((server.requests().len(), meetings.get("m1").unwrap().status.as_str()), (0, "processing"), "{private} {way}: the page says that it comes");
+            assert_eq!((server.requests().len(), meetings.get("m1").unwrap().status.as_str()), (0, "processing"), "{private} {way}");
             meetings.update("m1", true, with_people);
             done.add_permits(1);
             until(|| meetings.get("m1").unwrap().status == "completed").await;

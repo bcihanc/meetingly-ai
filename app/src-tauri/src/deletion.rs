@@ -110,7 +110,7 @@ mod tests {
             self.deletion().delete(id).await
         }
 
-        /// A meeting with a second of sound in which this was said, until its report has ended.
+        /// A meeting with a second of sound in which this was said, until its report has ended and nobody looks for its people.
         async fn meeting(&self, words: &str) -> Meeting {
             self.session.start().await.unwrap();
             self.session.send_audio(&[1; 64_000]);
@@ -119,6 +119,7 @@ mod tests {
             self.unfinished.save().unwrap();
             let id = self.session.finish().await.unwrap().id;
             until("the end of the report", || !self.reports.is_running(&id)).await;
+            until("the people", || !self.people.is_finding(&id)).await;
             self.recordings.written().await;
             self.meetings.get(&id).unwrap()
         }
@@ -259,8 +260,10 @@ mod tests {
         // The deletion waits for whoever writes the recordings, and the button is pressed meanwhile.
         let deletion = w.deletion();
         let mut deleting = Box::pin(deletion.delete(&m.id));
-        let _ = futures_util::poll!(deleting.as_mut());
+        let held = w.recordings.held();
+        assert!(futures_util::poll!(deleting.as_mut()).is_pending());
         w.reports.make(&m.id, false).unwrap();
+        drop(held);
         assert_eq!(deleting.await, Ok(None));
         until("the end of the report", || !w.reports.is_running(&m.id)).await;
         assert_eq!((w.meetings.list().len(), answers.requests().len()), (0, 0));

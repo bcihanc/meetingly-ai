@@ -609,6 +609,7 @@ pub(crate) mod tests {
         w.ear.ready.store(false, Ordering::SeqCst);
         let id = quick_talk_with_an_answer(&w).await;
         w.found(&id).await;
+        w.reported(&id).await;
         w.people.assign(&id, 1, 1, To::New).unwrap();
         w.people.name(&id, 1, "Ayşe").unwrap();
         let mended = w.meetings.get(&id).unwrap();
@@ -900,12 +901,15 @@ pub(crate) mod tests {
         // And nobody begins with one that is being deleted.
         let id = { w.ear.ready.store(false, Ordering::SeqCst); w.finished_talk().await.id };
         w.reported(&id).await;
+        w.found(&id).await;
         w.ear.ready.store(true, Ordering::SeqCst);
         let deletion = w.deletion();
         let mut deleting = Box::pin(deletion.delete(&id));
-        let _ = futures_util::poll!(deleting.as_mut());
+        let held = w.recordings.held();
+        assert!(futures_util::poll!(deleting.as_mut()).is_pending());
         w.people.after_meeting(&id, false);
         assert!(!w.people.is_finding(&id));
+        drop(held);
         assert_eq!(deleting.await, Ok(None));
         w.people.model_has_come();
         w.recordings.written().await;

@@ -244,7 +244,6 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::sync::Mutex;
-    use std::time::Duration;
     use tokio::sync::Semaphore;
 
     /// Puts films together as the test wants it, and remembers of what.
@@ -298,12 +297,10 @@ mod tests {
         d.recordings.folder(id).unwrap()
     }
 
-    /// Until nothing is put together any more.
-    async fn done(d: &Desk, id: &str) {
+    /// Until nothing is packed or put together any more.
+    async fn done(d: &Desk) {
         d.recordings.written().await;
-        let busy = || matches!(d.recordings.shared.status.lock().unwrap().films.get(id), Some(Film::Joining(_)));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        until("the end of the film", || !busy()).await;
+        until("the end of the film", || Arc::strong_count(&d.recordings.at_work) == 1).await;
     }
 
     fn notice(d: &Desk, id: &str) -> String {
@@ -319,7 +316,7 @@ mod tests {
         // Nothing is put together in this run.
         table.free.store(0, SeqCst);
         d.recordings.ended(&id, Stage::People);
-        done(&d, &id).await;
+        done(&d).await;
         let next = after_a_kill(&dir);
         assert_eq!(names(&next.join("recordings").join(&id)), [ONE, OTHER, PACKED]);
         (next, id)
@@ -336,7 +333,7 @@ mod tests {
         session_with(&d, &TWO).await;
         let id = d.finish().await;
         // The report has ended, and people are still told apart. Whether the sound stays is not clear yet.
-        done(&d, &id).await;
+        done(&d).await;
         let there = d.recordings.of(&id).unwrap();
         assert_eq!((table.asked(), there.video, there.parts), (0, false, true));
         assert_eq!(there.notice.unwrap(), "The picture is put together as soon as the report is done.");
@@ -347,7 +344,7 @@ mod tests {
         until("the film", || table.asked() == 1).await;
         assert_eq!(notice(&d, &id), "The picture is being put together with the sound.");
         table.turns.add_permits(1);
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!(*table.asked.lock().unwrap(), [(vec![(500, "the first".into()), (1200, "the second".into())], true)]);
         assert_eq!(names(&folder(&d, &id)), [VIDEO, PACKED]);
         let there = d.recordings.of(&id).unwrap();
@@ -365,16 +362,16 @@ mod tests {
         session_with(&d, &TWO).await;
         // The report has ended before, as without a model for it.
         let id = d.finish().await;
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!(table.asked(), 0);
         d.recordings.people_later(&id);
         until("the film", || d.recordings.files(&id).video.is_some()).await;
-        done(&d, &id).await;
+        done(&d).await;
         assert!(table.asked.lock().unwrap()[0].1, "with its sound");
         assert_eq!((names(&folder(&d, &id)), d.recordings.for_later()), (vec![VIDEO.to_string(), LATER.into(), PACKED.into()], vec![id.clone()]));
         // They are found, and everything is as if they had been at once.
         d.recordings.ended(&id, Stage::People);
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!((names(&folder(&d, &id)), table.asked()), (vec![VIDEO.to_string(), PACKED.into()], 1));
     }
 
@@ -388,7 +385,7 @@ mod tests {
             let id = d.finish().await;
             d.recordings.people_later(&id);
             until("the film", || d.recordings.files(&id).video.is_some()).await;
-            done(&d, &id).await;
+            done(&d).await;
             if picture_first {
                 d.recordings.delete(&id, What::Picture).await.unwrap();
                 assert_eq!((names(&folder(&d, &id)), d.recordings.for_later()), (vec![LATER.to_string(), PACKED.into()], vec![id.clone()]), "the sound still waits");
@@ -408,7 +405,7 @@ mod tests {
         d.set(json!({ "keepRecordings": false }));
         d.recordings.ended(&id, Stage::People);
         until("the film", || d.recordings.files(&id).video.is_some()).await;
-        done(&d, &id).await;
+        done(&d).await;
         assert!(!table.asked.lock().unwrap()[0].1);
         assert_eq!(names(&folder(&d, &id)), [VIDEO]);
     }
@@ -422,7 +419,7 @@ mod tests {
         fs::write(&last, "half of it").unwrap();
         let id = d.finish().await;
         d.recordings.ended(&id, Stage::People);
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!(table.asked(), 0);
         fs::write(&last, "all of it").unwrap();
         d.recordings.part_ended(&id);
@@ -440,7 +437,7 @@ mod tests {
         d.recordings.new_part(&id, 1900).await.unwrap();
         d.session.cancel();
         d.recordings.part_ended(&id);
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!((names(&dir.join("recordings")), table.asked()), (vec![], 0));
         assert!(d.recordings.new_part(&id, 2000).await.is_err());
         // A practice has no sound, and so it can have no picture.
@@ -462,7 +459,7 @@ mod tests {
         let mut d = d;
         for tried in 1..=3 {
             until("a try", || table.asked() == tried).await;
-            done(&d, &id).await;
+            done(&d).await;
             assert_eq!(names(&folder(&d, &id)), [parts[0], parts[1], TRIES, PACKED]);
             let again = "The picture could not be put together. Meetingly tries again at its next start.";
             assert_eq!(notice(&d, &id) == again, tried < 3, "{}", notice(&d, &id));
@@ -474,7 +471,7 @@ mod tests {
             d = table.run(&dir);
             d.begin().await;
         }
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!(table.asked(), 3, "the fourth start leaves it alone");
         assert_eq!(notice(&d, &id), "The picture could not be put together. Its parts are kept, and “Show in Finder” leads to them.");
         assert_eq!(d.recordings.files(&id).parts, parts.map(|part| folder(&d, &id).join(part)));
@@ -501,7 +498,7 @@ mod tests {
             table.turns.add_permits(1000);
             let d = table.run(&next);
             d.begin().await;
-            done(&d, &id).await;
+            done(&d).await;
             assert_eq!(names(&folder(&d, &id)), [VIDEO, PACKED]);
         }
     }
@@ -519,7 +516,7 @@ mod tests {
         let needs = 2 * (size(ONE) + size(OTHER) + size(PACKED)) + size(PACKED);
         table.free.store(PICTURE_KEEPS_FREE + needs - 1, SeqCst);
         d.recordings.ended(&id, Stage::People);
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!((table.asked(), notice(&d, &id).starts_with("There is not enough free space")), (0, true));
         assert_eq!(tries(&folder(&d, &id)), 0);
         for (free, has_room) in [(PICTURE_KEEPS_FREE - 1, false), (PICTURE_KEEPS_FREE, true)] {
@@ -529,7 +526,7 @@ mod tests {
         table.free.store(PICTURE_KEEPS_FREE + needs, SeqCst);
         let d = table.run(&after_a_kill(&dir));
         d.begin().await;
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!(names(&folder(&d, &id)), [VIDEO, PACKED]);
     }
 
@@ -566,7 +563,7 @@ mod tests {
                 let table = Table::new();
                 let d = table.run(&dir);
                 d.begin().await;
-                done(&d, &id).await;
+                done(&d).await;
                 let is_joined = is_joined && tries_before < MOST_TRIES;
                 let both = vec![(500, "the first".to_string()), (1200, "the second".to_string())];
                 assert_eq!(*table.asked.lock().unwrap(), if is_joined { vec![(both, true)] } else { vec![] }, "{step}, {tries_before}");
@@ -631,7 +628,7 @@ mod tests {
         for start in 1..=2 {
             let d = table.run(&dir);
             d.begin().await;
-            done(&d, &id).await;
+            done(&d).await;
             // The other one goes all the same, and nothing is wrong for the user.
             let there = d.recordings.of(&id).unwrap();
             let left = (names(&place), table.asked(), there.video, there.parts, there.notice);
@@ -644,7 +641,7 @@ mod tests {
         locked(&place.join(ONE), false);
         let d = table.run(&dir);
         d.begin().await;
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!((names(&place), table.asked()), (vec![VIDEO.to_string(), PACKED.into()], 1));
     }
 
@@ -659,7 +656,7 @@ mod tests {
                 fs::remove_file(folder(&d, &id).join(PACKED)).unwrap();
             }
             d.begin().await;
-            done(&d, &id).await;
+            done(&d).await;
             assert_eq!((names(&folder(&d, &id)), table.asked()), (if keeps { vec![PACKED.to_string()] } else { vec![] }, 1));
             assert_eq!((d.recordings.of(&id).map(|it| it.notice), folder(&d, &id).exists()), (keeps.then_some(None), keeps));
         }
@@ -682,7 +679,7 @@ mod tests {
         let table = Table::new();
         let d = table.run(&dir);
         d.begin().await;
-        done(&d, &id).await;
+        done(&d).await;
         assert_eq!(table.asked.lock().unwrap()[0].0.len(), 2, "nor is it a part");
         assert_eq!(names(&place), and(&[".DS_Store", VIDEO, PACKED]));
         let ours = [VIDEO, PACKED].map(|name| fs::metadata(place.join(name)).unwrap().len()).iter().sum::<u64>();
@@ -720,7 +717,7 @@ mod tests {
             until("a try", || table.asked() == 1).await;
             d.recordings.delete(&id, what).await.unwrap();
             table.turns.add_permits(1);
-            done(&d, &id).await;
+            done(&d).await;
             let left = d.recordings.files(&id);
             assert_eq!(left, Files { sound: left.sound.clone(), ..Files::default() });
             assert_eq!(names(&dir.join("recordings").join(&id)), if what == What::All { vec![] } else { vec![PACKED.to_string()] });
@@ -744,7 +741,7 @@ mod tests {
         }
         assert_eq!(d.finish().await, id);
         d.recordings.ended(&id, Stage::People);
-        until("the film", || d.recordings.files(&id).video.is_some()).await;
+        done(&d).await;
         assert_eq!(shown(&d.recordings.files(&id).video.unwrap(), &[0, 2500, 4000, 7500, 8400]), (10_000, vec![50, 100, 15, 150, 200]));
         assert_eq!(names(&folder(&d, &id)), [VIDEO, PACKED]);
     }

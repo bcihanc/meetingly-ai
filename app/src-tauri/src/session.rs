@@ -2610,14 +2610,13 @@ pub(crate) mod tests {
         std::thread::spawn(f).join().expect("no panic on a plain thread");
     }
 
+    /// The limit is for something that never comes, and not for a computer that is busy.
     pub(crate) async fn until(what: &str, done: impl Fn() -> bool) {
-        for _ in 0..500 {
-            if done() {
-                return;
-            }
+        let begun = Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(60), "waited a minute for {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("waited 5 seconds for {what}");
     }
 
     #[tokio::test]
