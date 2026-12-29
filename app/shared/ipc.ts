@@ -28,6 +28,7 @@ import type {
   PracticeInput,
   PracticeState,
   SuggestionsState,
+  TextFate,
   TranscriptEvent,
   UpdateState,
   Utterance,
@@ -74,8 +75,8 @@ export interface InvokeMap {
   "ask:answer": (answer: AskAnswer) => void
   /** Rust app only. */
   "app:notices": () => Notices
-  /** The user has read the line about a damaged file. */
-  "app:notice-seen": (cause: "damaged" | "sound") => void
+  /** The user has closed this line. */
+  "app:notice-seen": (cause: "damaged" | "sound" | "recording") => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
@@ -145,6 +146,22 @@ export interface InvokeMap {
    * the result.
    */
   "meetings:report": (id: string) => void
+  /**
+   * For the question before a meeting is deleted. It looks into Documents, and macOS can ask the user whether the app may,
+   * so it is not part of "meetings:get".
+   */
+  "meetings:text-file": (id: string) => TextFate
+  /**
+   * Deletes a meeting for good, with its recording and its text file. The answer is a line for the user when something
+   * of it stays. It is refused while the report is being written, and without the feature "recordings", like the ones around it.
+   */
+  "meetings:delete": (id: string) => string | null
+  /** "all" is picture and sound. The meeting stays. */
+  "meetings:delete-recording": (id: string, what: "picture" | "all") => void
+  /** How many bytes all recordings take. */
+  "recordings:size": () => number
+  /** Every recording but that of the meeting that is going on; a line for the user when there is one. */
+  "recordings:delete-all": () => string | null
   /** Show the panel on the Meetings tab with this meeting open. */
   "meetings:show": (id: string) => void
   /** The meeting meetings:show asked for, once (the panel takes it when it loads). */
@@ -289,6 +306,11 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:search",
   "meetings:get",
   "meetings:report",
+  "meetings:text-file",
+  "meetings:delete",
+  "meetings:delete-recording",
+  "recordings:size",
+  "recordings:delete-all",
   "meetings:show",
   "meetings:pending",
   "meetings:ask",

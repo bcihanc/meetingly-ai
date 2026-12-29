@@ -41,6 +41,11 @@ pub fn resolve_locale(preference: &str, system: &str) -> String {
     }
 }
 
+/// Every language that the interface has.
+pub fn languages() -> impl Iterator<Item = &'static str> {
+    CATALOGS.keys().copied().chain(["en"])
+}
+
 pub fn set_locale(code: &str) {
     *LOCALE.write().unwrap() = code.to_string();
 }

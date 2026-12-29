@@ -8,6 +8,7 @@ use crate::audio_capture::{self, CurrentCapture, Listeners};
 use crate::calendar::{self, Calendar, Event};
 use crate::calls;
 use crate::chat::{ChatDeps, ChatService};
+use crate::deletion::Deletion;
 use crate::disk;
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
@@ -22,7 +23,7 @@ use crate::people_worker::PeopleWorker;
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
-use crate::recordings::{Recordings, Stage};
+use crate::recordings::{Recordings, Stage, What};
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, Settings, SettingsStore};
@@ -352,11 +353,12 @@ impl App {
         // Each session is also a .txt in Documents/Meetingly; a private one stays in the app's data folder.
         let transcripts = dirs::document_dir().unwrap_or_else(|| user_data.clone()).join("Meetingly");
         let autosave = TranscriptAutosave::new(transcripts, user_data.join("transcripts"));
+        autosave.follow(&meetings);
         let windows = Arc::new(WindowManager::new(handle.clone(), bridge));
         handle.manage(windows.clone());
 
         let recordings = Recordings::new(user_data.join("recordings"), settings.clone());
-        recordings.follow(&reports);
+        recordings.follow(&reports, &meetings);
 
         let plan = PlanService::new(settings.clone());
         let last_transcript: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
@@ -381,11 +383,7 @@ impl App {
                     }
                     // Nobody tells people apart yet.
                     sounds.ended(&m.id, Stage::People);
-                    // On the way out there is no time for it, and the next start does it.
-                    if !windows.is_quitting() {
-                        let (sounds, id) = (sounds.clone(), m.id.clone());
-                        tauri::async_runtime::spawn(async move { sounds.pack(&id).await });
-                    }
+                    sounds.after_meeting(&m.id, windows.is_quitting());
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
                 on_started: Some(Arc::new(move || autosave_s.forget())),
@@ -442,8 +440,8 @@ impl App {
             }),
         });
         let unfinished = {
-            let (session, practice) = (session.clone(), practice.clone());
-            Unfinished::new(&user_data, Arc::new(move || session.draft().or_else(|| practice.draft())))
+            let (session, practice, files) = (session.clone(), practice.clone(), autosave.clone());
+            Unfinished::new(&user_data, Arc::new(move || session.draft().map(|m| files.with_file(m)).or_else(|| practice.draft())))
         };
         // Before the reports that the last run left are looked for: this meeting can be one of them.
         unfinished.recover(&meetings, settings.get().keep_meetings_local);
@@ -542,7 +540,7 @@ impl App {
             for id in me.recordings.waiting_for(Stage::People) {
                 me.recordings.ended(&id, Stage::People);
             }
-            me.recordings.tidy(&me.meetings).await;
+            me.recordings.tidy(&me.meetings, &me.unfinished).await;
         });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {
             self.asks.start();
@@ -635,11 +633,32 @@ impl App {
     /// Every minute: what is going on, and everything that the disk did not take before.
     fn save_all(&self) {
         self.meetings.retry();
+        self.recordings.settle(&self.meetings);
         self.unfinished.tidy(&self.meetings);
         self.settings.retry();
         self.save_unfinished();
         self.autosave.save();
+        // Once more, because the text file is another one now, and the next start must find it.
+        self.save_unfinished();
         self.check_storage();
+    }
+
+    /// Everything of a stored meeting, see deletion.rs.
+    async fn delete_meeting(&self, id: &str) -> Result<Option<String>, String> {
+        let deletion = Deletion {
+            meetings: &self.meetings,
+            autosave: &self.autosave,
+            recordings: &self.recordings,
+            unfinished: &self.unfinished,
+            reports: &self.reports,
+            practice: &self.practice,
+            questions: &self.meeting_questions,
+            session: &self.session,
+            chat: &self.chat,
+            suggestions: &self.suggestions,
+            in_account: &|m| hosted_enabled() && self.cloud.has(m),
+        };
+        deletion.delete(id).await
     }
 
     /// Tells the user what is not on the disk, until it is.
@@ -651,9 +670,10 @@ impl App {
         if line.is_none() {
             self.asked_to_quit.store(false, Ordering::SeqCst);
         }
-        let tried_again = |line: String| format!("{line} {}", t("Meetingly tries again every minute."));
-        self.notices.set(Cause::Storage, line.map(tried_again).or_else(|| self.recordings.problem()));
-        self.notices.set(Cause::TextFile, self.autosave.problem().map(tried_again));
+        for (cause, line) in [(Cause::Storage, line), (Cause::TextFile, self.autosave.problem())] {
+            self.notices.set(cause, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
+        }
+        self.notices.set(Cause::Recording, self.recordings.problem());
     }
 
     /// Damaged files are told at every start until the user has closed the line.
@@ -955,7 +975,7 @@ impl App {
         let me = Arc::downgrade(self);
         self.recordings.events.on("problem", move |_| {
             if let Some(a) = me.upgrade() {
-                a.check_storage();
+                a.notices.set(Cause::Recording, a.recordings.problem());
             }
         });
         let me = Arc::downgrade(self);
@@ -966,6 +986,11 @@ impl App {
                 a.check_storage();
             }
         });
+        let w13 = w.clone();
+        // An opened meeting plays the file that is there now.
+        self.recordings.events.on("changed", move |_| w13.broadcast("meetings:changed", Value::Null));
+        let recordings = self.recordings.clone();
+        self.cloud.events.on("deleted", move |id| drop(recordings.delete(id.as_str().unwrap_or_default(), What::All)));
         let w8 = w.clone();
         self.cloud.events.on("state", move |s| {
             crate::info!("cloud", "status {}", s["status"].as_str().unwrap_or(""));
@@ -1092,7 +1117,7 @@ impl App {
     }
 
     /// The panel on the Meetings tab with this meeting open.
-    fn show_meeting(&self, id: String) {
+    pub fn show_meeting(&self, id: String) {
         self.open_meeting(id);
         self.windows.show_panel("meetings", false);
     }
@@ -1252,12 +1277,14 @@ impl App {
             }
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
-                if s(0) == "sound" {
-                    self.notices.set(Cause::Sound, None);
-                } else {
-                    self.notices.set(Cause::Damaged, None);
-                    if let Err(e) = disk::damaged_seen(&self.user_data) {
-                        crate::warn!("app", "the line about a damaged file comes again: {e}");
+                match s(0).as_str() {
+                    "sound" => self.notices.set(Cause::Sound, None),
+                    "recording" => self.recordings.problem_seen(),
+                    _ => {
+                        self.notices.set(Cause::Damaged, None);
+                        if let Err(e) = disk::damaged_seen(&self.user_data) {
+                            crate::warn!("app", "the line about a damaged file comes again: {e}");
+                        }
                     }
                 }
                 ok
@@ -1393,7 +1420,34 @@ impl App {
                 json!(newest.into_iter().map(archive::item).collect::<Vec<_>>())
             })),
             "meetings:search" => Ok(self.meetings.read(|all| json!(archive::find(all, &s(0))))),
-            "meetings:get" => Ok(self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null))),
+            "meetings:get" => {
+                let mut view = self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null));
+                if !view.is_null() {
+                    view["recording"] = json!(self.recordings.of(&s(0)));
+                }
+                Ok(view)
+            }
+            // Deleting came with the recordings and was tried only where they are. The page does not show it elsewhere.
+            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" if !CAN_RECORD => Err(format!("{channel} is not possible on this computer")),
+            "meetings:text-file" => {
+                let Some(m) = self.meetings.get(&s(0)) else { return Err(t("This meeting could not be found.")) };
+                let (autosave, meetings) = (self.autosave.clone(), self.meetings.clone());
+                // Apart, because it can wait for the user's answer to macOS.
+                let fate = tauri::async_runtime::spawn_blocking(move || autosave.fate_of(&m, &meetings)).await.map_err(|e| e.to_string())??;
+                Ok(json!({ "goes": fate.goes(), "stays": fate.stays }))
+            }
+            "meetings:delete" => Ok(json!(self.delete_meeting(&s(0)).await?)),
+            "meetings:delete-recording" => {
+                let what = match s(1).as_str() {
+                    "picture" => What::Picture,
+                    "all" => What::All,
+                    other => return Err(format!("Invalid part of a recording: {other}")),
+                };
+                self.recordings.delete(&s(0), what).await?;
+                ok
+            }
+            "recordings:size" => Ok(json!(self.recordings.bytes())),
+            "recordings:delete-all" => Ok(json!(self.recordings.delete_all().await?)),
             "meetings:report" => {
                 if self.meetings.read(|all| all.iter().any(|m| m.id == s(0) && m.is_practice())) {
                     self.practice.write_feedback(&s(0))?;

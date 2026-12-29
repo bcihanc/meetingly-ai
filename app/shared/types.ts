@@ -500,8 +500,7 @@ export interface SessionState {
 
 /** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
 export interface Notices {
-  /** Meetings or settings could not be saved, which is tried again every minute. Or the sound of the meeting has
-   * stopped before its end. */
+  /** Meetings or settings could not be saved. Tried again every minute. */
   storage?: string
   /** The same for a meeting's text file: the meeting itself is saved. */
   textFile?: string
@@ -512,6 +511,9 @@ export interface Notices {
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. After
    * app:notice-seen the next one shows when something else is the matter. */
   sound?: string
+  /** The sound of the meeting is no longer being recorded, and its transcript goes on. Until the meeting is over, or
+   * app:notice-seen. */
+  recording?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
   model?: string
   /** The same for the model that tells the people on the other side apart. */
@@ -662,6 +664,8 @@ export interface Meeting {
   kind?: "practice"
   /** What the practice was about, for writing its feedback again. */
   practice?: { who: string; topic: string; useDocuments: boolean }
+  /** Its text file, and the SHA-256 of what was written there. Rust app only. */
+  textFile?: { path: string; print: string }
   createdAt: number
   updatedAt: number
 }
@@ -691,8 +695,31 @@ export interface MeetingView extends MeetingItem {
   reportError: string | null
   /** The app ended while it was going on, so its end can be missing. */
   unfinished: boolean
-  /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
-  lines: { n: number; label: string; text: string; at: number }[]
+  /** The files of its recording; `bytes` is the size of both. Null when there is none. */
+  recording: { sound: boolean; video: boolean; bytes: number } | null
+  lines: MeetingLine[]
+}
+
+/** What deleting a meeting does to its text file. */
+export interface TextFate {
+  goes: boolean
+  /** For the user, when one stays or nobody knows. It is true before the deletion, and after it. */
+  stays: string | null
+}
+
+/** One line of an opened meeting's transcript. */
+export interface MeetingLine {
+  /** Its place in the list. Lines can be put together in another way later. */
+  n: number
+  /** The places of its first and its last segment in the stored transcript, which never change. Null in old meetings. */
+  seg: number | null
+  lastSeg: number | null
+  /** "You", "Them", "Speaker 2" or empty. */
+  label: string
+  text: string
+  at: number
+  /** Where it begins in the recording, in ms. Null when nobody knows. */
+  from: number | null
 }
 
 /** What the model says about a practice, in the answer language. Only `better` is in the language that was spoken. */

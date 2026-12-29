@@ -6,8 +6,10 @@
 //! the archive has at the next start.
 //! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
 //! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`) and where
-//! the packed `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
+//! its `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
 //! on this computer.
+//! IGPT_SMOKE=play instead opens each stored meeting that has a sound, and prints SMOKE_PLAY {json} with what the page can do
+//! with it (see `play`). Nothing is heard.
 
 use crate::app::App;
 use crate::archive;
@@ -96,6 +98,68 @@ fn shots(app: Arc<App>) {
     });
 }
 
+/// What the page does with the sound of the opened meeting, always muted. In seconds: its `length`, where a jump to nine
+/// tenths of it `lands`, how far it `runs` in one second, and the place `at` which it is after a click on a `line` of the
+/// transcript. Or the `error` alone, when the page cannot load it. While the screen is locked, the page is "hidden" and no
+/// sound runs: `runs` is 0 then.
+const PLAY: &str = r#"
+window.smokePlay = null;
+(async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const until = async (found) => {
+    for (let i = 0; i < 200; i++) {
+      if (found()) return found();
+      await wait(50);
+    }
+  };
+  const sound = await until(() => [...document.querySelectorAll("audio")].find((a) => a.src.includes(ID)));
+  // As a text: a number that JSON does not have would end the app.
+  const tell = (out) => (window.smokePlay = JSON.stringify({ page: document.visibilityState, ...out }));
+  if (!sound) return tell({ error: "no such sound" });
+  sound.muted = true;
+  await until(() => sound.readyState || sound.error);
+  if (!sound.readyState) return tell({ error: sound.error?.code ?? "not loaded" });
+  const out = { length: sound.duration };
+  sound.currentTime = sound.duration * 0.9;
+  await until(() => !sound.seeking && sound.readyState >= 2);
+  out.lands = sound.currentTime;
+  out.refused = await sound.play().then(() => undefined, String);
+  await wait(1000);
+  out.runs = sound.currentTime - out.lands;
+  sound.pause();
+  const lines = document.querySelectorAll("[data-line][tabindex]");
+  const line = lines[Math.floor(lines.length / 2)];
+  line?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+  await wait(1500);
+  sound.pause();
+  Object.assign(out, { lines: lines.length, line: line?.dataset.line, at: sound.currentTime, heard: document.querySelector("[aria-current]")?.dataset.line });
+  tell(out);
+})();
+"#;
+
+/// Whether the page loads the sounds of the profile's stored meetings, knows their length and can jump in them.
+fn play(app: Arc<App>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for id in app.meetings.list().into_iter().map(|m| m.id).filter(|id| app.recordings.files(id).sound.is_some()) {
+            app.show_meeting(id.clone());
+            let Some(page) = app.windows.get("chat") else { break };
+            let _ = page.eval(PLAY.replace("ID", &json!(id).to_string()));
+            let result = Arc::new(Mutex::new(String::new()));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !result.lock().unwrap().contains('{') && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let result = result.clone();
+                let _ = page.eval_with_callback("window.smokePlay", move |value| *result.lock().unwrap() = value);
+            }
+            let page = serde_json::from_str::<String>(&result.lock().unwrap()).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let bytes = app.recordings.of(&id).map(|r| r.bytes);
+            println!("SMOKE_PLAY {}", json!({ "id": id, "bytes": bytes, "page": page }));
+        }
+        app.quit();
+    });
+}
+
 /// Finish while somebody is still speaking. The stored meeting as the Meetings tab gets it, with its report when one
 /// is made.
 async fn finish_meeting(app: &App, report: &mut Value) -> Value {
@@ -103,8 +167,13 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
     let saved = app.session.finish().await;
     report["finishMs"] = json!(t0.elapsed().as_millis() as u64);
     let Some(saved) = saved else { return Value::Null };
-    let _ = app.recordings.pack(&saved.id).await;
-    report["sound"] = json!(app.recordings.files(&saved.id).sound);
+    // The app packs it by itself. When it does not, the report names the unpacked one.
+    let sound = || app.recordings.files(&saved.id).sound;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sound().is_some_and(|file| file.extension().is_some_and(|kind| kind == "wav")) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    report["sound"] = json!(sound());
     let settings = app.settings.get();
     let gets_report = if saved.is_local_only() { settings.private_model.is_some() } else { ai_ready(&settings) };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -120,6 +189,9 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
 pub fn start(app: Arc<App>) {
     if std::env::var("IGPT_SMOKE").as_deref() == Ok("shots") {
         return shots(app);
+    }
+    if std::env::var("IGPT_SMOKE").as_deref() == Ok("play") {
+        return play(app);
     }
     tauri::async_runtime::spawn(async move {
         let started = Instant::now();

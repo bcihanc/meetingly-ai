@@ -1,0 +1,106 @@
+import { describe, expect, it } from "vitest"
+import type { MeetingLine, MeetingView, TextFate } from "../shared/types"
+import { deletions } from "../src/lib/deletion"
+import { clock, lineOf, playable, playedLine, recordingAddress } from "../src/lib/player"
+
+/** Lines that begin at these places in the recording, in ms. */
+const beginning = (...from: (number | null)[]): MeetingLine[] =>
+  from.map((from, n) => ({ n, seg: n, lastSeg: n, label: "Them", text: `t${n}`, at: 0, from }))
+
+describe("playedLine", () => {
+  it("is the last line that has begun", () => {
+    const lines = beginning(1000, 4000, 9000)
+    expect([1, 3.9, 4, 8, 9, 500].map((seconds) => playedLine(lines, seconds))).toEqual([0, 0, 1, 1, 2, 2])
+  })
+  it("is none before the first one", () => {
+    expect(playedLine(beginning(1000, 4000), 0.5)).toBeNull()
+    expect(playedLine([], 5)).toBeNull()
+  })
+  it("leaves out lines whose place nobody knows", () => {
+    expect(playedLine(beginning(1000, null, 9000), 5)).toBe(0)
+    expect(playedLine(beginning(null, null), 5)).toBeNull()
+  })
+  it("goes by the places and not by the order: when both speak, the one who began first can be written last", () => {
+    expect([1, 3, 6].map((seconds) => playedLine(beginning(2000, 500, 5000), seconds))).toEqual([1, 0, 2])
+  })
+  it("is the line that was jumped to, although a player lands a little before the place", () => {
+    expect(playedLine(beginning(1000, 4123), 4.0929)).toBe(1)
+  })
+  it("is the first of two lines that begin together, because its words come first", () => {
+    expect(playedLine(beginning(1000, 1000, 5000), 2)).toBe(0)
+  })
+})
+
+describe("lineOf", () => {
+  it("finds the line that a segment is in, whatever the lines are put together from", () => {
+    const lines = [
+      { ...beginning(0)[0], seg: 0, lastSeg: 2 },
+      { ...beginning(0)[0], n: 1, seg: 3, lastSeg: 3 },
+      // A long segment is in two lines, and begins in the first.
+      { ...beginning(0)[0], n: 2, seg: 3, lastSeg: 5 }
+    ]
+    expect([0, 1, 2, 3, 4, 5, 6].map((seg) => lineOf(lines, seg))).toEqual([0, 0, 0, 1, 2, 2, null])
+    expect(lineOf([{ ...lines[0], seg: null, lastSeg: null }], 0)).toBeNull()
+  })
+})
+
+describe("playable", () => {
+  it("is a line with a place that the sound still has", () => {
+    const [early, late, old] = beginning(1000, 60_000, null)
+    expect([early, late, old].map((line) => playable(line, 30))).toEqual([true, false, false])
+    // Nobody knows yet how long the sound is.
+    expect([early, late, old].map((line) => playable(line, null))).toEqual([true, true, false])
+  })
+})
+
+describe("recordingAddress", () => {
+  it("says how large the recording is, so that a packed sound is not played with the places of the old one", () => {
+    expect(recordingAddress("meeting_1_a", "sound", 5000)).toBe("recording://localhost/meeting_1_a/sound?bytes=5000")
+  })
+})
+
+describe("clock", () => {
+  it("always has minutes, and hours only when there are any", () => {
+    expect([0, 5.9, 65, 600, 3725].map(clock)).toEqual(["0:00", "0:05", "1:05", "10:00", "1:02:05"])
+  })
+})
+
+const meeting = (more: Partial<MeetingView> = {}): MeetingView => ({
+  id: "m", title: "Weekly", startTime: 0, duration: 0, status: "completed", hasReport: false, localOnly: false, kind: null,
+  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, lines: [], ...more
+})
+const both = { sound: true, video: true, bytes: 1_200_000_000 }
+const choices = (more: Partial<MeetingView>, answers = false) => deletions(meeting(more), answers, null).map(({ what, label }) => [what, label])
+const goes: TextFate = { goes: true, stays: null }
+const question = (what: string, more: Partial<MeetingView>, textFile: TextFate | null = goes, answers = false) =>
+  deletions(meeting(more), answers, textFile).find((d) => d.what === what)!.question
+
+describe("deletions", () => {
+  it("offers only what is there", () => {
+    expect(choices({ recording: both })).toEqual([["picture", "Picture only"], ["all", "Sound and picture"], ["meeting", "Whole meeting"]])
+    expect(choices({ recording: { ...both, video: false } })).toEqual([["all", "Sound only"], ["meeting", "Whole meeting"]])
+    expect(choices({ recording: { ...both, sound: false } })).toEqual([["picture", "Picture only"], ["meeting", "Whole meeting"]])
+    expect(choices({})).toEqual([["meeting", "Whole meeting"]])
+  })
+  it("names everything that goes, and what stays", () => {
+    expect(question("picture", { recording: both })).toBe("The picture of this meeting will be deleted. Everything else stays. This cannot be undone.")
+    expect(question("all", { recording: both })).toBe("The sound and the picture of this meeting will be deleted (1.2 GB). Everything else stays. This cannot be undone.")
+    expect(question("all", { recording: { ...both, video: false, bytes: 21_600_000 } })).toContain("The sound of this meeting will be deleted (21.6 MB).")
+    const whole = question("meeting", { recording: both, hasReport: true })
+    expect(whole).toBe("This meeting will be deleted, with its transcript and its report. Its recording goes too (1.2 GB). So does its text file. This cannot be undone.")
+  })
+  it("says of the text file what the app has found out, and nothing when there is none", () => {
+    expect(question("meeting", {})).toBe("This meeting will be deleted, with its transcript. Its text file goes too. This cannot be undone.")
+    const stays = "Its text file stays: Weekly.txt"
+    expect(question("meeting", {}, { goes: false, stays })).toBe(`This meeting will be deleted, with its transcript.\n${stays}\nThis cannot be undone.`)
+    // Its own goes, and there is another one of which nobody can tell.
+    expect(question("meeting", {}, { goes: true, stays })).toBe(`This meeting will be deleted, with its transcript. Its text file goes too.\n${stays}\nThis cannot be undone.`)
+    const practice = (hasReport: boolean) => question("meeting", { kind: "practice", hasReport }, { goes: false, stays: null })
+    expect(practice(true)).toBe("This practice will be deleted, with its transcript and its feedback. This cannot be undone.")
+    expect(practice(false)).toBe("This practice will be deleted, with its transcript. This cannot be undone.")
+  })
+  it("says that a conversation about the meetings goes too", () => {
+    expect(question("meeting", {}, goes, true)).toContain("The earlier answers will be deleted.")
+    expect(question("all", { recording: both }, goes, true)).not.toContain("answers")
+  })
+})

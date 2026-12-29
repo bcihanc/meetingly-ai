@@ -1,7 +1,7 @@
 //! What the Meetings tab shows of the stored meetings: the list, one meeting in numbered lines, and search.
 //! No state and no I/O. The full transcript leaves only through `view`, one meeting at a time.
 
-use crate::meetings::Meeting;
+use crate::meetings::{Meeting, Segment};
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
 use crate::session::segment_label;
@@ -16,14 +16,21 @@ const SNIPPET_CHARS: usize = 160;
 const SNIPPET_LEAD: usize = 60;
 
 /// One line of a transcript. `n` is its place in the list: search results and citations point to it.
-#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Line {
     pub n: usize,
+    /// The places of its first and its last segment in `Meeting::transcript`. Lines can be put together in another way
+    /// later, and these stay, so whatever is kept about a line points to them. None in a meeting without segments.
+    pub seg: Option<usize>,
+    pub last_seg: Option<usize>,
     /// "You", "Them", "Speaker 2" or empty; the page translates it.
     pub label: String,
     pub text: String,
     /// When it was said, in ms since 1970 (the meeting's start when the record does not say).
     pub at: f64,
+    /// Where it begins in the recording, in ms: the beginning of its first segment that has one.
+    pub from: Option<f64>,
 }
 
 /// The text cut into stretches of at most LINE_CHARS characters, at a space where there is one.
@@ -53,45 +60,49 @@ pub(crate) fn labelled(line: &str) -> (&str, &str) {
     }
 }
 
+/// Where a piece of this segment begins in the recording, when `before` characters of it come first. Between its ends
+/// that is an estimate, as if every character took the same time.
+fn begins(segment: &Segment, before: usize) -> Option<f64> {
+    match (segment.from, segment.to) {
+        (Some(from), Some(to)) if before > 0 => Some(from + (to - from) * before as f64 / segment.text.chars().count() as f64),
+        (from, _) => from,
+    }
+}
+
 /// The transcript in numbered lines. The same record always gives the same lines.
 pub fn lines(m: &Meeting) -> Vec<Line> {
     let mut out: Vec<Line> = vec![];
-    let mut push = |label: &str, text: &str, at: f64| out.push(Line { n: out.len(), label: label.into(), text: text.into(), at });
     if m.transcript.is_empty() {
         for line in m.full_transcript_text.lines() {
             let (label, text) = labelled(line);
-            for piece in pieces(text) {
-                push(label, piece, m.start_time);
-            }
+            out.extend(pieces(text).map(|piece| Line { label: label.into(), text: piece.into(), at: m.start_time, ..Default::default() }));
         }
-        return out;
     }
     let named = m.transcript.iter().any(|s| s.channel.is_some() || s.speaker.is_some());
-    // The line being filled, and its length in characters.
-    let mut open: Option<(String, String, f64)> = None;
+    // Of the last line, in characters.
     let mut length = 0;
-    for segment in &m.transcript {
+    for (seg, segment) in m.transcript.iter().enumerate() {
         let label = if named { segment_label(segment).unwrap_or_else(|| "Unknown".into()) } else { String::new() };
+        let mut before = 0;
         for piece in pieces(&segment.text) {
-            let chars = piece.chars().count();
-            match &mut open {
-                Some((current, text, _)) if *current == label && length + 1 + chars <= LINE_CHARS => {
-                    text.push(' ');
-                    text.push_str(piece);
+            let (chars, from) = (piece.chars().count(), begins(segment, before));
+            before += chars;
+            match out.last_mut() {
+                Some(line) if line.label == label && length + 1 + chars <= LINE_CHARS => {
+                    line.text.push(' ');
+                    line.text.push_str(piece);
+                    line.last_seg = Some(seg);
+                    line.from = line.from.or(from);
                     length += 1 + chars;
                 }
                 _ => {
-                    if let Some((label, text, at)) = open.replace((label.clone(), piece.into(), segment.timestamp)) {
-                        push(&label, &text, at);
-                    }
+                    out.push(Line { seg: Some(seg), last_seg: Some(seg), label: label.clone(), text: piece.into(), at: segment.timestamp, from, ..Default::default() });
                     length = chars;
                 }
             }
         }
     }
-    if let Some((label, text, at)) = open {
-        push(&label, &text, at);
-    }
+    out.iter_mut().enumerate().for_each(|(n, line)| line.n = n);
     out
 }
 
@@ -177,6 +188,7 @@ pub fn view(m: &Meeting) -> Value {
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["unfinished"] = json!(m.unfinished == Some(true));
+    out["recording"] = Value::Null; // whoever knows the files fills it in (app.rs)
     out["lines"] = json!(lines(m));
     out
 }
@@ -288,7 +300,6 @@ pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meetings::Segment;
     use serde_json::json;
 
     fn said(channel: &str, text: &str, at: f64) -> Segment {
@@ -323,6 +334,37 @@ mod tests {
         assert_eq!(all.iter().map(|l| (l.n, l.label.as_str(), l.at)).collect::<Vec<_>>(), [(0, "Them", 1.0), (1, "You", 3.0), (2, "You", 4.0), (3, "Them", 5.0)]);
         assert_eq!(all[0].text, "Hello there");
         assert_eq!(all, lines(&m));
+    }
+
+    #[test]
+    fn a_line_says_which_segments_it_is_and_where_in_the_recording_it_begins() {
+        let heard = |channel: &str, text: &str, from: Option<f64>| Segment { from, to: from.map(|from| from + 1000.0), ..said(channel, text, 1.0) };
+        let places = |m: &Meeting| lines(m).iter().map(|l| (l.seg, l.last_seg, l.from)).collect::<Vec<_>>();
+        let mut m = meeting("a", 0.0, vec![heard("them", "Hello", None), heard("them", "there", Some(2000.0)), heard("them", "all", Some(4000.0)), heard("you", "Hi", Some(5500.0)), heard("them", "Bye", None)]);
+        // The engine did not tell where the first one was, so the line begins with the next one that has a place.
+        assert_eq!(places(&m), [(Some(0), Some(2), Some(2000.0)), (Some(3), Some(3), Some(5500.0)), (Some(4), Some(4), None)]);
+        // Nothing was heard in an empty segment, but it has its place.
+        m.transcript[1].text = " ".into();
+        assert_eq!(places(&m)[0], (Some(0), Some(2), Some(4000.0)));
+        assert_eq!(view(&m)["lines"][1], json!({ "n": 1, "seg": 3, "lastSeg": 3, "label": "You", "text": "Hi", "at": 1.0, "from": 5500.0 }));
+        assert_eq!(places(&imported("Them: hi")), [(None, None, None)]);
+    }
+
+    #[test]
+    fn the_rest_of_a_long_segment_begins_where_its_words_are() {
+        // 700 characters in 28 seconds: the second line has the last 301 of them and the next segment.
+        let long = Segment { from: Some(10_000.0), to: Some(38_000.0), ..said("them", &words(140), 1.0) };
+        let m = meeting("a", 0.0, vec![long, Segment { from: Some(39_000.0), ..said("them", "Right", 2.0) }]);
+        let all = lines(&m);
+        assert_eq!(all.iter().map(|l| (l.seg, l.last_seg)).collect::<Vec<_>>(), [(Some(0), Some(0)), (Some(0), Some(1))]);
+        assert_eq!(all[0].from, Some(10_000.0));
+        assert!((all[1].from.unwrap() - 26_000.0).abs() < 200.0, "{:?}", all[1].from);
+    }
+
+    #[test]
+    fn the_page_does_not_hear_where_the_text_file_is() {
+        let known = Some(crate::meetings::TextFile { path: "/x/a.txt".into(), print: "0".into() });
+        assert!(!view(&Meeting { text_file: known, ..meeting("a", 1.0, vec![]) }).to_string().contains("/x/a.txt"));
     }
 
     #[test]
@@ -499,7 +541,7 @@ mod tests {
         assert_eq!(item(&old), json!({ "id": "x", "title": "", "startTime": 0.0, "duration": 0.0, "status": "", "hasReport": false, "localOnly": false, "kind": null }));
         let v = view(&old);
         assert_eq!((v["summary"].clone(), v["reportError"].clone()), (Value::Null, Value::Null));
-        assert_eq!(v["lines"], json!([{ "n": 0, "label": "Them", "text": "hi", "at": 0.0 }]));
+        assert_eq!(v["lines"], json!([{ "n": 0, "seg": null, "lastSeg": null, "label": "Them", "text": "hi", "at": 0.0, "from": null }]));
         assert_eq!(find(&[old], "hi")[0]["line"], 0);
     }
 

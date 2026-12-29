@@ -58,7 +58,7 @@ const report: MeetingSummary = {
   followUpQuestions: [], topics: ["release"], generatedAt: 0, language: "en"
 }
 const view = (more: Partial<MeetingView> = {}): MeetingView => ({
-  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, lines: [], ...more
+  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, lines: [], ...more
 })
 
 describe("reportText", () => {
@@ -74,7 +74,7 @@ describe("reportText", () => {
 
 describe("transcriptText", () => {
   it("writes one plain line each, with the speaker where the meeting has one", () => {
-    const lines = ["You", "Speaker 2", "Unknown", ""].map((label, n) => ({ n, label, text: `t${n}`, at: 0 }))
+    const lines = ["You", "Speaker 2", "Unknown", ""].map((label, n) => ({ n, seg: n, lastSeg: n, label, text: `t${n}`, at: 0, from: null }))
     expect(transcriptText(view({ lines }))).toBe("You: t0\nSpeaker 2: t1\nUnknown: t2\nt3")
   })
 })

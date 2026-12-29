@@ -21,6 +21,12 @@ export function percent(share: number): string {
   return share.toLocaleString(getLocale(), { style: "percent" })
 }
 
+/** "21.6 MB", "1,2 GB", as the Finder counts them. What is there is never 0. */
+export function formatSize(bytes: number): string {
+  const [size, unit] = bytes >= 1e9 ? [bytes / 1e9, "gigabyte"] : [Math.max(bytes / 1e6, bytes && 0.1), "megabyte"]
+  return size.toLocaleString(getLocale(), { style: "unit", unit, maximumFractionDigits: 1 })
+}
+
 /** 1:05, 12:30, 1:02:03 */
 export function formatDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000))

@@ -4,7 +4,7 @@
 use crate::disk::{self, JsonFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -25,6 +25,15 @@ pub struct Segment {
     pub from: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>,
+}
+
+/// The text file of a meeting (transcript_files.rs), so that it can be found again.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TextFile {
+    /// Its name is made from the title, so it never goes into the log.
+    pub path: String,
+    /// The SHA-256 of what was written. When the file has another one, somebody has changed it.
+    pub print: String,
 }
 
 /// What a practice was about, in the user's words. Its feedback can be written again from this and the transcript.
@@ -74,6 +83,9 @@ pub struct Meeting {
     /// The app ended while it was going on (unfinished.rs), so its end can be missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished: Option<bool>,
+    /// None when it has none, when it could not be written, and in meetings from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_file: Option<TextFile>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]
@@ -186,15 +198,28 @@ impl MeetingStore {
         self.read(|all| all.iter().find(|m| m.id == id).cloned())
     }
 
-    /// Whether there may be a meeting with this id. A record that cannot be read counts, and so does every id while a
-    /// damaged copy of the archive, or of just this meeting, lies in the folder: the user may still want it back.
-    pub fn may_have(&self, id: &str) -> bool {
-        let known = self.with_all(|archive| {
-            let unreadable = archive.unreadable.iter().any(|record| record["id"] == id);
-            unreadable || archive.file.is_in_the_way() || archive.meetings.iter().any(|m| m.id == id)
-        });
-        let (Some(dir), Some(name)) = (self.file.parent(), self.file.file_name()) else { return known };
-        known || disk::all_damaged(dir).iter().any(|damaged| damaged.starts_with(&*name.to_string_lossy()) || damaged.contains(id))
+    /// Whether the archive on the disk has this meeting, and not only the memory.
+    pub fn is_on_disk(&self, id: &str) -> bool {
+        self.with_all(|archive| archive.file.unsaved().is_none() && archive.meetings.iter().any(|m| m.id == id))
+    }
+
+    /// Whether the archive has this meeting, also as a record that this version cannot read.
+    pub fn knows(&self, id: &str) -> bool {
+        self.with_all(|archive| archive.meetings.iter().any(|m| m.id == id) || archive.unreadable.iter().any(|record| record["id"] == id))
+    }
+
+    /// The names of damaged archives that were set aside and can still have a meeting that began at this time. One that was
+    /// written last before that cannot.
+    pub fn damaged_with(&self, start_time: f64) -> Vec<String> {
+        let (Some(dir), Some(name)) = (self.file.parent(), self.file.file_name()) else { return vec![] };
+        let written = |file: &Path| Some(std::fs::metadata(file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as f64);
+        let mut names: Vec<String> = disk::copies_set_aside(dir, &name.to_string_lossy())
+            .iter()
+            .filter(|file| written(file).is_none_or(|at| at >= start_time))
+            .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
     }
 
     /// `quiet` writes without bumping updatedAt and is ignored by sync (used by sync itself to avoid echo loops).
@@ -361,6 +386,21 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_archive_can_have_the_meetings_that_were_there_before_it() {
+        let dir = folder("damaged-with");
+        let file = dir.join("meetings.json");
+        let before = now_ms() - 60_000.0;
+        std::fs::write(&file, "[{").unwrap();
+        std::fs::write(dir.join("documents.json.damaged-2026-12-28-101500"), "[{").unwrap();
+        let store = MeetingStore::new(file);
+        let name = store.take_set_aside().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        disk::damaged_seen(&dir).unwrap();
+        assert_eq!(store.damaged_with(before), [name], "also when the user has closed the line about it");
+        assert_eq!(store.damaged_with(now_ms() + 60_000.0), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn records_that_this_version_cannot_read_stay_as_they_are() {
         let dir = folder("records");
         let file = dir.join("meetings.json");
@@ -368,33 +408,12 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&[&[serde_json::json!({ "id": "a", "startTime": 1 })][..], &odd].concat()).unwrap()).unwrap();
         for id in ["b", "c"] {
             let store = MeetingStore::new(file.clone());
+            assert_eq!(["a", "x", "y", "z"].map(|id| store.knows(id)), [true, true, true, false], "it knows them all the same");
             store.save(Meeting { id: id.into(), ..Default::default() }, false);
             store.delete(id);
         }
         let kept = records(&file);
         assert_eq!((kept.len(), &kept[1..]), (4, &odd[..]));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_meeting_that_cannot_be_read_may_still_be_there() {
-        // Whoever cleans up behind the archive, such as recordings.rs, would else delete what belongs to it.
-        let dir = folder("may-have");
-        let file = dir.join("meetings.json");
-        let asked = || ["meeting_1", "meeting_2", "meeting_3"].map(|id| MeetingStore::new(file.clone()).may_have(id));
-        assert_eq!(asked(), [false; 3]);
-        std::fs::write(&file, r#"[{"id":"meeting_1"},{"id":"meeting_2","duration":null}]"#).unwrap();
-        assert_eq!(asked(), [true, true, false]);
-        std::fs::write(dir.join("unfinished-meeting_3.json.damaged-2026-12-29-101500"), "{").unwrap();
-        assert_eq!(asked(), [true; 3]);
-        std::fs::remove_file(dir.join("unfinished-meeting_3.json.damaged-2026-12-29-101500")).unwrap();
-
-        // The whole archive: at this start, and at every later one while the damaged file is there, seen or not.
-        std::fs::write(&file, "[{").unwrap();
-        assert_eq!(asked(), [true; 3]);
-        disk::damaged_seen(&dir).unwrap();
-        MeetingStore::new(file.clone()).save(Meeting { id: "new".into(), ..Default::default() }, false);
-        assert_eq!(asked(), [true; 3]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -409,7 +428,6 @@ mod tests {
         rights(0o500);
         let store = MeetingStore::new(file.clone());
         store.save(Meeting { id: "new".into(), ..Default::default() }, false);
-        assert!(store.may_have("one of the file"));
         let (unsaved, still) = (store.unsaved(), std::fs::read(&file).unwrap());
         rights(0o700);
         assert_eq!((unsaved.as_deref(), still.as_slice()), (Some("The system refused access."), &b"[{"[..]));
@@ -432,11 +450,13 @@ mod tests {
         store.update("a", false, |m| m.title = "changed".into());
         assert!(store.unsaved().is_some());
         assert_eq!((store.list().len(), records(&file).len()), (2, 1), "the good copy is untouched");
+        assert!(!store.is_on_disk("b"));
         store.retry();
         assert!(store.unsaved().is_some());
         std::fs::remove_dir(&in_the_way).unwrap();
         store.retry();
         assert_eq!((store.unsaved(), MeetingStore::new(file).list()), (None, store.list()));
+        assert!(store.is_on_disk("b") && !store.is_on_disk("c"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

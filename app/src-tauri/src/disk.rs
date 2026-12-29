@@ -152,11 +152,6 @@ impl JsonFile {
         })
     }
 
-    /// The file is there and could be neither read nor set aside.
-    pub fn is_in_the_way(&self) -> bool {
-        self.in_the_way
-    }
-
     /// Why the disk does not have the newest state. None when it has.
     pub fn unsaved(&self) -> Option<String> {
         self.unsaved.clone()
@@ -201,7 +196,7 @@ const DAMAGED: &str = ".damaged-";
 const SEEN: &str = "damaged-seen.json";
 
 /// The names of all files that were set aside in this folder.
-pub fn all_damaged(dir: &Path) -> Vec<String> {
+fn all_damaged(dir: &Path) -> Vec<String> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     files.map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.contains(DAMAGED)).collect()
 }
@@ -211,6 +206,12 @@ pub fn damaged(dir: &Path, begins: &str) -> Option<PathBuf> {
     let seen: Vec<String> = read_json(&dir.join(SEEN)).ok().flatten().unwrap_or_default();
     let unseen = all_damaged(dir).into_iter().filter(|name| name.starts_with(begins) && !seen.contains(name));
     unseen.max_by_key(|name| name.split(DAMAGED).last().map(String::from)).map(|name| dir.join(name))
+}
+
+/// The files of this name that were set aside here, also when the user has closed the line about them.
+pub fn copies_set_aside(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let begins = format!("{name}{DAMAGED}");
+    all_damaged(dir).into_iter().filter(|aside| aside.starts_with(&begins)).map(|aside| dir.join(aside)).collect()
 }
 
 /// The user has closed the line about them.

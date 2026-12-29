@@ -42,6 +42,7 @@ import { CallSettings } from "./panel/CallSettings"
 import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
+import { RecordingSettings } from "./panel/RecordingSettings"
 import { SettingRow } from "./panel/SettingRow"
 import { ShortcutList } from "./panel/Shortcuts"
 
@@ -174,7 +175,7 @@ export function PanelWindow() {
                 status={session.status}
                 connected={session.connected}
                 source={session.audioSource}
-                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.model ?? notices.people ?? null}
+                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.recording ?? notices.model ?? notices.people ?? null}
                 lines={transcript.lines}
                 interim={transcript.interim}
                 onSource={(s) => void update({ audioSource: s })}
@@ -697,6 +698,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
             <Toggle checked={settings.keepRecordings} onChange={(on) => void update({ keepRecordings: on })} label={t("Keep recordings of meetings")} />
           </SettingRow>
         )}
+        {features.includes("recordings") && <RecordingSettings />}
         <PrivateModelRow current={settings.privateModel} />
         {features.includes("calls") && <CallSettings settings={settings} update={update} />}
         {features.includes("calendar") && <CalendarSettings reminds={settings.remindEvents} onReminds={(on) => void update({ remindEvents: on })} />}
