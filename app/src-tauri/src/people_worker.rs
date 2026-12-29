@@ -36,8 +36,9 @@ const SAMPLES_PER_MS: usize = 16;
 /// is repeated instead (docs/turkish-speakers.md).
 const SHORTEST: usize = 10_000 * SAMPLES_PER_MS;
 /// The other side's channel is exactly zero while nobody speaks there, and the model then hears people who do not exist.
-/// Evenly spread up to this it is a noise of -65 dBFS. 10 dB more or less do as well (docs/turkish-speakers.md).
-const NOISE: f32 = 0.000974;
+/// Evenly spread up to this it is a noise of -75 dBFS. A louder one mends that as well, but covers somebody who speaks
+/// quietly (docs/turkish-speakers.md).
+const NOISE: f32 = 0.000308;
 const REST_AFTER: Duration = Duration::from_secs(60);
 /// In seconds. The model has a bundle of its own for sounds up to 30, 45, 60, 90 and 120 s, and longer ones need another
 /// file. A sentence takes the first, a meeting can take any.
@@ -526,7 +527,7 @@ mod tests {
             assert_eq!(ear.print(silent).await.unwrap(), print);
         }
         let noise = ear.print(vec![0.0; 12_000 * 16]).await.unwrap()[6];
-        assert!(noise < 0.002, "{noise} is not quiet");
+        assert!(noise < 0.0005, "{noise} would cover somebody who speaks quietly");
     }
 
     #[tokio::test]
