@@ -34,6 +34,19 @@ fn a_mark_leaves_the_text_and_names_its_lines() {
         ("Bütçe onaylandı (12. ve 13. satırlar)", vec![12, 13]),
         ("Bütçe onaylandı (line 12)", vec![12]),
         ("Bütçe onaylandı, [12]", vec![12]),
+        // The word that joins two marks goes with them.
+        ("Bütçe onaylandı [12] ve [14].", vec![12, 14]),
+        ("Bütçe onaylandı [12] ile [14]", vec![12, 14]),
+        ("Bütçe onaylandı [12], [13] ve [14]", vec![12, 13, 14]),
+        ("Bütçe onaylandı [12], and [14]", vec![12, 14]),
+        ("Bütçe onaylandı [12] & [14]", vec![12, 14]),
+        ("[12] ve [14] Bütçe onaylandı", vec![12, 14]),
+        ("Bütçe onaylandı (satır 12) ve (satır 14)", vec![12, 14]),
+        ("Bütçe onaylandı [Satır 12, Satır 15]", vec![12, 15]),
+        ("Bütçe onaylandı [satır 12 ve satır 15]", vec![12, 15]),
+        ("Bütçe onaylandı `[12]`", vec![12]),
+        ("Bütçe onaylandı `[12][13]`.", vec![12, 13]),
+        ("**Bütçe onaylandı** **[12]** ve `[13]`", vec![12, 13]),
         // Where the model was not asked to put them.
         ("[12] Bütçe onaylandı", vec![12]),
         ("[12]: Bütçe onaylandı", vec![12]),
@@ -41,10 +54,36 @@ fn a_mark_leaves_the_text_and_names_its_lines() {
         ("Bütçe [12] onaylandı [40]", vec![12, 40]),
     ] {
         let (left, numbers) = taken(text);
-        assert_eq!((left.trim_end_matches('.'), numbers), ("Bütçe onaylandı", cited), "{text}");
+        assert_eq!((left.replace("**", "").trim_end_matches('.'), numbers), ("Bütçe onaylandı", cited), "{text}");
     }
-    assert_eq!(taken("Bütçe onaylandı. Kaynak: [12]"), ("Bütçe onaylandı.".into(), vec![12]));
+    assert_eq!(taken("Bütçe [12] ve sunucu [14] onaylandı"), ("Bütçe ve sunucu onaylandı".into(), vec![12, 14]));
+    assert_eq!(taken("Hedef [2027], [12]"), ("Hedef [2027]".into(), vec![12]), "a year is part of the text");
     assert_eq!(taken("[12] -5 derecede denenecek"), ("-5 derecede denenecek".into(), vec![12]));
+}
+
+#[test]
+fn a_word_before_a_mark_goes_only_when_it_says_no_more_than_the_mark() {
+    for text in ["Bütçe onaylandı. Kaynak: [12]", "Bütçe onaylandı. Kaynaklar: [12], [13]", "Bütçe onaylandı. Bkz. [12]", "Bütçe onaylandı. (Kaynak: [12])", "Bütçe onaylandı bkz. [12].", "Satır: [12] Bütçe onaylandı.", "Bütçe onaylandı. See [12]"] {
+        assert_eq!(taken(text).0, "Bütçe onaylandı.", "{text}");
+    }
+    for (text, left) in [("Enerji kaynakları: [12]", "Enerji kaynakları"), ("Deadlines: [12]", "Deadlines"), ("Eksik olan: para, kaynak [12]", "Eksik olan: para, kaynak"), ("Headline: [12]", "Headline")] {
+        assert_eq!(taken(text), (left.into(), vec![12]), "{text}");
+    }
+}
+
+#[test]
+fn a_line_in_round_brackets_is_a_mark_only_at_an_end_and_without_a_real_one() {
+    for (text, left, cited) in [
+        ("Excel’de (satır 40) düzeltilecek [12]", "Excel’de (satır 40) düzeltilecek", vec![12]),
+        ("Excel’de (satır 40) düzeltilecek", "Excel’de (satır 40) düzeltilecek", vec![]),
+        ("Tablo düzeltilecek (satır 40) [12]", "Tablo düzeltilecek (satır 40)", vec![12]),
+        ("Hedef [2027], tablo düzeltilecek (satır 40)", "Hedef [2027], tablo düzeltilecek", vec![40]),
+        ("(satır 5) Tatil planı", "Tatil planı", vec![5]),
+        ("Bütçe onaylandı (satır 12). Sunucu taşınacak (satır 15).", "Bütçe onaylandı. Sunucu taşınacak.", vec![12, 15]),
+        ("**Bütçe onaylandı (satır 12)**", "**Bütçe onaylandı**", vec![12]),
+    ] {
+        assert_eq!(taken(text), (left.into(), cited), "{text}");
+    }
 }
 
 #[test]
@@ -102,8 +141,14 @@ fn the_transcript_has_a_number_before_each_line_and_no_other_marks() {
 
 #[test]
 fn notes_keep_the_numbers_of_their_own_part_only() {
-    let part = "[7] Ayşe: teklif\n[8] You: tamam";
-    assert_eq!(keep_known("Ayşe teklifi yollar [7]. Bütçe [12] belli değil [7, 12]. Plan [2027]", part, 200), "Ayşe teklifi yollar [7]. Bütçe belli değil [7, 12]. Plan [2027]");
+    let kept = |notes: &str| keep_known(notes, "[7] Ayşe: tabloda (satır 12) teklif\n[8] You: tamam\n[9] Ayşe: olur\n[10] You: peki", 200);
+    assert_eq!(kept("Ayşe teklifi yollar [7]. Bütçe [12] belli değil [7, 12]. Plan [2027]"), "Ayşe teklifi yollar [7]. Bütçe belli değil [7]. Plan [2027]");
+    for (note, left) in [
+        ("Teklif [7][12]", "Teklif [7]"), ("Teklif [12] ve [8].", "Teklif [8]."), ("Teklif [7] ile [12]", "Teklif [7]"), ("Teklif [7] ve [8]", "Teklif [7] ve [8]"), ("Teklif [8-90]", "Teklif [8-10]"), ("Teklif [7, 9, 240]", "Teklif [7, 9]"), ("Teklif [99] ve [100].", "Teklif."),
+        ("- Teklif (satır 7)\n- Tablo (satır 40) düzeltilir [8]", "- Teklif [7]\n- Tablo (satır 40) düzeltilir [8]"), ("Teklif. Kaynak: [99]", "Teklif. "),
+    ] {
+        assert_eq!(kept(note), left, "{note}");
+    }
 }
 
 const CALL: &[(&str, &str, f64, f64)] = &[

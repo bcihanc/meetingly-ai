@@ -77,37 +77,72 @@ pub fn same_texts(a: &Value, b: &Value) -> bool {
     SECTIONS.iter().all(|(section, _)| a[*section] == b[*section])
 }
 
-/// A mark as models write it: [12], [12][13], [12, 14-16], **[12]**, ([12]), 【12】, [satır 12], (line 12), (12. satır).
-/// "(12)" and "[Ek 3]" are none.
+/// What joins two marks: "[12] ve [13]".
+const JOINED: &str = r"\s*(?:,\s*(?:ve|and)|[,;、，&–—-]|ve|and|ile)\s*";
+/// A mark as models write it: [12], [12, 14-16], **[12]**, `[12]`, ([12]), 【12】, [satır 12]. The group `round` is one in round
+/// brackets alone: (line 12), (12. satır). "(12)" and "[Ek 3]" are none.
 static MARK: LazyLock<Regex> = LazyLock::new(|| {
-    let word = r"(?:sat[ıi]r\p{L}*|lines?|kaynak\p{L}*|sources?|bkz\.?|see)";
-    let number = r"[#L]?[0-9]{1,4}\.?";
-    let between = r"(?:\s*(?:[,;、，&–—-]|\.\.+|ve|and)\s*|\s+)";
-    let list = format!("{number}(?:{between}{number})*");
-    let square = format!(r"[\[【［]\s*(?:{word}\s*:?\s*)?{list}(?:\s*{word})?\s*[\]】］]");
-    let around = format!(r"[(（]\s*(?:{word}\s*:?\s*)?{square}(?:(?:[\s,;]|ve|and)*{square})*\s*[)）]");
-    let round = format!(r"[(（]\s*(?:{word}\s*:?\s*{list}|(?:{number}{between})*[0-9]{{1,4}}\.\s*sat[ıi]r\p{{L}}*)\s*[)）]");
-    Regex::new(&format!(r"(?i)[ \t]*(?:{word}:\s*)?(?:\*\*(?:{square})+\*\*|{around}|{square}|{round})")).unwrap()
+    let word = r"(?:(?:sat[ıi]r|kaynak)[a-zçğıöşü]*|lines?|sources?|bkz\.?|see)\s*:?\s*";
+    let number = format!(r"(?:{word})?[#L]?[0-9]{{1,4}}\.?");
+    let list = format!(r"{number}(?:(?:\s*(?:[,;、，&–—-]|\.\.+|ve|and|ile)\s*|\s+){number})*");
+    let square = format!(r"[\[【［]\s*{list}(?:\s*{word})?\s*[\]】］]");
+    let bare = format!(r"(?:[(（]\s*(?:{word})?{square}(?:(?:{JOINED}|\s*){square})*\s*[)）]|{square})");
+    let marked = format!(r"(?:\*\*|`+){bare}(?:(?:{JOINED}|\s*){bare})*(?:\*\*|`+)");
+    let round = format!(r"[(（]\s*(?:{word}{list}|(?:[0-9]{{1,4}}\.?(?:{JOINED}|\s+))*[0-9]{{1,4}}\.\s*sat[ıi]r[a-zçğıöşü]*)\s*[)）]");
+    Regex::new(&format!(r"(?i)[ \t]*(?:{marked}|{bare}|(?P<round>{round}(?:{JOINED}{round})*))")).unwrap()
 });
 
-/// Puts something else in the place of each mark: what `put` makes of the mark and of the lines that it names. Those can be
-/// none, when no line has its number.
-fn each_mark(text: &str, lines: usize, mut put: impl FnMut(&str, &[usize]) -> String) -> String {
+/// The numbers of the lines that a mark names, without those that no line has. None when it is no mark but a year.
+fn named(mark: &str, lines: usize) -> Option<Vec<usize>> {
     static NUMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)([0-9]+)\.?(?:\s*(?:[–—-]|\.\.+)\s*[#L]?([0-9]+))?").unwrap());
-    let replaced = MARK.replace_all(text, |mark: &Captures| {
-        let (mut written, mut named) = (vec![], vec![]);
-        for range in NUMBERS.captures_iter(&mark[0]) {
-            // Four digits at most.
-            let number = |digits: &str| digits.parse::<usize>().unwrap_or(0);
-            let first = number(&range[1]);
-            let last = range.get(2).map_or(first, |last| number(last.as_str()));
-            written.extend([first, last]);
-            named.extend(first.min(last).max(1)..=first.max(last).min(lines));
-        }
-        let is_text = named.is_empty() && written.iter().all(|n| YEARS.contains(n));
-        if is_text { mark[0].to_string() } else { put(&mark[0], &named) }
+    let (mut written, mut named) = (vec![], vec![]);
+    for range in NUMBERS.captures_iter(mark) {
+        // Four digits at most.
+        let number = |digits: &str| digits.parse::<usize>().unwrap_or(0);
+        let first = number(&range[1]);
+        let last = range.get(2).map_or(first, |last| number(last.as_str()));
+        written.extend([first, last]);
+        named.extend(first.min(last).max(1)..=first.max(last).min(lines));
+    }
+    (!named.is_empty() || !written.iter().all(|n| YEARS.contains(n))).then_some(named)
+}
+
+/// Puts something else in the place of each mark: what `put` makes of the mark and of the lines that it names. Those can be
+/// none, when no line has its number. "(satır 40)" can also be about the lines of a table, so it is a mark only at an end of
+/// what is said, and only where no real one is on the same line.
+fn each_mark(text: &str, lines: usize, mut put: impl FnMut(&str, &[usize]) -> String) -> String {
+    // "Kaynak: [12]", when these words say no more than the mark.
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?P<before>^[\s*•–—-]*|[.!?;…]\s+|\s[–—-]\s+)(?:(?:kaynak(?:lar)?|sat[ıi]r(?:lar)?|sources?|lines?)\s*:|(?:bkz\.?|see)\s*:?)$|\sbkz\.?:?$").unwrap()
     });
-    replaced.into_owned()
+    static JOINS: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i)^{JOINED}$")).unwrap());
+    let in_line = |line: &str| {
+        let is_round = |mark: &Captures| mark.name("round").is_some();
+        let has_real = || MARK.captures_iter(line).any(|mark| !is_round(&mark) && named(&mark[0], lines).is_some());
+        let at_an_end = |mark: Range<usize>| {
+            let says = |text: &str| text.contains(char::is_alphanumeric);
+            let (before, after) = (line[..mark.start].trim_end(), &line[mark.end..]);
+            !says(before) || before.ends_with(['.', '!', '?', '…']) || !says(after) || after.starts_with(['.', '!', '?', ';', '…'])
+        };
+        // `gone`: the mark before this one, and with it the word that joins the two.
+        let (mut out, mut end, mut gone) = (String::new(), 0, false);
+        for mark in MARK.captures_iter(line) {
+            let at = mark.get(0).unwrap().range();
+            let Some(named) = named(&mark[0], lines).filter(|_| !is_round(&mark) || (at_an_end(at.clone()) && !has_real())) else { continue };
+            let (between, instead) = (&line[end..at.start], put(&mark[0], &named));
+            if !(end > 0 && (gone || instead.is_empty()) && JOINS.is_match(between)) {
+                out += between;
+            }
+            gone = instead.is_empty();
+            if gone {
+                out = LABEL.replace(&out, "$before").into_owned();
+            }
+            out += &instead;
+            end = at.end;
+        }
+        out + &line[end..]
+    };
+    text.split_inclusive('\n').map(in_line).collect()
 }
 
 /// A text without its marks, and the numbers of the lines they name, out of so many.
@@ -127,7 +162,8 @@ pub fn take(text: &str, lines: usize) -> (String, Vec<usize>) {
     if marks == 0 { (text.to_string(), cited) } else { (LEFT.replace_all(&left, "").into_owned(), cited) }
 }
 
-/// The transcript as a request has it, each line with its number, from 1. Nothing that was said can pass for such a number.
+/// The transcript as a request has it, each line with its number, from 1. What was said in square brackets gets round ones, so
+/// that only the numbers of the app look like this.
 pub fn numbered(lines: &[Line]) -> String {
     let round = |mark: &str, _: &[usize]| mark.replace(['[', '【', '［'], "(").replace([']', '】', '］'], ")");
     let row = |line: &Line| {
@@ -137,10 +173,24 @@ pub fn numbered(lines: &[Line]) -> String {
     lines.iter().map(row).collect::<Vec<_>>().join("\n")
 }
 
-/// The notes on a part of the transcript, or on other notes, without the marks that the part does not have.
+/// The numbers that a request named, which are all that its answer can know: those before the lines of a transcript, or those
+/// in notes on it.
+pub fn known(request: &str, lines: usize) -> HashSet<usize> {
+    take(request, lines).1.into_iter().collect()
+}
+
+/// The notes on a part of the transcript, or on other notes, without the numbers that the part does not have.
 pub fn keep_known(notes: &str, part: &str, lines: usize) -> String {
-    let known: HashSet<usize> = take(part, lines).1.into_iter().collect();
-    each_mark(notes, lines, |mark, named| if named.iter().any(|n| known.contains(n)) { mark.to_string() } else { String::new() })
+    let known = known(part, lines);
+    each_mark(notes, lines, |mark, named| {
+        let mut named: Vec<usize> = named.iter().copied().filter(|n| known.contains(n)).collect();
+        named.sort_unstable();
+        named.dedup();
+        let ranges = named.chunk_by(|a, b| a + 1 == *b).map(|run| if run.len() > 2 { format!("{}-{}", run[0], run[run.len() - 1]) } else { run.iter().map(usize::to_string).collect::<Vec<_>>().join(", ") });
+        let ranges = ranges.collect::<Vec<_>>().join(", ");
+        let space = &mark[..mark.len() - mark.trim_start().len()];
+        if ranges.is_empty() { ranges } else { format!("{space}[{ranges}]") }
+    })
 }
 
 /// What a point says, to be looked for in what was said.
@@ -155,7 +205,7 @@ impl Point {
         Point { words: Telling::new(text, if turkish { COMMON_TURKISH } else { COMMON_ENGLISH }, turkish), numbers: numbers(text, turkish), turkish }
     }
 
-    /// Whether it has nothing to look for: "Bunu yapalım".
+    /// Whether it has nothing to look for.
     fn is_silent(&self) -> bool {
         self.words.is_empty() && self.numbers.is_empty()
     }
@@ -164,6 +214,11 @@ impl Point {
     fn found_in(&mut self, text: &str) -> usize {
         self.words.found_in(text) + self.numbers.intersection(&numbers(text, self.turkish)).count()
     }
+}
+
+/// Whether a point has nothing that could be looked for: "Bunu yapalım".
+pub fn is_silent(point: &str, turkish: bool) -> bool {
+    Point::new(point, turkish).is_silent()
 }
 
 /// Whether any of the lines has something of the point: a word in any of its forms, a name or a number. A point with nothing

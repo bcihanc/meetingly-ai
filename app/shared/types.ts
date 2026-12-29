@@ -674,8 +674,9 @@ export interface MeetingSummary {
   /** For each point of a list what stands behind it, null for nothing. Missing in reports from before it. Rust app only. */
   evidence?: Record<ReportList, (Proof | null)[]> | null
   /**
-   * Who does each of `actionItems`: "You", a label such as "Speaker 2", or a name. Null when nobody is named. The task itself
-   * begins with it. Rust app only.
+   * Who does each of `actionItems`: "You", a label such as "Speaker 2", or a name. Several people have ", " between them:
+   * "You, Ayşe Yılmaz". Null when nobody is named. The task itself begins with who does it, as the model has written it.
+   * Rust app only.
    */
   owners?: (string | null)[] | null
   generatedAt: number

@@ -213,10 +213,11 @@ fn summary(parsed: Parsed, meeting: &Meeting, lines: &[Line], language: &str, us
         let (mut texts, mut owners, mut proofs) = (vec![], vec![], vec![]);
         for (text, cited) in points {
             let (text, owner) = if are_tasks { owners::assign(text, meeting, user) } else { (text, None) };
-            let task = owners::without_label(&text, owner.as_deref());
-            // Where the task has "You", somebody can have said the name.
-            let looked_for = if owner.as_deref() == Some("You") { format!("{user} {task}") } else { task.to_string() };
-            let mut proof = evidence::proof(&looked_for, &cited, lines, speaks_turkish(meeting), language == meeting.language);
+            let task = owners::without_labels(&text, owner.as_deref());
+            // Where the task has "You", somebody can have said the name. Alone the name is nothing to look for.
+            let turkish = speaks_turkish(meeting);
+            let looked_for = if owners::has_user(owner.as_deref()) && !evidence::is_silent(&task, turkish) { format!("{user} {task}") } else { task };
+            let mut proof = evidence::proof(&looked_for, &cited, lines, turkish, language == meeting.language);
             if let Some(proof) = proof.as_mut().filter(|_| !PROMISES.contains(&key)) {
                 proof.unsure = false;
             }
@@ -444,7 +445,13 @@ async fn report(meeting: &Meeting, writer: &Writer, language: &str, user: &str) 
     let lines = lines(meeting, Reader::Model);
     let notes = notes(&lines, writer, language).await?;
     let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), user)).await?;
-    let summary = summary(parse_report(&reply, lines.len()), meeting, &lines, language, user);
+    let mut parsed = parse_report(&reply, lines.len());
+    if let Some(notes) = &notes {
+        // The model has seen no other lines.
+        let known = evidence::known(notes, lines.len());
+        parsed.lists.iter_mut().flat_map(|(_, points)| points).for_each(|(_, cited)| cited.retain(|n| known.contains(n)));
+    }
+    let summary = summary(parsed, meeting, &lines, language, user);
     if is_report(&reply, &summary) { Ok(summary) } else { Err(LlmError::message(t("The model's answer was not a report. Try again, or use another model."))) }
 }
 
@@ -1261,6 +1268,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_name_of_the_user_makes_no_doubt_where_there_is_nothing_to_look_for() {
+        let p = private("user-silent", "", 4096, vec![Reply::Text("**TITLE:**\nPlan\n\n**ACTION ITEMS:**\n- You: bunu yap [5]\n- You ve Ayşe: bunu yap [5]\n- You: reklam filmini çek [5]")]);
+        p.settings.update(&json!({ "userName": "Cihan Cengiz" }), Origin::Local);
+        p.meetings.update("m1", true, |m| turkish(m, &p.settings, &CALL));
+        let report = p.report().await.summary.unwrap();
+        assert_eq!(report["owners"], json!(["You", "You, Ayşe", "You"]));
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(proven(&report, "actionItems"), [some("140"), some("140?"), some("140?")]);
+    }
+
+    #[tokio::test]
+    async fn a_first_name_that_two_people_have_is_no_reason_for_doubt() {
+        let p = private("same-first-name", "", 4096, vec![Reply::Text("**TITLE:**\nPlan\n\n**ACTION ITEMS:**\n- Mehmet: teklifi cuma günü hazırlayacak [2]")]);
+        p.settings.update(&json!({ "userName": "Mehmet" }), Origin::Local);
+        p.meetings.update("m1", true, |m| {
+            turkish(m, &p.settings, &[("you", "Teklif kimde?"), ("them", "Teklifi ben hazırlarım cumaya.")]);
+            m.people[0].name = Some("Mehmet Demir".into());
+        });
+        let report = p.report().await.summary.unwrap();
+        assert_eq!((&report["actionItems"], &report["owners"]), (&json!(["Mehmet: teklifi cuma günü hazırlayacak"]), &json!(["Mehmet"])));
+        assert_eq!(proven(&report, "actionItems"), [Some("5".to_string())]);
+    }
+
+    #[tokio::test]
     async fn a_report_without_any_number_is_a_report_and_is_not_asked_for_again() {
         let p = private("no-numbers", "", 4096, vec![Reply::Text("**TITLE:**\nPlan\n\n**KEY POINTS:**\n- Bütçe\n\n**DECISIONS:**\n- Sunucu taşınacak\n\n**ACTION ITEMS:**\n- You: ara")]);
         p.meetings.update("m1", true, |m| turkish(m, &p.settings, &CALL));
@@ -1306,7 +1337,8 @@ mod tests {
         }, 4096 - RESERVED_TOKENS).len();
         assert!(count > 2, "{count}");
         let mut replies: Vec<Reply> = (0..count).map(|_| Reply::Text("Ayşe sunucuyu martta taşıyacak [202]. Bütçe konuşuldu [3].")).collect();
-        replies.push(Reply::Text("**TITLE:**\nPlan\n\n**DECISIONS:**\n- Sunucu martta taşınacak [202]"));
+        // The last request has only the notes: no other line can stand behind a point.
+        replies.push(Reply::Text("**TITLE:**\nPlan\n\n**KEY POINTS:**\n- Konu konuşuldu [190]\n\n**DECISIONS:**\n- Sunucu martta taşınacak [202]\n- Konu geçen hafta konuşuldu [190]\n- Bütçe konuşuldu [3, 190]"));
         let p = private("long-numbers", "", 4096, replies);
         p.meetings.update("m1", true, |m| turkish(m, &p.settings, &said));
         let meeting = p.report().await;
@@ -1314,7 +1346,9 @@ mod tests {
         assert_eq!((meeting.status.as_str(), asked.len()), ("completed", count + 1));
         assert!(asked[..count].iter().all(|ask| ask.contains("like [12]")), "{}", &asked[0][..900]);
         assert_eq!((asked[count].matches("[202]").count(), asked[count].matches("[3]").count()), (1, 1), "each from its own part only");
-        let place = &meeting.summary.unwrap()["evidence"]["decisions"][0]["places"][0];
+        let report = meeting.summary.unwrap();
+        assert_eq!((proven(&report, "keyPoints"), &proven(&report, "decisions")[1..]), (vec![None], &[None, Some("70?".to_string())][..]));
+        let place = &report["evidence"]["decisions"][0]["places"][0];
         assert_eq!(place, &json!({ "n": 201, "seg": 201, "from": 201.0 * 5000.0 + 100.0 * 60_000.0, "you": false }));
     }
 

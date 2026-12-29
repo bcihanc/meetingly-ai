@@ -74,10 +74,17 @@ export interface ReportPoint {
   unsourced: boolean
 }
 
-/** A task begins with who does it. The user and the voices without a name are data words there, as in the transcript. */
-function taskText(task: string, owner: string | null | undefined): string {
-  const isLabel = owner && /^(You|Them|Speaker \d+)$/.test(owner)
-  return isLabel && task.startsWith(`${owner}:`) ? speakerText(owner) + task.slice(owner.length) : task
+/**
+ * A task begins with who does it. The user and the voices without a name are data words there, as in the transcript.
+ * `owners` can be several people, with ", " between them. The search does the same (as_read in owners.rs).
+ */
+function taskText(task: string, owners: string | null | undefined): string {
+  const colon = task.indexOf(":")
+  if (!owners || colon < 0) return task
+  const label = /\b(?:You|Them|Unknown|Speaker \d+)\b/g
+  const names = owners.split(", ").filter((owner) => owner.replace(label, ""))
+  const who = task.slice(0, colon).replace(label, (word) => (names.some((name) => name.includes(word)) ? word : speakerText(word)))
+  return who + task.slice(colon)
 }
 
 /** The report's sections that have something in them, in reading order. */

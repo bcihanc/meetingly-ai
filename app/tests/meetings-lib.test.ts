@@ -109,8 +109,18 @@ describe("reportSections", () => {
     const tasks = (summary: MeetingSummary) => reportSections(summary).find(({ list }) => list?.some((point) => point.text === "Look"))!.list!.map((task) => task.text)
     expect(tasks(sourced)).toEqual(["Siz: call Ann", "Konuşmacı 2: write", "Ayşe: read", "Look"])
     expect(tasks({ ...sourced, owners: null })).toEqual(sourced.actionItems)
-    // Together with somebody else it stays as the model has written it.
-    expect(tasks({ ...sourced, actionItems: ["You and Ann: call", "Look"], owners: ["You", null] })).toEqual(["You and Ann: call", "Look"])
+    // Every one of several people, and nothing after the colon.
+    const shared = {
+      "You ve Ayşe: You: ara": ["You, Ayşe Yılmaz", "Siz ve Ayşe: You: ara"],
+      "Ayşe/You: ara": ["Ayşe Yılmaz, You", "Ayşe/Siz: ara"],
+      "Speaker 3 ve Mehmet: ara": ["Speaker 3, Mehmet", "Konuşmacı 3 ve Mehmet: ara"],
+      "Speaker 1, Speaker 12 ve Them: ara": ["Speaker 1, Speaker 12, Them", "Konuşmacı 1, Konuşmacı 12 ve Karşı taraf: ara"],
+      "You (Cihan): ara": ["You", "Siz (Cihan): ara"],
+      "Zeynep (You): ara": ["Zeynep", "Zeynep (Siz): ara"],
+      "You Jin: ara": ["You Jin", "You Jin: ara"]
+    }
+    const owners = [...Object.values(shared).map(([owner]) => owner), null]
+    expect(tasks({ ...sourced, actionItems: [...Object.keys(shared), "Look"], owners })).toEqual([...Object.values(shared).map(([, read]) => read), "Look"])
     setLocale("en")
   })
   it("leaves times and marks out of a copied report", () => {

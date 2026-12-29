@@ -768,7 +768,7 @@ impl CloudSync {
             full_transcript_text: r["fullTranscriptText"].as_str().unwrap_or("").into(),
             language: r["language"].as_str().filter(|l| !l.is_empty()).unwrap_or("en").into(),
             status: r["status"].as_str().unwrap_or("completed").into(),
-            summary: reported.or(r.get("summary")).filter(|s| !s.is_null()).cloned(),
+            summary: reported.cloned().or_else(|| r.get("summary").filter(|s| !s.is_null()).map(texts_only)),
             report_error: None,
             local_only: None,
             kind: existing.as_ref().and_then(|e| e.kind.clone()),
@@ -980,8 +980,12 @@ mod tests {
         // Written again on another computer: the evidence is not of these texts.
         copy["summary"]["decisions"] = json!(["Do not ship it"]);
         copy["updated"] = json!((chrono::Utc::now() + chrono::Duration::seconds(20)).to_rfc3339());
+        let theirs = copy["summary"].clone();
+        // No app sends evidence, and nobody could tell what recording such places are in.
+        copy["summary"]["evidence"] = json!({ "decisions": [null], "actionItems": [null] });
+        copy["summary"]["owners"] = json!(["You"]);
         cloud.import_meeting(&copy);
-        assert_eq!(meetings.get("m").unwrap().summary.unwrap(), copy["summary"]);
+        assert_eq!(meetings.get("m").unwrap().summary.unwrap(), theirs);
         let _ = std::fs::remove_dir_all(dir);
     }
 

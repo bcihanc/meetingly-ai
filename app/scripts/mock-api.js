@@ -50,8 +50,8 @@ const reportOf = (m) => {
   const from = (...lines) => ({ places: lines.map((n) => placeOf(m.lines[n])), unsure: false })
   return {
     ...REPORT,
-    actionItems: ["You: write the offer", "Ayşe: update the release notes", "Speaker 2: book a room", "Look for a second date"],
-    owners: ["You", "Ayşe", "Speaker 2", null],
+    actionItems: ["You: write the offer", "You and Ayşe: update the release notes", "Speaker 2: book a room", "Look for a second date"],
+    owners: ["You", "You, Ayşe", "Speaker 2", null],
     evidence: {
       keyPoints: [from(0), null],
       decisions: [{ ...from(2), unsure: true }, from(1, 5, 7)],
