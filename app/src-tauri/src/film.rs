@@ -565,9 +565,12 @@ pub(crate) mod tests {
         }
         let so_far = film.desk.lock().at.unwrap();
         assert_eq!(so_far, 5000, "a kill now would not lose five seconds of a still picture");
+        // Then something moves. Also when the encoder has no room for it now, it is what the film ends with.
+        hand.set(5500);
+        film.projector()(&grey(SMALL, 150));
         hand.set(63_000);
         assert_eq!(film.end(false).await, Some(63_000));
-        assert_eq!(shown(&file, &[0, 30_000, 62_999]), (63_000, vec![100; 3]));
+        assert_eq!(shown(&file, &[0, 5400, 62_999]), (63_000, vec![100, 100, 150]));
         assert!(read(&file).len() < 10);
     }
 
