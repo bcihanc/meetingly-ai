@@ -296,14 +296,17 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 **Systems**
 
-- Windows and Linux were not compiled. New there without a run: `disk.rs` moves a text file with `MoveFileExW` and `renameat`. `rust-builds.yml` builds them at the next push to `main`.
+- Windows and Linux were not compiled. There a text file moves in a way of its own (`disk.rs`: `MoveFileExW` on Windows, `renameat_with` on Linux), which was never built or run. `rust-builds.yml` is the first to do it, at the next push to `main`.
 - Intel Macs, macOS 14 and 15, a Mac with 8 GB, two screens.
 - The words of macOS in Turkish: they are in the bundle, and `Bundle` picks them for a Turkish user, but nobody has seen macOS ask.
 - In a signed build: the PDF's process, the dialog in front of the window and hidden in stealth mode, Apple Mail and Outlook with a long draft.
 
-**Models**
+**A real model** (to be replaced by the results in `docs/turkish-model.md`)
 
 - No real model has written a report with line numbers, owners and an event, or a mail. Not known: whether it keeps to the numbers, how many question marks stand on right points, how good the Turkish is, and what a small local model makes of it.
+
+**Speech and people**
+
 - A meeting of an hour, with the report waiting for the people. Memory with a saved voice, when three speech processes run.
 - Two similar voices, several people in one room, and voices as Zoom or Teams send them.
 
