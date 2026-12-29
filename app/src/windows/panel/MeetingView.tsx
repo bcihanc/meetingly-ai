@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button"
 import { AfterMeeting, type AfterMeetings } from "./AfterMeeting"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
 import { DeleteButton, DeleteChoices, useDeleting } from "./DeleteMeeting"
+import { EventOfMeeting } from "./EventOfMeeting"
 import { People } from "./People"
 import { Player, usePlayer } from "./Player"
 import { ReportAgain } from "./ReportAgain"
@@ -199,6 +200,7 @@ export function MeetingView({ id, place, notice, asking, after, onBack, onDelete
           {/* A reason that the meeting keeps is shown with the report, not twice. */}
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
+          <EventOfMeeting meeting={meeting} />
           {meeting.findingPeople && <p role="status" className="animate-pulse text-white/45">{t("Finding out who spoke…")}</p>}
           {canMend && meeting.people.length > 0 && <People meeting={meeting} player={played ? player : null} remember={tellsApart} onClip={() => (follows.current = false)} />}
           <ReportAgain meeting={meeting} />

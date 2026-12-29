@@ -28,6 +28,8 @@ pub enum Cause {
     People,
     /// The saved voices cannot be opened, so nobody is recognised. Until they can be, or the user forgets them.
     Voices,
+    /// macOS does not let the app read the calendar any more. Until it does, or the user has seen it.
+    Calendar,
 }
 
 impl Cause {
@@ -43,6 +45,7 @@ impl Cause {
             Cause::Model => "model",
             Cause::People => "people",
             Cause::Voices => "voices",
+            Cause::Calendar => "calendar",
         }
     }
 }

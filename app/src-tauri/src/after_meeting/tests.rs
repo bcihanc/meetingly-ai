@@ -1,6 +1,7 @@
 use super::*;
 use crate::desktop::tests::MadeUp as MadeUpDesktop;
 use crate::llm::Llm;
+use crate::meeting_event::{put, tests::{for_event, guest}};
 use crate::meetings::{Person, Reported, Segment, TextFile};
 use crate::private_model::PrivateModelService;
 use crate::reminders::tests::MadeUp as MadeUpReminders;
@@ -118,6 +119,24 @@ async fn the_model_gets_the_report_and_nothing_else_of_the_meeting() {
         assert!(!request.contains(text), "{text}: {request}");
     }
     assert!(w.desktop.done().is_empty(), "writing a draft opens nothing");
+}
+
+/// Title and guests of the event all have the word TAKVİM.
+#[tokio::test]
+async fn the_guests_get_the_mail_and_the_model_hears_nothing_of_them() {
+    let main = TestServer::start(vec![Reply::Text(MAIL)]);
+    let w = world();
+    w.set("ownKey", &main);
+    w.change(|m| put(m, Some(for_event("TAKVİM ayse@example.com", vec![guest("Can TAKVİM", "ayse@example.com"), guest("", "can@example.com")]))));
+    assert_eq!(w.after.write_mail("m").await.unwrap()["to"], json!(["ayse@example.com", "can@example.com"]));
+    let request = main.requests().remove(0);
+    assert!(!request.contains("TAKVİM") && !request.contains('@'), "{request}");
+    w.after.open_mail("m", "Bütçe", "Merhaba").await.unwrap();
+    assert!(w.desktop.done()[0].starts_with("open mailto:ayse@example.com,can@example.com?"));
+    // Not this meeting: also when the draft was written before.
+    w.change(|m| put(m, None));
+    w.after.open_mail("m", "Bütçe", "Merhaba").await.unwrap();
+    assert!(w.desktop.done()[0].starts_with("open mailto:?"));
 }
 
 /// "Ayşe: …" in the report is the other one then. Nobody tells the model that this is the user, as in the request for the report.

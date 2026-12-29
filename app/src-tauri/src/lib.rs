@@ -33,6 +33,7 @@ pub mod live_names;
 #[macro_use]
 pub mod logger;
 pub mod mail_draft;
+pub mod meeting_event;
 pub mod meeting_questions;
 pub mod meetings;
 pub mod notices;
@@ -78,6 +79,7 @@ pub mod transcript_files;
 pub mod transcription;
 pub mod unfinished;
 pub mod updater;
+pub mod which_event;
 pub mod who_spoke;
 pub mod windows;
 mod asr_bench;

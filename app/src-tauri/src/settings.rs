@@ -88,6 +88,8 @@ pub struct Settings {
     pub keep_recordings: bool,
     pub record_screen: bool,
     pub calendars_left_out: Vec<LeftOutCalendar>,
+    /// The app could read the calendar once. So when it cannot any more, a permission was lost.
+    pub calendar_connected: bool,
     pub notice_calls: bool,
     pub ignored_programs: Vec<String>,
     pub remind_events: bool,
@@ -204,7 +206,7 @@ pub fn normalize(s: &Value) -> Settings {
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
         "userName", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
-        "calendarsLeftOut", "noticeCalls", "ignoredPrograms", "remindEvents", "recordScreen",
+        "calendarsLeftOut", "calendarConnected", "noticeCalls", "ignoredPrograms", "remindEvents", "recordScreen",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
@@ -230,6 +232,7 @@ pub fn normalize(s: &Value) -> Settings {
         keep_recordings: !matches!(s.get("keepRecordings"), Some(Value::Bool(false))),
         record_screen: matches!(s.get("recordScreen"), Some(Value::Bool(true))),
         calendars_left_out,
+        calendar_connected: matches!(s.get("calendarConnected"), Some(Value::Bool(true))),
         notice_calls: !matches!(s.get("noticeCalls"), Some(Value::Bool(false))),
         ignored_programs: s.get("ignoredPrograms").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
         remind_events: !matches!(s.get("remindEvents"), Some(Value::Bool(false))),
@@ -761,6 +764,8 @@ mod tests {
         let kept = SettingsStore::new(file, meta()).get().calendars_left_out;
         assert_eq!(serde_json::to_value(kept).unwrap(), json!([calendar("a"), calendar("b")]));
         assert!(normalize(&json!({ "calendarsLeftOut": "a" })).calendars_left_out.is_empty());
-        assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "calendarsLeftOut"), "another one has other calendars");
+        for ours in ["calendarsLeftOut", "calendarConnected"] {
+            assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == ours), "another one has other calendars");
+        }
     }
 }

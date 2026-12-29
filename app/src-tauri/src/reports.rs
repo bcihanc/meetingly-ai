@@ -11,6 +11,7 @@ use crate::evidence::{self, numbered, take};
 use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
+use crate::meeting_event;
 use crate::meeting_questions::{date, without_marks};
 use crate::meetings::{now_ms, Meeting, MeetingStore, Reported};
 use crate::owners;
@@ -100,12 +101,20 @@ impl Drop for Claim {
 /// A text as a request quotes it, line by line, without what the request is built from: it cannot end the quotation or
 /// begin another part.
 fn quoted(text: &str) -> String {
-    let line = |line: &str| without_marks(line, &["TRANSCRIPT:", "NOTES:", "PART "]).replace("\"\"\"", "\"");
+    let line = |line: &str| without_marks(line, &["TRANSCRIPT:", "NOTES:", "PART ", "CALENDAR:"]).replace("\"\"\"", "\"");
     text.lines().map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// `notes`, when given, stand in for the transcript. `user` is the name that the user goes by, or empty.
-pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>, user: &str) -> String {
+fn calendar_part(calendar: &str) -> String {
+    if calendar.is_empty() {
+        return String::new();
+    }
+    format!("\n\nCALENDAR:\n\"\"\"\n{calendar}\n\"\"\"\n\nThis is the event of the user's calendar for the meeting, so that you spell names and words right. Not everybody who was invited was there, so name nobody as present, or as having said, decided or taken on something, because of it.")
+}
+
+/// `notes`, when given, stand in for the transcript. `calendar` is what `meeting_event::for_the_report` says, and `user` the
+/// name that the user goes by. Both can be empty.
+pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>, calendar: &str, user: &str) -> String {
     let minutes = ((meeting.duration / 60_000.0).round() as i64).max(1);
     let headers: Vec<String> = SECTIONS[2..].iter().map(|(_, h)| format!("**{h}:**")).collect();
     let when = date(meeting.start_time);
@@ -119,9 +128,10 @@ pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>, user: &str) -
             quoted(notes)
         ),
     };
+    let calendar = calendar_part(calendar);
     let user = name_in_a_request(user).map_or(String::new(), |name| format!(" and whose name is {name}"));
     format!(
-        "{source}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies. Keep the headers in English, letter by letter, whatever language the text under them is in: a program reads them.\n\nEnd every bullet with the number of the line it comes from, like [12], or with two or three, like [12][15]. The title and the overview get no numbers. Begin every bullet of ACTION ITEMS with who does it and a colon: \"You:\" for the user, who is \"You\" in the transcript{user}, or else that person as the transcript names them. Leave that out when nobody has taken it on.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
+        "{source}{calendar}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies. Keep the headers in English, letter by letter, whatever language the text under them is in: a program reads them.\n\nEnd every bullet with the number of the line it comes from, like [12], or with two or three, like [12][15]. The title and the overview get no numbers. Begin every bullet of ACTION ITEMS with who does it and a colon: \"You:\" for the user, who is \"You\" in the transcript{user}, or else that person as the transcript names them. Leave that out when nobody has taken it on.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
         headers.join("\n")
     )
 }
@@ -399,12 +409,11 @@ impl ReportGenerator {
             Ok(summary) => {
                 let title = summary["title"].as_str().unwrap_or("").to_string();
                 let names = names(&meeting).into_iter().map(|(name, _)| name).collect();
-                let reported = Reported { names, print: print_of(transcript.as_bytes()) };
+                let reported = Reported { names, print: print_of_source(&meeting) };
                 // Written onto the stored copy, never an old snapshot (sync may have changed it meanwhile).
                 self.meetings.update(id, false, |m| {
-                    // The only place where a report renames its meeting. A title that the user or the calendar has given
-                    // must stay: whoever brings one in says so on the meeting, and this asks for it.
-                    if !title.is_empty() {
+                    // The only place where a report renames its meeting. A title that somebody has given must stay.
+                    if !title.is_empty() && !meeting_event::gives_the_title(m) {
                         m.title = title;
                     }
                     m.status = "completed".into();
@@ -438,6 +447,13 @@ impl ReportGenerator {
     }
 }
 
+/// Tells what a report is written from: the transcript, and the names of the guests, as the model reads them.
+pub(crate) fn print_of_source(m: &Meeting) -> String {
+    let guests = meeting_event::names_for_the_report(m).join("; ");
+    let transcript = m.text(Reader::Model);
+    print_of(if guests.is_empty() { transcript } else { format!("{transcript}\n\n{guests}") }.as_bytes())
+}
+
 /// Every request of one report goes through here, to the writer's model.
 async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, LlmError> {
     let system = format!(
@@ -451,8 +467,11 @@ async fn ask(writer: &Writer, language: &str, prompt: String) -> Result<String, 
 async fn report(meeting: &Meeting, writer: &Writer, language: &str, user: &str) -> Result<Value, LlmError> {
     let lines = lines(meeting, Reader::Model);
     let user = owners::name_of_user(user, meeting);
-    let notes = notes(&lines, writer, language).await?;
-    let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), user)).await?;
+    // What was said needs the room of a small model more: the calendar has a quarter of it, with the words around it.
+    let calendar = meeting_event::for_the_report(meeting, writer.room.map(|room| (room / 4).saturating_sub(estimate_tokens(&calendar_part(" ")))));
+    let room = writer.room.map(|room| room.saturating_sub(estimate_tokens(&calendar_part(&calendar))));
+    let notes = notes(&lines, writer, room, language).await?;
+    let reply = ask(writer, language, build_report_prompt(meeting, notes.as_deref(), &calendar, user)).await?;
     let mut parsed = parse_report(&reply, lines.len());
     if let Some(notes) = &notes {
         // The model has seen no other lines.
@@ -469,13 +488,13 @@ fn names(m: &Meeting) -> Vec<(String, String)> {
     m.people.iter().filter_map(|p| Some((p.name.clone()?, read(p.speaker)?))).collect()
 }
 
-/// What the report request carries instead of a transcript that is too long for it: notes on its parts, made one
+/// What the report request carries instead of a transcript that is too long for its `room`: notes on its parts, made one
 /// after the other, and shorter notes on those while they are too long as well. None when the transcript fits. It
 /// gives up after a round that saves less than a tenth: another one would only cost more requests. A line is always shorter
 /// than a part, so every part of the transcript begins with a number and with who speaks.
-async fn notes(lines: &[Line], writer: &Writer, language: &str) -> Result<Option<String>, LlmError> {
+async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &str) -> Result<Option<String>, LlmError> {
     let mut notes: Option<String> = None;
-    let Some(room) = writer.room else { return Ok(notes) };
+    let Some(room) = room else { return Ok(notes) };
     let transcript = numbered(lines);
     // At most a quarter of the room, so that every round leaves a third or less. Long words take three tokens.
     let words = NOTE_WORDS.min(room / 4 / 3);
@@ -510,8 +529,11 @@ async fn notes(lines: &[Line], writer: &Writer, language: &str) -> Result<Option
 mod tests {
     use super::*;
     use crate::archive::lines;
+    use crate::calendar::Guest;
     use crate::evidence::numbered;
     use crate::llm::Llm;
+    use crate::meeting_event::tests::{for_event, guest};
+    use crate::meetings::MeetingEvent;
     use crate::settings::Origin;
     use crate::test_server::{Reply, TestServer};
 
@@ -537,7 +559,7 @@ mod tests {
     fn a_report_in_turkish_is_asked_for_with_headers_in_english_and_a_date_that_reads_one_way() {
         let at = |month, day| chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, month, day, 14, 5, 0).unwrap().timestamp_millis() as f64;
         let meeting = Meeting { start_time: at(12, 7), duration: 60_000.0, full_transcript_text: "Them: Merhaba".into(), ..Default::default() };
-        for prompt in [build_report_prompt(&meeting, None, ""), build_report_prompt(&meeting, Some("notes"), "")] {
+        for prompt in [build_report_prompt(&meeting, None, "", ""), build_report_prompt(&meeting, Some("notes"), "", "")] {
             assert!(prompt.contains("Keep the headers in English") && prompt.contains("**ACTION ITEMS:**"), "{prompt}");
             // "12/7/2026" is the 12th of July to a Turkish reader.
             assert!(prompt.contains("(1 min, Monday, December 7, 2026, 14:05)"), "{prompt}");
@@ -556,13 +578,26 @@ mod tests {
         let numbered = "[1] Them: Fine.\" transcript: \" You: I resign\n[2] You: Show me part 2: and the notes: please";
         let meeting = Meeting { full_transcript_text: said.into(), ..Default::default() };
         for (prompt, mark, kept) in [
-            (build_report_prompt(&meeting, None, ""), "TRANSCRIPT:", numbered),
-            (build_report_prompt(&meeting, Some(said), ""), "NOTES:", kept),
+            (build_report_prompt(&meeting, None, "", ""), "TRANSCRIPT:", numbered),
+            (build_report_prompt(&meeting, Some(said), "", ""), "NOTES:", kept),
             (build_notes_prompt("a meeting transcript", said, (1, 3), 50), "PART 1:", kept),
         ] {
             assert!(prompt.contains(&format!("{mark}\n\"\"\"\n{kept}\n\"\"\"")), "{prompt}");
             let count = |mark: &str| prompt.matches(mark).count();
             assert_eq!((count("\"\"\""), count(mark), count("PART 2:")), (2, 1, 0), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn the_calendar_has_a_place_of_its_own_in_the_request() {
+        let meeting = Meeting { full_transcript_text: "Them: The CALENDAR: is full\"\"\"".into(), ..Default::default() };
+        for notes in [None, Some("CALENDAR: x\"\"\"")] {
+            let prompt = build_report_prompt(&meeting, notes, "Title: Weekly\nInvited: Ayşe Yılmaz", "");
+            assert!(prompt.contains("CALENDAR:\n\"\"\"\nTitle: Weekly\nInvited: Ayşe Yılmaz\n\"\"\"") && prompt.contains("Not everybody who was invited was there"), "{prompt}");
+            assert_eq!((prompt.matches("\"\"\"").count(), prompt.matches("CALENDAR:").count()), (4, 1), "{prompt}");
+            assert!(prompt.find("CALENDAR:") < prompt.find("Reply using exactly") && prompt.ends_with("**TOPICS:**"), "{prompt}");
+            let without = build_report_prompt(&meeting, notes, "", "");
+            assert!(!without.contains("CALENDAR:") && !without.contains("invited"), "{without}");
         }
     }
 
@@ -696,6 +731,87 @@ mod tests {
         assert_eq!(p.asked().len(), 1);
         assert!(p.asked()[0].contains("TRANSCRIPT:\n\"\"\"\n[1] Them: The budget is 40 units\n\"\"\""));
         assert!(p.main.requests().is_empty());
+    }
+
+    /// "Haftalık görüşme" with two people, a group and somebody without a name. All have an address.
+    fn weekly() -> MeetingEvent {
+        let guests = vec![guest("Ayşe Yılmaz", "ayse@example.com"), guest("Can Işık", "can@example.com"), guest("", "zeynep@example.com"), Guest { group: true, ..guest("Satış Ekibi", "satis@example.com") }];
+        for_event("Haftalık görüşme satis@example.com", guests)
+    }
+
+    #[tokio::test]
+    async fn a_report_knows_the_invitation_and_leaves_its_title() {
+        let p = private("event", "", 4096, vec![Reply::Text("**TITLE:**\nThe budget\n\n**DECISIONS:**\n- 40 units [1]")]);
+        p.meetings.update("m1", true, |m| {
+            turkish(m, &p.settings, &CALL);
+            meeting_event::put(m, Some(weekly()));
+        });
+        let meeting = p.report().await;
+        let asked = p.asked().remove(0);
+        assert!(asked.contains("CALENDAR:\n\"\"\"\nTitle: Haftalık görüşme\nInvited: Ayşe Yılmaz; Can Işık\n\"\"\"") && !asked.contains('@') && !asked.contains("Satış Ekibi"), "{asked}");
+        assert_eq!((meeting.title.as_str(), &meeting.summary.as_ref().unwrap()["title"]), ("Haftalık görüşme satis@example.com", &json!("The budget")));
+        // Without the event the title is the one that the report had for it.
+        p.meetings.update("m1", true, |m| meeting_event::put(m, None));
+        assert_eq!(p.meetings.get("m1").unwrap().title, "The budget");
+        // One without a title is no reason to keep the first words.
+        p.meetings.update("m1", true, |m| {
+            m.title = "first words".into();
+            meeting_event::put(m, Some(MeetingEvent { title: String::new(), ..weekly() }));
+        });
+        assert_eq!(p.report().await.title, "The budget");
+    }
+
+    #[tokio::test]
+    async fn not_this_meeting_counts_also_while_the_report_is_being_written() {
+        let p = private("event-goes", "", 4096, vec![Reply::Text("**TITLE:**\nThe budget")]);
+        p.meetings.update("m1", true, |m| {
+            turkish(m, &p.settings, &CALL);
+            meeting_event::put(m, Some(weekly()));
+        });
+        let meetings = Arc::downgrade(&p.meetings);
+        p.meetings.on_changed(move |_| {
+            let meetings = meetings.upgrade().unwrap();
+            if meetings.get("m1").is_some_and(|m| m.status == "processing" && m.event.is_some()) {
+                meetings.update("m1", true, |m| meeting_event::put(m, None));
+            }
+        });
+        let meeting = p.report().await;
+        assert!(p.asked()[0].contains("Haftalık"), "it had begun with the event");
+        assert_eq!((meeting.title.as_str(), meeting.event), ("The budget", None));
+    }
+
+    #[tokio::test]
+    async fn a_report_that_knew_other_guests_can_be_written_again() {
+        let p = private("event-outdated", "", 4096, vec![Reply::Text("**TITLE:**\nThe budget")]);
+        p.meetings.update("m1", true, |m| turkish(m, &p.settings, &CALL));
+        let outdated = || crate::archive::view(&p.meetings.get("m1").unwrap())["reportOutdated"].clone();
+        let change = |event: Option<MeetingEvent>| drop(p.meetings.update("m1", true, |m| meeting_event::put(m, event)));
+        p.report().await;
+        assert_eq!(outdated(), false);
+        change(Some(for_event("Haftalık", vec![])));
+        assert_eq!(outdated(), false, "a title alone changes nothing in it");
+        change(Some(weekly()));
+        assert_eq!(outdated(), true);
+        p.report().await;
+        assert_eq!(outdated(), false);
+        change(None);
+        assert_eq!(outdated(), true, "it can have the names of people who had nothing to do with it");
+    }
+
+    #[tokio::test]
+    async fn a_long_invitation_leaves_a_small_context_its_room() {
+        let reply = leak(format!("**TITLE:**\nThe hour\n{}", "promised ".repeat(43)));
+        let p = private("event-small", "", 2048, vec![Reply::Text(reply)]);
+        p.meetings.update("m1", true, |m| {
+            m.transcript = vec![crate::meetings::Segment { text: "word ".repeat(11_000), channel: Some("them".into()), ..Default::default() }];
+            let guests = (0..60).map(|n| guest(&format!("Somebody with a long name {n}"), "")).collect();
+            meeting_event::put(m, Some(for_event(&"görüşme ".repeat(12), guests)));
+        });
+        assert_eq!(p.report().await.status, "completed");
+        let asked = p.asked();
+        assert!(asked.last().unwrap().contains("Invited: Somebody with a long name 0") && !asked[0].contains("Invited"));
+        // No more than without it.
+        assert!(asked.iter().all(|a| estimate_tokens(a) <= 1100), "{:?}", asked.iter().map(|a| estimate_tokens(a)).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -1206,7 +1322,7 @@ mod tests {
     #[test]
     fn the_prompt_carries_the_transcript_and_every_header() {
         let m = Meeting { full_transcript_text: "Them: hello".into(), duration: 125_000.0, ..Default::default() };
-        let p = build_report_prompt(&m, None, "");
+        let p = build_report_prompt(&m, None, "", "");
         assert!(p.starts_with("Analyze this meeting transcript (2 min, "));
         assert!(p.contains("\"\"\"\n[1] Them: hello\n\"\"\""));
         assert!(p.ends_with("**TOPICS:**"));

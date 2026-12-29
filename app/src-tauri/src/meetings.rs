@@ -1,6 +1,7 @@
 //! Meetings persisted as one JSON array, newest first (port of electron/services/meetings.ts; same file,
 //! <userData>/meetings.json). Records are typed where the app reads them and keep any other field as it was.
 
+use crate::calendar::Guest;
 use crate::disk::{self, JsonFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -49,6 +50,24 @@ pub struct Person {
     /// The ids of the saved people whose voice it can be, when there are several. The user has not said yet which one it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offered: Vec<String>,
+    /// Nothing but the event of the calendar stands behind the name, so a guess goes with it (meeting_event.rs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invited: bool,
+    /// The user has said no to a name, or has taken one away. So none comes by itself any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+}
+
+/// The event of the calendar that a meeting is for, as it was when it was chosen (meeting_event.rs).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct MeetingEvent {
+    #[serde(default)]
+    pub id: String,
+    /// In one line, and empty when it has none.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub guests: Vec<Guest>,
 }
 
 /// What the report was written from.
@@ -56,8 +75,8 @@ pub struct Person {
 pub struct Reported {
     /// The names that went along with the request.
     pub names: Vec<String>,
-    /// The SHA-256 of the transcript as the model has read it. When it has another one, somebody was named since, or lines
-    /// went to somebody else.
+    /// The SHA-256 of what it was written from (`print_of_source` in reports.rs). When it has another one, somebody was named
+    /// since, lines went to somebody else, or the meeting is for another event.
     pub print: String,
 }
 
@@ -130,6 +149,9 @@ pub struct Meeting {
     /// them follow (`follow` in reminders.rs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminded: Vec<usize>,
+    /// None when nobody knows of one. Only `put` in meeting_event.rs changes it, because the title and a guess follow it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<MeetingEvent>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]

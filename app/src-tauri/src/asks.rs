@@ -406,9 +406,7 @@ impl Asks {
             return;
         }
         // Without an answer the reading before counts until it is too old.
-        let Some(mut events) = self.calendar.diary.events(wall, wall + BEGINS_WITHIN).await else { return };
-        let Some(left_out) = self.calendar.left_out().await else { return };
-        events.retain(|event| !left_out.contains(&event.calendar));
+        let Some(events) = self.calendar.events(wall, wall + BEGINS_WITHIN).await else { return };
         self.state.lock().unwrap().reading = Some(Reading { at: wall, events });
     }
 

@@ -129,12 +129,16 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
 
+/// The text without what nobody sees in it. Some of these signs turn the text around them, and a model could read others.
+/// ş has one form, also when its mark is a sign of its own.
+pub(crate) fn visible(text: &str) -> String {
+    static UNSEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[[\p{Default_Ignorable_Code_Point}\p{Cf}]--[\u{200c}\u{200d}]]").unwrap());
+    UNSEEN.replace_all(text, "").nfc().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// A name as it is stored: on one line, without colons, at most 60 characters. None when nothing is left of it.
 pub fn clean_name(typed: &str) -> Option<String> {
-    // Nobody sees these. Some turn the text around them, and a model could read others.
-    static UNSEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[[\p{Default_Ignorable_Code_Point}\p{Cf}]--[\u{200c}\u{200d}]]").unwrap());
-    // One form for ş, also when its mark is a sign of its own. Two forms would be two names.
-    let plain: String = UNSEEN.replace_all(typed, "").nfc().map(|c| if c.is_control() || c == ':' || c == '：' { ' ' } else { c }).collect();
+    let plain = visible(typed).replace([':', '：'], " ");
     let name: String = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NAME_CHARS).collect();
     Some(name.trim_matches(|c: char| c.is_whitespace() || is_joiner(c)).to_string()).filter(|name| !name.is_empty())
 }

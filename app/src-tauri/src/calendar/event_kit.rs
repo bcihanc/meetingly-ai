@@ -250,6 +250,7 @@ fn person(one: &EKParticipant) -> Invited {
             name: one.name().map(|name| name.to_string()),
             url: url.and_then(|url| url.absoluteString()).map(|url| url.to_string()),
             is_person: kind != EKParticipantType::Room && kind != EKParticipantType::Resource,
+            is_group: kind == EKParticipantType::Group,
             is_user: one.isCurrentUser(),
             answer: answer(one.participantStatus()),
         }

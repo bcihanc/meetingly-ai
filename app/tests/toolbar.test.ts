@@ -78,6 +78,9 @@ describe("the line under the toolbar", () => {
     expect(toolbarLine({ ...notices, storage: undefined }, { session: "reconnecting" }, false)).toBe("reconnecting")
     expect(toolbarLine({ ...notices, storage: undefined }, { update: "an update" }, false)).toBe(notices.screen)
     expect(toolbarLine({}, { update: "an update" }, false)).toBe("an update")
+    // A calendar that is not there costs a title, and everything else more.
+    expect(toolbarLine({ damaged: "damaged", calendar: "no calendar" }, {}, false)).toBe("damaged")
+    expect(toolbarLine({ calendar: "no calendar" }, { update: "an update" }, false)).toBe("no calendar")
     expect(toolbarLine({}, {}, false)).toBeNull()
   })
 

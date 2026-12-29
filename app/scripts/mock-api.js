@@ -255,7 +255,7 @@ for (const [i, more] of [
     ...more
   })
 }
-const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, openNames, reported, reportOutdated, reminded, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, openNames, reported, reportOutdated, reminded, event, guests, ownTitle, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
 // line. It is always muted. window.mock.failSound = true makes the next one fail, and window.mock.film is the address of a film
 // for the meeting that has a picture ("data:video/mp4;base64,AAAA" is one that cannot be played).
@@ -317,14 +317,51 @@ const extract = (name, base64) =>
   })
 // The calendar is not asked for yet. Connect takes 1.5 seconds, as if the user had said yes. For the other states:
 // window.mock.set("calendar:state", { access: "refused", calendars: [] }), or "restricted", or connected with null for a
-// calendar that does not answer. Then window.dispatchEvent(new Event("focus")).
-let calendar = { access: "not-asked", calendars: [] }
+// calendar that does not answer, or not-asked with `lost: true` for one that was connected before an update. Then
+// window.dispatchEvent(new Event("focus")).
+let calendar = { access: "not-asked", calendars: [], lost: false }
 const CALENDARS = [
   { id: "c1", title: "Work", account: "Microsoft 365", color: "#1badf8", leftOut: false },
   { id: "c2", title: "Home", account: "iCloud", color: "#63da38", leftOut: false },
   { id: "c3", title: "Birthdays and anniversaries of everybody in the family", account: "iCloud", color: "#cc73e1", leftOut: true },
   { id: "c4", title: "Team", account: "Google", color: null, leftOut: false }
 ]
+// The events of these meetings, as [title, number of guests or the guests themselves]. The calendar of the mock is connected
+// for the meetings, but for the imported 2. window.mock.calendarGone = true is one that is not connected any more: events stay
+// and none can be chosen. Around every meeting are three more events, after 1.2 seconds. Around 5 there are none, for 6 the
+// calendar does not answer at first, and 7 refuses with an error. 1 has one person and gets a guess when an event with one
+// guest is chosen.
+const guest = (name, mail, group) => ({ name, ...(mail && { mail }), ...(group && { group }) })
+const EVENTS = {
+  0: ["Weekly sync with the team", [guest("Ayşe Yılmaz", "ayse.yilmaz@example.com"), guest("Mehmet Demir", "mehmet@example.com"), guest("", "somebody.with.a.long.address@subdomain.example.com"), guest("Sales team", "sales@example.com", true)]],
+  3: ["Planning of the first quarter, with the budget of the spring campaign, the move to the new office and everything that was left over from last year", 1],
+  5: ["Design review", 0],
+  10: ["Release", 40],
+  13: ["", 3]
+}
+const guestsOf = (n) => (Array.isArray(n) ? n : Array.from({ length: n }, (_, i) => guest(`Guest ${i + 1}`, `guest${i + 1}@example.com`)))
+const putEvent = (m, event) => {
+  m.ownTitle ??= m.title
+  m.event = event && { id: event.id, title: event.title, guests: event.guests }
+  m.guests = (event?.guests ?? []).filter((g) => g.name && !g.group).map((g) => g.name)
+  m.title = event?.title || m.ownTitle
+  m.people.filter((p) => p.invited && !p.confirmed).forEach((p) => Object.assign(p, { name: null, invited: false }))
+  const [person] = m.people
+  if (m.people.length === 1 && !person.name && m.event?.guests.length === 1 && m.guests.length === 1) Object.assign(person, { name: m.guests[0], invited: true })
+  if (spoken[m.id]) relabel(m)
+}
+const eventsAround = (m) => {
+  const own = EVENTS[m.id.slice(1)]
+  const at = (minutes, length) => ({ start: m.startTime + minutes * 60_000, end: m.startTime + (minutes + length) * 60_000 })
+  return [
+    { id: "e1", title: "Stand-up", guests: guestsOf(0), ...at(-45, 15) },
+    ...(own ? [{ id: "own", title: own[0], guests: guestsOf(own[1]), ...at(-5, 30) }] : []),
+    { id: "e2", title: "Interview with a candidate for the platform team, second round", guests: [guest("Deniz Aksoy", "deniz@example.com")], ...at(0, 60) },
+    { id: "e3", title: "", guests: guestsOf(12), ...at(40, 30) }
+  ]
+}
+for (const m of meetings.filter(({ id }) => id.slice(1) in EVENTS)) putEvent(m, eventsAround(m).find((event) => event.id === "own"))
+let silent = true
 // The question of #/ask. The others: window.mock.emit("ask:changed", { id: 2, kind: "over", program: "zoom" }), or
 // { id: 3, kind: "event", title: "Weekly sync" }, or null. An answer takes it away, and "never" goes into the settings.
 let ask = { id: 1, kind: "call", program: "zoom", title: "Weekly sync" }
@@ -340,7 +377,7 @@ let mailsWritten = 0
 const mailAbout = (m) => ({
   subject: `${m.title}: what we decided`,
   body: `Hello,\n\nthank you for your time (draft ${++mailsWritten}). ${m.summary.overview}\n\nWe have decided:\n${m.summary.decisions.map((d) => `- ${d}`).join("\n")}\n\nBest regards`,
-  to: m.id === "m0" ? ["ayse.yilmaz@example.com", "mehmet@example.com"] : [],
+  to: (m.event?.guests ?? []).flatMap((g) => g.mail ?? []),
   report: m.summary.generatedAt
 })
 const finishReport = (m) => {
@@ -379,7 +416,21 @@ const answers = {
     })
   },
   // A copy each time, as over the real bridge.
-  "meetings:get": (id) => structuredClone(stored(id) ?? null),
+  "meetings:get": (id) => {
+    const m = stored(id)
+    return structuredClone(m ? { event: null, guests: [], ...m, canChooseEvent: !window.mock.calendarGone && id !== "m2" && m.kind !== "practice" } : null)
+  },
+  "meetings:events-near": async (id) => {
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    if (id === "m7") throw new Error("macOS does not let Meetingly read your calendar any more. Look at the calendar in Settings.")
+    if (id === "m6" && silent) return (silent = false) || null
+    return eventsAround(stored(id)).map((event) => ({ ...event, guests: event.guests.length })).filter((event) => id !== "m5" || event.id === "own")
+  },
+  "meetings:event": async (id, chosen) => {
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    putEvent(stored(id), eventsAround(stored(id)).find((event) => event.id === chosen) ?? null)
+    emit("meetings:changed")
+  },
   // An old report stays until the new one is there.
   "meetings:report": (id, again) => {
     const m = stored(id)
@@ -607,7 +658,7 @@ const answers = {
   // "pdf", "mail", "reminders"]).
   "app:features": ["echo", "recordings", "people", "calendar", "calls", "screen", "pdf", "mail", "reminders"],
   "calendar:state": () => calendar,
-  "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
+  "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS, lost: false })), 1500)),
   "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),
   "ask:state": () => ask,
   "ask:answer": ({ say }) => {

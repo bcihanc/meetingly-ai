@@ -5,14 +5,17 @@
 use crate::after_meeting::tests::MadeUpPrinter;
 use crate::after_meeting::AfterMeeting;
 use crate::app::{log_lifecycle, utterance_heard, write_transcript};
-use crate::calendar::Access;
+use crate::calendar::tests::{event, MadeUp as MadeUpDiary};
+use crate::calendar::{Access, Calendar, Event, Guest};
 use crate::chat::{Capture, ChatDeps, ChatService};
 use crate::desktop::tests::MadeUp as MadeUpDesktop;
 use crate::documents::{self, DocumentStore};
 use crate::live_names::LiveNames;
 use crate::llm::{Chat, Llm};
 use crate::meeting_questions::{Ask, MeetingQuestions};
-use crate::meetings::{Meeting, MeetingStore};
+use crate::meeting_event::tests::guest;
+use crate::meetings::{now_ms, Meeting, MeetingStore};
+use crate::notices::Notices;
 use crate::people::tests::{a_voice, another_voice, FakeEar};
 use crate::people::{People, PATIENCE};
 use crate::practice::tests::{FakeVoice, QUICK};
@@ -30,9 +33,10 @@ use crate::suggestions::SuggestionService;
 use crate::test_server::{Reply, TestServer};
 use crate::transcript_files::TranscriptAutosave;
 use crate::unfinished::Unfinished;
+use crate::which_event::WhichEvent;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PRIVATE_REPORT: &str = "**TITLE:**\nCodename Walrus\n\n**OVERVIEW:**\nThe tusk budget was agreed.";
@@ -58,6 +62,12 @@ pub(crate) struct World {
     pub saved: Arc<SavedPeople>,
     pub people: Arc<People>,
     pub unfinished: Arc<Unfinished>,
+    /// Not connected, until a test says so.
+    pub diary: Arc<MadeUpDiary>,
+    pub which_event: Arc<WhichEvent>,
+    pub notices: Arc<Notices>,
+    /// The event that the next order to listen is about, as in App.
+    pub begins_with: Arc<Mutex<Option<Event>>>,
 }
 
 pub(crate) fn new_folder() -> PathBuf {
@@ -130,7 +140,12 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
     let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents: documents.clone(), voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
-    World { dir: dir.into(), settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, live_ear, saved, people, unfinished }
+    let (diary, notices, begins_with) = (Arc::new(MadeUpDiary::with(Access::NotAsked)), Arc::new(Notices::default()), Arc::new(Mutex::new(None)));
+    let calendar = Arc::new(Calendar::new(diary.clone(), settings.clone(), || {}));
+    let which_event = Arc::new(WhichEvent { calendar, session: session.clone(), meetings: meetings.clone(), autosave: autosave.clone(), settings: settings.clone(), notices: notices.clone(), told: Default::default() });
+    let (looks, with) = (Arc::downgrade(&which_event), begins_with.clone());
+    session.events.on("started", move |_| looks.upgrade().unwrap().begins(with.lock().unwrap().take()));
+    World { dir: dir.into(), settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, live_ear, saved, people, unfinished, diary, which_event, notices, begins_with }
 }
 
 impl World {
@@ -249,6 +264,112 @@ async fn the_mail_about_a_private_meeting_reaches_the_private_model_only() {
 
     assert_eq!((main.requests().len(), private.requests().len()), (before, 5));
     assert_no_secrets(&main.requests()[before..]);
+}
+
+/// An event whose title and names have the word MAGNOLIA, and its addresses the word tulip. One address stands in the title.
+fn magnolia() -> Event {
+    let guests = vec![guest("Ayşe MAGNOLIA", "tulip.ayse@example.com"), guest("", "tulip.can@example.com"), Guest { group: true, ..guest("Tulip team", "tulip.team@example.com") }];
+    Event { id: "the id of MAGNOLIA".into(), title: "Plan of MAGNOLIA with tulip.ayse@example.com".into(), start: now_ms() - 60_000.0, end: now_ms() + 1_800_000.0, guests, ..event("", 0.0) }
+}
+
+impl World {
+    /// A meeting with that event, in which everything asks a model that can: the auto-answer, the suggestions, a question and
+    /// the screen.
+    async fn meeting_with_an_event(&self) -> Meeting {
+        *self.diary.access.lock().unwrap() = Access::Connected;
+        *self.diary.events.lock().unwrap() = Some(vec![magnolia()]);
+        self.settings.update(&json!({ "autoAnswer": "off", "suggestions": true }), Origin::Local);
+        self.session.start().await.unwrap();
+        self.hear("We decide on the offer next week, and what do you think of the budget for the spring campaign?");
+        until("the event", || self.session.draft().is_some_and(|m| m.event.is_some())).await;
+        self.settings.update(&json!({ "autoAnswer": "always" }), Origin::Local);
+        self.hear("And what do you think of the budget for the summer campaign?");
+        until("the auto-answer", || self.chat.history().len() == 2 && !self.chat.is_busy()).await;
+        self.suggestions.clone().refresh().await;
+        self.chat.clone().send("What was decided?".into(), None).await;
+        let _ = self.chat.clone().screenshot(None).await;
+        let id = self.session.finish().await.unwrap().id;
+        until("the report", || !self.reports.is_running(&id) && !self.people.is_finding(&id)).await;
+        self.meetings.get(&id).unwrap()
+    }
+}
+
+fn those_with<'a>(requests: &'a [String], word: &str) -> Vec<&'a String> {
+    requests.iter().filter(|body| body.to_lowercase().contains(&word.to_lowercase())).collect()
+}
+
+/// The report is the only one that gets the title and the names, and nobody gets an address or the name of a group.
+#[tokio::test]
+async fn an_event_reaches_the_report_only_and_an_address_nobody() {
+    let main = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**OVERVIEW:**\nIt was agreed.")]);
+    let w = world();
+    w.set("ownKey", &main);
+    let m = w.meeting_with_an_event().await;
+    assert!(m.title.contains("MAGNOLIA") && m.event.is_some() && m.summary.is_some());
+    let asked = main.requests();
+    assert!(asked.len() >= 5, "the answer, the suggestions, the question, the screen and the report: {}", asked.len());
+    let with_it = those_with(&asked, "magnolia");
+    assert!(with_it.len() == 1 && with_it[0].contains("Title: Plan of MAGNOLIA with") && with_it[0].contains("Invited: Ayşe MAGNOLIA"), "{with_it:#?}");
+    assert!(those_with(&asked, "tulip").is_empty());
+    // A question about the meetings names each one by its title.
+    w.ask_meetings("What about the offer?", None, false).await.unwrap();
+    let asked = main.requests().pop().unwrap();
+    assert!(asked.contains("Plan of MAGNOLIA with") && !asked.contains("tulip"), "{asked}");
+}
+
+#[tokio::test]
+async fn the_event_of_a_private_meeting_reaches_the_private_model_only() {
+    let main = TestServer::start(vec![Reply::Text("Noted.")]);
+    let private = TestServer::start(vec![Reply::Text(PRIVATE_REPORT)]);
+    let w = world();
+    w.set("ownKey", &main);
+    keep_local(&w.session, true);
+    let m = w.meeting_with_an_event().await;
+    assert!(m.is_local_only() && m.event.is_some() && m.summary.is_none(), "without a private model there is no report");
+    w.set("privateModel", &private);
+    w.make_report().await;
+    w.which_event.choose(&m.id, None).await.unwrap();
+    w.which_event.choose(&m.id, Some(&magnolia().id)).await.unwrap();
+    w.ask_meetings("What about the offer?", Some(&m.id), true).await.unwrap();
+    assert!(those_with(&main.requests(), "magnolia").is_empty() && those_with(&main.requests(), "tulip").is_empty());
+    let asked = private.requests();
+    assert!(asked.len() == 2 && those_with(&asked, "magnolia").len() == 2 && those_with(&asked, "tulip").is_empty(), "{asked:#?}");
+}
+
+#[tokio::test]
+async fn the_log_holds_nothing_of_an_event() {
+    let main = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer")]);
+    let w = world();
+    w.set("ownKey", &main);
+    let id = w.meeting_with_an_event().await.id;
+    let failed = |result: Result<(), String>| crate::log_failure("meetings:event", &result.unwrap_err());
+    failed(w.which_event.choose(&id, Some("no id of MAGNOLIA")).await);
+    w.which_event.choose(&id, None).await.unwrap();
+    w.which_event.near(&id).await.unwrap();
+    w.which_event.choose(&id, Some(&magnolia().id)).await.unwrap();
+    // One that came with the order to listen, one that comes too late, and a permission that is lost.
+    *w.begins_with.lock().unwrap() = Some(magnolia());
+    w.session.start().await.unwrap();
+    w.hear("Something else.");
+    w.session.finish().await.unwrap();
+    w.diary.answers_now.forget_permits(1000);
+    w.session.start().await.unwrap();
+    until("the question", || w.diary.answers_now.available_permits() == 0 && w.diary.read.load(std::sync::atomic::Ordering::SeqCst) >= 4).await;
+    w.session.finish().await;
+    w.diary.answers_now.add_permits(1);
+    let told = |about: &str| crate::logger::lines().iter().any(|line| line.contains("[calendar]") && line.contains(about));
+    until("the late answer", || told("but it is over")).await;
+    *w.diary.access.lock().unwrap() = Access::Refused;
+    w.session.start().await.unwrap();
+    until("the permission", || told("macOS does not allow it any more")).await;
+    w.session.finish().await;
+
+    for about in ["the meeting has an event with 3 guests", "taken the event of a meeting away", "chosen an event with 3 guests"] {
+        assert!(told(about), "nothing was logged about: {about}");
+    }
+    let lines = crate::logger::lines();
+    let told: Vec<_> = lines.iter().filter(|line| line.to_lowercase().contains("magnolia") || line.to_lowercase().contains("tulip")).collect();
+    assert!(told.is_empty(), "{told:#?}");
 }
 
 /// What the user's side said last in a request.

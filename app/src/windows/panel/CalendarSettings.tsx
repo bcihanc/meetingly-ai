@@ -71,7 +71,9 @@ export function CalendarSettings({ reminds, onReminds }: { reminds: boolean; onR
         return { hint: t("This Mac does not let Meetingly read the calendar. Only its administrator can change that.") }
       default:
         return {
-          hint: t("Meetings get their title and guests from the Calendar app. Meetingly only reads it."),
+          hint: state?.lost
+            ? t("macOS does not let Meetingly read your calendar any more. That can happen after an update. Connect it again.")
+            : t("Meetings get their title and guests from the Calendar app. Meetingly only reads it."),
           ...(!state && { detail: t("Reading the calendars…") }),
           ...(state?.access === "connected" && connected()),
           ...(state?.access === "not-asked" && { control: button(asking ? t("macOS is asking…") : t("Connect"), () => void connect(), { disabled: asking }) })

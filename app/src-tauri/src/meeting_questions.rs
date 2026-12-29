@@ -8,6 +8,7 @@ use crate::archive::{self, Line};
 use crate::fit::{estimate_tokens, language_in, shorten_to_chars, shorten_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{answer_language, describe_relay_error, Chat, Message, Task};
+use crate::meeting_event::without_addresses;
 use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::private_model::PrivateModelService;
 use crate::search::{rank, ranked};
@@ -165,8 +166,8 @@ impl Thread {
 
 impl Picked {
     fn heading(&self) -> String {
-        let title = if self.title.trim().is_empty() { "Untitled meeting".into() } else { quoted(&self.title) };
-        format!("{} ({})", shorten_to_fit(&title, TITLE_TOKENS), date(self.start))
+        let title = quoted(&without_addresses(&self.title));
+        format!("{} ({})", shorten_to_fit(if title.is_empty() { "Untitled meeting" } else { &title }, TITLE_TOKENS), date(self.start))
     }
 }
 
@@ -821,6 +822,17 @@ mod tests {
             assert!((700..=800).contains(&summary.chars().count()), "{} characters: {summary}", summary.chars().count());
             assert!(summary.starts_with(&format!("Overview: {}", overview.chars().take(4).collect::<String>())) && summary.ends_with("Action items: Ann: write the offer"));
             assert!(built(&[m], &about_all("hi"), usize::MAX).messages[1].content.contains(summary.as_str()), "the main model gets all of it");
+        }
+    }
+
+    #[test]
+    fn no_address_in_a_title_goes_to_a_model() {
+        let titled = |title: &str| Meeting { title: title.into(), ..meeting("a", 1, &["The price is 80 units"]) };
+        for (title, heading) in [("Görüşme ayse@example.com", "Görüşme ("), ("ayse@example.com", "Untitled meeting (")] {
+            let request = built(&[titled(title)], &about_all("price"), usize::MAX);
+            let text = &request.messages.last().unwrap().content;
+            assert!(!text.contains('@') && text.contains(heading), "{text}");
+            assert_eq!(request.passages[0].title, title, "the page has it whole");
         }
     }
 

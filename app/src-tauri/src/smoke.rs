@@ -12,6 +12,8 @@
 //! `lines` says when each finished sentence came, and `named` when a saved person was recognised in one, in ms since the
 //! first sound. With IGPT_SMOKE_REMEMBER=<name> the first person on the other side then gets that name and is remembered in
 //! the profile, for the next run to recognise. `remembered` says why that did not work.
+//! No run reads the user's calendar. IGPT_SMOKE_EVENT={"title": "…", "guests": [{"name": "…", "mail": "…"}]} is one with a
+//! single event, which has begun five minutes before the app.
 //! IGPT_SMOKE=play instead opens each stored meeting that has a sound or a picture, and prints SMOKE_PLAY {json} with what the page can do
 //! with it (see `play`). Nothing is heard.
 //! IGPT_SMOKE=pdf saves the report of each stored meeting as a PDF in IGPT_SMOKE_PDF, a new temporary folder without it, and
@@ -21,7 +23,9 @@
 
 use crate::app::App;
 use crate::archive;
+use crate::calendar::{Access, Answer, CalendarInfo, Diary, Event};
 use crate::llm::ai_ready;
+use crate::meetings::{now_ms, MeetingEvent};
 use crate::secret_box::Safe;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -47,6 +51,47 @@ pub fn discards() -> bool {
 /// and cannot open what the app itself has sealed.
 pub fn safe() -> Safe {
     if std::env::var("IGPT_SMOKE").is_ok() { Safe::Key(*b"no secret, only for a smoke run!") } else { Safe::System }
+}
+
+/// The calendar of a smoke run. None in a run that is none.
+pub fn diary() -> Option<Arc<dyn Diary>> {
+    std::env::var("IGPT_SMOKE").ok()?;
+    let event = std::env::var("IGPT_SMOKE_EVENT").ok().map(|event| serde_json::from_str::<MeetingEvent>(&event).expect("IGPT_SMOKE_EVENT must be the JSON of an event"));
+    let start = now_ms() - 5.0 * 60_000.0;
+    Some(Arc::new(MadeUp(event.map(|it| Event {
+        id: "smoke".into(),
+        title: it.title,
+        start,
+        end: start + 60.0 * 60_000.0,
+        all_day: false,
+        cancelled: false,
+        answer: Answer::None,
+        guests: it.guests,
+        link: None,
+        calendar: "smoke".into(),
+    }))))
+}
+
+/// A calendar with this event, or none at all.
+struct MadeUp(Option<Event>);
+
+#[async_trait::async_trait]
+impl Diary for MadeUp {
+    fn access(&self) -> Access {
+        if self.0.is_some() { Access::Connected } else { Access::Absent }
+    }
+
+    async fn connect(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn calendars(&self) -> Option<Vec<CalendarInfo>> {
+        Some(self.0.iter().map(|_| CalendarInfo { id: "smoke".into(), title: "Smoke".into(), account: "Smoke".into(), color: None }).collect())
+    }
+
+    async fn events(&self, from: f64, to: f64) -> Option<Vec<Event>> {
+        Some(self.0.iter().filter(|event| event.start <= to && event.end >= from).cloned().collect())
+    }
 }
 
 /// What Cmd+Q, or a log out, sends to a Mac app. It arrives between two events, as theirs does.
@@ -261,6 +306,7 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
         if !gets_report || stored.summary.is_some() || stored.status == "failed" || Instant::now() >= deadline {
             let mut view = archive::view(&stored);
             app.people.add_saved(&saved.id, &mut view);
+            app.which_event.add_event(&saved.id, &mut view);
             return view;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -10,6 +10,7 @@
 use crate::events::Events;
 use crate::evidence::{same_texts, texts_only};
 use crate::i18n::{t, tv};
+use crate::meeting_event::{gives_the_title, title_without_it};
 use crate::meetings::{now_ms, Meeting, MeetingStore, Segment};
 use crate::reminders::follow;
 use crate::settings::{CloudAccount, Origin, SettingsStore};
@@ -690,10 +691,10 @@ impl CloudSync {
             // server's newer time hid it and the meeting stayed on "processing".
             let mut m = listed;
             for _attempt in 0..3 {
-                // Without `people`: the names of others go nowhere before somebody has decided that they may. And of the report
-                // only the texts.
+                // Without `people`: the names of others go nowhere before somebody has decided that they may. Of the report only
+                // the texts, and nothing of the event in the calendar, whose title the meeting can have.
                 let body = json!({
-                    "deviceId": self.settings.device_id(), "title": m.title, "startTime": m.start_time, "endTime": m.end_time,
+                    "deviceId": self.settings.device_id(), "title": title_without_it(&m), "startTime": m.start_time, "endTime": m.end_time,
                     "duration": m.duration, "language": m.language, "status": m.status, "transcript": m.transcript,
                     "fullTranscriptText": m.full_transcript_text, "summary": m.summary.as_ref().map(texts_only)
                 });
@@ -763,7 +764,7 @@ impl CloudSync {
         let meeting = Meeting {
             id: local_id.into(),
             remote_id: r["id"].as_str().map(String::from),
-            title: r["title"].as_str().unwrap_or("").into(),
+            title: existing.as_ref().filter(|e| gives_the_title(e)).map_or(r["title"].as_str().unwrap_or(""), |e| &e.title).into(),
             start_time: r["startTime"].as_f64().unwrap_or(0.0),
             end_time: r["endTime"].as_f64().unwrap_or(0.0),
             duration: r["duration"].as_f64().unwrap_or(0.0),
@@ -781,6 +782,7 @@ impl CloudSync {
             people: told_apart.map(|e| e.people.clone()).unwrap_or_default(),
             reported: existing.as_ref().and_then(|e| e.reported.clone()),
             reminded: reminded.unwrap_or_default(),
+            event: existing.as_ref().and_then(|e| e.event.clone()),
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(|| parse_time(r["created"].as_str().unwrap_or(""))),
             updated_at: updated,
             extra: Default::default(),
@@ -848,6 +850,8 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meeting_event::put;
+    use crate::meeting_event::tests::{for_event, guest};
     use crate::settings::Meta;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -956,6 +960,36 @@ mod tests {
         let after = meetings.get("m").unwrap();
         assert_eq!((after.title.as_str(), &after.people, &after.reported, &after.transcript), ("Renamed", &before.people, &before.reported, &before.transcript));
         assert_eq!(after.reminded, [1]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn nothing_of_the_calendar_goes_to_the_account_and_its_copy_leaves_the_event_alone() {
+        let dir = crate::test_dir::test_dir("cloud-event");
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
+        let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        let said = Segment { text: "We talk about the budget.".into(), channel: Some("them".into()), ..Default::default() };
+        let mut m = Meeting { id: "m".into(), status: "completed".into(), transcript: vec![said], ..Default::default() };
+        put(&mut m, Some(for_event("HAZELNUT", vec![guest("Ayşe HAZELNUT", "hazelnut@example.com")])));
+        let event = m.event.clone();
+        meetings.save(m, false);
+        let sent = Arc::new(Mutex::new(vec![]));
+        let log = sent.clone();
+        let (url, _) = server(move |_, body| log.lock().unwrap().push(body.to_string())).await;
+        settings.update(&json!({ "cloud": { "url": url, "token": "t", "userId": "u", "email": "a@b", "linkedAt": 1 } }), Origin::Cloud);
+        let cloud = CloudSync::new(settings, meetings.clone(), "1".into(), Arc::new(|_| {}));
+        cloud.push_meetings().await;
+        let sent = sent.lock().unwrap().join("");
+        assert!(sent.contains(r#""title":"We talk about the budget""#) && !sent.to_uppercase().contains("HAZELNUT") && !sent.contains("event"), "{sent}");
+
+        let copy = |title: &str, seconds: i64| json!({ "id": "r1", "localId": "m", "title": title, "status": "completed", "summary": { "title": title }, "transcript": [{ "text": "We talk about the budget.", "channel": "them" }], "updated": (chrono::Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339() });
+        cloud.import_meeting(&copy("Budget", 10));
+        let after = meetings.get("m").unwrap();
+        assert_eq!((after.title.as_str(), &after.event, &after.summary.as_ref().unwrap()["title"]), ("HAZELNUT", &event, &json!("Budget")));
+        // Without an event the account names it, as before.
+        meetings.update("m", true, |m| put(m, None));
+        cloud.import_meeting(&copy("Renamed", 20));
+        assert_eq!(meetings.get("m").unwrap().title, "Renamed");
         let _ = std::fs::remove_dir_all(dir);
     }
 

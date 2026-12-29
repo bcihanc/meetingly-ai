@@ -56,7 +56,7 @@ pub(crate) fn world() -> World {
 }
 
 async fn with_events(events: Vec<Event>) -> World {
-    let w = with_calendar(MadeUp { events: Some(events), ..MadeUp::with(Access::Connected) });
+    let w = with_calendar(MadeUp { events: Mutex::new(Some(events)), ..MadeUp::with(Access::Connected) });
     w.read(0).await;
     w
 }
@@ -1060,11 +1060,11 @@ async fn no_event_is_asked_about_while_a_session_runs_or_when_that_is_switched_o
 
 #[tokio::test]
 async fn a_calendar_that_does_not_answer_or_is_not_connected_holds_nothing_up() {
-    let w = with_calendar(MadeUp { events: None, ..MadeUp::with(Access::Connected) });
+    let w = with_calendar(MadeUp { events: Mutex::new(None), ..MadeUp::with(Access::Connected) });
     w.read(0).await;
     assert_eq!(w.pass(0..8, &[ZOOM]), "call zoom");
     for access in [Access::NotAsked, Access::Refused, Access::Restricted, Access::Absent] {
-        let w = with_calendar(MadeUp { events: Some(vec![with_link(event("weekly", 1.0))]), ..MadeUp::with(access) });
+        let w = with_calendar(MadeUp { events: Mutex::new(Some(vec![with_link(event("weekly", 1.0))])), ..MadeUp::with(access) });
         w.read(0).await;
         assert_eq!(w.look(0, &[]), "");
         assert_eq!((w.diary.asked.load(SeqCst), w.diary.read.load(SeqCst)), (0, 0), "{access:?}");
@@ -1077,7 +1077,7 @@ async fn a_calendar_that_does_not_answer_or_is_not_connected_holds_nothing_up() 
 
 #[tokio::test]
 async fn the_log_names_the_program_and_nothing_of_the_event() {
-    let guests = vec![calendar::Guest { name: "HAZELNUT".into(), mail: Some("hazelnut@example.com".into()) }];
+    let guests = vec![calendar::Guest { name: "HAZELNUT".into(), mail: Some("hazelnut@example.com".into()), ..Default::default() }];
     let w = with_events(vec![Event { title: "HAZELNUT".into(), guests, link: Some("https://zoom.us/j/hazelnut".into()), ..event("hazelnut", 1.0) }]).await;
     assert_eq!(w.look(0, &[]), "event HAZELNUT");
     assert_eq!(w.pass(2..10, &["com.vivaldi.Vivaldi"]), "call vivaldi HAZELNUT");

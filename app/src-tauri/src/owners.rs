@@ -110,7 +110,7 @@ fn untitled(who: &str) -> &str {
 }
 
 /// "Demir, Mehmet", as Outlook writes the guests of a meeting, in the order in which people say it.
-fn in_order(name: &str) -> String {
+pub(crate) fn in_order(name: &str) -> String {
     name.split_once(AND).map_or(name.into(), |(last, first)| format!("{first} {last}").replace(AND, " "))
 }
 

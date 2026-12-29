@@ -112,7 +112,7 @@ pub fn recognise(m: &mut Meeting, speaker: i64, found: Match) {
     let Ok(p) = person(m, speaker) else { return };
     match found {
         Match::None => {}
-        Match::One(saved) => (p.name, p.person_id) = (Some(saved.name.clone()), Some(saved.id.clone())),
+        Match::One(saved) => (p.name, p.person_id, p.invited) = (Some(saved.name.clone()), Some(saved.id.clone()), false),
         Match::Several(people) => p.offered = people.iter().map(|saved| saved.id.clone()).collect(),
     }
 }
@@ -177,7 +177,7 @@ pub fn typed_name(typed: &str) -> Result<Option<String>, String> {
 /// name for two people makes them one.
 pub fn name(m: &mut Meeting, speaker: i64, typed: &str, link: Option<String>) -> Result<(), String> {
     let name = typed_name(typed)?;
-    *person(m, speaker)? = Person { speaker, confirmed: name.is_some(), name, person_id: link, offered: vec![] };
+    *person(m, speaker)? = Person { speaker, confirmed: name.is_some(), refused: name.is_none(), name, person_id: link, ..Default::default() };
     one_for_each_name(m);
     Ok(())
 }
@@ -390,7 +390,7 @@ mod tests {
         for (typed, linked) in [("elif", Some("e".to_string())), ("", None)] {
             let mut chosen = m.clone();
             name(&mut chosen, 1, typed, linked.clone()).unwrap();
-            assert_eq!(chosen.people[1], Person { speaker: 1, name: clean_name(typed), confirmed: linked.is_some(), person_id: linked, ..Default::default() });
+            assert_eq!(chosen.people[1], Person { speaker: 1, name: clean_name(typed), confirmed: linked.is_some(), refused: linked.is_none(), person_id: linked, ..Default::default() });
         }
     }
 
@@ -446,7 +446,9 @@ mod tests {
         name(&mut m, 1, " Ayşe:\n", None).unwrap();
         assert_eq!(labels(&m), ["Speaker 1", "Ayşe", "Speaker 3", "You", "Them", "Ayşe"]);
         name(&mut m, 1, "  ", None).unwrap();
-        assert_eq!((&m.people, labels(&m)), (&three().people, labels(&three())));
+        let mut before = three().people;
+        before[1].refused = true;
+        assert_eq!((&m.people, labels(&m)), (&before, labels(&three())));
         guess(&mut m, 1, "Ayşe");
         name(&mut m, 1, "Zeynep", None).unwrap();
         assert_eq!(m.people[1], Person { speaker: 1, name: Some("Zeynep".into()), confirmed: true, ..Default::default() }, "nothing of the guess is left");
@@ -485,7 +487,7 @@ mod tests {
         let mut no = m.clone();
         name(&mut no, 0, "", None).unwrap();
         assert_eq!(labels(&no), ["Speaker 1", "Ayşe", "Speaker 3", "You", "Them", "Ayşe"]);
-        assert_eq!(no.people[0], Person::default());
+        assert_eq!(no.people[0], Person { refused: true, ..Default::default() });
         confirm(&mut m, 0).unwrap();
         assert_eq!((labels(&m)[..2].to_vec(), numbers(&m)), (vec!["Ayşe".to_string(), "Ayşe".into()], vec![0, 2]));
         assert_eq!(m.people[0].person_id.as_deref(), Some("saved"));

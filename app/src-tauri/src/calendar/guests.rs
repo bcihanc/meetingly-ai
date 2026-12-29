@@ -10,6 +10,8 @@ pub struct Invited {
     pub url: Option<String>,
     /// False for a room or a device.
     pub is_person: bool,
+    /// Several people under one address.
+    pub is_group: bool,
     pub is_user: bool,
     pub answer: Answer,
 }
@@ -21,7 +23,7 @@ pub fn answer(invited: &[Invited]) -> Answer {
 
 /// The other people, each once, the one who invited first.
 pub fn guests(organizer: Option<Invited>, invited: Vec<Invited>) -> Vec<Guest> {
-    let guest = |one: &Invited| Guest { name: name(one), mail: mail(one) };
+    let guest = |one: &Invited| Guest { name: name(one), mail: mail(one), group: one.is_group };
     // The organizer is not always marked as the user, although the same attendee is.
     let user: Vec<Guest> = organizer.iter().chain(&invited).filter(|one| one.is_user).map(guest).collect();
     let mut all: Vec<Guest> = vec![];
@@ -36,6 +38,7 @@ pub fn guests(organizer: Option<Invited>, invited: Vec<Invited>) -> Vec<Guest> {
                     known.name = one.name;
                 }
                 known.mail = known.mail.take().or(one.mail);
+                known.group |= one.group;
             }
             None => all.push(one),
         }
@@ -70,7 +73,7 @@ mod tests {
     use super::*;
 
     fn person(name: &str, url: &str) -> Invited {
-        Invited { name: Some(name.into()), url: Some(url.into()), is_person: true, is_user: false, answer: Answer::Accepted }
+        Invited { name: Some(name.into()), url: Some(url.into()), is_person: true, is_group: false, is_user: false, answer: Answer::Accepted }
     }
 
     fn user() -> Invited {
@@ -105,6 +108,9 @@ mod tests {
         assert_eq!(list(Some(person("", "mailto:ayse@example.com")), vec![ayse()])[0].0, "Ayşe Yılmaz");
         // The address too.
         assert_eq!(list(None, vec![person("Can", "/aMjA3/principal/"), person("Can", "mailto:can@example.com")]), [("Can".to_string(), "can@example.com".to_string())]);
+        // One entry can lack that it is a group.
+        let sales = Invited { is_group: true, ..person("Satış Ekibi", "mailto:satis@example.com") };
+        assert!(guests(Some(Invited { is_group: false, ..sales.clone() }), vec![sales]).iter().all(|guest| guest.group));
         // Two people with one name are two, unless there is nothing else to tell them apart.
         assert_eq!(list(None, vec![person("Can", "mailto:can1@example.com"), person("Can", "mailto:can2@example.com")]).len(), 2);
         assert_eq!(list(None, vec![person("Can", "mailto:can1@example.com"), person("Can", "/principals/7")]).len(), 1);

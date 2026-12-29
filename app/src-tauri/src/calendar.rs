@@ -14,7 +14,7 @@ mod links;
 
 use crate::i18n::t;
 use crate::settings::{LeftOutCalendar, Origin, SettingsStore};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -53,12 +53,17 @@ pub enum Answer {
     Declined,
 }
 
-/// Somebody else who is invited: no room, and not the user.
-#[derive(Clone, Debug, PartialEq)]
+/// Somebody else who is invited: no room, and not the user. A meeting keeps its guests like this, too.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Guest {
     /// Never a mail address. Empty when the calendar knows only that.
+    #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail: Option<String>,
+    /// It stands for several people, so its name is nobody's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group: bool,
 }
 
 /// One event. Each date of a repeated one is an event of its own. Times are in ms since 1970.
@@ -97,6 +102,8 @@ pub trait Diary: Send + Sync {
 
 /// An event that begins later than this is not the one that a meeting is for.
 pub const BEGINS_WITHIN: f64 = 10.0 * 60_000.0;
+/// The user can choose among the events that are so near to a meeting.
+const AROUND: f64 = 60.0 * 60_000.0;
 
 /// The event that a meeting is for when it begins `now`, of those that run or begin soon. One with guests or a call goes
 /// before one without. Then the nearest beginning decides, before now or after. `left_out` has the ids of the calendars
@@ -203,10 +210,52 @@ impl Calendar {
 
     /// `CalendarState` in shared/types.ts.
     pub async fn state(&self) -> Value {
-        match self.diary.access() {
-            Access::Connected => self.view(self.look().await),
-            access => json!({ "access": access, "calendars": [] }),
+        if self.is_connected() {
+            return self.view(self.look().await);
         }
+        json!({ "access": self.diary.access(), "calendars": [], "lost": self.is_lost() })
+    }
+
+    /// Whether the app may read it. The settings remember a yes, for `is_lost`.
+    pub fn is_connected(&self) -> bool {
+        let is_connected = self.diary.access() == Access::Connected;
+        if is_connected && !self.settings.get().calendar_connected {
+            self.settings.update(&json!({ "calendarConnected": true }), Origin::Local);
+        }
+        is_connected
+    }
+
+    /// The user has connected the calendar, and macOS does not let the app read it any more. They can have switched that off.
+    /// It can also go with an update: without a certificate of its developer macOS takes each version for another app.
+    pub fn is_lost(&self) -> bool {
+        self.settings.get().calendar_connected && !matches!(self.diary.access(), Access::Connected | Access::Absent)
+    }
+
+    /// Those that have a part between these two times, without the calendars that are left out. None when the calendar does not
+    /// answer. This can take 20 seconds.
+    pub async fn events(&self, from: f64, to: f64) -> Option<Vec<Event>> {
+        let mut events = self.diary.events(from, to).await?;
+        let left_out = self.left_out().await?;
+        events.retain(|event| !left_out.contains(&event.calendar));
+        Some(events)
+    }
+
+    /// The event of a meeting that begins `now`. None also when nobody knows, because the calendar does not answer.
+    pub async fn event_at(&self, now: f64) -> Option<Event> {
+        if !self.is_connected() {
+            return None;
+        }
+        pick(&self.events(now, now + BEGINS_WITHIN).await?, now, &[]).cloned()
+    }
+
+    /// Those that a meeting between these two times can have been for, the earliest first. An answer to an invitation does not
+    /// count: whoever has declined can have come all the same. None when the calendar does not answer.
+    pub async fn events_around(&self, from: f64, to: f64) -> Option<Vec<Event>> {
+        let (from, to) = (from - AROUND, to + AROUND);
+        let mut events = self.events(from, to).await?;
+        events.retain(|event| event.start <= to && event.end >= from && !event.all_day && !event.cancelled);
+        events.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
+        Some(events)
     }
 
     fn view(&self, calendars: Option<Vec<CalendarInfo>>) -> Value {
@@ -215,7 +264,7 @@ impl Calendar {
             let one = |c: CalendarInfo| json!({ "leftOut": left_out.iter().any(|one| one.ids.contains(&c.id)), "id": c.id, "title": c.title, "account": c.account, "color": c.color });
             all.into_iter().map(one).collect::<Vec<_>>()
         });
-        json!({ "access": Access::Connected, "calendars": shown })
+        json!({ "access": Access::Connected, "calendars": shown, "lost": false })
     }
 
     /// The calendars as they are now. The settings follow those that are left out.
@@ -304,7 +353,9 @@ pub(crate) mod tests {
         /// What the user answers when macOS asks.
         pub says: Access,
         pub calendars: Mutex<Option<Vec<CalendarInfo>>>,
-        pub events: Option<Vec<Event>>,
+        pub events: Mutex<Option<Vec<Event>>>,
+        /// Each answer about events takes one of these.
+        pub answers_now: tokio::sync::Semaphore,
         pub asked: AtomicUsize,
         pub read: AtomicUsize,
     }
@@ -312,7 +363,7 @@ pub(crate) mod tests {
     impl MadeUp {
         pub fn with(access: Access) -> MadeUp {
             let calendar = |id: &str, title: &str| CalendarInfo { id: id.into(), title: title.into(), account: "iCloud".into(), color: Some("#1badf8".into()) };
-            MadeUp { access: Mutex::new(access), says: Access::Connected, calendars: Mutex::new(Some(vec![calendar("work", "İş"), calendar("home", "Ev")])), events: Some(vec![]), asked: Default::default(), read: Default::default() }
+            MadeUp { access: Mutex::new(access), says: Access::Connected, calendars: Mutex::new(Some(vec![calendar("work", "İş"), calendar("home", "Ev")])), events: Mutex::new(Some(vec![])), answers_now: tokio::sync::Semaphore::new(1000), asked: Default::default(), read: Default::default() }
         }
     }
 
@@ -336,7 +387,8 @@ pub(crate) mod tests {
 
         async fn events(&self, _from: f64, _to: f64) -> Option<Vec<Event>> {
             self.read.fetch_add(1, SeqCst);
-            self.events.clone()
+            self.answers_now.acquire().await.unwrap().forget();
+            self.events.lock().unwrap().clone()
         }
     }
 
@@ -346,7 +398,7 @@ pub(crate) mod tests {
     /// An event from `begins` minutes after now for half an hour, with one guest.
     pub fn event(id: &str, begins: f64) -> Event {
         let start = NOW + begins * MINUTE;
-        let guests = vec![Guest { name: "Ayşe Yılmaz".into(), mail: None }];
+        let guests = vec![Guest { name: "Ayşe Yılmaz".into(), ..Default::default() }];
         Event { id: id.into(), title: id.into(), start, end: start + 30.0 * MINUTE, all_day: false, cancelled: false, answer: Answer::Accepted, guests, link: None, calendar: "work".into() }
     }
 
@@ -451,7 +503,8 @@ pub(crate) mod tests {
     async fn nothing_is_read_or_asked_before_the_user_connects() {
         for access in [Access::NotAsked, Access::Refused, Access::Restricted, Access::Absent] {
             let (diary, calendar, _) = calendar(MadeUp::with(access));
-            assert_eq!(calendar.state().await, json!({ "access": access, "calendars": [] }));
+            assert_eq!(calendar.state().await, json!({ "access": access, "calendars": [], "lost": false }));
+            assert_eq!(calendar.event_at(NOW).await, None);
             assert_eq!((diary.asked.load(SeqCst), diary.read.load(SeqCst)), (0, 0), "{access:?}");
         }
     }
@@ -604,6 +657,70 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_calendar_without_an_answer_is_not_shown_as_empty() {
         let (_, calendar, _) = calendar(MadeUp { calendars: Mutex::new(None), ..MadeUp::with(Access::Connected) });
-        assert_eq!(calendar.state().await, json!({ "access": "connected", "calendars": null }));
+        assert_eq!(calendar.state().await, json!({ "access": "connected", "calendars": null, "lost": false }));
+    }
+
+    #[tokio::test]
+    async fn the_event_of_a_meeting_is_the_one_that_counts_when_it_begins() {
+        let events = vec![Event { calendar: "home".into(), ..event("private", 0.0) }, event("runs", -20.0), event("comes", 5.0)];
+        let (diary, calendar, _) = calendar(MadeUp { events: Mutex::new(Some(events)), ..MadeUp::with(Access::Connected) });
+        calendar.state().await;
+        assert_eq!(calendar.event_at(NOW).await.unwrap().id, "private");
+        calendar.choose("home", false).unwrap();
+        assert_eq!(calendar.event_at(NOW).await.unwrap().id, "comes");
+        assert_eq!(calendar.event_at(NOW - 10.0 * MINUTE).await.unwrap().id, "runs");
+        assert_eq!(calendar.event_at(NOW + 40.0 * MINUTE).await, None);
+        // Without an answer about one of the two nobody knows.
+        let all = diary.calendars.lock().unwrap().take();
+        assert_eq!(calendar.event_at(NOW).await, None);
+        *diary.calendars.lock().unwrap() = all;
+        *diary.events.lock().unwrap() = None;
+        assert_eq!(calendar.event_at(NOW).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_user_can_choose_among_the_events_of_that_hour() {
+        // The meeting takes from 0 to 60 minutes, and each of these half an hour.
+        let not = [
+            Event { all_day: true, ..event("all day", 0.0) },
+            Event { cancelled: true, ..event("cancelled", 0.0) },
+            Event { calendar: "home".into(), ..event("left out", 0.0) },
+            event("before", -91.0),
+            event("after", 121.0),
+        ];
+        let events = [vec![event("just after", 120.0), event("in it", 10.0), Event { answer: Answer::Declined, ..event("declined", 5.0) }, event("just before", -90.0)], vec![Event { end: NOW + 600.0 * MINUTE, ..event("around it", -300.0) }], not.to_vec()].concat();
+        let (diary, calendar, _) = calendar(MadeUp { events: Mutex::new(Some(events)), ..MadeUp::with(Access::Connected) });
+        calendar.state().await;
+        calendar.choose("home", false).unwrap();
+        let ids = |events: Option<Vec<Event>>| events.map(|all| all.into_iter().map(|event| event.id).collect::<Vec<_>>());
+        assert_eq!(ids(calendar.events_around(NOW, NOW + 60.0 * MINUTE).await).unwrap(), ["around it", "just before", "declined", "in it", "just after"]);
+        *diary.events.lock().unwrap() = None;
+        assert_eq!(calendar.events_around(NOW, NOW).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_permission_can_only_be_lost_by_somebody_who_had_it() {
+        let gone = [Access::Refused, Access::NotAsked, Access::Restricted];
+        let (diary, calendar, _) = calendar(MadeUp::with(Access::NotAsked));
+        for access in gone {
+            *diary.access.lock().unwrap() = access;
+            assert!(!calendar.is_lost(), "{access:?}");
+        }
+        *diary.access.lock().unwrap() = Access::NotAsked;
+        calendar.connect().await.unwrap();
+        assert!(!calendar.is_lost());
+        for access in gone {
+            *diary.access.lock().unwrap() = access;
+            assert!(calendar.is_lost(), "{access:?}");
+            assert_eq!(calendar.state().await, json!({ "access": access, "calendars": [], "lost": true }));
+        }
+        // An older system, or the profile of another Mac.
+        *diary.access.lock().unwrap() = Access::Absent;
+        assert!(!calendar.is_lost());
+        // Somebody who had connected it before the app remembered that.
+        let (diary, calendar, _) = self::calendar(MadeUp::with(Access::Connected));
+        calendar.event_at(NOW).await;
+        *diary.access.lock().unwrap() = Access::Refused;
+        assert!(calendar.is_lost());
     }
 }

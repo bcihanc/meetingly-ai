@@ -4,10 +4,9 @@
 use crate::evidence;
 use crate::meetings::{Meeting, Person, Segment};
 use crate::owners::as_read;
-use crate::reports::SECTIONS;
+use crate::reports::{print_of_source, SECTIONS};
 use crate::search::{each_word, Fit, Query};
 use crate::speakers::{has_speakers, is_same_name, label, who, Reader, Who};
-use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -276,11 +275,12 @@ pub fn names_given(all: &[Meeting]) -> Vec<&str> {
     names
 }
 
-/// Whether the transcript says something else by now than the one that the report was written from.
+/// Whether the transcript says something else by now than the one that the report was written from, or other people are known
+/// to be invited.
 fn report_outdated(m: &Meeting) -> bool {
     has_report(m)
         && match &m.reported {
-            Some(reported) => reported.print != print_of(m.text(Reader::Model).as_bytes()),
+            Some(reported) => reported.print != print_of_source(m),
             // From before a report could know who spoke. One person without a name is "Them", as before.
             None => m.people.len() > 1 || m.people.iter().any(|p| p.name.is_some()),
         }
@@ -294,9 +294,11 @@ pub fn view(m: &Meeting) -> Value {
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["unfinished"] = json!(m.unfinished == Some(true));
-    // Whoever knows fills these two in (app.rs), and of the people whether they are remembered and who is offered.
+    // Whoever knows fills these in (app.rs), and of the people whether they are remembered and who is offered.
     out["recording"] = Value::Null;
     out["findingPeople"] = json!(false);
+    // Nothing of it is shown where there is no calendar, so which_event.rs says it.
+    (out["event"], out["guests"], out["canChooseEvent"]) = (Value::Null, json!([]), json!(false));
     let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "remembered": false, "offered": [], "clips": clips(m, p.speaker) });
     out["people"] = m.people.iter().map(person).collect();
     out["openNames"] = json!(open_names(m));
@@ -423,6 +425,7 @@ pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::transcript_files::print_of;
     use serde_json::json;
 
     fn said(channel: &str, text: &str, at: f64) -> Segment {

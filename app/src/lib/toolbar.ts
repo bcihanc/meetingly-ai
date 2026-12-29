@@ -48,7 +48,7 @@ export function tooSoon(moved: number, button: string | undefined, now: number):
  * that the button would only go back, and nobody would know why.
  */
 export function toolbarLine(notices: Notices, other: { error?: string | null; session?: string | null; update?: string | null }, asksForPicture: boolean): string | null {
-  const { shortcut, storage, sound, recording, textFile, screen, damaged } = notices
-  const lines = [asksForPicture ? screen : null, other.error, shortcut, storage, other.session, sound, recording, textFile, screen, damaged, other.update]
+  const { shortcut, storage, sound, recording, textFile, screen, damaged, calendar } = notices
+  const lines = [asksForPicture ? screen : null, other.error, shortcut, storage, other.session, sound, recording, textFile, screen, damaged, calendar, other.update]
   return lines.find((line) => line != null) ?? null
 }

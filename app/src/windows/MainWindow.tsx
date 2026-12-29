@@ -118,7 +118,7 @@ export function MainWindow() {
   const connecting = session.status === "connecting"
 
   const line = toolbarLine(notices, { error, session: session.notice, update: updateNotice }, asksForPicture)
-  const closes = line === notices.sound ? "sound" : line === notices.recording ? "recording" : line === notices.screen ? "screen" : line === notices.damaged ? "damaged" : null
+  const closes = line === notices.sound ? "sound" : line === notices.recording ? "recording" : line === notices.screen ? "screen" : line === notices.damaged ? "damaged" : line === notices.calendar ? "calendar" : null
 
   return (
     <div ref={ref} className="inline-block p-1">

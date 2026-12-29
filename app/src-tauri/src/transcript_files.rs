@@ -198,9 +198,10 @@ type OnWritten = Arc<dyn Fn(&str, TextFile) + Send + Sync>;
 
 #[derive(Default)]
 struct Files {
-    /// The file of the session that runs, and how much of the session it holds.
+    /// The file of the session that runs, how much of the session it holds, and under which title.
     current: Option<PathBuf>,
     written: usize,
+    title: String,
     /// Why the last write of it failed.
     failed: Option<String>,
     /// Finished meetings whose file could not be written: why, and the file of their last minute.
@@ -279,8 +280,8 @@ impl TranscriptAutosave {
         Meeting { text_file: self.present.lock().unwrap().clone(), ..m }
     }
 
-    /// Writes the transcript so far, when something was heard since the last write or its folder changed. What could not
-    /// be written or deleted before is tried again.
+    /// Writes the transcript so far, when something was heard since the last write, or its title or its folder changed. What
+    /// could not be written or deleted before is tried again.
     pub fn save(&self) {
         let _alone = self.again.lock().unwrap();
         let mut late = vec![];
@@ -311,13 +312,13 @@ impl TranscriptAutosave {
         let draft = self.draft.lock().unwrap().clone();
         let Some(m) = draft.and_then(|d| d()) else { return };
         let folder = self.folder(&m);
-        if m.transcript.len() == st.written && st.current.as_deref().map_or(true, |p| p.parent() == Some(folder)) {
+        if m.transcript.len() == st.written && st.current.as_deref().map_or(true, |p| p.parent() == Some(folder) && m.title == st.title) {
             return;
         }
         match write_transcript_file(folder, &m, st.current.as_deref()) {
             Ok(written) => {
                 *self.present.lock().unwrap() = written.text_file();
-                (st.current, st.written, st.failed) = (Some(written.file), m.transcript.len(), None);
+                (st.current, st.written, st.title, st.failed) = (Some(written.file), m.transcript.len(), m.title.clone(), None);
                 st.left.extend(written.left.map(|file| (file, m.is_local_only())));
             }
             Err(e) => {
@@ -752,6 +753,21 @@ mod tests {
         let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect();
         files.sort();
         files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect()
+    }
+
+    #[test]
+    fn the_file_gets_the_title_of_the_calendar_as_soon_as_that_is_known() {
+        let (root, autosave, meeting) = going_on("event");
+        say(&meeting, "The price is forty.");
+        autosave.save();
+        let names = || std::fs::read_dir(&autosave.dir).unwrap().map(|file| file.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(names().len() == 1 && names()[0].ends_with("Weekly sync.txt"));
+        // Nobody says anything meanwhile.
+        meeting.lock().unwrap().title = "Haftalık: görüşme".into();
+        autosave.save();
+        assert!(names().len() == 1 && names()[0].ends_with("Haftalık görüşme.txt"), "{:?}", names());
+        assert!(texts(&autosave.dir)[0].starts_with("Haftalık: görüşme\r\n"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Everything that the archive was told about the files of finished meetings.

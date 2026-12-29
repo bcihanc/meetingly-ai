@@ -12,7 +12,8 @@ use crate::i18n::{t, tv};
 use crate::live_names::LiveNames;
 use crate::llm::relay_identity;
 use crate::local_asr::LocalAsrSocket;
-use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingStore, Segment};
+use crate::meeting_event;
+use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingEvent, MeetingStore, Segment};
 use crate::reports::ReportGenerator;
 use crate::settings::SettingsStore;
 use crate::speakers::name_in_a_request;
@@ -83,6 +84,8 @@ struct State {
     started_at: Option<f64>,
     /// The meeting's id in the archive. A copy that is made before the end has it too.
     meeting_id: String,
+    /// The event of the calendar that the meeting is for, as soon as it is known. No request has anything of it.
+    event: Option<MeetingEvent>,
     /// The finished meeting, until the archive has it.
     storing: Option<Meeting>,
     notice: Option<String>,
@@ -486,6 +489,17 @@ impl RecordingSession {
         true
     }
 
+    /// The event of the calendar that this session is for. It can come late, so `session` is the one that it was looked for. True
+    /// when the meeting has it: not when that session is over, and not in a practice.
+    pub fn set_event(&self, session: u64, event: MeetingEvent) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let takes = st.is_there(session) && !st.practice;
+        if takes {
+            st.event = Some(event);
+        }
+        takes
+    }
+
     /// Whether the current session, or the last one until the next start, is a practice.
     pub fn is_practice(&self) -> bool {
         self.state.lock().unwrap().practice
@@ -539,6 +553,7 @@ impl RecordingSession {
             let now = now_ms();
             st.started_at = Some(now);
             st.meeting_id = new_meeting_id(now);
+            st.event = None;
             st.session
         };
         if let Some(f) = &self.deps.on_started {
@@ -941,7 +956,7 @@ impl RecordingSession {
         let start = st.started_at.unwrap_or(end);
         let segments = st.segments.clone();
         let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
-        Some(Meeting {
+        let mut meeting = Meeting {
             id: st.meeting_id.clone(),
             title: title_from_transcript(&text),
             start_time: start,
@@ -955,7 +970,9 @@ impl RecordingSession {
             created_at: end,
             updated_at: end,
             ..Default::default()
-        })
+        };
+        meeting_event::put(&mut meeting, st.event.clone());
+        Some(meeting)
     }
 
     /// The engine and meeting language the settings ask for now: (asr locale or deepgram code, local, key). The key is
@@ -1277,6 +1294,7 @@ impl TranscriptSource for RecordingSession {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::meeting_event::tests::{for_event, guest};
     use crate::chat::{Capture, ChatDeps, ChatService};
     use crate::llm::{Chat, Llm};
     use crate::refine_queue::{FinalText, RefineQueue};
@@ -1575,6 +1593,48 @@ pub(crate) mod tests {
         ids.lock().unwrap().clear();
         session.cancel();
         assert_eq!((ids.lock().unwrap().as_slice(), session.draft()), (&[None][..], None));
+    }
+
+    #[tokio::test]
+    async fn the_event_is_the_meetings_from_the_moment_it_is_there() {
+        let (session, socket, meetings) = setup();
+        let weekly = || for_event("Haftalık görüşme", vec![guest("Ayşe", "ayse@example.com")]);
+        assert!(!session.set_event(0, weekly()), "nothing goes on");
+        session.start().await.unwrap();
+        let first = session.going_on().unwrap().number;
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        assert_eq!(session.draft().map(|m| (m.title, m.event)), Some(("The launch is in May".into(), None)));
+        assert!(session.set_event(first, weekly()));
+        assert_eq!(session.draft().map(|m| (m.title, m.event)), Some(("Haftalık görüşme".into(), Some(weekly()))));
+        // Nothing of it goes along with a question or a suggestion.
+        assert!(!session.transcript_text().contains("Haftalık") && !TranscriptSource::recent_transcript(&*session, 60, 0).contains("Ayşe"));
+        let stored = session.finish().await.unwrap();
+        assert_eq!((stored.title.as_str(), &stored.event, meetings.get(&stored.id).unwrap().event), ("Haftalık görüşme", &Some(weekly()), Some(weekly())));
+        assert!(!session.set_event(first, weekly()), "it is over");
+
+        // The next meeting has nothing of it, also when the answer for the first one comes only now.
+        session.start().await.unwrap();
+        assert!(!session.set_event(first, weekly()));
+        said(&socket.lock().unwrap().clone().unwrap(), "The price is forty.", "them", true);
+        assert_eq!(session.finish().await.map(|m| (m.title, m.event)), Some(("The price is forty".into(), None)));
+        session.start_practice().await.unwrap();
+        assert!(!session.set_event(session.going_on().unwrap().number, weekly()));
+        session.end_practice();
+    }
+
+    #[tokio::test]
+    async fn an_event_that_comes_while_finish_waits_still_counts() {
+        let (session, socket, _m) = setup();
+        session.start().await.unwrap();
+        let number = session.going_on().unwrap().number;
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        let done = engine.has_last_words();
+        let finish = finish_waits(&session).await;
+        assert!(session.set_event(number, for_event("Haftalık görüşme", vec![])));
+        done.send(()).unwrap();
+        assert_eq!(finish.await.unwrap().unwrap().title, "Haftalık görüşme");
     }
 
     #[tokio::test]

@@ -129,7 +129,7 @@ describe("clock", () => {
 
 const meeting = (more: Partial<MeetingView> = {}): MeetingView => ({
   id: "m", title: "Weekly", startTime: 0, duration: 0, status: "completed", hasReport: false, localOnly: false, kind: null,
-  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, openNames: [], reportOutdated: false, reminded: [], lines: [], ...more
+  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, openNames: [], reportOutdated: false, reminded: [], event: null, guests: [], canChooseEvent: false, lines: [], ...more
 })
 const both = { sound: true, video: true, parts: false, notice: null, bytes: 1_200_000_000 }
 

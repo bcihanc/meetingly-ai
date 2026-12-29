@@ -59,7 +59,7 @@ const report: MeetingSummary = {
   followUpQuestions: [], topics: ["release"], generatedAt: 0, language: "en"
 }
 const view = (more: Partial<MeetingView> = {}): MeetingView => ({
-  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, openNames: [], reportOutdated: false, reminded: [], lines: [], ...more
+  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, openNames: [], reportOutdated: false, reminded: [], event: null, guests: [], canChooseEvent: false, lines: [], ...more
 })
 
 describe("reportText", () => {

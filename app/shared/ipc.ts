@@ -18,6 +18,7 @@ import type {
   MeetingHit,
   MeetingItem,
   MeetingView,
+  NearbyEvent,
   Notices,
   ScreenshotResult,
   SessionState,
@@ -80,7 +81,7 @@ export interface InvokeMap {
   /** Rust app only. */
   "app:notices": () => Notices
   /** The user has closed this line. */
-  "app:notice-seen": (cause: "damaged" | "sound" | "recording" | "screen") => void
+  "app:notice-seen": (cause: "damaged" | "sound" | "recording" | "screen" | "calendar") => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
@@ -191,6 +192,16 @@ export interface InvokeMap {
    * fails with a line for the user when somebody else is saved under this name.
    */
   "people:rename": (id: string, name: string, meeting?: string, speaker?: number) => void
+  /**
+   * Rust app only: the events that this meeting can have been for, the earliest first: those that overlap it, or begin or end
+   * within an hour of it. Null when the Calendar app does not answer, which can take 20 seconds.
+   */
+  "meetings:events-near": (id: string) => NearbyEvent[] | null
+  /**
+   * Says which of them it was for, or with null that it was for none that it has. Title, guests and a guessed name follow.
+   * Returns when that is done.
+   */
+  "meetings:event": (id: string, event: string | null) => void
   /** Everybody whose voice is saved. It fails with a line for the user when they cannot be opened on this computer. */
   "people:list": () => SavedPerson[]
   /** The names that the user has confirmed in the stored meetings, each once, that of the newest meeting first. */
@@ -386,6 +397,8 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:confirm",
   "meetings:assign",
   "meetings:remember",
+  "meetings:events-near",
+  "meetings:event",
   "people:rename",
   "people:list",
   "people:names",

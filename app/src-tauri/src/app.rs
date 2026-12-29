@@ -36,6 +36,7 @@ use crate::speech_out::SystemVoice;
 use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
 use crate::unfinished::Unfinished;
+use crate::which_event::WhichEvent;
 use crate::who_spoke::To;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
 use serde_json::{json, Map, Value};
@@ -70,6 +71,7 @@ pub struct App {
     after_meeting: Option<Arc<AfterMeeting>>,
     documents: Arc<DocumentStore>,
     pub calendar: Arc<Calendar>,
+    pub which_event: Arc<WhichEvent>,
     pub asks: Arc<Asks>,
     /// Held while the window of the question follows, so that it shows the newest one last.
     showing_ask: Mutex<()>,
@@ -482,12 +484,22 @@ impl App {
         );
         let own_key = Arc::new(OwnKeyService::new(settings.clone()));
         let opener = handle.clone();
-        let calendar = Arc::new(Calendar::new(calendar::of_this_computer(), settings.clone(), move || {
+        let calendar = Arc::new(Calendar::new(crate::smoke::diary().unwrap_or_else(calendar::of_this_computer), settings.clone(), move || {
             let _ = opener.opener().open_url(calendar::SYSTEM_SETTINGS, None::<&str>);
         }));
         let runs = session.clone();
         let asks = Asks::new(calls::of_this_computer(), calendar.clone(), settings.clone(), move || runs.going_on());
 
+        let notices: Arc<Notices> = Default::default();
+        let which_event = Arc::new(WhichEvent {
+            calendar: calendar.clone(),
+            session: session.clone(),
+            meetings: meetings.clone(),
+            autosave: autosave.clone(),
+            settings: settings.clone(),
+            notices: notices.clone(),
+            told: Default::default(),
+        });
         let after_meeting = AfterMeeting::of_this_computer(handle, &meetings, &settings, &reports);
 
         let app = Arc::new(App {
@@ -512,6 +524,7 @@ impl App {
             after_meeting,
             documents,
             calendar,
+            which_event,
             asks,
             showing_ask: Default::default(),
             begins_with: Default::default(),
@@ -528,7 +541,7 @@ impl App {
             unfinished_failed: Default::default(),
             asked_to_quit: AtomicBool::new(false),
             quitting: Default::default(),
-            notices: Default::default(),
+            notices,
             audio,
             follower: Default::default(),
             last_transcript: last_transcript.clone(),
@@ -893,8 +906,7 @@ impl App {
 
     /// The one way to begin a meeting: the Listen button, the shortcut and the answer to a question all come here. The
     /// panel then opens the devices, as soon as it hears of the session. `event` is the one of the calendar that the
-    /// question was about. Whoever hears "started" finds it in `begins_with`. Nobody gives a meeting its title and guests
-    /// yet.
+    /// question was about. Whoever hears "started" finds it in `begins_with`, and gives it to the meeting (which_event.rs).
     async fn listen(&self, event: Option<Event>) -> Result<Value, String> {
         // A start while a session goes on changes nothing.
         if self.session.going_on().is_none() {
@@ -965,6 +977,12 @@ impl App {
         log_lifecycle(&self.session, &self.chat, &self.settings);
         let (chat, suggestions) = (self.chat.clone(), self.suggestions.clone());
         self.session.events.on("started", move |_| session_started(&chat, &suggestions));
+        let me = Arc::downgrade(self);
+        self.session.events.on("started", move |_| {
+            let Some(a) = me.upgrade() else { return };
+            let event = a.begins_with.lock().unwrap().take();
+            a.which_event.begins(event);
+        });
         let w = self.windows.clone();
         let me = Arc::downgrade(self);
         self.session.events.on("state", move |_| {
@@ -1359,8 +1377,15 @@ impl App {
                 ok
             }
             "app:features" => Ok(json!(self.features())),
-            "calendar:state" => Ok(self.calendar.state().await),
-            "calendar:connect" => self.calendar.connect().await,
+            "calendar:state" => {
+                self.which_event.look_at_the_permission();
+                Ok(self.calendar.state().await)
+            }
+            "calendar:connect" => {
+                let connected = self.calendar.connect().await;
+                self.which_event.look_at_the_permission();
+                connected
+            }
             "calendar:set" => self.calendar.choose(&s(0), arg(1) == true),
             "ask:state" => Ok(self.asks.state()),
             "ask:answer" => {
@@ -1374,6 +1399,7 @@ impl App {
             "app:notice-seen" => {
                 match s(0).as_str() {
                     "sound" => self.notices.set(Cause::Sound, None),
+                    "calendar" => self.notices.set(Cause::Calendar, None),
                     "recording" => self.recordings.problem_seen(),
                     "screen" => {
                         if let Some(screen) = &self.screen {
@@ -1534,9 +1560,12 @@ impl App {
                     view["recording"] = json!(self.recordings.of(&s(0)));
                     view["findingPeople"] = json!(self.people.is_finding(&s(0)));
                     self.people.add_saved(&s(0), &mut view);
+                    self.which_event.add_event(&s(0), &mut view);
                 }
                 Ok(view)
             }
+            "meetings:events-near" => self.which_event.near(&s(0)).await,
+            "meetings:event" => self.which_event.choose(&s(0), arg(1).as_str()).await.map(|_| Value::Null),
             // Deleting came with the recordings, and so did the people. Both were tried only where sound is recorded, and the
             // page does not show them elsewhere.
             "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" | "meetings:remember" | "people:rename" if !CAN_RECORD => {

@@ -3,7 +3,7 @@
 //! it into the archive. Each has a file of its own: one that the archive could not store yet is not in the next one's way.
 
 use crate::disk::{self, Access};
-use crate::meetings::{Meeting, MeetingStore, TextFile};
+use crate::meetings::{Meeting, MeetingEvent, MeetingStore, TextFile};
 use crate::practice::PracticeService;
 use crate::session::RecordingSession;
 use std::path::{Path, PathBuf};
@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 
 type Draft = Arc<dyn Fn() -> Option<Meeting> + Send + Sync>;
 
-/// What a copy on the disk is good for: whose it is, how much was said, whether it is private, and its text file.
-type Holds = (String, usize, bool, Option<TextFile>);
+/// What a copy on the disk is good for: whose it is, how much was said, whether it is private, its text file and its event.
+type Holds = (String, usize, bool, Option<TextFile>, Option<MeetingEvent>);
 
 fn holds(m: &Meeting) -> Holds {
-    (m.id.clone(), m.transcript.len(), m.is_local_only(), m.text_file.clone())
+    (m.id.clone(), m.transcript.len(), m.is_local_only(), m.text_file.clone(), m.event.clone())
 }
 
 const NAME: &str = "unfinished-";
@@ -380,7 +380,7 @@ mod tests {
         let d = run(dir.clone());
         let written = || d.copies().iter().filter(|id| std::fs::remove_file(d.unfinished.file(id)).is_ok()).count() == 1;
         let mut m = meeting("m", &["one"]);
-        for (changed, expected) in [(m.clone(), true), (m.clone(), false), ({ m.local_only = Some(true); m.clone() }, true), (meeting("n", &["one"]), true)] {
+        for (changed, expected) in [(m.clone(), true), (m.clone(), false), ({ m.local_only = Some(true); m.clone() }, true), ({ m.event = Some(Default::default()); m.clone() }, true), (m.clone(), false), (meeting("n", &["one"]), true)] {
             d.is_going_on(Some(changed));
             d.unfinished.save().unwrap();
             assert_eq!(written(), expected);

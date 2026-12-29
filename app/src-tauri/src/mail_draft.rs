@@ -41,9 +41,15 @@ pub enum MailLink {
     OnlySubject(String),
 }
 
-/// The addresses of the guests of a meeting. No meeting keeps its event of the calendar yet, so there are none.
-pub fn recipients(_meeting: &Meeting) -> Vec<String> {
-    vec![]
+/// The addresses of the guests of a meeting, each once. Groups are among them, and the user is not.
+pub fn recipients(meeting: &Meeting) -> Vec<String> {
+    let mut all: Vec<String> = vec![];
+    for mail in meeting.event.iter().flat_map(|event| &event.guests).filter_map(|guest| guest.mail.as_ref()) {
+        if !all.iter().any(|known| known.eq_ignore_ascii_case(mail)) {
+            all.push(mail.clone());
+        }
+    }
+    all
 }
 
 /// The points of a list that may be told to others: a promise without a source is left out. In a report from before there
@@ -208,6 +214,8 @@ pub fn mailto(draft: &Draft) -> MailLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::Guest;
+    use crate::meeting_event::{put, tests::{for_event, guest}};
     use serde_json::json;
 
     fn report() -> Value {
@@ -372,6 +380,17 @@ mod tests {
         assert!(addressed(&guests(most)).is_some() && link(guests(most)).contains(&format!("guest{:03}@example.com?subject=", most - 1)));
         assert_eq!(addressed(&guests(most + 1)), None);
         assert!(link(guests(most + 1)).starts_with("mailto:?subject="), "all or none, and the page says so");
+    }
+
+    #[test]
+    fn the_mail_goes_to_every_guest_once_and_to_groups_too() {
+        let sales = Guest { group: true, ..guest("Satış Ekibi", "satis@example.com") };
+        let mut m = Meeting::default();
+        assert!(recipients(&m).is_empty());
+        put(&mut m, Some(for_event("a", vec![guest("Ayşe", "ayse@example.com"), guest("Can", ""), guest("", "zeynep@example.com"), sales, guest("Ayşe Yılmaz", "Ayse@Example.com")])));
+        assert_eq!(recipients(&m), ["ayse@example.com", "zeynep@example.com", "satis@example.com"]);
+        put(&mut m, None);
+        assert!(recipients(&m).is_empty());
     }
 
     #[test]

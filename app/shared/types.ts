@@ -234,6 +234,8 @@ export interface Settings {
   recordScreen: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */
   calendarsLeftOut: { ids: string[]; title: string; account: string; beside: string[] }[]
+  /** The app could read the calendar once, so that it can say when macOS does not allow it any more. */
+  calendarConnected: boolean
   /**
    * Look which program uses the microphone, and ask whether to record its call and whether to finish when it has ended.
    * Off, nobody is asked. But during a meeting the app looks all the same, because the picture belongs to a call and ends
@@ -400,6 +402,7 @@ export const DEFAULT_SETTINGS: Settings = {
   keepRecordings: true,
   recordScreen: false,
   calendarsLeftOut: [],
+  calendarConnected: false,
   noticeCalls: true,
   ignoredPrograms: [],
   remindEvents: true,
@@ -479,6 +482,8 @@ export interface CalendarState {
   access: CalendarAccess
   /** In no order. Null when the calendar did not answer in time. */
   calendars: CalendarItem[] | null
+  /** It was connected, and macOS does not allow it any more. */
+  lost: boolean
 }
 
 /** Settings as seen by the renderer, plus resolved facts about the environment. */
@@ -543,6 +548,9 @@ export interface Notices {
   people?: string
   /** The saved voices cannot be opened on this computer, so nobody is recognised. Until the user forgets them. */
   voices?: string
+  /** macOS does not allow the calendar any more. Once in a run, when a meeting begins, until it is allowed or
+   * app:notice-seen. */
+  calendar?: string
 }
 
 /**
@@ -716,11 +724,13 @@ export interface Meeting {
   /** Its text file, and the SHA-256 of what was written there. Rust app only. */
   textFile?: { path: string; print: string }
   /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
-  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; offered?: string[] }[]
+  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; offered?: string[]; invited?: boolean; refused?: boolean }[]
   /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
   reported?: { names: string[]; print: string }
   /** Which `summary.actionItems` are in the user's reminders. Rust app only. */
   reminded?: number[]
+  /** The event of the calendar that it is for. Rust app only. It is not sent to the account. */
+  event?: MeetingEvent
   createdAt: number
   updatedAt: number
 }
@@ -765,7 +775,32 @@ export interface MeetingView extends MeetingItem {
   reportOutdated: boolean
   /** Which `summary.actionItems` are in the user's reminders already. */
   reminded: number[]
+  /** The event of the calendar that it is for. Null without one, and where there is no calendar. */
+  event: MeetingEvent | null
+  /** Those of its guests by whose names somebody can be called, to be offered. */
+  guests: string[]
+  /** The calendar is connected, and this is a meeting that can have an event. */
+  canChooseEvent: boolean
   lines: MeetingLine[]
+}
+
+/** What a meeting keeps of its event, as it was when that was chosen. */
+export interface MeetingEvent {
+  id: string
+  /** Empty when it has none. */
+  title: string
+  /** Everybody who was invited, without the user and without rooms. A name can be empty, and never is an address. */
+  guests: { name: string; mail?: string; group?: boolean }[]
+}
+
+/** An event that a meeting can have been for. */
+export interface NearbyEvent {
+  id: string
+  title: string
+  start: number
+  end: number
+  /** How many. */
+  guests: number
 }
 
 /** A mail about a meeting. The app does not store it. */

@@ -471,7 +471,7 @@ pub(crate) mod tests {
         until("the ear", || w.ear.alone.lock().unwrap().len() == asked).await;
         let id = w.long_talk(a_voice(), another_voice()).await.id;
         w.people.confirm(&id, 0, false).unwrap();
-        assert_eq!(w.meetings.get(&id).unwrap().people[0], Person::default());
+        assert_eq!(w.meetings.get(&id).unwrap().people[0], Person { refused: true, ..Default::default() });
         w.people.resume();
         w.people.model_has_come();
         until("the end", || !w.people.is_finding(&id)).await;

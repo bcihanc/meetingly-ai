@@ -17,6 +17,7 @@ mod remember;
 use crate::cut_sentences;
 use crate::events::Events;
 use crate::i18n::t;
+use crate::meeting_event;
 use crate::meetings::{Meeting, MeetingStore};
 use crate::people_worker::{Ear, Voices};
 use crate::recordings::{Recordings, Stage};
@@ -199,6 +200,8 @@ impl People {
                 for (number, print) in numbers.into_iter().zip(&voices.prints).filter_map(|(number, print)| Some((number?, print))) {
                     who_spoke::recognise(m, number, best(&saved, print, AFTER_A_MEETING));
                 }
+                // After the voices, which say more than an invitation.
+                meeting_event::guess(m);
             });
             drop((voices, in_turn));
             let Some(m) = stored else { return };
