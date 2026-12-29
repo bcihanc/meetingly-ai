@@ -1,0 +1,277 @@
+//! The one thread that writes and deletes everything of the recordings, in the order in which it was asked (recordings.rs).
+
+use super::{folders, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, UNPACKED, WAV};
+use crate::disk;
+use crate::i18n::t;
+use crate::settings::SettingsStore;
+use crate::sound_file::{complete, header, LONGEST, SECOND_BYTES};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Error, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, PoisonError};
+use tokio::sync::oneshot;
+
+pub(super) enum Job {
+    Sound(String, Vec<u8>),
+    Close(String),
+    /// It never becomes a meeting.
+    Discard(String),
+    /// The archive has it on the disk.
+    Stored(String),
+    Ended(String, Stage),
+    Delete(String, What, oneshot::Sender<Result<(), String>>),
+    /// The answer is whether one stays, because its meeting is going on.
+    DeleteAll(oneshot::Sender<Result<bool, String>>),
+    /// Everything before it is done. The answer is the meeting that is going on.
+    Tell(oneshot::Sender<Option<String>>),
+}
+
+fn new_file(file: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(file)
+}
+
+/// No error when it is not there.
+fn remove(file: &Path) -> std::io::Result<()> {
+    fs::remove_file(file).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
+struct Open {
+    id: String,
+    /// None once the sound has ended.
+    file: Option<File>,
+    bytes: u64,
+}
+
+pub(super) struct Writer {
+    dir: PathBuf,
+    settings: Arc<SettingsStore>,
+    shared: Arc<Shared>,
+    room: Room,
+    /// The meeting that is going on.
+    open: Option<Open>,
+    /// No sound is begun twice: the second beginning would be somewhere in the middle of the session.
+    begun: HashSet<String>,
+}
+
+impl Writer {
+    pub(super) fn new(dir: PathBuf, settings: Arc<SettingsStore>, shared: Arc<Shared>, room: Room) -> Writer {
+        Writer { dir, settings, shared, room, open: None, begun: HashSet::new() }
+    }
+
+    pub(super) fn work(mut self, todo: mpsc::Receiver<Job>) {
+        for job in todo {
+            match job {
+                Job::Sound(id, pcm16) => {
+                    self.sound(&id, &pcm16);
+                    self.shared.waiting.fetch_sub(pcm16.len(), Ordering::SeqCst);
+                }
+                Job::Close(id) => {
+                    if self.is_open(&id) {
+                        self.close();
+                    }
+                    self.shared.over(&id);
+                }
+                Job::Discard(id) => {
+                    drop(self.open.take_if(|open| open.id == id));
+                    if let Err(e) = self.delete(&id, What::All) {
+                        crate::warn!("recordings", "the sound of a discarded session could not be deleted: {e}");
+                    }
+                    self.shared.over(&id);
+                }
+                Job::Stored(id) => {
+                    if let Err(e) = self.take_off(&id, NOT_STORED) {
+                        crate::warn!("recordings", "the mark of a stored meeting stays until the next start: {e}");
+                    }
+                }
+                Job::Ended(id, stage) => {
+                    if let Err(e) = self.ended(&id, stage) {
+                        crate::warn!("recordings", "a sound that nobody needs any more could not be deleted: {e}");
+                    }
+                }
+                Job::Delete(id, _, done) if self.is_open(&id) => {
+                    let _ = done.send(Err(t("This meeting is still going on. Its recording can be deleted when it is over.")));
+                }
+                Job::Delete(id, what, done) => drop(done.send(self.for_the_user(self.delete(&id, what)))),
+                Job::DeleteAll(done) => drop(done.send(self.for_the_user(self.delete_all()))),
+                Job::Tell(done) => drop(done.send(self.open.as_ref().map(|open| open.id.clone()))),
+            }
+        }
+    }
+
+    /// What the user has asked for is done, or why it is not.
+    fn for_the_user<T>(&self, deleted: std::io::Result<T>) -> Result<T, String> {
+        // Also after an error: some of it can be gone.
+        self.shared.changed();
+        deleted.map_err(|e| {
+            crate::warn!("recordings", "a recording could not be deleted: {e}");
+            format!("{} {}", t("The recording could not be deleted."), disk::why(&e))
+        })
+    }
+
+    fn is_open(&self, id: &str) -> bool {
+        self.open.as_ref().is_some_and(|open| open.id == id)
+    }
+
+    fn sound(&mut self, id: &str, pcm16: &[u8]) {
+        let mut open = match self.open.take_if(|open| open.id == id) {
+            Some(open) => open,
+            None if !self.begun.insert(id.into()) => return,
+            None => {
+                self.close();
+                let file = self.begin(id).inspect_err(|e| self.stop(id, 0, e)).ok();
+                Open { id: id.into(), file, bytes: 0 }
+            }
+        };
+        if let Some(file) = &mut open.file {
+            if let Err(e) = self.append(file, &mut open.bytes, pcm16) {
+                self.stop(id, open.bytes, &e);
+                let _ = complete(file); // `pack` does it again
+                open.file = None;
+            }
+        }
+        self.open = Some(open);
+    }
+
+    /// Everything that a folder begins with, or no folder.
+    fn begin(&self, id: &str) -> std::io::Result<File> {
+        let folder = self.dir.join(id);
+        if folder.exists() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        disk::close_dir(&folder).and_then(|_| self.begin_in(&folder)).inspect_err(|_| drop(fs::remove_dir_all(&folder)))
+    }
+
+    fn begin_in(&self, folder: &Path) -> std::io::Result<File> {
+        self.look_for_room()?;
+        for mark in [NOT_STORED, Stage::People.mark(), Stage::Report.mark()] {
+            new_file(&folder.join(mark))?;
+        }
+        let mut file = new_file(&folder.join(WAV))?;
+        file.write_all(&header(0))?;
+        Ok(file)
+    }
+
+    fn look_for_room(&self) -> std::io::Result<()> {
+        let full = (self.room)(&self.dir).is_some_and(|free| free < KEEPS_FREE);
+        if full { Err(ErrorKind::StorageFull.into()) } else { Ok(()) }
+    }
+
+    fn append(&self, file: &mut File, bytes: &mut u64, pcm16: &[u8]) -> std::io::Result<()> {
+        let after = *bytes + pcm16.len() as u64;
+        let every = |seconds: u64| *bytes / (seconds * SECOND_BYTES) != after / (seconds * SECOND_BYTES);
+        let make_durable = *bytes == 0 || every(60);
+        if after > LONGEST {
+            return Err(Error::other(t("A recording can be at most 18 hours long.")));
+        }
+        if every(10) {
+            self.look_for_room()?;
+        }
+        file.write_all(pcm16)?;
+        *bytes = after;
+        // A kill loses nothing that was written. A power cut loses a minute at most, as of the transcript.
+        if make_durable { disk::sync(file) } else { Ok(()) }
+    }
+
+    fn stop(&self, id: &str, bytes: u64, e: &Error) {
+        crate::warn!("recordings", "the sound of a meeting ends after {} s: {e}", bytes / SECOND_BYTES);
+        if self.shared.stop(id, disk::why(e)) {
+            self.shared.tell();
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(Open { file: Some(file), .. }) = self.open.take() {
+            if let Err(e) = complete(&file) {
+                crate::warn!("recordings", "the file of a sound could not be closed, and is mended when it is read: {e}");
+            }
+        }
+    }
+
+    fn ended(&self, id: &str, stage: Stage) -> std::io::Result<()> {
+        let folder = self.dir.join(id);
+        let is_open = |stage: Stage| folder.join(stage.mark()).exists();
+        if !is_open(stage) {
+            return Ok(());
+        }
+        let last = Stage::ALL.into_iter().all(|other| other == stage || !is_open(other));
+        if last && !self.settings.get().keep_recordings {
+            {
+                let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
+                for name in [WAV, HALF_PACKED, UNPACKED, PACKED] {
+                    remove(&folder.join(name))?;
+                }
+            }
+            self.shared.changed();
+        }
+        // After the sound, so that the next start sees what is left to do.
+        self.take_off(id, stage.mark())
+    }
+
+    fn take_off(&self, id: &str, mark: &str) -> std::io::Result<()> {
+        let folder = self.dir.join(id);
+        remove(&folder.join(mark))?;
+        // Only when nothing is left in it, such as a picture.
+        let _ = fs::remove_dir(&folder);
+        Ok(())
+    }
+
+    /// What cannot be deleted does not keep the others. True when the meeting that is going on has a recording.
+    fn delete_all(&self) -> std::io::Result<bool> {
+        let (mut done, mut one_stays) = (Ok(()), false);
+        for name in folders(&self.dir).iter().filter(|name| name.starts_with(OURS)) {
+            let id = name.strip_suffix(GOING).unwrap_or(name);
+            if self.is_open(id) {
+                one_stays = true;
+            } else {
+                done = done.and(self.delete(id, What::All));
+            }
+        }
+        done.map(|_| one_stays)
+    }
+
+    fn delete(&self, id: &str, what: What) -> std::io::Result<()> {
+        let folder = self.dir.join(id);
+        let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
+        if what == What::Picture {
+            let files = fs::read_dir(&folder).into_iter().flatten().flatten();
+            let is_picture = |name: &str| !name.starts_with("sound.") && !name.ends_with(".open");
+            return files.filter(|file| is_picture(&file.file_name().to_string_lossy())).try_for_each(|file| remove(&file.path()));
+        }
+        // Renamed first. So it is gone in one step, and whoever still packs it cannot put anything into it.
+        let going = self.dir.join(format!("{id}{GOING}"));
+        let _ = fs::remove_dir_all(&going);
+        match fs::rename(&folder, &going) {
+            Ok(()) => fs::remove_dir_all(&going),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Meta;
+    use crate::sound_file::HEADER;
+    use crate::test_dir::test_dir;
+
+    #[test]
+    fn a_sound_is_never_longer_than_its_header_can_say() {
+        let dir = test_dir("recordings-long");
+        fs::create_dir_all(&dir).unwrap();
+        let mut file = File::create(dir.join(WAV)).unwrap();
+        let settings = Arc::new(SettingsStore::new(test_dir("recordings-long-settings").join("settings.json"), Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
+        let mut writer = Writer::new(dir, settings, Arc::default(), Arc::new(|_| None));
+        let mut bytes = LONGEST - 4;
+        assert!(writer.append(&mut file, &mut bytes, &[0; 4]).is_ok());
+        assert_eq!(writer.append(&mut file, &mut bytes, &[0; 4]).unwrap_err().to_string(), "A recording can be at most 18 hours long.");
+        assert!(LONGEST + HEADER <= u64::from(u32::MAX) && LONGEST == 18 * 3600 * SECOND_BYTES);
+        writer.close();
+    }
+}
