@@ -12,7 +12,9 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// What a model can call the user, who is "You" in the transcript.
-const THE_USER: [&str; 6] = ["you", "siz", "sen", "user", "the user", "kullanıcı"];
+const THE_USER: [&str; 3] = ["you", "siz", "sen"];
+/// It can use these words too, but a meeting about software has them in its topics: "Kullanıcı ve yetki yönetimi".
+const A_USER: [&str; 3] = ["user", "the user", "kullanıcı"];
 /// What stands before a colon in a report and is nobody, or everybody.
 const NOBODY: &str = "
     herkes hepimiz hepiniz hepsi biz bizler onlar ekip ekibi takım takımı taraf tarafı tüm bütün bu şu o
@@ -22,13 +24,16 @@ const NOBODY: &str = "
     topic status next report meeting project customer client today tomorrow monday tuesday wednesday thursday friday saturday sunday";
 const NAME_WORDS: usize = 4;
 
-/// What stands between several people, and what is said about one in round brackets.
-static BETWEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*\([^()]*\)|\s+(?:ve|and|ile)\s+|\s*[/&]\s*|\s*,\s+").unwrap());
+/// What is said about somebody in round brackets.
+static NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([^()]*)\)").unwrap());
+/// What stands between several people, and a note, which can have the same in it.
+static BETWEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\([^()]*\)|\s+(?:ve|and|ile)\s+|\s*[/&]\s*|\s*,\s+").unwrap());
 /// Between two owners as they are stored.
 const AND: &str = ", ";
 
 /// A task as it is stored, and who does it: "You", a label such as "Speaker 2", or a name. Of several people it is all of them,
-/// with ", " between them: "You, Ayşe Yılmaz". None when nobody is named. `user` is the name that the user goes by, or empty.
+/// with ", " between them: "You, Ayşe Yılmaz". No name has that in it. None when nobody is named. `user` is the name that the
+/// user goes by, or empty.
 pub fn assign(task: String, m: &Meeting, user: &str) -> (String, Option<String>) {
     // Without a space it is a time or an address.
     let Some((who, what)) = task.split_once(':').filter(|(who, what)| !who.trim().is_empty() && what.starts_with(char::is_whitespace)) else { return (task, None) };
@@ -45,33 +50,50 @@ pub fn assign(task: String, m: &Meeting, user: &str) -> (String, Option<String>)
 
 /// "Siz ve Ayşe (satış)" as it is stored, "You ve Ayşe (satış)", and the owners in it.
 fn several(who: &str, m: &Meeting, user: &str) -> Option<(String, String)> {
-    let (mut stored, mut owners, mut unknown) = (String::new(), vec![], false);
-    let mut add = |name: &str, stored: &mut String| {
-        let Some(name) = clean_name(name) else { return };
-        let owner = one(&name, m, user);
-        let label = owner.as_deref().and_then(data_word);
-        unknown |= owner.is_none();
-        *stored += label.as_deref().unwrap_or(&name);
-        let owner = owner.unwrap_or(name);
-        if !owners.contains(&owner) {
-            owners.push(owner);
-        }
-    };
-    let mut from = 0;
-    for between in BETWEEN.find_iter(who) {
-        add(&who[from..between.start()], &mut stored);
-        let note = between.as_str().trim().strip_prefix('(').and_then(|note| note.strip_suffix(')'));
-        // "You (Cihan)" says it twice.
-        if !(note.is_some_and(|note| one(note, m, user).as_deref() == Some("You")) && stored.ends_with("You")) {
-            stored += between.as_str();
-        }
-        from = between.end();
+    let mut parts = vec![0..who.len()];
+    for between in BETWEEN.find_iter(who).filter(|between| !between.as_str().starts_with('(')) {
+        parts.last_mut()?.end = between.start();
+        parts.push(between.end()..who.len());
     }
-    add(&who[from..], &mut stored);
+    let (mut stored, mut owners) = (String::new(), vec![]);
+    let (mut a_user, mut stranger, mut unnamed) = (false, false, false);
+    let mut i = 0;
+    while i < parts.len() {
+        // "Demir, Mehmet" and "Kaya ve Oğulları" are names, too.
+        let last = (i..parts.len().min(i + NAME_WORDS)).rev().find(|&last| last == i || person(&who[parts[i].start..parts[last].end], m).is_some())?;
+        let part = &who[parts[i].start..parts[last].end];
+        let (name, notes) = match person(part, m) {
+            Some(name) => (Some(name), vec![]),
+            None => (clean_name(&NOTE.replace_all(part, " ")), NOTE.captures_iter(part).map(|note| note.get(1).unwrap().as_str()).collect()),
+        };
+        let mut shown = part.to_string();
+        if let Some(name) = name {
+            let is_certain = |name: &str| known(name, m, user).is_some();
+            let owner = one(&name, m, user);
+            if !is_certain(&name) {
+                let is_a_user = owner.as_deref() == Some("You");
+                a_user |= is_a_user;
+                stranger |= !is_a_user || !notes.iter().all(|note| is_certain(note));
+            }
+            unnamed |= owner.is_none();
+            if let Some(label) = owner.as_deref().and_then(data_word) {
+                // "You (Cihan)" says it twice.
+                let says_more = |note: &&&str| label != "You" || one(note, m, user).as_deref() != Some("You");
+                shown = notes.iter().filter(says_more).fold(label.clone(), |shown, note| format!("{shown} ({note})"));
+            }
+            let owner = owner.unwrap_or(name);
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        stored += &shown;
+        stored += &who[parts[last].end..parts.get(last + 1).map_or(who.len(), |next| next.start)];
+        i = last + 1;
+    }
     let has_label = owners.iter().any(|owner| data_word(owner).is_some());
     // "UI/UX", "R&D"
     let is_short_form = owners.iter().all(|owner| owner.chars().count() <= 3 && !owner.contains(char::is_lowercase));
-    if owners.is_empty() || is_short_form || (unknown && !has_label) {
+    if owners.is_empty() || is_short_form || (unnamed && !has_label) || (a_user && stranger) {
         return None;
     }
     let owners = owners.join(AND);
@@ -79,14 +101,31 @@ fn several(who: &str, m: &Meeting, user: &str) -> Option<(String, String)> {
     Some((if data_word(&owners).is_some() && !stored.contains('(') { owners.clone() } else { stored }, owners))
 }
 
-fn one(who: &str, m: &Meeting, user: &str) -> Option<String> {
+/// The name without "Bey" or "Hanım" behind it.
+fn untitled(who: &str) -> &str {
+    let title = [" bey", " hanım"].into_iter().find(|title| lower(who).ends_with(title)).map_or(0, |title| title.chars().count());
+    who.char_indices().rev().take(title).last().map_or(who, |(at, _)| &who[..at])
+}
+
+/// "Demir, Mehmet", as Outlook writes the guests of a meeting, in the order in which people say it.
+fn in_order(name: &str) -> String {
+    name.split_once(AND).map_or(name.into(), |(last, first)| format!("{first} {last}").replace(AND, " "))
+}
+
+/// Somebody of the meeting by the whole name.
+fn person(who: &str, m: &Meeting) -> Option<String> {
     let who = clean_name(who)?;
-    let simple = [" bey", " hanım"].iter().find_map(|title| lower(&who).ends_with(title).then(|| who.chars().take(who.chars().count() - title.chars().count()).collect())).unwrap_or(who.clone());
-    let known: Vec<&str> = m.people.iter().filter_map(|p| p.name.as_deref()).collect();
+    let is_called = |name: &str| is_same_name(name, untitled(&who));
+    m.people.iter().filter_map(|p| p.name.as_deref()).find(|name| is_called(name) || is_called(&in_order(name))).map(in_order)
+}
+
+/// The user, a voice, or somebody of the meeting.
+fn known(who: &str, m: &Meeting, user: &str) -> Option<String> {
     // In the transcript the user is "You", so somebody with the same name is the one that a report calls by it.
-    if let Some(name) = known.iter().find(|name| is_same_name(name, &simple)) {
-        return Some(name.to_string());
+    if let Some(name) = person(who, m) {
+        return Some(name);
     }
+    let who = clean_name(who)?;
     if THE_USER.contains(&&*lower(&who)) {
         return Some("You".into());
     }
@@ -94,17 +133,28 @@ fn one(who: &str, m: &Meeting, user: &str) -> Option<String> {
         return Some(word).filter(|word| word != "Unknown");
     }
     // "Ayşe" is short for Ayşe Yılmaz, as long as there is only one. The user can have entered a first name alone.
-    let begins = |name: &str| name.chars().count() > simple.chars().count() && is_same_name(&name.chars().take(simple.chars().count() + 1).collect::<String>(), &format!("{simple} "));
-    let mut called = known.into_iter().filter(|name| begins(name)).map(String::from).collect::<Vec<_>>();
-    if is_same_name(user, &simple) || begins(user) {
+    let short = format!("{} ", untitled(&who));
+    let begins = |name: &str| is_same_name(&name.chars().take(short.chars().count()).collect::<String>(), &short);
+    let mut called: Vec<String> = m.people.iter().filter_map(|p| p.name.as_deref()).map(in_order).filter(|name| begins(name)).collect();
+    if is_same_name(user, untitled(&who)) || begins(user) {
         called.push("You".into());
     }
     match called.len() {
-        0 => is_a_name(&simple, m).then_some(who),
-        1 => called.pop(),
+        0 | 1 => called.pop(),
         // Nobody can tell which of them.
         _ => Some(who),
     }
+}
+
+/// The same, or a name that the meeting does not know.
+fn one(who: &str, m: &Meeting, user: &str) -> Option<String> {
+    known(who, m, user).or_else(|| {
+        let who = clean_name(who)?;
+        if A_USER.contains(&&*lower(&who)) {
+            return Some("You".into());
+        }
+        (data_word(&who).is_none() && is_a_name(untitled(&who), m)).then_some(who)
+    })
 }
 
 /// Whether this looks like the name of somebody whom the meeting does not know. A word that is written small in the transcript
@@ -227,7 +277,10 @@ mod tests {
             // What stands in round brackets says more about somebody.
             ("Ayşe (satış): arar", "Ayşe (satış): arar", "Ayşe Yılmaz"),
             ("Ayşe (satış, pazarlama) ve Mehmet (İK): arar", "Ayşe (satış, pazarlama) ve Mehmet (İK): arar", "Ayşe Yılmaz, Mehmet"),
+            ("Ayşe (satış) Yılmaz: arar", "Ayşe (satış) Yılmaz: arar", "Ayşe Yılmaz"),
+            ("Ayşe (satış) Yılmaz ve Siz: arar", "Ayşe (satış) Yılmaz ve You: arar", "Ayşe Yılmaz, You"),
             ("Siz (satış): arar", "You (satış): arar", "You"),
+            ("Siz (satış) ve Ayşe: arar", "You (satış) ve Ayşe: arar", "You, Ayşe Yılmaz"),
             ("You (Cihan): arar", "You: arar", "You"),
             ("Cihan (You): arar", "You: arar", "You"),
         ] {
@@ -238,6 +291,51 @@ mod tests {
         for task in ["UI/UX: ekranlar değişecek", "R&D: bütçe ayrılacak", "Rapor ve bütçe: cuma günü çıkacak", "Ayşe ile görüşme: salı", "12/05: ara", "C++: sürüm yükseltilecek", "(önemli): ara"] {
             assert_eq!(assign(task.into(), &meeting(SAID), "Cihan Cengiz"), (task.to_string(), None), "{task}");
         }
+    }
+
+    #[test]
+    fn a_topic_about_users_is_no_task_of_the_user() {
+        for task in [
+            "Kullanıcı ve yetki yönetimi: ekran hazırlanacak", "Kullanıcı/rol ekranı: tasarlanacak", "Kullanıcı, müşteri ve sipariş tabloları: taşınacak", "User/role management: write it",
+            // Nobody of the meeting, so nobody can tell.
+            "Kullanıcı ve Zeynep: arar", "The user and Admin: log in", "Kullanıcı, yetki ve siz: arar", "Kullanıcı (yönetici): ekranı görecek",
+        ] {
+            assert_eq!(assign(task.into(), &meeting(SAID), "Cihan Cengiz"), (task.to_string(), None), "{task}");
+        }
+        for (task, stored, who) in [
+            ("Kullanıcı: arar", "You: arar", "You"),
+            ("The user: call", "You: call", "You"),
+            ("Kullanıcı ve Ayşe: arar", "You ve Ayşe: arar", "You, Ayşe Yılmaz"),
+            ("Mehmet Bey/kullanıcı: arar", "Mehmet Bey/You: arar", "Mehmet, You"),
+            ("User and Speaker 3: call", "You and Speaker 3: call", "You, Speaker 3"),
+            ("Kullanıcı (Cihan): arar", "You: arar", "You"),
+            ("Siz ve yetki ekibi: arar", "You ve yetki ekibi: arar", "You, yetki ekibi"),
+        ] {
+            assert_eq!(assign(task.into(), &meeting(SAID), "Cihan Cengiz"), (stored.to_string(), Some(who.into())), "{task}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_comma_or_an_and_in_it_is_one_name() {
+        // As Outlook writes the guests, and with them the calendar.
+        let mut m = meeting(SAID);
+        m.people[1].name = Some("Demir, Mehmet".into());
+        m.people[2].name = Some("Kaya ve Oğulları".into());
+        for user in ["Mehmet", "Mehmet Kaya", ""] {
+            for (task, who) in [
+                ("Demir, Mehmet: arar", "Mehmet Demir"),
+                ("Demir, Mehmet ve Ayşe: arar", "Mehmet Demir, Ayşe Yılmaz"),
+                ("Ayşe, demir, mehmet: arar", "Ayşe Yılmaz, Mehmet Demir"),
+                ("Mehmet Demir: arar", "Mehmet Demir"),
+                ("Kaya ve Oğulları, Ayşe: arar", "Kaya ve Oğulları, Ayşe Yılmaz"),
+            ] {
+                assert_eq!(assign(task.into(), &m, user), (task.to_string(), Some(who.into())), "{task} {user}");
+            }
+        }
+        let short = |user: &str| assign("Mehmet: arar".into(), &m, user);
+        assert_eq!(short(""), ("Mehmet: arar".into(), Some("Mehmet Demir".into())));
+        assert_eq!([short("Mehmet"), short("Mehmet Kaya")], [("Mehmet: arar".into(), Some("Mehmet".into())), ("Mehmet: arar".into(), Some("Mehmet".into()))], "nobody can tell which of them");
+        assert_eq!(assign("Demir, Mehmet ve siz: arar".into(), &m, "Mehmet"), ("Demir, Mehmet ve You: arar".into(), Some("Mehmet Demir, You".into())));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { MeetingLine, MeetingView, TextFate, TranscriptPlace } from "../shared/types"
 import { deletions } from "../src/lib/deletion"
-import { clock, lineOf, placeTime, playable, playedLine, playedOf, recordingAddress } from "../src/lib/player"
+import { clock, lineOf, placeKey, placeTime, playable, playedLine, playedOf, recordingAddress } from "../src/lib/player"
 
 /** Lines that begin at these places in the recording, in ms. */
 const beginning = (...from: (number | null)[]): MeetingLine[] =>
@@ -74,6 +74,21 @@ describe("lineOf", () => {
     expect(lineOf(transcript(["Them", part(0, null)]), place(3, 3, null))).toBeNull()
     expect(lineOf(gone, place(0, null, null))).toBeNull()
     expect(lineOf([], places[0])).toBeNull()
+  })
+})
+
+describe("placeKey", () => {
+  const place: TranscriptPlace = { n: 4, seg: 6, from: 12_340.5, you: false }
+  it("is the same for one moment, although people were found and the lines have other numbers", () => {
+    expect(placeKey({ ...place, n: 2, seg: 3 })).toBe(placeKey(place))
+  })
+  it("is another one for another moment and for the other side", () => {
+    expect(new Set([place, { ...place, from: 12_341 }, { ...place, you: true }].map(placeKey)).size).toBe(3)
+  })
+  it("goes by the sentence and then by the line where no moment is known", () => {
+    const old = { ...place, from: null }
+    expect(new Set([old, { ...old, seg: 7 }, { ...old, seg: null }, { ...old, seg: null, n: 6 }, { ...place, from: 6 }].map(placeKey)).size).toBe(5)
+    expect(placeKey({ ...old, n: 9 })).toBe(placeKey(old))
   })
 })
 

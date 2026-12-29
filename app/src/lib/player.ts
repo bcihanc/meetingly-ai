@@ -38,6 +38,12 @@ export function lineOf(lines: MeetingLine[], { n, seg, from, you }: TranscriptPl
   return found && found.n
 }
 
+/** One text for one place, also when the lines have got other numbers since: its moment, where that is known. */
+export function placeKey({ n, seg, from, you }: TranscriptPlace): string {
+  if (from !== null) return `${from}${you ? "you" : "them"}`
+  return seg !== null ? `sentence${seg}` : `line${n}`
+}
+
 /** Whether a line has its place in a sound of this length. A full disk can have ended the sound before the meeting. */
 export function playable({ from }: Pick<MeetingLine, "from">, length: number | null): boolean {
   return from !== null && (length === null || from / 1000 < length)

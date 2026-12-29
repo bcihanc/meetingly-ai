@@ -6,7 +6,7 @@ import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
 import { useEvent, useFeatures, useSettings } from "@/lib/hooks"
 import { meetingDuration, reportSections, reportText, transcriptText, type ReportPoint } from "@/lib/meetings"
-import { lineOf, placeTime, playable, playedLine, playedOf } from "@/lib/player"
+import { lineOf, placeKey, placeTime, playable, playedLine, playedOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
@@ -65,10 +65,10 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   // Whether the line that is heard is kept in view, and where the last scroll of our own ended.
   const follows = useRef(false)
   const scrolledTo = useRef(0)
-  /** Scrolls to a line or a time of the report, when it is out of sight or `always`. Null when there is nothing to scroll yet. */
+  /** Scrolls to a line, or to what a selector finds, when it is out of sight or `always`. Null when there is nothing to scroll yet. */
   const bring = (what: number | string, always: boolean) => {
     const el = box.current
-    const target = el?.querySelector<HTMLElement>(typeof what === "number" ? `[data-line="${what}"]` : `[data-source="${what}"]`)
+    const target = el?.querySelector<HTMLElement>(typeof what === "number" ? `[data-line="${what}"]` : what)
     if (!el || !target || !el.clientHeight) return null
     const [frame, row] = [el.getBoundingClientRect(), target.getBoundingClientRect()]
     if (always || row.top < frame.top || row.bottom > frame.bottom) el.scrollTop += row.top - frame.top - el.clientHeight / 3
@@ -137,10 +137,10 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   const backToReport = (source: string) => {
     follows.current = false
     setSource(null)
-    const time = bring(source, false)
-    if (time) time.focus({ preventScroll: true })
-    // The report has been written again since.
-    else box.current?.scrollTo({ top: 0 })
+    // A report that has been written again since can have the place at another point, or nowhere.
+    const samePlace = `[data-source$="${source.slice(source.indexOf("@"))}"]`
+    const target = bring(`[data-source="${source}"]`, false) ?? bring(samePlace, false) ?? bring("[data-report]", false)
+    target?.focus({ preventScroll: true })
   }
   // Without the line there is nothing to come back from.
   const cameFrom = openedLine === null ? null : source
@@ -243,7 +243,7 @@ function Report({ meeting, length, onPlace }: {
   meeting: Meeting
   /** Of the sound, as in Transcript: a place that is opened is played, too. */
   length: number | null | undefined
-  /** `source` names the time that was clicked, as long as the report stays the same. */
+  /** `source` names the time that was clicked: which one it is in this report, "@" and its place. */
   onPlace: (place: TranscriptPlace, source: string) => void
 }) {
   const [settings] = useSettings()
@@ -262,7 +262,8 @@ function Report({ meeting, length, onPlace }: {
         )}
         {sections.map(({ title, text, list }, section) => (
           <section key={title}>
-            <h3 className={HEADING}>{title}</h3>
+            {/* The first one is the report's own, for whoever comes back to a report that has changed. */}
+            <h3 {...(section === 0 && { "data-report": "", tabIndex: -1 })} className={cn(HEADING, "focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50")}>{title}</h3>
             {list ? (
               <ul className="ml-4 list-disc break-words text-white/90">
                 {list.map((point, i) => (
@@ -338,6 +339,7 @@ function Source({ id, point, lines, length, onPlace }: {
   return (
     <span className="select-none">
       {point.places.map((place, i) => {
+        const source = `${id}-${i}@${placeKey(place)}`
         const time = placeTime(lines, place)
         const what = length !== undefined && playable(place, length) ? t("Play this place") : t("Show this place in the transcript")
         return (
@@ -345,8 +347,8 @@ function Source({ id, point, lines, length, onPlace }: {
             {" "}
             <button
               type="button"
-              data-source={`${id}-${i}`}
-              onClick={() => onPlace(place, `${id}-${i}`)}
+              data-source={source}
+              onClick={() => onPlace(place, source)}
               title={why ? `${why} ${what}` : what}
               aria-label={[time, what, why].filter(Boolean).join(". ")}
               className={cn(

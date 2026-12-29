@@ -675,7 +675,7 @@ export interface MeetingSummary {
   evidence?: Record<ReportList, (Proof | null)[]> | null
   /**
    * Who does each of `actionItems`: "You", a label such as "Speaker 2", or a name. Several people have ", " between them:
-   * "You, Ayşe Yılmaz". Null when nobody is named. The task itself begins with who does it, as the model has written it.
+   * "You, Ayşe Yılmaz". No name has that in it: "Demir, Mehmet" is "Mehmet Demir" here. Null when nobody is named. The task itself begins with who does it, as the model has written it.
    * Rust app only.
    */
   owners?: (string | null)[] | null
