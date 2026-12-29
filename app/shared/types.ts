@@ -535,6 +535,8 @@ export interface Notices {
   model?: string
   /** The same for the model that tells the people on the other side apart. */
   people?: string
+  /** The saved voices cannot be opened on this computer, so nobody is recognised. Until the user forgets them. */
+  voices?: string
 }
 
 /**
@@ -689,7 +691,7 @@ export interface Meeting {
   /** Its text file, and the SHA-256 of what was written there. Rust app only. */
   textFile?: { path: string; print: string }
   /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
-  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string }[]
+  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; voiceSaved?: boolean; offered?: string[] }[]
   /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
   reported?: { names: string[]; print: string }
   createdAt: number
@@ -744,8 +746,33 @@ export interface MeetingPerson {
   name: string | null
   /** False while the name is a guess, which the page shows with a question mark. */
   confirmed: boolean
+  /** Their voice is saved, also when the name is still a guess. */
+  remembered: boolean
+  /** Saved people whose voice it can be, when there are several, the most alike first. meetings:name with one of them is the
+   * choice, and any other name says that it is nobody of them. */
+  offered: string[]
   /** Up to two sentences in which nobody else speaks, as places in the recording in ms. */
   clips: { from: number; to: number }[]
+}
+
+/** Somebody whose voice is saved. */
+export interface SavedPerson {
+  id: string
+  name: string
+  /** From how many meetings the voice is. */
+  meetings: number
+  /** When it was saved first. */
+  since: number
+}
+
+/** The name of a sentence in the live transcript. It is a guess, and goes when the meeting is over. */
+export interface RecognisedLine {
+  /** The number of the finished sentence in this session, from 0. */
+  seg: number
+  /** `from` of its session:transcript event. Its channel is "them". */
+  from: number
+  /** With its question mark. It is not translated. */
+  name: string
 }
 
 /** What deleting a meeting does to its text file. */

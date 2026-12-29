@@ -26,6 +26,7 @@ pub mod fit;
 pub mod i18n;
 pub mod llm;
 pub mod local_asr;
+pub mod live_names;
 #[macro_use]
 pub mod logger;
 pub mod meeting_questions;
@@ -46,6 +47,7 @@ pub mod recording_address;
 pub mod recordings;
 pub mod refine_queue;
 pub mod reports;
+pub mod saved_people;
 pub mod screen_capture;
 pub mod screen_recorder;
 pub mod search;

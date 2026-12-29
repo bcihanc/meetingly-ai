@@ -27,6 +27,8 @@ import type {
   PlanState,
   PracticeInput,
   PracticeState,
+  RecognisedLine,
+  SavedPerson,
   SuggestionsState,
   TextFate,
   TranscriptEvent,
@@ -167,6 +169,19 @@ export interface InvokeMap {
    */
   "meetings:assign": (id: string, fromSeg: number, toSeg: number, to: number | "new") => void
   /**
+   * "Remember this voice", for somebody whose name is certain. It listens to the recording again, which can take a few
+   * seconds, and fails with a line for the user: without a recording, with less than 10 seconds of the voice alone, or
+   * with 200 voices saved. Somebody who is saved under this name already is the same person. "No" takes it back while the
+   * voice is from this meeting alone. meetings:changed brings the result (`remembered` in MeetingPerson).
+   */
+  "meetings:remember": (id: string, speaker: number, yes: boolean) => void
+  /** Everybody whose voice is saved. It fails with a line for the user when they cannot be opened on this computer. */
+  "people:list": () => SavedPerson[]
+  /** Deletes a voice. The name stays in the meetings that have it. */
+  "people:forget": (id: string) => void
+  /** Works also when they cannot be opened. */
+  "people:forget-all": () => void
+  /**
    * For the question before a meeting is deleted. It looks into Documents, and macOS can ask the user whether the app may,
    * so it is not part of "meetings:get".
    */
@@ -234,6 +249,8 @@ export interface EventMap {
   "session:state": SessionState
   "session:transcript": TranscriptEvent
   "session:utterance": Utterance
+  /** Rust app only: a saved person was recognised in a finished sentence. It comes after the sentence, or never. */
+  "transcript:named": RecognisedLine
   "windows:state": WindowsState
   "panel:tab": PanelTab
   "settings:changed": SettingsView
@@ -333,6 +350,10 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:name",
   "meetings:confirm",
   "meetings:assign",
+  "meetings:remember",
+  "people:list",
+  "people:forget",
+  "people:forget-all",
   "meetings:text-file",
   "meetings:delete",
   "meetings:delete-recording",
@@ -363,6 +384,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "session:state",
   "session:transcript",
   "session:utterance",
+  "transcript:named",
   "windows:state",
   "panel:tab",
   "settings:changed",

@@ -13,6 +13,7 @@ use crate::disk;
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
 use crate::i18n::{self, t, tv};
+use crate::live_names::LiveNames;
 use crate::llm::{ai_ready, hosted_enabled, Llm};
 use crate::logger::{self, Level, Logger};
 use crate::meeting_questions::{Ask, MeetingQuestions};
@@ -27,6 +28,7 @@ use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::recordings::{Files, Recordings, What};
 use crate::screen_recorder::{self, ScreenRecorder};
 use crate::reports::ReportGenerator;
+use crate::saved_people::SavedPeople;
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, Settings, SettingsStore};
 use crate::speech_out::SystemVoice;
@@ -75,6 +77,7 @@ pub struct App {
     pub refine: Arc<RefineModels>,
     pub people_worker: Arc<PeopleWorker>,
     pub people: Arc<People>,
+    pub saved_people: Arc<SavedPeople>,
     pub autosave: Arc<TranscriptAutosave>,
     pub recordings: Arc<Recordings>,
     /// None where there is no picture to be had.
@@ -356,7 +359,10 @@ impl App {
         let documents = Arc::new(DocumentStore::new(user_data.join("documents.json")));
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
-        let people_worker = Arc::new(PeopleWorker::new(Arc::new(SetModel::new(&model_dir, &PEOPLE_MODEL))));
+        let people_model = Arc::new(SetModel::new(&model_dir, &PEOPLE_MODEL));
+        let people_worker = Arc::new(PeopleWorker::new(people_model.clone()));
+        // Of its own, because the other one can still work on the meeting before.
+        let live_ear = Arc::new(PeopleWorker::new(people_model));
         let refine = RefineModels::new(model_dir, Arc::new(crate::local_asr::warm_up));
         let lib_dir = handle.path().resource_dir().map(|d| d.join("transcribe")).ok().filter(|d| d.join(if cfg!(windows) { "transcribe.dll" } else if cfg!(target_os = "macos") { "libtranscribe.dylib" } else { "libtranscribe.so" }).exists());
         crate::local_asr::set_native_lib_dir(lib_dir.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("transcribe").join(dev_platform_dir())));
@@ -370,7 +376,8 @@ impl App {
 
         let recordings = Recordings::new(user_data.join("recordings"), settings.clone());
         recordings.follow(&reports, &meetings);
-        let people = People::new(people_worker.clone(), recordings.clone(), meetings.clone(), autosave.clone());
+        let saved_people = Arc::new(SavedPeople::new(user_data.join("people.json"), crate::smoke::safe()));
+        let people = People::new(people_worker.clone(), saved_people.clone(), recordings.clone(), meetings.clone(), autosave.clone());
         people.follow(&reports);
 
         let plan = PlanService::new(settings.clone());
@@ -401,6 +408,7 @@ impl App {
                 on_started: Some(Arc::new(move || autosave_s.forget())),
                 on_sound,
                 on_sound_end,
+                names: Some(Arc::new(LiveNames::new(live_ear, saved_people.clone()))),
                 create_socket: None,
             })
         };
@@ -505,6 +513,7 @@ impl App {
             refine,
             people_worker,
             people,
+            saved_people,
             autosave,
             recordings,
             unfinished,
@@ -553,6 +562,14 @@ impl App {
             me.people.resume();
             me.reports.resume_unfinished().await;
         });
+        if self.saved_people.is_anybody() {
+            // Now, so that the keychain does not ask the user in the middle of a meeting.
+            let me = self.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                me.saved_people.all();
+                me.tell_voices();
+            });
+        }
         let me = self.clone();
         tauri::async_runtime::spawn(async move { me.recordings.tidy(&me.meetings, &me.unfinished).await });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {
@@ -693,6 +710,11 @@ impl App {
         self.notices.set(Cause::Recording, self.recordings.problem());
     }
 
+    /// Says that the saved voices cannot be opened, for as long as that is so.
+    fn tell_voices(&self) {
+        self.notices.set(Cause::Voices, self.saved_people.problem());
+    }
+
     /// Damaged files are told at every start until the user has closed the line.
     fn tell_damaged(&self) {
         let name = |file: PathBuf| [("file", file.file_name().unwrap_or_default().to_string_lossy().into_owned())];
@@ -701,6 +723,7 @@ impl App {
             self.meetings.take_set_aside().map(|file| tv("Your meetings could not be read, so the list is empty. The old file is kept in the app's own folder: {file}", &name(file))),
             self.unfinished.damaged().map(|file| tv("A meeting that was cut short could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
             self.documents.take_set_aside().map(|file| tv("Your documents could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
+            self.saved_people.take_set_aside().map(|file| tv("The saved voices could not be read. The old file is kept in the app's own folder: {file}", &name(file))),
         ];
         let lines: Vec<String> = lines.into_iter().flatten().collect();
         self.notices.set(Cause::Damaged, (!lines.is_empty()).then(|| lines.join(" ")));
@@ -960,6 +983,8 @@ impl App {
         });
         let w1 = w.clone();
         self.session.events.on("transcript", move |e| w1.broadcast("session:transcript", e.clone()));
+        let w15 = w.clone();
+        self.session.events.on("named", move |e| w15.broadcast("transcript:named", e.clone()));
         let me = Arc::downgrade(self);
         self.session.events.on("utterance", move |u| {
             let Some(a) = me.upgrade() else { return };
@@ -1487,12 +1512,13 @@ impl App {
                 if !view.is_null() {
                     view["recording"] = json!(self.recordings.of(&s(0)));
                     view["findingPeople"] = json!(self.people.is_finding(&s(0)));
+                    self.people.add_saved(&s(0), &mut view);
                 }
                 Ok(view)
             }
             // Deleting came with the recordings, and so did the people. Both were tried only where sound is recorded, and the
             // page does not show them elsewhere.
-            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" if !CAN_RECORD => {
+            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" | "meetings:remember" if !CAN_RECORD => {
                 Err(format!("{channel} is not possible on this computer"))
             }
             "meetings:text-file" => {
@@ -1541,6 +1567,24 @@ impl App {
             "meetings:assign" => {
                 let to = if arg(3) == "new" { To::New } else { To::Person(number(&arg(3))?) };
                 self.people.assign(&s(0), number(&arg(1))?, number(&arg(2))?, to)?;
+                ok
+            }
+            "meetings:remember" => {
+                let remembered = self.people.remember(&s(0), number(&arg(1))?, arg(2) == true).await;
+                self.tell_voices();
+                remembered?;
+                ok
+            }
+            "people:list" => {
+                let people = self.saved_people.list();
+                self.tell_voices();
+                people
+            }
+            "people:forget" | "people:forget-all" => {
+                let who = s(0);
+                let forgotten = self.people.forget((channel == "people:forget").then_some(&*who));
+                self.tell_voices();
+                forgotten?;
                 ok
             }
             "meetings:show" => {

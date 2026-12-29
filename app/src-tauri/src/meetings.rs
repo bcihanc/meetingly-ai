@@ -43,9 +43,15 @@ pub struct Person {
     /// The user has said that the name is right. Until then it is a guess.
     #[serde(default)]
     pub confirmed: bool,
-    /// The saved person whose voice it is.
+    /// The saved person whose voice it is (saved_people.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_id: Option<String>,
+    /// The voice of that saved person is from this meeting too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_saved: bool,
+    /// The ids of the saved people whose voice it can be, when there are several. The user has not said yet which one it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered: Vec<String>,
 }
 
 /// What the report was written from.
@@ -292,6 +298,26 @@ impl MeetingStore {
         Some(changed)
     }
 
+    /// The same for all of them, with one write. `f` says whether it has changed the meeting.
+    pub fn update_all(&self, quiet: bool, mut f: impl FnMut(&mut Meeting) -> bool) {
+        let changed = self.with_all(|archive| {
+            let mut changed = false;
+            for meeting in archive.meetings.iter_mut().filter_map(|m| f(m).then_some(m)) {
+                changed = true;
+                if !quiet {
+                    meeting.updated_at = now_ms();
+                }
+            }
+            if changed {
+                self.persist(archive);
+            }
+            changed
+        });
+        if changed {
+            self.emit(quiet);
+        }
+    }
+
     pub fn delete(&self, id: &str) -> bool {
         let removed = self.with_all(|archive| {
             let before = archive.meetings.len();
@@ -494,6 +520,31 @@ mod tests {
         store.retry();
         assert_eq!((store.unsaved(), MeetingStore::new(file).list()), (None, store.list()));
         assert!(store.is_on_disk("b") && !store.is_on_disk("c"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_of_many_is_one_write_and_none_when_nothing_changes() {
+        let dir = folder("all");
+        let file = dir.join("meetings.json");
+        let store = MeetingStore::new(file.clone());
+        for id in ["a", "b", "c"] {
+            store.save(Meeting { id: id.into(), ..Default::default() }, true);
+        }
+        let told = Arc::new(Mutex::new(vec![]));
+        let log = told.clone();
+        store.on_changed(move |quiet| log.lock().unwrap().push(quiet));
+        std::fs::remove_file(&file).unwrap();
+        store.update_all(true, |_| false);
+        assert!(!file.exists() && told.lock().unwrap().is_empty());
+        store.update_all(true, |m| {
+            m.title = format!("not {}", m.id);
+            m.id != "b"
+        });
+        assert_eq!((records(&file).len(), told.lock().unwrap().clone()), (3, vec![true]));
+        assert!(store.list().iter().all(|m| m.updated_at == 0.0));
+        store.update_all(false, |m| m.id == "b");
+        assert_eq!(store.list().iter().filter(|m| m.updated_at > 0.0).map(|m| m.id.clone()).collect::<Vec<_>>(), ["b"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

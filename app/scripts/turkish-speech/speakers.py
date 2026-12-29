@@ -192,6 +192,7 @@ class Recording:
         self.name = file.removesuffix(".wav")
         self.turns = line["turns"]
         self.minutes, self.seconds, self.sentences, self.lines = line["audioMs"] / 60000, line["ms"] / 1000, line["sentences"], line.get("lines")
+        self.remembered = line.get("remembered", [])
         speaks = truth(root, self.name)
         self.people = sorted(speaks)
         self.speaks = np.stack([speaks[p] for p in self.people])
@@ -348,6 +349,23 @@ def score_alike(recordings: list[Recording], pairs: list) -> None:
         print(f"\nVoices of two calls: the same person at least {min(same):.2f}, median {np.median(same):.2f} (n={len(same)}); two people at most {max(other):.2f}, median {np.median(other):.2f} (n={len(other)})")
 
 
+def score_remembered(recordings: list[Recording]) -> None:
+    """The voice that "Remember this voice" saves of a person, against the voices of the other calls."""
+    same, other, lengths, times = [], [], [], []
+    for number, r in enumerate(recordings):
+        for voice, heard in r.remembered:
+            if kind(r.name) != "two people" or voice not in r.person_of or not heard:
+                continue
+            lengths.append(heard["audioMs"] / 1000)
+            times.append(heard["ms"])
+            for file, theirs, alike in heard["alike"]:
+                o = recordings[file]
+                if kind(o.name) == "two people" and theirs in o.person_of:
+                    (same if o.people[o.person_of[theirs]] == r.people[r.person_of[voice]] else other).append(alike)
+    if same and other:
+        print(f"\nVoices as the app saves them, from {min(lengths):.0f} to {max(lengths):.0f} s of sound, half of them in {np.median(times):.0f} ms, against the voices of the other calls: the same person at least {min(same):.2f}, median {np.median(same):.2f} (n={len(same)}); two people at most {max(other):.2f}, median {np.median(other):.2f} (n={len(other)})")
+
+
 def score_alone(recordings: list[Recording]) -> None:
     """Each sentence by itself against one voice of everybody from another call, as if all of them were saved."""
     rows = []
@@ -394,6 +412,7 @@ def score(root: str, results: str) -> None:
             score_sentences(part)
             score_words(root, part)
     score_alike(recordings, [pair for line in lines for pair in line.get("alike", [])])
+    score_remembered(recordings)
     score_alone(recordings)
 
 

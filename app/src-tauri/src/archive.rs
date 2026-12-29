@@ -257,10 +257,10 @@ pub fn view(m: &Meeting) -> Value {
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["unfinished"] = json!(m.unfinished == Some(true));
-    // Whoever knows fills these two in (app.rs).
+    // Whoever knows fills these two in (app.rs), and of the people whether they are remembered and who is offered.
     out["recording"] = Value::Null;
     out["findingPeople"] = json!(false);
-    let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "clips": clips(m, p.speaker) });
+    let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "remembered": false, "offered": [], "clips": clips(m, p.speaker) });
     out["people"] = m.people.iter().map(person).collect();
     out["namesOpen"] = json!(names_open(m));
     out["reportOutdated"] = json!(report_outdated(m));
@@ -504,8 +504,8 @@ mod tests {
         let v = view(&with_people());
         let clip = |from: f64| json!({ "from": from, "to": from + 4000.0 });
         assert_eq!(v["people"], json!([
-            { "speaker": 0, "name": "Ayşe", "confirmed": false, "clips": [clip(0.0), clip(5000.0)] },
-            { "speaker": 1, "name": null, "confirmed": false, "clips": [clip(10_000.0)] },
+            { "speaker": 0, "name": "Ayşe", "confirmed": false, "remembered": false, "offered": [], "clips": [clip(0.0), clip(5000.0)] },
+            { "speaker": 1, "name": null, "confirmed": false, "remembered": false, "offered": [], "clips": [clip(10_000.0)] },
         ]));
         assert_eq!(view(&meeting("b", 0.0, vec![]))["people"], json!([]));
     }

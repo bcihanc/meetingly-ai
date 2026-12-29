@@ -1,7 +1,7 @@
 //! The one recording session (port of electron/services/session.ts): owns the transcript, the transcription engine,
 //! reconnection and utterance detection. A practice conversation is the same session, but never becomes a meeting.
 //! Events: "started" (a new session, not a resume), "stored" (the archive has the finished meeting), "state", "transcript" (TranscriptEvent),
-//! "utterance" (Utterance).
+//! "utterance" (Utterance), "named" (a sentence of the other side has a name now, see live_names.rs).
 
 use crate::asr::history::SAMPLES_PER_MS;
 use crate::asr_model::{AsrModel, RefineModels};
@@ -9,14 +9,16 @@ use crate::chat::{SessionView, Utterance};
 use crate::deepgram::DeepgramSocket;
 use crate::events::Events;
 use crate::i18n::{t, tv};
+use crate::live_names::LiveNames;
 use crate::llm::relay_identity;
 use crate::local_asr::LocalAsrSocket;
 use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingStore, Segment};
 use crate::reports::ReportGenerator;
 use crate::settings::SettingsStore;
+use crate::speakers::name_in_a_request;
 use crate::suggestions::TranscriptSource;
 use crate::title::title_from_transcript;
-use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket};
+use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, TranscriptionSocket, Voice};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -60,6 +62,8 @@ pub struct SessionDeps {
     /// Nothing more of this meeting's sound comes. True when it goes into the archive now, false when it never becomes a
     /// meeting: discarded, nothing was said, or its first engine did not start. The rules of `on_sound` hold here too.
     pub on_sound_end: Option<OnSoundEnd>,
+    /// Recognises the saved people on the other side.
+    pub names: Option<Arc<LiveNames>>,
     /// Injectable for tests.
     pub create_socket: Option<CreateSocket>,
 }
@@ -81,6 +85,9 @@ struct State {
     reconnects: u32,
     reconnect_pending: bool,
     segments: Vec<Segment>,
+    /// Who of the other side was recognised, by where their sentence begins. A sentence can come after its name. They are
+    /// guesses, and go with the end of the session: the people of the whole meeting are found after it.
+    names: Vec<(f64, String)>,
     /// What the last practice has heard, once another session has begun. Whoever runs a practice may read it late.
     practised: Vec<Segment>,
     pending: HashMap<String, Vec<Segment>>,
@@ -159,15 +166,37 @@ impl State {
         self.clock - (self.early.iter().map(Vec::len).sum::<usize>() / SAMPLE_BYTES) as u64
     }
 
+    /// The session's clock at a moment that the engine names, in ms.
+    fn place(&self, at: f64) -> f64 {
+        let ms = |samples: u64| (samples / SAMPLES_PER_MS as u64) as f64;
+        let given = self.clock_before_early();
+        (ms(self.engine_began.unwrap_or(given)) + at).min(ms(given))
+    }
+
+    fn name_of(&self, s: &Segment) -> Option<&str> {
+        let from = s.from.filter(|_| s.channel.as_deref() == Some("them"))?;
+        self.names.iter().find(|(at, _)| *at == from).map(|(_, name)| name.as_str())
+    }
+
+    /// For the page, when both are there: the sentence that begins at this moment, and its name. The question mark says that
+    /// nobody has confirmed it.
+    fn named(&self, from: f64) -> Option<Value> {
+        let seg = self.segments.iter().rposition(|s| s.channel.as_deref() == Some("them") && s.from == Some(from))?;
+        self.name_of(&self.segments[seg]).map(|name| json!({ "seg": seg, "from": from, "name": format!("{name}?") }))
+    }
+
+    /// The transcript for a request. Its instructions speak of "Them", so a name stands beside that.
+    fn for_requests(&self, segments: &[Segment]) -> String {
+        let with_name = |s: &Segment| Some(format!("Them ({})", name_in_a_request(self.name_of(s)?)?));
+        in_turns(segments, |s| with_name(s).or_else(|| segment_label(s)))
+    }
+
     /// The event with its times on the session's clock. No sentence ends after the sound that its engine was given: some
     /// engines add silence. The lines of one side follow each other, so one that ends before it begins, or begins in the
     /// line before it, has wrong times. It is better off without any.
     fn on_the_clock(&self, event: TranscriptEvent) -> TranscriptEvent {
         let (Some(from), Some(to)) = (event.from, event.to) else { return TranscriptEvent { from: None, to: None, ..event } };
-        let ms = |samples: u64| (samples / SAMPLES_PER_MS as u64) as f64;
-        let given = self.clock_before_early();
-        let place = |at: f64| (ms(self.engine_began.unwrap_or(given)) + at).min(ms(given));
-        let (from, to) = (place(from), place(to));
+        let (from, to) = (self.place(from), self.place(to));
         let before = self.segments.iter().rev().filter(|s| s.channel == event.channel).find_map(|s| s.to).unwrap_or(0.0);
         if before <= from && from <= to {
             return TranscriptEvent { from: Some(from), to: Some(to), ..event };
@@ -263,6 +292,10 @@ pub fn segment_label(s: &Segment) -> Option<String> {
 
 /// Join segments, prefixing a speaker label (You / Them, or the diarized speaker) whenever it changes.
 pub fn format_transcript(segments: &[Segment]) -> String {
+    in_turns(segments, segment_label)
+}
+
+fn in_turns(segments: &[Segment], label_of: impl Fn(&Segment) -> Option<String>) -> String {
     let labelled = segments.iter().any(|s| s.channel.is_some() || s.speaker.is_some());
     if !labelled {
         return segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -270,7 +303,7 @@ pub fn format_transcript(segments: &[Segment]) -> String {
     let mut lines: Vec<String> = vec![];
     let mut current: Option<String> = None;
     for s in segments {
-        let label = segment_label(s).unwrap_or_else(|| "Unknown".to_string());
+        let label = label_of(s).unwrap_or_else(|| "Unknown".to_string());
         if current.as_ref() != Some(&label) {
             lines.push(format!("{label}: {}", s.text));
             current = Some(label);
@@ -344,20 +377,22 @@ impl RecordingSession {
         })
     }
 
+    /// For the page, a recognised name with its question mark.
     pub fn transcript(&self) -> String {
-        format_transcript(&self.state.lock().unwrap().segments)
+        let st = self.state.lock().unwrap();
+        in_turns(&st.segments, |s| st.name_of(s).map(|name| format!("{name}?")).or_else(|| segment_label(s)))
     }
 
     /// The transcript that goes along with AI requests: none of a practice, and none once a private session is over.
     fn transcript_for_requests(&self) -> String {
         let st = self.state.lock().unwrap();
-        if st.withheld() { String::new() } else { format_transcript(&st.segments) }
+        if st.withheld() { String::new() } else { st.for_requests(&st.segments) }
     }
 
     /// The same, only the last `minutes` of it (see recent_segments).
     fn recent_for_requests(&self, minutes: u32, min_chars: usize) -> String {
         let st = self.state.lock().unwrap();
-        if st.withheld() { String::new() } else { format_transcript(recent_segments(&st.segments, minutes, min_chars)) }
+        if st.withheld() { String::new() } else { st.for_requests(recent_segments(&st.segments, minutes, min_chars)) }
     }
 
     /// What the Answer button answers: the last thing the other side said, or the user's own last words when the
@@ -468,6 +503,7 @@ impl RecordingSession {
             st.last_words_at = None;
             st.heard = false;
             st.segments.clear();
+            st.names.clear();
             st.pending.clear();
             st.last_utterance = None;
             st.last_other = None;
@@ -647,6 +683,7 @@ impl RecordingSession {
             st.early.clear();
             st.generation += 1;
             st.reconnect_pending = false;
+            st.names.clear();
             st.storing = storing;
             if !keep_words {
                 st.segments.clear();
@@ -958,9 +995,10 @@ impl RecordingSession {
                 me.on_socket_event(generation, event);
             }
         });
+        let voices = self.deps.names.as_ref().is_some_and(|names| names.is_wanted()) && !self.is_practice();
         let socket: Arc<dyn TranscriptionSocket> = match &self.deps.create_socket {
             Some(create) => create(self.deps.settings.device_id(), language, sink),
-            None if local => Arc::new(LocalAsrSocket::new(language, self.deps.asr_model.clone().unwrap(), self.deps.refine.as_ref().and_then(|r| r.for_language(&code)), sink)),
+            None if local => Arc::new(LocalAsrSocket::new(language, self.deps.asr_model.clone().unwrap(), self.deps.refine.as_ref().and_then(|r| r.for_language(&code)), voices, sink)),
             None => Arc::new(DeepgramSocket::new(self.deps.settings.device_id(), language, relay_identity(&self.deps.settings), sink)),
         };
         {
@@ -1038,12 +1076,14 @@ impl RecordingSession {
             // Here, because later the next engine may be there.
             let event = match event {
                 SocketEvent::Transcript(e) => SocketEvent::Transcript(st.on_the_clock(e)),
+                SocketEvent::Voice(voice) => SocketEvent::Voice(Voice { from: st.place(voice.from), to: st.place(voice.to), ..voice }),
                 other => other,
             };
             (st.session, event)
         };
         match event {
             SocketEvent::Transcript(e) => self.on_transcript(session, e),
+            SocketEvent::Voice(voice) => self.recognise(session, voice),
             SocketEvent::Error(e) => crate::warn!("asr", "{e}"),
             SocketEvent::Progress(p) => {
                 self.state.lock().unwrap().notice = Some(tv("Downloading the speech model, {percent}%. This happens once.", &[("percent", p.to_string())]));
@@ -1089,10 +1129,34 @@ impl RecordingSession {
         });
     }
 
+    /// Looks for the name of whoever says this sentence. Nobody waits for it.
+    fn recognise(&self, session: u64, voice: Voice) {
+        let (Some(names), Some(me)) = (self.deps.names.clone(), self.arc()) else { return };
+        tauri::async_runtime::spawn(async move {
+            let from = voice.from;
+            let goes_on = || {
+                let st = me.state.lock().unwrap();
+                st.runs(session) && !st.practice
+            };
+            let Some(name) = names.who_is(session, voice, goes_on).await else { return };
+            let named = {
+                let mut st = me.state.lock().unwrap();
+                if !st.runs(session) {
+                    return;
+                }
+                st.names.push((from, name));
+                st.named(from)
+            };
+            if let Some(named) = named {
+                me.events.emit("named", &named);
+            }
+        });
+    }
+
     fn on_transcript(&self, session: u64, event: TranscriptEvent) {
         self.events.emit("transcript", &serde_json::to_value(&event).unwrap_or_default());
         let key = event.channel.clone().unwrap_or_else(|| "all".into());
-        let (close, first_words) = {
+        let (close, first_words, named) = {
             let mut st = self.state.lock().unwrap();
             // The listeners took so long that the next session has begun.
             if st.session != session {
@@ -1107,6 +1171,7 @@ impl RecordingSession {
             } else {
                 st.open_sentences.insert(key.clone());
             }
+            let of_them = event.from.filter(|_| event.channel.as_deref() == Some("them"));
             let close = event.is_final && {
                 let segment = Segment { text: event.text, timestamp: now_ms(), confidence: event.confidence, speaker: event.speaker, channel: event.channel, from: event.from, to: event.to, one_voice: false };
                 st.segments.push(segment.clone());
@@ -1114,10 +1179,13 @@ impl RecordingSession {
                 pending.push(segment);
                 event.speech_final || now_ms() - pending[0].timestamp > UTTERANCE_MAX_MS
             };
-            (close, first_words)
+            (close, first_words, of_them.and_then(|from| st.named(from)))
         };
         if first_words {
             self.emit_state();
+        }
+        if let Some(named) = named {
+            self.events.emit("named", &named);
         }
         if close {
             self.close_utterance(&key);
@@ -1383,6 +1451,7 @@ pub(crate) mod tests {
             on_started,
             on_sound,
             on_sound_end,
+            names: None,
             create_socket: Some(create_socket),
         });
         (session, meetings)
@@ -1392,6 +1461,11 @@ pub(crate) mod tests {
     /// A finished sentence with its place in the sound, in ms.
     pub(crate) fn said_between(engine: &FakeSocket, text: &str, channel: &str, from: f64, to: f64) {
         (engine.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: true, speech_final: true, channel: Some(channel.into()), from: Some(from), to: Some(to), ..Default::default() }));
+    }
+
+    /// What a sentence of the other side sounds like. The words come by themselves.
+    pub(crate) fn sounded_between(engine: &FakeSocket, from: f64, to: f64) {
+        (engine.sink)(SocketEvent::Voice(Voice { from, to, sound: vec![0.1; ((to - from) * 16.0) as usize] }));
     }
 
     pub(crate) fn said(socket: &FakeSocket, text: &str, channel: &str, speech_final: bool) {
@@ -2569,6 +2643,7 @@ pub(crate) mod tests {
             on_started: None,
             on_sound: None,
             on_sound_end: None,
+            names: None,
             create_socket: Some(fake_sockets(socket.clone())),
         });
         let engine = || socket.lock().unwrap().clone().unwrap();

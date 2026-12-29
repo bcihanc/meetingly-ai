@@ -26,6 +26,8 @@ pub enum Cause {
     Model,
     /// The same for the model that tells people apart.
     People,
+    /// The saved voices cannot be opened, so nobody is recognised. Until they can be, or the user forgets them.
+    Voices,
 }
 
 impl Cause {
@@ -40,6 +42,7 @@ impl Cause {
             Cause::Screen => "screen",
             Cause::Model => "model",
             Cause::People => "people",
+            Cause::Voices => "voices",
         }
     }
 }

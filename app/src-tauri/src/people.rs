@@ -6,8 +6,13 @@
 //! What an earlier run did not get to is done at the next start: the marks in the folder of a recording say what that is.
 //! While the model is still being downloaded nothing waits, and a sound that is kept is heard once the model has come.
 //!
+//! A voice that is like that of a saved person (saved_people.rs) gets their name as a guess, right after the people are told
+//! apart. people/remember.rs has what the user can do with a voice.
+//!
 //! A meeting is worked on by one at a time, and one that is being deleted by nobody. Event: "changed", when the page has to
 //! ask again whose people are being found.
+
+mod remember;
 
 use crate::cut_sentences;
 use crate::events::Events;
@@ -16,6 +21,7 @@ use crate::meetings::{Meeting, MeetingStore};
 use crate::people_worker::{Ear, Voices};
 use crate::recordings::{Recordings, Stage};
 use crate::reports::{Claim, ReportGenerator, Running};
+use crate::saved_people::{best, SavedPeople, AFTER_A_MEETING};
 use crate::transcript_files::TranscriptAutosave;
 use crate::who_spoke::{self, To};
 use futures_util::future::BoxFuture;
@@ -28,8 +34,11 @@ use tokio::sync::watch;
 /// The report waits this long at most.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
+pub(crate) use remember::sound_of;
+
 pub struct People {
     ear: Arc<dyn Ear>,
+    saved: Arc<SavedPeople>,
     recordings: Arc<Recordings>,
     meetings: Arc<MeetingStore>,
     autosave: Arc<TranscriptAutosave>,
@@ -69,12 +78,12 @@ impl Drop for Finding {
 }
 
 impl People {
-    pub fn new(ear: Arc<dyn Ear>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>) -> Arc<People> {
-        People::with_patience(ear, recordings, meetings, autosave, PATIENCE)
+    pub fn new(ear: Arc<dyn Ear>, saved: Arc<SavedPeople>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>) -> Arc<People> {
+        People::with_patience(ear, saved, recordings, meetings, autosave, PATIENCE)
     }
 
-    pub(crate) fn with_patience(ear: Arc<dyn Ear>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>, patience: Duration) -> Arc<People> {
-        Arc::new(People { ear, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), events: Default::default() })
+    pub(crate) fn with_patience(ear: Arc<dyn Ear>, saved: Arc<SavedPeople>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>, patience: Duration) -> Arc<People> {
+        Arc::new(People { ear, saved, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), events: Default::default() })
     }
 
     /// From here on every report waits for the people of its meeting.
@@ -169,6 +178,8 @@ impl People {
                 }
                 Err(Deaf::Model) => return self.recordings.ended(id, Stage::People),
             };
+            // Before the archive is locked, because the keychain can ask the user first.
+            let saved = self.saved.all();
             // Onto the stored copy, which is gone when the meeting was deleted. The account is not told who was there.
             let (mut more_lines, mut as_they_are) = (0, 0);
             let stored = self.meetings.update(id, true, |m| {
@@ -177,9 +188,11 @@ impl People {
                 let whole = m.transcript.len();
                 as_they_are = cut_sentences::cut(m, &voices.turns);
                 more_lines = m.transcript.len() - whole;
-                who_spoke::tell_apart(m, &voices);
-                // The one place for saved people: `tell_apart` gives the number of the person for each of `voices.prints`,
-                // and a name that is set here is in the report. Nobody has the prints after this, and nobody keeps them.
+                let numbers = who_spoke::tell_apart(m, &voices);
+                // Nobody has the prints after this, and nobody keeps them.
+                for (number, print) in numbers.into_iter().zip(&voices.prints).filter_map(|(number, print)| Some((number?, print))) {
+                    who_spoke::recognise(m, number, best(&saved, print, AFTER_A_MEETING));
+                }
             });
             drop(voices);
             let Some(m) = stored else { return };
@@ -215,13 +228,23 @@ impl People {
     }
 
     /// The user names somebody, or takes a name away with an empty one.
-    pub fn name(&self, id: &str, speaker: i64, name: &str) -> Result<(), String> {
-        self.mend(id, |m| who_spoke::name(m, speaker, name))
+    pub fn name(self: &Arc<Self>, id: &str, speaker: i64, name: &str) -> Result<(), String> {
+        let chosen = self.chosen(id, speaker, name);
+        self.mend(id, |m| {
+            if let Some(saved) = &chosen {
+                who_spoke::choose(m, speaker, saved);
+            }
+            who_spoke::name(m, speaker, name)
+        })?;
+        self.learn(id);
+        Ok(())
     }
 
     /// The user says whether a guess is right.
-    pub fn confirm(&self, id: &str, speaker: i64, yes: bool) -> Result<(), String> {
-        self.mend(id, |m| who_spoke::confirm(m, speaker, yes))
+    pub fn confirm(self: &Arc<Self>, id: &str, speaker: i64, yes: bool) -> Result<(), String> {
+        self.mend(id, |m| who_spoke::confirm(m, speaker, yes))?;
+        self.learn(id);
+        Ok(())
     }
 
     /// The user gives lines to somebody else, by the places of their first and last segment.
@@ -276,11 +299,15 @@ pub(crate) mod tests {
         pub asked: Mutex<Vec<usize>>,
         /// Each answer takes one of these.
         pub answers_now: Semaphore,
+        /// What `print` hears. Without one left it hears `a_voice`.
+        pub prints: Mutex<VecDeque<Result<Option<Vec<f32>>, String>>>,
+        /// The sounds that `print` was given.
+        pub alone: Mutex<Vec<Vec<f32>>>,
     }
 
     impl FakeEar {
         pub(crate) fn new(ready: bool) -> Arc<FakeEar> {
-            Arc::new(FakeEar { ready: AtomicBool::new(ready), answers: Default::default(), asked: Default::default(), answers_now: Semaphore::new(1000) })
+            Arc::new(FakeEar { ready: AtomicBool::new(ready), answers: Default::default(), asked: Default::default(), answers_now: Semaphore::new(1000), prints: Default::default(), alone: Default::default() })
         }
         /// From now on it answers only when it is told to, with `answers_now`.
         fn waits(&self) {
@@ -301,15 +328,25 @@ pub(crate) mod tests {
             self.answers_now.acquire().await.unwrap().forget();
             self.answers.lock().unwrap().pop_front().unwrap_or_else(|| Ok(two_people()))
         }
-        async fn print(&self, _sound: Vec<f32>) -> Result<Vec<f32>, String> {
-            Err("nobody asks for one".into())
+        async fn print(&self, sound: Vec<f32>) -> Result<Option<Vec<f32>>, String> {
+            self.alone.lock().unwrap().push(sound);
+            self.answers_now.acquire().await.unwrap().forget();
+            self.prints.lock().unwrap().pop_front().unwrap_or_else(|| Ok(Some(a_voice())))
         }
+    }
+
+    /// Two voices that have nothing in common, of about the length 1.
+    pub(crate) fn a_voice() -> Vec<f32> {
+        (0..256).map(|i| if i < 64 { PRINT } else { 0.0 }).collect()
+    }
+    pub(crate) fn another_voice() -> Vec<f32> {
+        a_voice().iter().enumerate().map(|(i, x)| if i % 2 == 0 { *x } else { -x }).collect()
     }
 
     /// Two voices who speak for a second each.
     pub(crate) fn two_people() -> Voices {
         let turn = |voice: usize| Turn { from: voice as f64 * 1000.0, to: voice as f64 * 1000.0 + 1000.0, voice };
-        Voices { turns: vec![turn(0), turn(1)], prints: vec![vec![PRINT; 256]; 2] }
+        Voices { turns: vec![turn(0), turn(1)], prints: vec![a_voice(); 2] }
     }
 
     impl World {

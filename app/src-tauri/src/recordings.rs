@@ -719,6 +719,7 @@ pub(crate) mod tests {
             on_started: None,
             on_sound: Some(on_sound),
             on_sound_end: Some(on_sound_end),
+            names: None,
             create_socket: Some(engines),
         });
         let draft = session.clone();

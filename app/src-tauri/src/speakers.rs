@@ -88,7 +88,7 @@ fn name_for(p: &Person, reader: Reader) -> Option<String> {
 }
 
 /// It can end no quotation and is no header. None for one that the model would take for the user or for somebody else.
-fn name_in_a_request(name: &str) -> Option<String> {
+pub(crate) fn name_in_a_request(name: &str) -> Option<String> {
     let plain: String = name.chars().filter(|c| !"\"`*#<>[]{}|\\".contains(*c)).collect();
     let name = clean_name(&plain).filter(|name| !is_data_word(name))?;
     Some(if SECTIONS.iter().any(|(_, header)| *header == name) { name.to_lowercase() } else { name })
@@ -180,7 +180,7 @@ mod tests {
     }
 
     fn person(speaker: i64, name: Option<&str>, confirmed: bool) -> Person {
-        Person { speaker, name: name.map(String::from), confirmed, person_id: None }
+        Person { speaker, name: name.map(String::from), confirmed, ..Default::default() }
     }
 
     /// The user, two people on the other side, and a sentence of which nobody knows whose it is.

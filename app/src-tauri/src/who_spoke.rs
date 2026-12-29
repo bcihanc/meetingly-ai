@@ -6,6 +6,7 @@
 use crate::i18n::t;
 use crate::meetings::{Meeting, Person, Segment};
 use crate::people_worker::Voices;
+use crate::saved_people::{Match, SavedPerson};
 use crate::speakers::{clean_name, is_label, is_same_name};
 
 /// So much of the speech in a sentence is one person's, or it is nobody's (docs/turkish-speakers.md).
@@ -90,13 +91,59 @@ pub fn tell_apart(m: &mut Meeting, voices: &Voices) -> Vec<Option<i64>> {
     numbers
 }
 
+/// The sentences that are this person's now and in which nobody else speaks.
+pub fn alone(m: &Meeting, speaker: i64) -> Vec<Clip> {
+    let theirs = m.transcript.iter().filter(|s| is_other_side(s) && s.speaker == Some(speaker) && s.one_voice);
+    theirs.filter_map(|s| Some(Clip { from: s.from?, to: s.to? })).collect()
+}
+
 /// The two longest sentences in which only this person speaks, the longest first.
 pub fn clips(m: &Meeting, speaker: i64) -> Vec<Clip> {
-    let theirs = m.transcript.iter().filter(|s| is_other_side(s) && s.speaker == Some(speaker) && s.one_voice);
-    let mut clips: Vec<Clip> = theirs.filter_map(|s| Some(Clip { from: s.from?, to: s.to? })).filter(|clip| CLIP_MS.contains(&(clip.to - clip.from))).collect();
+    let mut clips = alone(m, speaker);
+    clips.retain(|clip| CLIP_MS.contains(&(clip.to - clip.from)));
     clips.sort_by(|a, b| (b.to - b.from).total_cmp(&(a.to - a.from)));
     clips.truncate(CLIPS);
     clips
+}
+
+/// The voice was compared with the saved people. The name of one is a guess, and of several the user has to choose.
+pub fn recognise(m: &mut Meeting, speaker: i64, found: Match) {
+    let Ok(p) = person(m, speaker) else { return };
+    match found {
+        Match::None => {}
+        Match::One(saved) => (p.name, p.person_id) = (Some(saved.name.clone()), Some(saved.id.clone())),
+        Match::Several(people) => p.offered = people.iter().map(|saved| saved.id.clone()).collect(),
+    }
+}
+
+/// The user has chosen this one of the saved people who were offered. The name is a guess until `name` or `confirm`.
+pub fn choose(m: &mut Meeting, speaker: i64, saved: &SavedPerson) {
+    if person(m, speaker).is_ok_and(|p| p.offered.contains(&saved.id)) {
+        recognise(m, speaker, Match::One(saved));
+    }
+}
+
+/// The voice of this person is saved now, and is from this meeting too. None: it is not saved any more.
+pub fn link(m: &mut Meeting, speaker: i64, saved: Option<String>) -> Result<(), String> {
+    let p = person(m, speaker)?;
+    (p.voice_saved, p.person_id) = (saved.is_some(), saved);
+    Ok(())
+}
+
+/// The voice of this saved person is forgotten, or with None everybody's. The names stay. Whether there was anything of it.
+pub fn forget(m: &mut Meeting, saved: Option<&str>) -> bool {
+    let goes = |id: &String| saved.is_none_or(|saved| saved == id);
+    let mut changed = false;
+    for p in &mut m.people {
+        let offered = p.offered.len();
+        p.offered.retain(|id| !goes(id));
+        let linked = p.person_id.as_ref().is_some_and(goes);
+        if linked {
+            (p.person_id, p.voice_saved) = (None, false);
+        }
+        changed |= linked || p.offered.len() != offered;
+    }
+    changed
 }
 
 fn person(m: &mut Meeting, speaker: i64) -> Result<&mut Person, String> {
@@ -112,7 +159,9 @@ pub fn name(m: &mut Meeting, speaker: i64, typed: &str) -> Result<(), String> {
     let p = person(m, speaker)?;
     let is_same = matches!((&p.name, &name), (Some(before), Some(now)) if is_same_name(before, now));
     // Another name is another person than the one whose voice was saved.
-    *p = Person { speaker, confirmed: name.is_some(), name, person_id: p.person_id.take().filter(|_| is_same) };
+    let saved = is_same.then(|| (p.person_id.take(), p.voice_saved));
+    let (person_id, voice_saved) = saved.unwrap_or_default();
+    *p = Person { speaker, confirmed: name.is_some(), name, person_id, voice_saved, offered: vec![] };
     one_for_each_name(m);
     Ok(())
 }
@@ -141,7 +190,11 @@ fn one_for_each_name(m: &mut Meeting) {
         match people.iter_mut().find(same) {
             Some(first) => {
                 m.transcript.iter_mut().filter(|s| is_other_side(s) && s.speaker == Some(p.speaker)).for_each(|s| s.speaker = Some(first.speaker));
-                first.person_id = first.person_id.take().or(p.person_id);
+                if first.person_id.is_none() {
+                    (first.person_id, first.voice_saved) = (p.person_id, p.voice_saved);
+                } else if first.person_id == p.person_id {
+                    first.voice_saved |= p.voice_saved;
+                }
             }
             None => people.push(p),
         }
@@ -174,6 +227,7 @@ pub fn assign(m: &mut Meeting, from: usize, to: usize, whom: To) -> Result<(), S
 mod tests {
     use super::*;
     use crate::people_worker::Turn;
+    use crate::saved_people::tests::saved_person;
     use crate::speakers::{label, who, Reader};
 
     /// A sentence of the other side between two moments, in seconds.
@@ -310,8 +364,93 @@ mod tests {
 
     /// The voice of somebody who was saved is recognised.
     fn guess(m: &mut Meeting, speaker: i64, name: &str) {
-        let person = m.people.iter_mut().find(|p| p.speaker == speaker).unwrap();
-        (person.name, person.person_id) = (Some(name.into()), Some("saved".into()));
+        recognise(m, speaker, Match::One(&saved_person("saved", name)));
+    }
+
+    #[test]
+    fn a_saved_voice_gives_its_name_as_a_guess_and_of_several_the_user_chooses() {
+        let (ayse, elif) = (saved_person("a", "Ayşe"), saved_person("e", "Elif"));
+        let mut m = three();
+        recognise(&mut m, 0, Match::One(&ayse));
+        recognise(&mut m, 1, Match::Several(vec![&ayse, &elif]));
+        recognise(&mut m, 2, Match::None);
+        assert_eq!(labels(&m)[..3], ["Ayşe?", "Speaker 2", "Speaker 3"]);
+        assert_eq!(m.people[1], Person { speaker: 1, offered: vec!["a".into(), "e".into()], ..Default::default() });
+        assert_eq!(m.people[2], Person { speaker: 2, ..Default::default() });
+
+        // One of the two, or somebody else. Nobody is offered after that.
+        let mut chosen = m.clone();
+        choose(&mut chosen, 1, &elif);
+        name(&mut chosen, 1, "elif").unwrap();
+        assert_eq!(chosen.people[1], Person { speaker: 1, name: Some("elif".into()), confirmed: true, person_id: Some("e".into()), ..Default::default() });
+        let mut other = m.clone();
+        choose(&mut other, 1, &saved_person("z", "Zeynep"));
+        name(&mut other, 1, "Zeynep").unwrap();
+        assert_eq!(other.people[1], Person { speaker: 1, name: Some("Zeynep".into()), confirmed: true, ..Default::default() });
+        confirm(&mut m, 1, false).unwrap();
+        assert!(m.people[1].offered.is_empty(), "nor when it is neither of them");
+    }
+
+    #[test]
+    fn a_link_to_a_saved_voice_goes_with_another_name_and_stays_when_two_become_one() {
+        let mut m = three();
+        name(&mut m, 0, "Ayşe").unwrap();
+        link(&mut m, 0, Some("a".into())).unwrap();
+        assert_eq!((m.people[0].person_id.as_deref(), m.people[0].voice_saved), (Some("a"), true));
+        name(&mut m, 0, "AYŞE").unwrap();
+        assert!(m.people[0].voice_saved);
+        // Whoever joins them brings the link along, whichever of the two has it.
+        for (first, second) in [(0, 1), (1, 0)] {
+            let mut m = three();
+            name(&mut m, first, "Ayşe").unwrap();
+            link(&mut m, first, Some("a".into())).unwrap();
+            name(&mut m, second, "Ayşe").unwrap();
+            assert_eq!((m.people.len(), m.people[0].person_id.as_deref(), m.people[0].voice_saved), (2, Some("a"), true));
+        }
+        // The same saved voice twice, and only one of the two went into the mean.
+        let mut twice = three();
+        guess(&mut twice, 0, "Ayşe");
+        guess(&mut twice, 1, "Ayşe");
+        confirm(&mut twice, 1, true).unwrap();
+        link(&mut twice, 1, Some("saved".into())).unwrap();
+        confirm(&mut twice, 0, true).unwrap();
+        assert_eq!((twice.people.len(), twice.people[0].voice_saved), (2, true));
+
+        name(&mut m, 0, "Zeynep").unwrap();
+        assert_eq!((&m.people[0].person_id, m.people[0].voice_saved), (&None, false));
+        link(&mut m, 0, Some("z".into())).unwrap();
+        link(&mut m, 0, None).unwrap();
+        assert_eq!((&m.people[0].person_id, m.people[0].voice_saved, labels(&m)[0].as_str()), (&None, false, "Zeynep"));
+        assert!(link(&mut m, 9, None).is_err());
+    }
+
+    #[test]
+    fn of_a_voice_that_is_forgotten_only_the_name_stays() {
+        let (ayse, elif) = (saved_person("a", "Ayşe"), saved_person("e", "Elif"));
+        let mut m = three();
+        recognise(&mut m, 0, Match::One(&ayse));
+        recognise(&mut m, 1, Match::Several(vec![&ayse, &elif]));
+        name(&mut m, 2, "Elif").unwrap();
+        link(&mut m, 2, Some("e".into())).unwrap();
+        let before = m.clone();
+        assert!(!forget(&mut m, Some("z")) && m == before);
+        assert!(forget(&mut m, Some("a")));
+        assert_eq!((m.people[0].clone(), &m.people[1].offered), (Person { name: Some("Ayşe".into()), ..Default::default() }, &vec!["e".to_string()]));
+        assert_eq!(m.people[2], before.people[2]);
+        assert!(forget(&mut m, None) && !forget(&mut m, None));
+        assert_eq!(m.people[2], Person { speaker: 2, name: Some("Elif".into()), confirmed: true, ..Default::default() });
+        assert_eq!((labels(&m), &m.people[1].offered), (labels(&before), &vec![]));
+    }
+
+    #[test]
+    fn a_voice_is_heard_in_the_sentences_that_are_the_persons_now() {
+        let at = |m: &Meeting, speaker| alone(m, speaker).iter().map(|clip| (clip.from / 1000.0, clip.to / 1000.0)).collect::<Vec<_>>();
+        // The fifth sentence has two voices in it.
+        let mut m = three();
+        assert_eq!((at(&m, 0), at(&m, 1)), (vec![(0.0, 20.0)], vec![(20.0, 40.0), (80.0, 90.0)]));
+        assign(&mut m, 4, 5, To::Person(0)).unwrap();
+        assert_eq!((at(&m, 0), at(&m, 1)), (vec![(0.0, 20.0), (80.0, 90.0)], vec![(20.0, 40.0)]));
+        assert!(at(&m, 7).is_empty());
     }
 
     #[test]
