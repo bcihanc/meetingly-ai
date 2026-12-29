@@ -8,8 +8,9 @@
 mod endings;
 
 use endings::{is_ending, may_belong, same_word, starts_with_vowel, Word};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// Words with the same first five letters fit, so that endings do not keep two forms apart.
 const BEGINNING: usize = 5;
@@ -250,11 +251,75 @@ impl Query {
     }
 }
 
+/// Words of a question that say nothing about what is asked, as they are typed. Names of people that are such words in
+/// another language (Can, Ben, Will) are left out.
+const FILLERS: &str = "
+    ne neler neyi neye neyin neydi nedir neden niye nasıl kim kime kimi kimin kimler hangi hangisi kaç kadar zaman nerede mi mı mu mü
+    dedi dediler dediği dediğini dedikleri demiş demişti diyor diyordu der denildi söyledi söylediler söylediği söylemiş söylüyor söyler söylendi
+    anlattı anlatmış anlatıyor konuştu konuştular konuştuk konuşuldu konuşulan konuşmuş konuşuyor bahsetti bahsedildi belirtti sordu sormuş
+    hakkında hakkındaki ilgili ilişkin dair üzerine konusunda konuda için ile ve veya ya da de ki bu bunu şu o onu onun onlar biz siz bir her
+    çok daha en gibi sonra önce var yok oldu olacak olmuş olur acaba peki lütfen özetle özet toplantı toplantıda toplantının toplantılarda
+    what which who whom whose when where why how did do does done is are was were be been has have had would could should
+    say says said saying tell tells told talk talks talked talking mention mentioned speak speaks spoke spoken think thinks thought
+    about regarding of on in at to for from with by and or the a an that this it he she they his her their him them there
+    please summarize meeting meetings";
+
+/// What a word of a question is there for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    Topic,
+    /// It is, or can be, the name of somebody.
+    Name,
+    Filler,
+}
+
+/// Which of these names a question has, and what each of its words is there for. The names can have Turkish endings, because
+/// that goes by the language of the question and not by that of the meeting.
+pub fn roles(query: &str, names: &[&str]) -> (Vec<bool>, Vec<Role>) {
+    static FILLED: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let mut words = HashSet::new();
+        each_word(FILLERS, |folded, _| {
+            words.insert(folded.to_string());
+            true
+        });
+        words
+    });
+    let mut query = Query::new(query, false);
+    let mut roles: Vec<Role> = query.words.iter().map(|word| if FILLED.contains(&word.folded) { Role::Filler } else { Role::Topic }).collect();
+    let is_named = |name: &&str| {
+        let mut found = false;
+        each_word(name, |folded, at| {
+            for &(i, fit) in query.fits(folded, &name[at.clone()], true) {
+                if fit > Fit::Beginning && roles[i] != Role::Filler {
+                    (roles[i], found) = (Role::Name, true);
+                }
+            }
+            true
+        });
+        found
+    };
+    let is_named = names.iter().map(is_named).collect();
+    (is_named, roles)
+}
+
 /// A text to rank, and whether it is Turkish.
 pub type Text<'a> = (&'a str, bool);
 
-/// The texts that share a word with the query, as (index, score), best first (BM25).
+/// A text that shares a word with the query.
+pub struct Ranked {
+    pub text: usize,
+    pub score: f32,
+    /// What each word of the query has given to the score.
+    pub by_word: Vec<f32>,
+}
+
+/// The texts that share a word with the query, as (index, score), best first.
 pub fn rank(query: &str, texts: &[Text]) -> Vec<(usize, f32)> {
+    ranked(query, texts).into_iter().map(|found| (found.text, found.score)).collect()
+}
+
+/// The same with what each word has done for it (BM25).
+pub fn ranked(query: &str, texts: &[Text]) -> Vec<Ranked> {
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
     // By Fit: the same beginning, other letters, unfinished (not here), the word.
@@ -287,13 +352,10 @@ pub fn rank(query: &str, texts: &[Text]) -> Vec<(usize, f32)> {
             (1.0 + (docs.len() as f32 - holding + 0.5) / (holding + 0.5)).ln()
         })
         .collect();
-    let mut ranked: Vec<(usize, f32)> = docs
-        .iter()
-        .enumerate()
-        .filter(|(_, (counts, _))| !counts.is_empty())
-        .map(|(i, (counts, length))| (i, counts.iter().zip(&weights).map(|(n, weight)| weight * n * (K1 + 1.0) / (n + K1 * (1.0 - B + B * length / average))).sum()))
-        .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let by_word = |counts: &[f32], length: f32| -> Vec<f32> { counts.iter().zip(&weights).map(|(n, weight)| weight * n * (K1 + 1.0) / (n + K1 * (1.0 - B + B * length / average))).collect() };
+    let holding = docs.iter().enumerate().filter(|(_, (counts, _))| !counts.is_empty()).map(|(text, (counts, length))| (text, by_word(counts, *length)));
+    let mut ranked: Vec<Ranked> = holding.map(|(text, by_word)| Ranked { text, score: by_word.iter().sum(), by_word }).collect();
+    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.text.cmp(&b.text)));
     ranked
 }
 

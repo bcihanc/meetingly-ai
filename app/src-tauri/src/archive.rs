@@ -9,7 +9,6 @@ use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Longest transcript line, in characters.
@@ -75,11 +74,6 @@ impl Line {
     pub(crate) fn place(&self, at: usize) -> Place {
         let part = self.parts.iter().rev().find(|part| part.start <= at);
         Place { n: self.n, seg: part.map(|part| part.seg), from: part.and_then(|part| part.from), you: self.label == "You" && !self.is_name }
-    }
-
-    /// The text that a question is compared with: the name of who says a line counts like a word of it.
-    pub(crate) fn with_name(&self) -> Cow<'_, str> {
-        if self.is_name { format!("{} {}", self.label, self.text).into() } else { self.text.as_str().into() }
     }
 }
 
@@ -846,10 +840,9 @@ mod tests {
             println!("SEARCH_SPEED {query:?}: {hits} hits in {:?}", started.elapsed());
         }
         let lines: Vec<Line> = meetings.iter().flat_map(|m| lines(m, Reader::Page)).collect();
+        let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), true)).collect();
         let started = std::time::Instant::now();
-        let said: Vec<_> = lines.iter().map(Line::with_name).collect();
-        let texts: Vec<(&str, bool)> = said.iter().map(|text| (&**text, true)).collect();
-        let found = crate::search::rank("Geçen hafta Ayşe'nin müşteriyle yaptığı toplantıda ürünlerin fiyatı ve teklif için ne karar verdik?", &texts).len();
+        let found = crate::search::rank("Geçen hafta müşteriyle yaptığımız toplantıda ürünlerin fiyatı ve teklif için ne karar verdik?", &texts).len();
         println!("SEARCH_SPEED a question: {found} of {} lines in {:?}", texts.len(), started.elapsed());
     }
 }
