@@ -474,6 +474,7 @@
     "plan:state",
     "update:state",
     "app:notices",
+    "app:features",
     "ownkey:open"
   ]
 }

@@ -233,7 +233,8 @@ const answers = {
   "audio:start": { warnings: [] },
   "windows:fit": null,
   "app:log": null,
-  // An empty list is the interface on any other computer than a Mac with an Apple chip.
+  // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
+  // been downloaded: window.mock.emit("app:features", ["echo", "people"]).
   "app:features": ["echo"],
   "app:notices": {},
   "app:notice-seen": (cause) => {

@@ -1,7 +1,7 @@
 //! Who speaks when in a sound, and what each voice is like. The model (pyannote community-1 through the speakrs crate,
 //! on Core ML) runs in a child process, this same executable started with `--people-worker`: a crash in it must not take
 //! the app along. The process is started when something is to be heard and killed after a minute without work. When the
-//! app is gone it ends by itself, whatever it is doing.
+//! app is gone it ends by itself, whatever it is doing. Event: "ready", when the model has been downloaded.
 //!
 //! Parent → worker, framed as for the speech worker (asr/mod.rs):
 //!   7 start   JSON { model }   the folder of PEOPLE_MODEL
@@ -15,6 +15,7 @@
 use crate::asr::history::SAMPLES_PER_MS;
 use crate::asr::read_frame;
 use crate::asr_model::{Download, SetModel};
+use crate::events::Events;
 use crate::local_asr::Worker;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -146,6 +147,9 @@ type MakeCommand = Box<dyn Fn(&Path) -> Command + Send + Sync>;
 
 /// The worker process, as the app sees it. One sound at a time, the others wait.
 pub struct PeopleWorker {
+    /// Whether this computer can do it at all.
+    possible: bool,
+    pub events: Events,
     model: Arc<SetModel>,
     command: MakeCommand,
     rest_after: Duration,
@@ -173,18 +177,18 @@ impl PeopleWorker {
     }
 
     fn with(model: Arc<SetModel>, command: MakeCommand, rest_after: Duration) -> PeopleWorker {
-        PeopleWorker { model, command, rest_after, running: Default::default(), jobs: Default::default(), prefetched: Default::default() }
+        PeopleWorker { possible: is_possible(), events: Events::default(), model, command, rest_after, running: Default::default(), jobs: Default::default(), prefetched: Default::default() }
     }
 
     /// Whether it can be asked now.
     pub fn is_ready(&self) -> bool {
-        is_possible() && self.model.is_ready()
+        self.possible && self.model.is_ready()
     }
 
     /// Makes it ready in the background, once: the first meeting should wait neither for the download nor for macOS,
     /// which prepares the models for its chip the first time, and again after an update.
     pub fn prefetch(self: &Arc<Self>, on_download: impl Fn(Download) + Send + Sync + 'static) {
-        if !is_possible() || self.prefetched.swap(true, Ordering::SeqCst) {
+        if !self.possible || self.prefetched.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = self.clone();
@@ -202,6 +206,7 @@ impl PeopleWorker {
             on_download(result.clone().map_or_else(Download::Failed, |()| Download::Ready));
             result?;
             crate::info!("people", "model downloaded");
+            self.events.emit("ready", &Value::Null);
         }
         for seconds in LENGTHS {
             self.listen(&vec![0.0; seconds * 1000 * SAMPLES_PER_MS]).await?;
@@ -417,7 +422,7 @@ mod speakrs_model {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::asr::write_frame;
     use crate::asr_model::ModelSet;
@@ -491,6 +496,20 @@ mod tests {
 
     fn ear() -> PeopleWorker {
         ear_in(test_dir("people"), REST_AFTER)
+    }
+
+    /// Its model is here.
+    pub(crate) fn with_its_model(possible: bool) -> PeopleWorker {
+        PeopleWorker { possible, ..ear() }
+    }
+
+    /// Its model can be downloaded, and what was asked for.
+    pub(crate) fn without_its_model() -> (Arc<PeopleWorker>, Arc<std::sync::Mutex<Vec<String>>>) {
+        const ONE_FILE: ModelSet =
+            ModelSet { folder: "people", repo: "", revision: "", files: &[("weights", 5, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")], empty: &[] };
+        let (url, asked) = crate::asr_model::tests::file_server(&[("weights", "hello")]);
+        let model = Arc::new(SetModel::new(&test_dir("people"), &ONE_FILE).at(&url));
+        (Arc::new(PeopleWorker { model, ..with_its_model(true) }), asked)
     }
 
     /// A sound of this many ms, with a mark at its beginning.
@@ -665,13 +684,9 @@ mod tests {
         assert_eq!(answer.await.expect("not only after the limit").unwrap_err(), "the answer cannot be read");
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
     async fn asked_twice_to_get_ready_it_does_so_once() {
-        const ONE_FILE: ModelSet =
-            ModelSet { folder: "people", repo: "", revision: "", files: &[("weights", 5, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")], empty: &[] };
-        let (url, asked) = crate::asr_model::tests::file_server(&[("weights", "hello")]);
-        let ear = Arc::new(PeopleWorker { model: Arc::new(SetModel::new(&test_dir("people"), &ONE_FILE).at(&url)), ..ear() });
+        let (ear, asked) = without_its_model();
         let told = Arc::new(std::sync::Mutex::new(vec![]));
         for name in ["first", "second"] {
             let told = told.clone();

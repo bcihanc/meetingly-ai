@@ -51,6 +51,7 @@ export function useFeatures(): Feature[] {
   useEffect(() => {
     void api.invoke("app:features").then(setFeatures).catch(() => {})
   }, [])
+  useEvent("app:features", setFeatures)
   return features
 }
 

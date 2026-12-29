@@ -200,6 +200,8 @@ export interface EventMap {
   "update:state": UpdateState
   /** Rust app only. */
   "app:notices": Notices
+  /** Rust app only: a model has been downloaded, so there is more that it can do now. */
+  "app:features": Feature[]
   /** The tray asked for the own-key form. */
   "ownkey:open": undefined
   /** Rust app only: input levels while capturing, 0..1, null for a side not captured. */
@@ -307,6 +309,7 @@ export const EVENT_CHANNELS: EventChannel[] = [
   "plan:state",
   "update:state",
   "app:notices",
+  "app:features",
   "ownkey:open"
 ]
 

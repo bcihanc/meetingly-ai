@@ -110,13 +110,11 @@ const EDITABLE: [&str; 16] = [
     "keepMeetingsLocal", "removeEcho", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
 ];
 
+const CAN_REMOVE_ECHO: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
 /// What this app can do only on some computers. The interface shows the controls of these (`Feature` in shared/types.ts).
-fn features() -> Vec<&'static str> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        vec!["echo"]
-    } else {
-        vec![]
-    }
+fn features(people: &PeopleWorker) -> Vec<&'static str> {
+    [("echo", CAN_REMOVE_ECHO), ("people", people.is_ready())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
 }
 
 /// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
@@ -839,6 +837,11 @@ impl App {
         });
         let w12 = w.clone();
         self.notices.events.on("state", move |s| w12.broadcast("app:notices", s.clone()));
+        let me = Arc::downgrade(self);
+        self.people.events.on("ready", move |_| {
+            let Some(a) = me.upgrade() else { return };
+            a.windows.broadcast("app:features", json!(features(&a.people)));
+        });
         let w9 = w.clone();
         self.plan.events.on("state", move |s| w9.broadcast("plan:state", s.clone()));
         let w10 = w.clone();
@@ -1093,7 +1096,7 @@ impl App {
                 }
                 ok
             }
-            "app:features" => Ok(json!(features())),
+            "app:features" => Ok(json!(features(&self.people))),
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
                 if s(0) == "sound" {
@@ -1151,7 +1154,7 @@ impl App {
                 let handle = self.handle.clone();
                 let target = label.to_string();
                 let (hears, notices) = (session.clone(), self.notices.clone());
-                let (settings, can_remove_echo) = (self.settings.clone(), features().contains(&"echo"));
+                let settings = self.settings.clone();
                 let listeners = Listeners {
                     on_chunk: Arc::new(move |pcm| session.send_audio(&pcm)),
                     on_levels: Arc::new(move |mic, sys| {
@@ -1159,7 +1162,7 @@ impl App {
                     }),
                     on_hears: Arc::new(move |other_side| hears.set_hears_other_side(other_side)),
                     on_notice: Arc::new(move |line| notices.set(Cause::Sound, line)),
-                    removes_echo: Arc::new(move || can_remove_echo && settings.remove_echo()),
+                    removes_echo: Arc::new(move || CAN_REMOVE_ECHO && settings.remove_echo()),
                 };
                 let capture = audio_capture::start(v["source"].as_str().unwrap_or("both"), v["deviceId"].as_str().unwrap_or(""), self.audio.heard(of), listeners)
                     .inspect_err(|why| self.practice.microphone_failed(why))?;
@@ -1317,6 +1320,7 @@ pub(crate) fn dev_platform_dir() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::people_worker::tests::{with_its_model, without_its_model};
     use tauri_plugin_global_shortcut::Modifiers;
 
     #[test]
@@ -1329,9 +1333,22 @@ mod tests {
         assert!(renderer_settings_patch(&json!([1])).is_err());
     }
 
-    #[test]
-    fn the_interface_hears_what_this_computer_can_do() {
-        assert_eq!(features(), if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec!["echo"] } else { vec![] });
+    #[tokio::test]
+    async fn the_interface_hears_what_this_computer_can_do_and_again_when_a_model_has_come() {
+        let echo = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec!["echo"] } else { vec![] };
+        let and_people = [echo.clone(), vec!["people"]].concat();
+        // On a computer that cannot run the model it does not count that the files are there.
+        assert_eq!(features(&with_its_model(false)), echo);
+        assert_eq!(features(&with_its_model(true)), and_people);
+
+        let (people, _) = without_its_model();
+        assert_eq!(features(&people), echo);
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let this = Arc::downgrade(&people);
+        people.events.on("ready", move |_| drop(tell.send(features(&this.upgrade().unwrap()))));
+        people.prefetch(|_| {});
+        let told = tokio::time::timeout(std::time::Duration::from_secs(60), told.recv()).await.expect("the page is not told");
+        assert_eq!(told, Some(and_people));
     }
 
     #[test]
