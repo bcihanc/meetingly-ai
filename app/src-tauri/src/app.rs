@@ -6,6 +6,7 @@ use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, SetMo
 use crate::audio_capture::{self, CurrentCapture, Listeners};
 use crate::calendar::{self, Calendar};
 use crate::chat::{ChatDeps, ChatService};
+use crate::deletion::Deletion;
 use crate::disk;
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
@@ -20,7 +21,7 @@ use crate::people_worker::PeopleWorker;
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
-use crate::recordings::{Recordings, Stage};
+use crate::recordings::{Recordings, Stage, What};
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, Settings, SettingsStore};
@@ -344,6 +345,7 @@ impl App {
         // Each session is also a .txt in Documents/Meetingly; a private one stays in the app's data folder.
         let transcripts = dirs::document_dir().unwrap_or_else(|| user_data.clone()).join("Meetingly");
         let autosave = TranscriptAutosave::new(transcripts, user_data.join("transcripts"));
+        autosave.follow(&meetings);
         let windows = Arc::new(WindowManager::new(handle.clone(), bridge));
         handle.manage(windows.clone());
 
@@ -430,8 +432,8 @@ impl App {
             }),
         });
         let unfinished = {
-            let (session, practice) = (session.clone(), practice.clone());
-            Unfinished::new(&user_data, Arc::new(move || session.draft().or_else(|| practice.draft())))
+            let (session, practice, files) = (session.clone(), practice.clone(), autosave.clone());
+            Unfinished::new(&user_data, Arc::new(move || session.draft().map(|m| files.with_file(m)).or_else(|| practice.draft())))
         };
         // Before the reports that the last run left are looked for: this meeting can be one of them.
         unfinished.recover(&meetings, settings.get().keep_meetings_local);
@@ -620,7 +622,27 @@ impl App {
         self.settings.retry();
         self.save_unfinished();
         self.autosave.save();
+        // Once more, because the text file is another one now, and the next start must find it.
+        self.save_unfinished();
         self.check_storage();
+    }
+
+    /// Everything of a stored meeting, see deletion.rs.
+    async fn delete_meeting(&self, id: &str) -> Result<Option<String>, String> {
+        let deletion = Deletion {
+            meetings: &self.meetings,
+            autosave: &self.autosave,
+            recordings: &self.recordings,
+            unfinished: &self.unfinished,
+            reports: &self.reports,
+            practice: &self.practice,
+            questions: &self.meeting_questions,
+            session: &self.session,
+            chat: &self.chat,
+            suggestions: &self.suggestions,
+            in_account: &|m| hosted_enabled() && self.cloud.has(m),
+        };
+        deletion.delete(id).await
     }
 
     /// Tells the user what is not on the disk, until it is.
@@ -869,6 +891,11 @@ impl App {
                 a.check_storage();
             }
         });
+        let w13 = w.clone();
+        // An opened meeting plays the file that is there now.
+        self.recordings.events.on("changed", move |_| w13.broadcast("meetings:changed", Value::Null));
+        let recordings = self.recordings.clone();
+        self.cloud.events.on("deleted", move |id| drop(recordings.delete(id.as_str().unwrap_or_default(), What::All)));
         let w8 = w.clone();
         self.cloud.events.on("state", move |s| {
             crate::info!("cloud", "status {}", s["status"].as_str().unwrap_or(""));
@@ -994,7 +1021,7 @@ impl App {
     }
 
     /// The panel on the Meetings tab with this meeting open.
-    fn show_meeting(&self, id: String) {
+    pub fn show_meeting(&self, id: String) {
         *self.meeting_pending.lock().unwrap() = Some(id.clone());
         self.windows.show_panel("meetings", false);
         self.windows.send("chat", "meetings:open", json!(id));
@@ -1290,7 +1317,25 @@ impl App {
                 json!(newest.into_iter().map(archive::item).collect::<Vec<_>>())
             })),
             "meetings:search" => Ok(self.meetings.read(|all| json!(archive::find(all, &s(0))))),
-            "meetings:get" => Ok(self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null))),
+            "meetings:get" => {
+                let mut view = self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null));
+                if !view.is_null() {
+                    view["recording"] = json!(self.recordings.of(&s(0)));
+                }
+                Ok(view)
+            }
+            "meetings:delete" => Ok(json!(self.delete_meeting(&s(0)).await?)),
+            "meetings:delete-recording" => {
+                let what = match s(1).as_str() {
+                    "picture" => What::Picture,
+                    "all" => What::All,
+                    other => return Err(format!("Invalid part of a recording: {other}")),
+                };
+                self.recordings.delete(&s(0), what).await?;
+                ok
+            }
+            "recordings:size" => Ok(json!(self.recordings.bytes())),
+            "recordings:delete-all" => Ok(json!(self.recordings.delete_all().await?)),
             "meetings:report" => {
                 if self.meetings.read(|all| all.iter().any(|m| m.id == s(0) && m.is_practice())) {
                     self.practice.write_feedback(&s(0))?;

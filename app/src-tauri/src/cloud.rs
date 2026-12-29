@@ -4,7 +4,8 @@
 //! Fixed on the way: a meeting changed while its upload was in flight is no longer overwritten with the older copy
 //! (that left long meetings on "Generating…").
 //!
-//! Events: "state" (CloudState)
+//! Events: "state" (CloudState), and "deleted" (a meeting's id), right before a meeting goes here that was deleted in the
+//! account: its recording was never there, and goes too.
 
 use crate::events::Events;
 use crate::i18n::{t, tv};
@@ -491,7 +492,7 @@ impl CloudSync {
             "meeting-delete" => {
                 if let Some(local) = parsed["localId"].as_str() {
                     self.state.lock().unwrap().remote_updated.remove(local);
-                    self.meetings.delete(local);
+                    self.deleted_elsewhere(local);
                 }
             }
             "unlinked" => self.signed_out(t("This device was disconnected from the account in the web dashboard.")),
@@ -533,7 +534,7 @@ impl CloudSync {
             // Deleted elsewhere (the dashboard or another device): drop the local copy too.
             if let Some(remote) = &m.remote_id {
                 if !known.contains(remote) {
-                    self.meetings.delete(&m.id);
+                    self.deleted_elsewhere(&m.id);
                 }
             }
         }
@@ -722,6 +723,16 @@ impl CloudSync {
         }
     }
 
+    /// Whether the account has this meeting too. Deleted only here, it would come back.
+    pub fn has(&self, m: &Meeting) -> bool {
+        m.remote_id.is_some() && self.settings.get().cloud.is_some()
+    }
+
+    fn deleted_elsewhere(&self, id: &str) {
+        self.events.emit("deleted", &json!(id));
+        self.meetings.delete(id);
+    }
+
     /// A meeting from another device or the dashboard, unless the local copy is newer.
     fn import_meeting(&self, r: &Value) {
         let Some(local_id) = r["localId"].as_str() else { return };
@@ -755,6 +766,7 @@ impl CloudSync {
             kind: existing.as_ref().and_then(|e| e.kind.clone()),
             practice: existing.as_ref().and_then(|e| e.practice.clone()),
             unfinished: existing.as_ref().and_then(|e| e.unfinished),
+            text_file: existing.as_ref().and_then(|e| e.text_file.clone()),
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(|| parse_time(r["created"].as_str().unwrap_or(""))),
             updated_at: updated,
             extra: Default::default(),
@@ -901,6 +913,27 @@ mod tests {
         assert_eq!((m.status.as_str(), m.remote_id.as_deref()), ("completed", Some("r1")));
         assert_eq!(m.summary.unwrap()["overview"], "o");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_was_deleted_in_the_account_goes_here_with_its_recording() {
+        let dir = crate::test_dir::test_dir("cloud-deleted");
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
+        let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        for (id, remote_id) in [("both", Some("r1".to_string())), ("here", None)] {
+            meetings.save(Meeting { id: id.into(), remote_id, ..Default::default() }, false);
+        }
+        let cloud = CloudSync::new(settings.clone(), meetings.clone(), "1".into(), Arc::new(|_| {}));
+        let has = |id| cloud.has(&meetings.get(id).unwrap());
+        assert_eq!([has("both"), has("here")], [false, false], "without an account nothing brings it back");
+        settings.update(&json!({ "cloud": { "url": "http://127.0.0.1:1", "token": "t", "userId": "u", "email": "a@b", "linkedAt": 1 } }), Origin::Cloud);
+        assert_eq!([has("both"), has("here")], [true, false]);
+
+        let deleted = Arc::new(Mutex::new(vec![]));
+        let (log, archive) = (deleted.clone(), meetings.clone());
+        cloud.events.on("deleted", move |id| log.lock().unwrap().push((id.clone(), archive.list().len())));
+        cloud.on_event("meeting-delete", r#"{"localId":"both"}"#, &mut true);
+        assert_eq!((deleted.lock().unwrap().clone(), meetings.list().len()), (vec![(json!("both"), 2)], 1));
     }
 
     #[test]

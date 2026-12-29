@@ -27,6 +27,15 @@ pub struct Segment {
     pub to: Option<f64>,
 }
 
+/// The text file of a meeting (transcript_files.rs), so that it can be found again.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TextFile {
+    /// Its name is made from the title, so it never goes into the log.
+    pub path: String,
+    /// The SHA-256 of what was written. When the file has another one, somebody has changed it.
+    pub print: String,
+}
+
 /// What a practice was about, in the user's words. Its feedback can be written again from this and the transcript.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -74,6 +83,9 @@ pub struct Meeting {
     /// The app ended while it was going on (unfinished.rs), so its end can be missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished: Option<bool>,
+    /// None when it has none, when it could not be written, and in meetings from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_file: Option<TextFile>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]
@@ -189,6 +201,11 @@ impl MeetingStore {
     /// Whether the archive on the disk has this meeting, and not only the memory.
     pub fn is_on_disk(&self, id: &str) -> bool {
         self.with_all(|archive| archive.file.unsaved().is_none() && archive.meetings.iter().any(|m| m.id == id))
+    }
+
+    /// Whether the archive has this meeting, also as a record that this version cannot read.
+    pub fn knows(&self, id: &str) -> bool {
+        self.with_all(|archive| archive.meetings.iter().any(|m| m.id == id) || archive.unreadable.iter().any(|record| record["id"] == id))
     }
 
     /// `quiet` writes without bumping updatedAt and is ignored by sync (used by sync itself to avoid echo loops).
@@ -362,6 +379,7 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&[&[serde_json::json!({ "id": "a", "startTime": 1 })][..], &odd].concat()).unwrap()).unwrap();
         for id in ["b", "c"] {
             let store = MeetingStore::new(file.clone());
+            assert_eq!(["a", "x", "y", "z"].map(|id| store.knows(id)), [true, true, true, false], "it knows them all the same");
             store.save(Meeting { id: id.into(), ..Default::default() }, false);
             store.delete(id);
         }

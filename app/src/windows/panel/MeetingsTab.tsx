@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from "react"
-import { Lock, Search } from "lucide-react"
+import { Lock, Search, X } from "lucide-react"
 import type { MeetingHit, MeetingItem } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Toggle } from "@/components/ui/fields"
 import { AskBox, Answers, useAsking } from "./AskMeetings"
-import { MeetingView } from "./MeetingView"
+import { MeetingView, type Place } from "./MeetingView"
 import { PracticeView, usePractice } from "./Practice"
 
 /**
@@ -23,7 +23,9 @@ export const MeetingsTab = memo(function MeetingsTab() {
   const [listError, setListError] = useState<string | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   // `times` remounts the view on every open, so the same search result scrolls to its line again.
-  const [open, setOpen] = useState<{ id: string; line: number | null; times: number; notice?: string | null } | null>(null)
+  const [open, setOpen] = useState<{ id: string; place: Place; times: number; notice?: string | null } | null>(null)
+  // What has stayed of a deleted meeting.
+  const [stays, setStays] = useState<string | null>(null)
   const [changes, setChanges] = useState(0)
   useEvent("meetings:changed", () => setChanges((n) => n + 1))
 
@@ -48,8 +50,17 @@ export const MeetingsTab = memo(function MeetingsTab() {
     if (include && settings && !settings.privateModel) toggleInclude(false)
   })
 
-  const show = (id: string, line: number | null, notice?: string | null) => setOpen((last) => ({ id, line, notice, times: (last?.times ?? 0) + 1 }))
+  const show = (id: string, line: number | null, notice?: string | null) => {
+    setStays(null)
+    setOpen((last) => ({ id, place: { line }, notice, times: (last?.times ?? 0) + 1 }))
+  }
   const practice = usePractice((id, notice) => show(id, null, notice))
+  const deleted = (id: string, stays: string | null) => {
+    // Their answers can repeat what the deleted meeting said.
+    if (asking.shows(id) || asking.shows("")) asking.clear()
+    setStays(stays)
+    setOpen(null)
+  }
   // Opened from outside (Finish); the pending id covers a panel that wasn't loaded yet when it was asked.
   useEffect(() => {
     void api.invoke("meetings:pending").then((id) => id && show(id, null))
@@ -104,7 +115,7 @@ export const MeetingsTab = memo(function MeetingsTab() {
 
   return (
     <>
-      {open && <MeetingView key={open.times} id={open.id} line={open.line} notice={open.notice} asking={asking} onBack={() => setOpen(null)} />}
+      {open && <MeetingView key={open.times} id={open.id} place={open.place} notice={open.notice} asking={asking} onBack={() => setOpen(null)} onDeleted={(stays) => deleted(open.id, stays)} />}
       {/* Stays mounted under an opened meeting, so Back returns to the same place, the same search and the same answer. */}
       {!open && practice.shown && <PracticeView practice={practice} settings={settings} />}
       <div className={cn("min-h-0 flex-1 flex-col", open || practice.shown ? "hidden" : "flex")}>
@@ -122,6 +133,14 @@ export const MeetingsTab = memo(function MeetingsTab() {
           </div>
           <Button variant="outline" size="sm" onClick={practice.open}>{t("Practice")}</Button>
         </div>
+        {stays && (
+          <div className="flex items-start gap-1 px-2.5 py-1">
+            <p role="status" className="selectable min-w-0 flex-1 break-words text-[11px] text-amber-200">{stays}</p>
+            <button type="button" title={t("Close")} onClick={() => setStays(null)} className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white">
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         {[listError, searchError].map((error, i) => error && <p key={i} className="px-2.5 py-1 text-[11px] text-rose-300">{error}</p>)}
         <Answers asking={asking} hidden={!answering} onSource={(source) => show(source.meetingId, source.line)} />
         <div className={cn("scroll min-h-0 flex-1 px-1 pb-1", answering && "hidden")}>

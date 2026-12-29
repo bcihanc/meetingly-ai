@@ -24,6 +24,9 @@ let settings = {
 
 // 200 stored meetings, newest first: meeting 0 has a full report, 1 is private, 2 is old (no speakers),
 // 3 is long, 4 has a report being made and 5 a failed one; after that the statuses repeat.
+// All have a sound, 1 also a picture, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
+// of 5 ended before the meeting did. The text file of 6 was edited, and nobody knows that of 2.
+const SECONDS_A_LINE = 4
 const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
 const SAID = ["Shall we start with the pricing?", "I can send the offer on Friday.", "The release moves to next week.", "Who takes the follow-up?"]
 const REPORT = {
@@ -46,7 +49,10 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     n,
     label: i === 2 ? "" : ["Them", "You", "Speaker 2", "Unknown"][i === 3 ? n % 4 : n % 2],
     text: i === 3 ? `${n}. ${SAID.join(" ")}`.repeat(1 + (n % 3)) : SAID[n % SAID.length],
-    at: startTime + n * 20_000
+    at: startTime + n * 20_000,
+    seg: n,
+    lastSeg: n,
+    from: i === 2 ? null : n * SECONDS_A_LINE * 1000
   }))
   return {
     id: `m${i}`,
@@ -58,6 +64,8 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     localOnly: i === 1,
     kind: null,
     unfinished: i === 6,
+    recording: i === 2 || i === 7 ? null : { sound: true, video: i === 1, bytes: i === 1 ? 1_240_000_000 : 21_600_000 },
+    textFile: i === 2 ? "stays" : "goes",
     summary: hasReport ? REPORT : null,
     reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
     lines
@@ -81,13 +89,42 @@ for (const [i, more] of [
 ].entries()) {
   meetings.splice(i, 0, {
     id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
-    status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null,
-    lines: FEEDBACK.answers.flatMap((a, n) => [{ n: 2 * n, label: "Them", text: a.question, at: 0 }, { n: 2 * n + 1, label: "You", text: a.said || "…", at: 0 }]),
+    status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null, textFile: null,
+    lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, ...line }))),
     ...more
   })
 }
 const stored = (id) => meetings.find((m) => m.id === id)
-const item = ({ summary, feedback, reportError, lines, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, recording, textFile, ...rest }) => rest
+// The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
+// line. It is always muted. window.mock.failSound = true makes the next one fail.
+const tones = {}
+const toneOf = (address) => {
+  const id = new URL(address.replace("recording:", "http:")).pathname.split("/")[1]
+  if (window.mock.failSound) return "data:audio/wav;base64,AAAA"
+  return (tones[id] ??= (() => {
+    const rate = 8000
+    const lines = stored(id).lines.length - (id === "m5" ? 3 : 0)
+    const samples = Uint8Array.from({ length: lines * SECONDS_A_LINE * rate }, (_, i) => 128 + 40 * Math.sin((i / rate) * 2 * Math.PI * (300 + 40 * (Math.floor(i / rate / SECONDS_A_LINE) % 8))))
+    const header = new DataView(new ArrayBuffer(44))
+    const text = (at, word) => [...word].forEach((c, i) => header.setUint8(at + i, c.charCodeAt(0)))
+    text(0, "RIFF")
+    header.setUint32(4, 36 + samples.length, true)
+    text(8, "WAVEfmt ")
+    header.setUint32(16, 16, true)
+    header.setUint32(20, 0x10001, true) // PCM, one side
+    header.setUint32(24, rate, true)
+    header.setUint32(28, rate, true)
+    header.setUint32(32, 0x80001, true) // a byte for every sample
+    text(36, "data")
+    header.setUint32(40, samples.length, true)
+    return URL.createObjectURL(new Blob([header, samples], { type: "audio/wav" }))
+  })())
+}
+HTMLMediaElement.prototype.setAttribute = function (name, value) {
+  this.muted = true
+  Element.prototype.setAttribute.call(this, name, name === "src" && value.startsWith("recording:") ? toneOf(value) : value)
+}
 // A question with "slow" in it takes 8 seconds, one with "fail" is rejected. The sources' numbers have a gap.
 const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, line })
 const answerFor = ({ meetingId, includePrivate }) => ({
@@ -157,6 +194,25 @@ const answers = {
     Object.assign(m, { status: "processing", reportError: null })
     emit("meetings:changed")
     setTimeout(() => finishReport(m), 1500)
+  },
+  "meetings:delete": async (id) => {
+    const m = stored(id)
+    if (!m) throw new Error("This meeting could not be found.")
+    if (m.status === "processing") throw new Error("Meetingly is still writing the report or the feedback. Delete it when that is done.")
+    meetings.splice(meetings.indexOf(m), 1)
+    emit("meetings:changed")
+    return id === "m6" ? "The meeting is deleted. Its text file stays, because it is not as Meetingly wrote it: 2026-12-27 14-05 Design review.txt" : null
+  },
+  "meetings:delete-recording": (id, what) => {
+    const m = stored(id)
+    m.recording = what === "picture" && m.recording?.sound ? { sound: true, video: false, bytes: 21_600_000 } : null
+    emit("meetings:changed")
+  },
+  "recordings:size": () => meetings.reduce((sum, m) => sum + (m.recording?.bytes ?? 0), 0),
+  "recordings:delete-all": () => {
+    meetings.forEach((m) => (m.recording = null))
+    emit("meetings:changed")
+    return answers["session:state"].status === "idle" ? null : "The recording of the meeting that is going on stays."
   },
   "meetings:show": (id) => {
     pending = id
@@ -261,7 +317,7 @@ const answers = {
   "chat:clear": null,
   "chat:screenshot": null,
   "chat:send": null,
-  "panel:set-tab": null,
+  "panel:set-tab": (panelTab) => emit("windows:state", { chat: true, panelTab }),
   "panel:show": (tab) => emit("panel:tab", tab),
   "panel:toggle": null,
   "session:audio": null,
@@ -274,7 +330,7 @@ const answers = {
   "suggestions:use": null,
   "transcripts:reveal": null,
   "windows:drag": null,
-  "windows:hide": null,
+  "windows:hide": () => emit("windows:state", { chat: false, panelTab: "answers" }),
   "windows:toggle-all": null
 }
 

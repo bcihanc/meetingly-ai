@@ -378,6 +378,19 @@ impl RecordingSession {
         (st.session, st.over())
     }
 
+    /// The meeting that the last session became is deleted, and nothing of it goes along with a request any more. False when
+    /// it was another one's.
+    pub fn forget(&self, meeting: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.meeting_id != meeting || st.status != "idle" {
+            return false;
+        }
+        st.segments.clear();
+        st.pending.clear();
+        (st.last_utterance, st.last_other) = (None, None);
+        true
+    }
+
     /// Whether the current session, or the last one until the next start, is a practice.
     pub fn is_practice(&self) -> bool {
         self.state.lock().unwrap().practice

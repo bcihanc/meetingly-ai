@@ -12,6 +12,7 @@ pub mod chat;
 mod chat_sim;
 pub mod cloud;
 pub mod deepgram;
+pub mod deletion;
 pub mod disk;
 pub mod documents;
 pub mod echo;
@@ -33,6 +34,7 @@ pub mod practice_text;
 #[cfg(test)]
 mod privacy_tests;
 pub mod private_model;
+pub mod recording_address;
 pub mod recordings;
 pub mod refine_queue;
 pub mod reports;
@@ -154,6 +156,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![ipc_invoke])
+        .register_asynchronous_uri_scheme_protocol(recording_address::SCHEME, recording_address::serve)
         .setup(move |tauri_app| {
             let handle = tauri_app.handle().clone();
             let app = app::App::start(&handle, bridge.clone())?;

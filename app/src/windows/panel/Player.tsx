@@ -1,0 +1,173 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { Pause, Play } from "lucide-react"
+import { getLocale, t } from "@shared/i18n"
+import { useEvent, useSessionState } from "@/lib/hooks"
+import { SPEEDS, clock } from "@/lib/player"
+import { Button } from "@/components/ui/button"
+import { Select } from "@/components/ui/fields"
+
+/** How far an arrow key goes, in seconds. */
+const STEP = 5
+
+/**
+ * The sound of an opened meeting at `src`, or null without one. It stops when the user goes to another tab or closes the
+ * panel, and by itself when its page goes. While the app listens nothing plays, because the app would record it.
+ */
+export function usePlayer(src: string | null) {
+  const element = useRef<HTMLAudioElement>(null)
+  // Where to go as soon as the sound is there.
+  const wanted = useRef<number | null>(null)
+  const [playing, setPlaying] = useState(false)
+  const [time, setTime] = useState(0)
+  // In seconds; null until the sound has told.
+  const [length, setLength] = useState<number | null>(null)
+  const [speed, setSpeed] = useState(1)
+  const [failed, setFailed] = useState(false)
+  const listening = useSessionState().status !== "idle"
+
+  const pause = () => element.current?.pause()
+  const start = () => {
+    const sound = element.current
+    if (!sound || listening) return
+    if (sound.error) {
+      wanted.current ??= time
+      sound.load()
+    }
+    setFailed(false)
+    // Why it does not play is told by the sound's own error. A pause that comes first is no error.
+    sound.play().catch(() => {})
+  }
+  const jump = (seconds: number) => {
+    const sound = element.current
+    if (!sound) return
+    setTime(seconds)
+    const there = sound.readyState > 0 && !sound.error
+    wanted.current = there ? null : seconds
+    if (there) sound.currentTime = seconds
+  }
+
+  // Another file has taken the place of this one, such as the packed sound after a meeting: it goes on where it was.
+  const last = useRef(src)
+  useLayoutEffect(() => {
+    if (last.current === src) return
+    last.current = src
+    setFailed(false)
+    setLength(null)
+    if (src) {
+      wanted.current = time || null
+      if (playing) start()
+    } else {
+      setPlaying(false)
+      setTime(0)
+    }
+  }, [src])
+
+  useEffect(() => {
+    if (listening) pause()
+  }, [listening])
+  useEvent("windows:state", ({ chat, panelTab }) => {
+    if (!chat || panelTab !== "meetings") pause()
+  })
+  useEffect(() => {
+    if (element.current) element.current.defaultPlaybackRate = element.current.playbackRate = speed
+  }, [speed, length])
+
+  const audio = {
+    ref: element,
+    src: src ?? undefined,
+    preload: "metadata",
+    onLoadedMetadata: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+      setLength(e.currentTarget.duration)
+      if (wanted.current !== null) e.currentTarget.currentTime = wanted.current
+      wanted.current = null
+    },
+    onTimeUpdate: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+      if (wanted.current === null) setTime(e.currentTarget.currentTime)
+    },
+    onPlay: () => setPlaying(true),
+    onPause: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+      setPlaying(false)
+      if (wanted.current === null) setTime(e.currentTarget.currentTime)
+    },
+    onError: () => {
+      setFailed(true)
+      setPlaying(false)
+    }
+  }
+  return {
+    audio,
+    playing,
+    time,
+    length,
+    speed,
+    setSpeed,
+    failed,
+    listening,
+    jump,
+    toggle: () => (playing ? pause() : start()),
+    playFrom: (seconds: number) => {
+      if (listening) return
+      jump(seconds)
+      start()
+    }
+  }
+}
+
+/** The controls. `onMove` is called with the place where the user starts the sound, or goes to in it. */
+export function Player({ player, onMove }: { player: ReturnType<typeof usePlayer>; onMove: (seconds: number) => void }) {
+  const { audio, playing, time, length, speed, failed, listening } = player
+  const end = length ?? 0
+  const go = (seconds: number) => {
+    const place = Math.min(Math.max(seconds, 0), end)
+    onMove(place)
+    player.jump(place)
+  }
+  return (
+    <div className="mt-1">
+      <audio {...audio} />
+      <div className="flex items-center gap-1.5">
+        <Button
+          variant="secondary"
+          size="icon-sm"
+          className="h-6 w-6 shrink-0"
+          disabled={listening}
+          onClick={() => {
+            if (!playing) onMove(time)
+            player.toggle()
+          }}
+          title={playing ? t("Pause") : t("Play the recording")}
+          aria-label={playing ? t("Pause") : t("Play the recording")}
+        >
+          {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+        </Button>
+        <input
+          type="range"
+          min={0}
+          max={end}
+          step={0.1}
+          value={Math.min(time, end)}
+          disabled={!end}
+          onChange={(e) => go(Number(e.target.value))}
+          onKeyDown={(e) => {
+            const step = { ArrowLeft: -STEP, ArrowDown: -STEP, ArrowRight: STEP, ArrowUp: STEP }[e.key]
+            if (!step) return
+            e.preventDefault()
+            go(time + step)
+          }}
+          aria-label={t("Place in the recording")}
+          aria-valuetext={clock(time)}
+          className="h-1 min-w-0 flex-1 cursor-pointer accent-sky-400 disabled:cursor-default"
+        />
+        <span className="shrink-0 text-[10.5px] tabular-nums text-white/45">{clock(time)} / {length === null ? "-:--" : clock(length)}</span>
+        <Select value={speed} onChange={(e) => player.setSpeed(Number(e.target.value))} className="h-6 w-[58px] shrink-0 bg-black/30 px-1 py-0 text-[11px]" title={t("Speed")} aria-label={t("Speed")}>
+          {SPEEDS.map((s) => <option key={s} value={s}>{s.toLocaleString(getLocale())}x</option>)}
+        </Select>
+      </div>
+      {listening ? (
+        <p className="text-[10.5px] leading-snug text-white/40">{t("Nothing can be played while Meetingly listens, because it would be recorded too.")}</p>
+      ) : (
+        failed && <p role="alert" className="text-[10.5px] leading-snug text-rose-300">{t("The recording could not be played.")}</p>
+      )}
+    </div>
+  )
+}

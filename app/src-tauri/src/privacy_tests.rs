@@ -11,6 +11,7 @@ use crate::meetings::{Meeting, MeetingStore};
 use crate::practice::tests::{FakeVoice, QUICK};
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::private_model::PrivateModelService;
+use crate::recordings::Recordings;
 use crate::reports::ReportGenerator;
 use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, until, LastSocket};
 use crate::session::{RecordingSession, SessionDeps};
@@ -28,22 +29,23 @@ const PRIVATE_REPORT: &str = "**TITLE:**\nCodename Walrus\n\n**OVERVIEW:**\nThe 
 /// What was said and asked in the private meeting, the main AI's own answer in it, and its report.
 const SECRETS: [&str; 5] = ["SECRET-42", "parental leave", "ninety thousand", "Codename Walrus", "tusk budget"];
 
-struct World {
-    settings: Arc<SettingsStore>,
-    meetings: Arc<MeetingStore>,
-    session: Arc<RecordingSession>,
+pub(crate) struct World {
+    pub settings: Arc<SettingsStore>,
+    pub meetings: Arc<MeetingStore>,
+    pub session: Arc<RecordingSession>,
     socket: LastSocket,
-    chat: Arc<ChatService>,
-    suggestions: Arc<SuggestionService>,
-    reports: Arc<ReportGenerator>,
-    questions: Arc<MeetingQuestions>,
-    practice: Arc<PracticeService>,
+    pub chat: Arc<ChatService>,
+    pub suggestions: Arc<SuggestionService>,
+    pub reports: Arc<ReportGenerator>,
+    pub questions: Arc<MeetingQuestions>,
+    pub practice: Arc<PracticeService>,
     documents: Arc<DocumentStore>,
-    autosave: Arc<TranscriptAutosave>,
-    unfinished: Arc<Unfinished>,
+    pub autosave: Arc<TranscriptAutosave>,
+    pub recordings: Arc<Recordings>,
+    pub unfinished: Arc<Unfinished>,
 }
 
-fn new_folder() -> PathBuf {
+pub(crate) fn new_folder() -> PathBuf {
     crate::test_dir::test_dir("privacy")
 }
 
@@ -52,7 +54,7 @@ fn world() -> World {
 }
 
 /// One run of the app with this data folder.
-fn world_in(dir: &Path) -> World {
+pub(crate) fn world_in(dir: &Path) -> World {
     let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
     let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
     let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
@@ -61,6 +63,10 @@ fn world_in(dir: &Path) -> World {
     let questions = MeetingQuestions::new(llm.clone(), private.clone(), meetings.clone(), settings.clone());
     let socket = LastSocket::default();
     let autosave = TranscriptAutosave::new(dir.join("Documents"), dir.join("transcripts"));
+    autosave.follow(&meetings);
+    let recordings = Recordings::new(dir.join("recordings"), settings.clone());
+    recordings.follow(&reports, &meetings);
+    let (on_sound, on_sound_end) = recordings.hooks();
     let files = autosave.clone();
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
@@ -74,14 +80,14 @@ fn world_in(dir: &Path) -> World {
         })),
         on_discarded: None,
         on_started: None,
-        on_sound: None,
-        on_sound_end: None,
+        on_sound: Some(on_sound),
+        on_sound_end: Some(on_sound_end),
         create_socket: Some(fake_sockets(socket.clone())),
     });
     let draft = Arc::downgrade(&session);
     autosave.set_draft(Arc::new(move || draft.upgrade()?.draft()));
-    let draft = Arc::downgrade(&session);
-    let unfinished = Unfinished::new(dir, Arc::new(move || draft.upgrade()?.draft()));
+    let (draft, files) = (Arc::downgrade(&session), autosave.clone());
+    let unfinished = Unfinished::new(dir, Arc::new(move || Some(files.with_file(draft.upgrade()?.draft()?))));
     let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
     let background = documents.clone();
     let chat = ChatService::new(ChatDeps {
@@ -97,20 +103,20 @@ fn world_in(dir: &Path) -> World {
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
     let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents: documents.clone(), voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
-    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, unfinished }
+    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, unfinished }
 }
 
 impl World {
-    fn set(&self, slot: &str, server: &TestServer) {
+    pub fn set(&self, slot: &str, server: &TestServer) {
         self.settings.update(&json!({ slot: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
     }
 
-    fn hear(&self, text: &str) {
+    pub fn hear(&self, text: &str) {
         said(&self.socket.lock().unwrap().clone().unwrap(), text, "them", true);
     }
 
     /// Asks in chat; the question must have reached `main`, because chat drops one without a word while it is busy.
-    async fn ask(&self, main: &TestServer, text: &str) {
+    pub async fn ask(&self, main: &TestServer, text: &str) {
         until("the answer before this question", || !self.chat.is_busy()).await;
         self.chat.clone().send(text.into(), None).await;
         assert_eq!(self.chat.history().last().unwrap().kind, "text", "answered, not refused");
@@ -118,7 +124,7 @@ impl World {
     }
 
     /// Asks about the stored meetings: one of them, or all.
-    async fn ask_meetings(&self, question: &str, meeting: Option<&str>, include_private: bool) -> Result<Value, String> {
+    pub async fn ask_meetings(&self, question: &str, meeting: Option<&str>, include_private: bool) -> Result<Value, String> {
         self.questions.ask(Ask { question: question.into(), meeting_id: meeting.map(String::from), include_private }).await
     }
 

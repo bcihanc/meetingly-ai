@@ -139,6 +139,17 @@ export interface InvokeMap {
    * the result.
    */
   "meetings:report": (id: string) => void
+  /**
+   * Deletes a meeting for good, with its recording and its text file. The answer is a line for the user when the text
+   * file stays. It is refused while the report is being written.
+   */
+  "meetings:delete": (id: string) => string | null
+  /** "all" is picture and sound. The meeting stays. */
+  "meetings:delete-recording": (id: string, what: "picture" | "all") => void
+  /** How many bytes all recordings take. */
+  "recordings:size": () => number
+  /** Every recording but that of the meeting that is going on; a line for the user when there is one. */
+  "recordings:delete-all": () => string | null
   /** Show the panel on the Meetings tab with this meeting open. */
   "meetings:show": (id: string) => void
   /** The meeting meetings:show asked for, once (the panel takes it when it loads). */
@@ -279,6 +290,10 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:search",
   "meetings:get",
   "meetings:report",
+  "meetings:delete",
+  "meetings:delete-recording",
+  "recordings:size",
+  "recordings:delete-all",
   "meetings:show",
   "meetings:pending",
   "meetings:ask",

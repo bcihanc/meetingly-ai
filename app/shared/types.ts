@@ -605,6 +605,8 @@ export interface Meeting {
   kind?: "practice"
   /** What the practice was about, for writing its feedback again. */
   practice?: { who: string; topic: string; useDocuments: boolean }
+  /** Its text file, and the SHA-256 of what was written there. Rust app only. */
+  textFile?: { path: string; print: string }
   createdAt: number
   updatedAt: number
 }
@@ -634,8 +636,29 @@ export interface MeetingView extends MeetingItem {
   reportError: string | null
   /** The app ended while it was going on, so its end can be missing. */
   unfinished: boolean
-  /** The transcript; `n` is the line's place in the list, `label` is "You", "Them", "Speaker 2" or empty. */
-  lines: { n: number; label: string; text: string; at: number }[]
+  /** The files of its recording; `bytes` is the size of both. Null when there is none. */
+  recording: { sound: boolean; video: boolean; bytes: number } | null
+  /**
+   * What becomes of its text file when the meeting is deleted: it "goes", unless the user has changed it, or it "stays",
+   * because the app does not know which one it is. Null for a practice, which has none.
+   */
+  textFile: "goes" | "stays" | null
+  lines: MeetingLine[]
+}
+
+/** One line of an opened meeting's transcript. */
+export interface MeetingLine {
+  /** Its place in the list. Lines can be put together in another way later. */
+  n: number
+  /** The places of its first and its last segment in the stored transcript, which never change. Null in old meetings. */
+  seg: number | null
+  lastSeg: number | null
+  /** "You", "Them", "Speaker 2" or empty. */
+  label: string
+  text: string
+  at: number
+  /** Where it begins in the recording, in ms. Null when nobody knows. */
+  from: number | null
 }
 
 /** What the model says about a practice, in the answer language. Only `better` is in the language that was spoken. */

@@ -59,6 +59,8 @@ pub struct MeetingQuestions {
 struct State {
     /// Cancelled, under the state's lock, by the next question, `cancel` and `clear`.
     running: CancellationToken,
+    /// The one meeting that this question is about; None for all of them.
+    about: Option<String>,
     thread: Option<Thread>,
 }
 
@@ -463,6 +465,16 @@ impl MeetingQuestions {
         self.state.lock().unwrap().running.cancel();
     }
 
+    /// The meeting is deleted. The answers of a thread that has read it can repeat it, so that goes, and a running question
+    /// that may be reading it.
+    pub fn forget(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        if st.about.as_deref().is_none_or(|about| about == id) {
+            st.running.cancel();
+        }
+        st.thread.take_if(|thread| thread.meetings.contains(id));
+    }
+
     /// Answers with { text, sources, leftOut } (MeetingAnswer in shared/types.ts). It cancels the question before it.
     pub async fn ask(&self, ask: Ask) -> Result<Value, String> {
         let ask = Ask { question: ask.question.trim().to_string(), ..ask };
@@ -473,6 +485,7 @@ impl MeetingQuestions {
         let thread = {
             let mut st = self.state.lock().unwrap();
             std::mem::replace(&mut st.running, running.clone()).cancel();
+            st.about = ask.meeting_id.clone();
             st.thread.clone()
         };
         let found = self.meetings.read(|all| gather(all, &ask, thread.as_ref()))?;
@@ -1227,6 +1240,21 @@ mod tests {
         assert_eq!(asked[2].len(), 4);
         assert_eq!([&asked[2][1], &asked[2][2]].map(|m| m.content.as_str()), ["first", "Late."]);
         assert!(!asked[2].iter().any(|m| m.content.contains("second")));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_meeting_cancels_only_a_question_that_may_be_reading_it() {
+        for (ask, deleted, answered) in [(about("a", "offer"), "b", true), (about("a", "offer"), "a", false), (about_all("offer"), "b", false)] {
+            let (model, questions) = waiting(Waiting { go: Some(Semaphore::new(0)), ..Default::default() });
+            let running = tokio::spawn({
+                let questions = questions.clone();
+                async move { questions.ask(ask).await }
+            });
+            crate::session::tests::until("the request", || model.asked.lock().unwrap().len() == 1).await;
+            questions.forget(deleted);
+            model.go.as_ref().unwrap().add_permits(1);
+            assert_eq!(running.await.unwrap().is_ok(), answered);
+        }
     }
 
     #[tokio::test]

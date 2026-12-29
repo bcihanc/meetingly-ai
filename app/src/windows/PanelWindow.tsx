@@ -40,6 +40,7 @@ import { CalendarSettings } from "./panel/CalendarSettings"
 import { EndpointForm } from "./panel/EndpointForm"
 import { KeyBar } from "./panel/KeyBar"
 import { MeetingsTab } from "./panel/MeetingsTab"
+import { RecordingSettings } from "./panel/RecordingSettings"
 import { SettingRow } from "./panel/SettingRow"
 import { ShortcutList } from "./panel/Shortcuts"
 
@@ -690,6 +691,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
             <Toggle checked={settings.keepRecordings} onChange={(on) => void update({ keepRecordings: on })} label={t("Keep recordings of meetings")} />
           </SettingRow>
         )}
+        {features.includes("recordings") && <RecordingSettings />}
         <PrivateModelRow current={settings.privateModel} />
         {features.includes("calendar") && <CalendarSettings />}
         <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Try it before you rely on it.")}>

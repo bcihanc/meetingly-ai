@@ -255,6 +255,11 @@ impl ReportGenerator {
         self.meetings.get(id).filter(|m| !m.is_practice())
     }
 
+    /// While it is held, no report of this meeting is written. None when one is.
+    pub(crate) fn claim(&self, id: &str) -> Option<Claim> {
+        self.running.claim(id)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_running(&self, id: &str) -> bool {
         self.running.has(id)

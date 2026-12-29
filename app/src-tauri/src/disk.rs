@@ -208,6 +208,11 @@ pub fn damaged(dir: &Path, begins: &str) -> Option<PathBuf> {
     unseen.max_by_key(|name| name.split(DAMAGED).last().map(String::from)).map(|name| dir.join(name))
 }
 
+/// Whether a file of this name was set aside here, also when the user has closed the line about it.
+pub fn was_set_aside(dir: &Path, name: &str) -> bool {
+    all_damaged(dir).iter().any(|aside| aside.starts_with(&format!("{name}{DAMAGED}")))
+}
+
 /// The user has closed the line about them.
 pub fn damaged_seen(dir: &Path) -> std::io::Result<()> {
     replace(&dir.join(SEEN), &serde_json::to_vec(&all_damaged(dir))?, Access::Private)

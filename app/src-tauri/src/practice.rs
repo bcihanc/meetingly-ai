@@ -773,6 +773,11 @@ impl PracticeService {
         self.close(run, View { meeting_id: Some(id), error: why, ..Default::default() });
     }
 
+    /// While it is held, no feedback on this practice is written. None when it is.
+    pub(crate) fn claim(&self, id: &str) -> Option<Claim> {
+        self.running.claim(id)
+    }
+
     fn has_feedback(&self, id: &str) -> bool {
         self.deps.meetings.read(|all| all.iter().any(|m| m.id == id && has_report(m)))
     }

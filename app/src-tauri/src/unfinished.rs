@@ -3,7 +3,7 @@
 //! it into the archive. Each has a file of its own: one that the archive could not store yet is not in the next one's way.
 
 use crate::disk::{self, Access};
-use crate::meetings::{Meeting, MeetingStore};
+use crate::meetings::{Meeting, MeetingStore, TextFile};
 use crate::practice::PracticeService;
 use crate::session::RecordingSession;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,12 @@ use std::sync::{Arc, Mutex};
 
 type Draft = Arc<dyn Fn() -> Option<Meeting> + Send + Sync>;
 
-/// What a copy on the disk is good for: whose it is, how much was said, and whether it is private.
-type Holds = (String, usize, bool);
+/// What a copy on the disk is good for: whose it is, how much was said, whether it is private, and its text file.
+type Holds = (String, usize, bool, Option<TextFile>);
+
+fn holds(m: &Meeting) -> Holds {
+    (m.id.clone(), m.transcript.len(), m.is_local_only(), m.text_file.clone())
+}
 
 const NAME: &str = "unfinished-";
 
@@ -44,6 +48,22 @@ impl Unfinished {
         std::fs::read_dir(&self.dir).map_or(true, |files| files.flatten().any(|file| file.file_name().to_string_lossy().starts_with(&copy)))
     }
 
+    /// Whether a copy of this meeting could not be read and was set aside, now or at an earlier start.
+    pub fn was_set_aside(&self, id: &str) -> bool {
+        disk::was_set_aside(&self.dir, &format!("{NAME}{id}.json"))
+    }
+
+    /// The meeting is being deleted, and with it every copy, also one that cannot be read: it has its words.
+    pub fn forget(&self, id: &str) -> std::io::Result<()> {
+        let mut on_disk = self.on_disk.lock().unwrap();
+        let copy = format!("{NAME}{id}.json");
+        for file in std::fs::read_dir(&self.dir)?.flatten().filter(|file| file.file_name().to_string_lossy().starts_with(&copy)) {
+            std::fs::remove_file(file.path())?;
+        }
+        on_disk.retain(|holds| holds.0 != id);
+        Ok(())
+    }
+
     /// The file goes with every normal end: when the archive has the meeting or the practice, and when it is discarded.
     pub fn follow(self: &Arc<Self>, session: &RecordingSession, practice: &PracticeService, meetings: &Arc<MeetingStore>) {
         let (me, meetings_now) = (self.clone(), Arc::downgrade(meetings));
@@ -70,7 +90,7 @@ impl Unfinished {
         // Locked before the draft is taken: a save that waited would bring back what `tidy` has removed.
         let mut on_disk = self.on_disk.lock().unwrap();
         let Some(m) = (self.draft)() else { return Ok(()) };
-        let holds = (m.id.clone(), m.transcript.len(), m.is_local_only());
+        let holds = holds(&m);
         if on_disk.contains(&holds) {
             return Ok(());
         }
@@ -140,7 +160,7 @@ impl Unfinished {
             meetings.save(m.clone(), false);
             crate::info!("session", "a meeting that was not finished is in the archive now ({} pieces)", m.transcript.len());
         }
-        self.on_disk.lock().unwrap().push((m.id.clone(), m.transcript.len(), m.is_local_only()));
+        self.on_disk.lock().unwrap().push(holds(&m));
         (!stored).then_some(m)
     }
 }
@@ -303,6 +323,41 @@ mod tests {
         assert!(!next.is_there() && next.unfinished.damaged().is_some());
         disk::damaged_seen(&dir).unwrap();
         assert_eq!(next.unfinished.damaged(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_deleted_meeting_leaves_no_copy_whether_it_can_be_read_or_not() {
+        let dir = folder("forget");
+        let d = run(dir.clone());
+        for id in ["m", "m2"] {
+            d.is_going_on(Some(meeting(id, &["one"])));
+            d.unfinished.save().unwrap();
+        }
+        let damaged = d.unfinished.file("x");
+        std::fs::write(&damaged, "{").unwrap();
+        disk::set_aside(&damaged).unwrap();
+        disk::damaged_seen(&dir).unwrap();
+        assert_eq!(["m", "x", "y"].map(|id| d.unfinished.was_set_aside(id)), [false, true, false], "also when the user has read of it");
+        d.unfinished.forget("m").unwrap();
+        d.unfinished.forget("x").unwrap();
+        d.unfinished.forget("never there").unwrap();
+        assert_eq!((d.copies(), d.unfinished.has("x")), (vec!["m2".to_string()], false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_copy_has_the_newest_text_file_of_the_meeting() {
+        let dir = folder("text-file");
+        let d = run(dir.clone());
+        let with_file = |print: &str| Meeting { text_file: Some(crate::meetings::TextFile { path: "/a.txt".into(), print: print.into() }), ..meeting("m", &["one"]) };
+        // The text file is written after the copy, and that is no new word.
+        for m in [meeting("m", &["one"]), with_file("1"), with_file("2")] {
+            d.is_going_on(Some(m));
+            d.unfinished.save().unwrap();
+        }
+        let next = run(dir.clone());
+        assert_eq!(next.unfinished.recover(&next.meetings, false)[0].text_file, with_file("2").text_file);
         let _ = std::fs::remove_dir_all(dir);
     }
 

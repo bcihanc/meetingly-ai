@@ -11,7 +11,7 @@
 //! A folder has the mark `session.open` from its first moment until the archive has the meeting on the disk. Only a
 //! folder with this mark is ever deleted without the user. One without it was a meeting's, and stays also when the
 //! archive is lost or an old copy of it is back.
-//! Event: "problem", when `problem` has changed.
+//! Events: "problem", when `problem` has changed, and "changed", when a stored meeting has other files than before.
 
 use crate::disk;
 use crate::events::Events;
@@ -43,6 +43,8 @@ const VIDEO: &str = "meeting.mp4";
 const NOT_STORED: &str = "session.open";
 /// A folder that is being deleted has its name and this.
 const GOING: &str = ".going";
+/// So the name of every meeting's folder begins. Anything else in there is the user's.
+const OURS: &str = "meeting_";
 
 /// The sound ends while there is still so much room on the disk: the transcript and the archive need some too.
 const KEEPS_FREE: u64 = 200 * 1024 * 1024;
@@ -96,6 +98,15 @@ pub struct Files {
     pub video: Option<PathBuf>,
 }
 
+/// What the page is told of a recording.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Recording {
+    pub sound: bool,
+    pub video: bool,
+    /// Of both together.
+    pub bytes: u64,
+}
+
 enum Job {
     Sound(String, Vec<u8>),
     Close(String),
@@ -105,6 +116,8 @@ enum Job {
     Stored(String),
     Ended(String, Stage),
     Delete(String, What, oneshot::Sender<Result<(), String>>),
+    /// The answer is whether one stays, because its meeting is going on.
+    DeleteAll(oneshot::Sender<Result<bool, String>>),
     /// Everything before it is done. The answer is the meeting that is going on.
     Tell(oneshot::Sender<Option<String>>),
 }
@@ -153,6 +166,10 @@ impl Shared {
 
     fn tell(&self) {
         self.events.emit("problem", &Value::Null);
+    }
+
+    fn changed(&self) {
+        self.events.emit("changed", &Value::Null);
     }
 }
 
@@ -321,26 +338,41 @@ impl Recordings {
 
     /// Where the files of a meeting are. The sound can still be the unpacked one.
     pub fn files(&self, id: &str) -> Files {
-        let Ok(folder) = self.folder(id) else { return Files::default() };
-        let there = |name| Some(folder.join(name)).filter(|file| file.is_file());
+        // What is behind a link is not in this folder.
+        let kind = |path: &Path| fs::symlink_metadata(path).ok().map(|it| it.file_type());
+        let Some(folder) = self.folder(id).ok().filter(|folder| kind(folder).is_some_and(|it| it.is_dir())) else { return Files::default() };
+        let there = |name| Some(folder.join(name)).filter(|file| kind(file).is_some_and(|it| it.is_file()));
         Files { sound: there(PACKED).or_else(|| there(WAV)), video: there(VIDEO) }
+    }
+
+    /// What there is of a stored meeting's recording. None without one.
+    pub fn of(&self, id: &str) -> Option<Recording> {
+        let Files { sound, video } = self.files(id);
+        let bytes = [&sound, &video].into_iter().flatten().filter_map(|file| fs::metadata(file).ok()).map(|file| file.len()).sum();
+        (sound.is_some() || video.is_some()).then_some(Recording { sound: sound.is_some(), video: video.is_some(), bytes })
+    }
+
+    /// Deletes every recording but that of the meeting that is going on, also those that no meeting in the archive has.
+    /// A line for the user when there is such a meeting.
+    pub fn delete_all(&self) -> impl Future<Output = Result<Option<String>, String>> + Send + 'static {
+        let (done, is_done) = oneshot::channel();
+        let _ = self.jobs.send(Job::DeleteAll(done));
+        async move {
+            let one_stays = is_done.await.unwrap_or_else(|_| Err(t("The recording could not be deleted.")))?;
+            Ok(one_stays.then(|| t("The recording of the meeting that is going on stays.")))
+        }
     }
 
     /// The space that all recordings take.
     pub fn bytes(&self) -> u64 {
-        let files = self.folders().into_iter().flat_map(|name| fs::read_dir(self.dir.join(name))).flatten().flatten();
+        let ours = folders(&self.dir).into_iter().filter(|name| name.starts_with(OURS));
+        let files = ours.flat_map(|name| fs::read_dir(self.dir.join(name))).flatten().flatten();
         files.filter_map(|file| file.metadata().ok()).filter(|file| file.is_file()).map(|file| file.len()).sum()
-    }
-
-    /// The names of all folders, also of those that are no meeting's.
-    fn folders(&self) -> Vec<String> {
-        let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).filter_map(|entry| entry.file_name().into_string().ok()).collect()
     }
 
     /// Those that were there before this run.
     fn left_behind(&self) -> Vec<String> {
-        let mut folders = self.folders();
+        let mut folders = folders(&self.dir);
         // Looked at only now: a meeting is known here before it has a folder.
         let status = self.shared.status.lock().unwrap();
         folders.retain(|name| !status.begun.contains(name));
@@ -356,7 +388,8 @@ impl Recordings {
 
     /// At the start of the app, once the archive has the meeting that the last run did not finish: deletes the sound of
     /// sessions that never became a meeting, and packs what a crash or a quit left. A folder that the archive knows nothing
-    /// of stays, unless its mark says that the archive never had it, and there is no copy of its transcript either.
+    /// of stays, unless its mark says that the archive never had it, and there is no copy of its transcript either. One
+    /// that was set aside may be taken away by the user, so the sound does not wait for it: it was a meeting's.
     pub async fn tidy(&self, meetings: &MeetingStore, unfinished: &Unfinished) {
         let mut to_pack = vec![];
         for name in self.left_behind() {
@@ -377,12 +410,13 @@ impl Recordings {
                     }
                     to_pack.push(name);
                 }
-                None if not_stored && !unfinished.has(&name) => {
+                None if not_stored && unfinished.was_set_aside(&name) => drop(self.jobs.send(Job::Stored(name))),
+                None if not_stored && !unfinished.has(&name) && !meetings.knows(&name) => {
                     crate::info!("recordings", "the sound of a session that never became a meeting is deleted");
                     drop(self.delete(&name, What::All));
                 }
                 // One in which there is nothing goes.
-                None if name.starts_with("meeting_") => drop(fs::remove_dir(&folder)),
+                None if name.starts_with(OURS) => drop(fs::remove_dir(&folder)),
                 None => {}
             }
         }
@@ -416,7 +450,7 @@ impl Recordings {
         let (length, began) = (samples as f64 / SAMPLES as f64, Instant::now());
         let made = if samples > 0 { half_packed(&wav, &half, length).await } else { Ok(()) };
 
-        let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
         if !wav.exists() {
             // Deleted meanwhile, so nobody wants the packed one.
             let _ = fs::remove_file(&half);
@@ -434,6 +468,10 @@ impl Recordings {
             Ok(()) if samples == 0 => drop(fs::remove_dir(&folder)),
             Ok(()) => crate::info!("recordings", "{length:.0} s of sound packed in {} ms", began.elapsed().as_millis()),
             Err(_) => drop(fs::remove_file(&half)),
+        }
+        drop(files);
+        if done.is_ok() {
+            self.shared.changed();
         }
         done
     }
@@ -462,6 +500,12 @@ impl Recordings {
         let _ = fs::remove_file(unpacked);
         side
     }
+}
+
+/// The names of all folders in there, also of those that are no meeting's.
+fn folders(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).filter_map(|entry| entry.file_name().into_string().ok()).collect()
 }
 
 fn new_file(file: &Path) -> std::io::Result<File> {
@@ -529,13 +573,21 @@ impl Writer {
                 Job::Delete(id, _, done) if self.is_open(&id) => {
                     let _ = done.send(Err(t("This meeting is still going on. Its recording can be deleted when it is over.")));
                 }
-                Job::Delete(id, what, done) => {
-                    let deleted = self.delete(&id, what).inspect_err(|e| crate::warn!("recordings", "a recording could not be deleted: {e}"));
-                    let _ = done.send(deleted.map_err(|e| format!("{} {}", t("The recording could not be deleted."), disk::why(&e))));
-                }
+                Job::Delete(id, what, done) => drop(done.send(self.for_the_user(self.delete(&id, what)))),
+                Job::DeleteAll(done) => drop(done.send(self.for_the_user(self.delete_all()))),
                 Job::Tell(done) => drop(done.send(self.open.as_ref().map(|open| open.id.clone()))),
             }
         }
+    }
+
+    /// What the user has asked for is done, or why it is not.
+    fn for_the_user<T>(&self, deleted: std::io::Result<T>) -> Result<T, String> {
+        // Also after an error: some of it can be gone.
+        self.shared.changed();
+        deleted.map_err(|e| {
+            crate::warn!("recordings", "a recording could not be deleted: {e}");
+            format!("{} {}", t("The recording could not be deleted."), disk::why(&e))
+        })
     }
 
     fn is_open(&self, id: &str) -> bool {
@@ -625,10 +677,13 @@ impl Writer {
         }
         let last = Stage::ALL.into_iter().all(|other| other == stage || !is_open(other));
         if last && !self.settings.get().keep_recordings {
-            let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
-            for name in [WAV, HALF_PACKED, UNPACKED, PACKED] {
-                remove(&folder.join(name))?;
+            {
+                let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
+                for name in [WAV, HALF_PACKED, UNPACKED, PACKED] {
+                    remove(&folder.join(name))?;
+                }
             }
+            self.shared.changed();
         }
         // After the sound, so that the next start sees what is left to do.
         self.take_off(id, stage.mark())
@@ -640,6 +695,20 @@ impl Writer {
         // Only when nothing is left in it, such as a picture.
         let _ = fs::remove_dir(&folder);
         Ok(())
+    }
+
+    /// What cannot be deleted does not keep the others. True when the meeting that is going on has a recording.
+    fn delete_all(&self) -> std::io::Result<bool> {
+        let (mut done, mut one_stays) = (Ok(()), false);
+        for name in folders(&self.dir).iter().filter(|name| name.starts_with(OURS)) {
+            let id = name.strip_suffix(GOING).unwrap_or(name);
+            if self.is_open(id) {
+                one_stays = true;
+            } else {
+                done = done.and(self.delete(id, What::All));
+            }
+        }
+        done.map(|_| one_stays)
     }
 
     fn delete(&self, id: &str, what: What) -> std::io::Result<()> {
@@ -1234,7 +1303,15 @@ mod tests {
                     d.begin().await;
                 }
                 assert_eq!((d.folders(), d.has_sound(&id), d.meetings.get(&id).is_some()), (vec![id.clone()], true, way == "whole"), "{way}, {start} start");
-                assert_eq!(d.is_marked(&id), way != "whole", "{way}: only a meeting in the archive is one");
+                assert_eq!(d.is_marked(&id), way == "in its place", "{way}, {start} start");
+            }
+            // The user takes the copy away to mend it. That it was there shows that this was a meeting.
+            if way == "set aside" {
+                let copies = names(&next).into_iter().filter(|name| name.starts_with("unfinished-"));
+                copies.for_each(|name| fs::remove_file(next.join(name)).unwrap());
+                let d = run(&next);
+                d.begin().await;
+                assert!(d.has_sound(&id));
             }
         }
     }
@@ -1275,6 +1352,138 @@ mod tests {
             d.begin().await;
             assert!(d.meetings.list().is_empty() && d.has_sound(&id));
         }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_keeps_its_sound_whatever_the_mark_says() {
+        let dir = test_dir("recordings-unread");
+        let d = run(&dir);
+        let id = d.meeting().await;
+        let next = after_a_kill(&dir);
+        // Killed between the archive and the mark, and then a version that cannot read the record.
+        fs::write(next.join("recordings").join(&id).join(NOT_STORED), "").unwrap();
+        fs::write(next.join("meetings.json"), json!([{ "id": id, "duration": "long" }]).to_string()).unwrap();
+        for start in ["first", "second"] {
+            let d = run(&next);
+            d.begin().await;
+            assert!(d.meetings.list().is_empty() && d.has_sound(&id), "{start} start");
+        }
+    }
+
+    #[tokio::test]
+    async fn all_recordings_go_but_the_one_that_is_going_on() {
+        let dir = test_dir("recordings-all");
+        let d = run(&dir);
+        let there = dir.join("recordings");
+        let changes = Arc::new(Mutex::new(0));
+        let count = changes.clone();
+        d.recordings.events.on("changed", move |_| *count.lock().unwrap() += 1);
+        for _ in 0..2 {
+            d.meeting().await;
+        }
+        // Of a meeting that the archive has lost, half deleted, and what the user has put there.
+        for folder in ["meeting_0_lost", "meeting_0_half.going", "my own"] {
+            fs::create_dir_all(there.join(folder)).unwrap();
+            fs::write(there.join(folder).join(WAV), [0; 1000]).unwrap();
+        }
+        assert_eq!(d.recordings.bytes(), 2 * (44 + 2 * SECOND as u64) + 2000, "the user's own things are no recordings");
+        let before = *changes.lock().unwrap();
+        assert_eq!(d.recordings.delete_all().await, Ok(None));
+        assert_eq!((d.folders(), d.recordings.bytes(), *changes.lock().unwrap() - before), (vec!["my own".to_string()], 0, 1), "the page is told once");
+        assert_eq!(d.meetings.list().len(), 2, "the meetings stay");
+
+        let old = d.meeting().await;
+        let heard = sound(4);
+        d.session.start().await.unwrap();
+        d.session.send_audio(&heard[..2 * SECOND]);
+        d.recordings.written().await;
+        let id = d.newest();
+        assert_eq!(d.recordings.delete_all().await, Ok(Some("The recording of the meeting that is going on stays.".into())));
+        assert_eq!((d.folders(), d.has_sound(&old)), (vec![id.clone(), "my own".into()], false));
+        d.session.send_audio(&heard[2 * SECOND..]);
+        d.hear("And the price is forty");
+        d.session.finish().await.unwrap();
+        d.recordings.written().await;
+        assert!(fs::read(d.recordings.files(&id).sound.unwrap()).unwrap()[44..] == heard);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_recording_that_cannot_be_deleted_does_not_keep_the_others() {
+        let dir = test_dir("recordings-some");
+        let r = recordings_in(&dir);
+        for id in ["meeting_1_a", "meeting_2_b", "meeting_3_c"] {
+            hand_on(&r, id, &sound(1));
+        }
+        r.close("meeting_3_c");
+        r.written().await;
+        let stuck = dir.join("recordings").join("meeting_2_b");
+        let rights = |path: &Path, mode| fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        rights(&stuck, 0o500);
+        assert_eq!(r.delete_all().await, Err("The recording could not be deleted. The system refused access.".into()));
+        assert_eq!(names(&dir.join("recordings")), ["meeting_2_b.going"]);
+        rights(&dir.join("recordings").join("meeting_2_b.going"), 0o700);
+        assert_eq!((r.delete_all().await, names(&dir.join("recordings")).len()), (Ok(None), 0));
+    }
+
+    #[tokio::test]
+    async fn the_page_hears_what_there_is_and_when_that_changes() {
+        let dir = test_dir("recordings-of");
+        let d = run(&dir);
+        let changes = Arc::new(Mutex::new(0));
+        let count = changes.clone();
+        d.recordings.events.on("changed", move |_| *count.lock().unwrap() += 1);
+        let changed = || std::mem::take(&mut *changes.lock().unwrap());
+        let id = d.meeting().await;
+        let sound = 44 + 2 * SECOND as u64;
+        assert_eq!((d.recordings.of(&id), changed()), (Some(Recording { sound: true, video: false, bytes: sound }), 0));
+        let folder = dir.join("recordings").join(&id);
+        fs::write(folder.join(VIDEO), [0; 500]).unwrap();
+        fs::write(folder.join(HALF_PACKED), [0; 70]).unwrap(); // the page cannot have this one
+        assert_eq!(d.recordings.of(&id), Some(Recording { sound: true, video: true, bytes: sound + 500 }));
+        d.recordings.delete(&id, What::Picture).await.unwrap();
+        assert_eq!((d.recordings.of(&id), changed()), (Some(Recording { sound: true, video: false, bytes: sound }), 1));
+        if cfg!(target_os = "macos") {
+            d.recordings.pack(&id).await.unwrap();
+            assert!(d.recordings.of(&id).unwrap().bytes < sound && changed() == 1, "the page plays the new file");
+            d.recordings.pack(&id).await.unwrap();
+            assert_eq!(changed(), 0);
+        }
+        d.recordings.delete(&id, What::All).await.unwrap();
+        assert_eq!((d.recordings.of(&id), changed()), (None, 1));
+
+        // Kept only until the last stage has ended.
+        d.set(json!({ "keepRecordings": false }));
+        let id = d.meeting().await;
+        assert_eq!((d.has_sound(&id), changed()), (true, 0));
+        d.recordings.ended(&id, Stage::People);
+        d.recordings.written().await;
+        assert_eq!((d.recordings.of(&id), changed()), (None, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_no_file_of_a_recording() {
+        let dir = test_dir("recordings-link");
+        let r = recordings_in(&dir);
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join(WAV), "not ours").unwrap();
+        let there = dir.join("recordings");
+        fs::create_dir_all(there.join("meeting_1_a")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join(WAV), there.join("meeting_1_a").join(WAV)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, there.join("meeting_2_b")).unwrap();
+        for id in ["meeting_1_a", "meeting_2_b"] {
+            assert_eq!((r.files(id), r.of(id)), (Files::default(), None), "{id}");
+            r.delete(id, What::All).await.unwrap();
+        }
+        assert!(elsewhere.join(WAV).exists(), "and deleting takes the link only");
+        // The whole folder can be in another place.
+        fs::create_dir_all(elsewhere.join("meeting_3_c")).unwrap();
+        fs::write(elsewhere.join("meeting_3_c").join(WAV), "ours").unwrap();
+        fs::remove_dir_all(&there).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &there).unwrap();
+        assert_eq!(r.of("meeting_3_c"), Some(Recording { sound: true, video: false, bytes: 4 }));
     }
 
     #[tokio::test]

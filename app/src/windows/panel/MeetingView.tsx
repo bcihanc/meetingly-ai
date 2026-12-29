@@ -1,29 +1,42 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowLeft, Check, Copy } from "lucide-react"
-import type { MeetingView as Meeting, PracticeFeedback } from "@shared/types"
+import type { MeetingLine, MeetingView as Meeting, PracticeFeedback } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
 import { useEvent, useSettings } from "@/lib/hooks"
-import { meetingDuration, reportSections, reportText, speakerText, transcriptText } from "@/lib/meetings"
+import { meetingDuration, reportSections, reportText, transcriptText } from "@/lib/meetings"
+import { playedLine, soundOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
+import { DeleteButton, DeleteChoices, useDeleting } from "./DeleteMeeting"
+import { Player, usePlayer } from "./Player"
+import { Transcript } from "./Transcript"
+
+/** Where a meeting is opened: at a line (`lineOf` in lib/player.ts finds that of a segment), and played from there. */
+export interface Place {
+  line: number | null
+  play?: boolean
+}
 
 /**
- * One stored meeting: its report, then its transcript, and a question field about it. It opens at transcript line
- * `line`, or at the top. An answer about this meeting takes the place of the report and the transcript. A practice has
- * its feedback in the report's place; `notice` says why it ended early.
+ * One stored meeting: its report, then its transcript, and a question field about it. It opens at `place`, or at the
+ * top. An answer about this meeting takes the place of the report and the transcript. A practice has its feedback in
+ * the report's place; `notice` says why it ended early.
  */
-export function MeetingView({ id, line, notice, asking, onBack }: {
+export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   id: string
-  line: number | null
+  place: Place
   notice?: string | null
   asking: Asking
   onBack: () => void
+  /** `stays` is a line for the user when something of it stays. */
+  onDeleted: (stays: string | null) => void
 }) {
-  // `fromAnswer`: a citation led to the line, so Back goes to the answer and not to the list.
-  const [at, setAt] = useState({ line, fromAnswer: false })
+  // `fromAnswer`: a citation led to the line, so Back goes to the answer and not to the list. Every new object scrolls
+  // there again, also to the same line.
+  const [at, setAt] = useState<Place & { fromAnswer: boolean }>({ ...place, fromAnswer: false })
   const [settings] = useSettings()
   // undefined while loading, null when there is no such meeting.
   const [meeting, setMeeting] = useState<Meeting | null | undefined>(undefined)
@@ -47,21 +60,55 @@ export function MeetingView({ id, line, notice, asking, onBack }: {
   }, [id, changes])
 
   const box = useRef<HTMLDivElement>(null)
+  // Whether the line that is heard is kept in view, and where the last scroll of our own ended.
+  const follows = useRef(false)
+  const scrolledTo = useRef(0)
+  /** Scrolls to a line, when it is out of sight or `always`. False when there is nothing to scroll yet. */
+  const bring = (line: number, always: boolean) => {
+    const el = box.current
+    const target = el?.querySelector(`[data-line="${line}"]`)
+    if (!el || !target || !el.clientHeight) return false
+    const [frame, row] = [el.getBoundingClientRect(), target.getBoundingClientRect()]
+    if (always || row.top < frame.top || row.bottom > frame.bottom) el.scrollTop += row.top - frame.top - el.clientHeight / 3
+    scrolledTo.current = el.scrollTop
+    return true
+  }
+
+  const sound = meeting ? soundOf(meeting) : null
+  const player = usePlayer(sound)
+  const heard = meeting && (player.playing || player.time > 0) ? playedLine(meeting.lines, player.time) : null
+  const follow = (seconds: number) => {
+    follows.current = true
+    scrolledTo.current = box.current?.scrollTop ?? 0
+    const line = playedLine(meeting?.lines ?? [], seconds)
+    if (line !== null) bring(line, false)
+  }
+  useEffect(() => {
+    if (heard !== null && follows.current) bring(heard, false)
+  }, [heard])
+  const playFrom = ({ from }: MeetingLine) => {
+    if (from === null) return
+    follow(from / 1000)
+    player.playFrom(from / 1000)
+  }
+
   const loaded = Boolean(meeting)
   useEffect(() => {
     const el = box.current
-    if (!el || at.line === null) return
+    const line = at.line
+    if (!el || line === null) return
     // Once, as soon as the view has a height: the tab may still be hidden when the data arrives.
     const observer = new ResizeObserver(() => {
-      const target = el.querySelector(`[data-line="${at.line}"]`)
-      if (!target || !el.clientHeight) return
-      el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientHeight / 3
+      if (!bring(line, true)) return
       observer.disconnect()
+      const opened = meeting?.lines.find((l) => l.n === line)
+      if (at.play && sound && opened) playFrom(opened)
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [loaded, at.line])
+  }, [loaded, at])
 
+  const deleting = useDeleting(meeting, asking.shows(id) || asking.shows(""), onDeleted)
   const conversation = asking.shows(id)
   // An opened line is read first, also when there is an answer.
   const answering = conversation && at.line === null
@@ -79,17 +126,27 @@ export function MeetingView({ id, line, notice, asking, onBack }: {
           <div className="min-w-0 flex-1 pt-0.5">
             <h2 className="selectable truncate text-[12.5px] font-semibold text-white" title={meeting.title}>{meeting.title || t("Untitled meeting")}</h2>
             <p className="text-[10.5px] text-white/40">{formatDate(meeting.startTime)} · {meetingDuration(meeting.duration)}</p>
+            {sound && <Player player={player} onMove={follow} />}
             <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
               {(meeting.summary || meeting.feedback) && <CopyButton label={meeting.feedback ? t("Copy feedback") : t("Copy report")} text={() => reportText(meeting)} />}
               {meeting.lines.length > 0 && <CopyButton label={t("Copy transcript")} text={() => transcriptText(meeting)} />}
+              <DeleteButton deleting={deleting} />
             </div>
+            {!answering && <DeleteChoices deleting={deleting} />}
           </div>
         )}
       </div>
       {loadError && <p className="px-2.5 py-1 text-[11px] text-rose-300">{loadError}</p>}
       {meeting === null && <p className="px-4 py-6 text-center text-[11.5px] text-white/45">{t("This meeting is no longer there.")}</p>}
       {meeting && (
-        <div ref={box} className={cn("scroll selectable min-h-0 flex-1 space-y-3 px-2.5 py-2 text-[12.5px] leading-relaxed", answering && "hidden")}>
+        <div
+          ref={box}
+          // A scroll that is not our own is the user's, who wants to read somewhere else.
+          onScroll={(e) => {
+            if (Math.abs(e.currentTarget.scrollTop - scrolledTo.current) > 1) follows.current = false
+          }}
+          className={cn("scroll selectable min-h-0 flex-1 space-y-3 px-2.5 py-2 text-[12.5px] leading-relaxed", answering && "hidden")}
+        >
           {/* A reason that the meeting keeps is shown with the report, not twice. */}
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
@@ -97,14 +154,7 @@ export function MeetingView({ id, line, notice, asking, onBack }: {
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
-              {meeting.lines.map((l, i) => (
-                <div key={l.n} data-line={l.n} className={cn("rounded px-1 py-0.5", l.n === at.line && "bg-amber-300/15 ring-1 ring-inset ring-amber-300/40")}>
-                  {l.label && l.label !== meeting.lines[i - 1]?.label && (
-                    <span className={cn("mt-1 block text-[10.5px] font-medium", l.label === "You" ? "text-sky-300/70" : "text-white/40")}>{speakerText(l.label)}</span>
-                  )}
-                  <p className="break-words text-white/80">{l.text}</p>
-                </div>
-              ))}
+              <Transcript lines={meeting.lines} opened={at.line} heard={heard} length={sound && !player.listening ? player.length : undefined} onPlay={playFrom} />
             </section>
           )}
         </div>
