@@ -16,7 +16,7 @@ Measured on 2026-12-29 with an open-weights model with 35 billion parameters, on
 | Tasks found | | 70 of 75 | 73 of 75 |
 | Tasks with the right owner | | 62 of 75 | 70 of 75 |
 | Places that lead to the right lines | | 110 of 112 | 115 of 115 |
-| How far into the meeting the key points on the page reach, half of the reports | | 44% | 78% |
+| How far into the meeting the key points on the page reach (median) | | 44% | 78% |
 | **Report on a chat** in which nothing is decided: "decisions", "tasks" | 6 calls, 3 times | 54, 67 | 33, 41 |
 | Texts that call somebody "You" or "Them" in a sentence | | 13 | 0 |
 | **Private report**, server really at 8192 tokens, model thinks: tasks found | 3 meetings, twice | **13 of 50** | **46 of 50** |
@@ -34,7 +34,7 @@ Every report, mail and practice could be read by the app. No report had a questi
 
 ## Time
 
-Half of the requests, and the longest one:
+The median and the longest request:
 
 | | As the server does it | `low` | `off` |
 |---|---|---|---|
@@ -87,6 +87,7 @@ A server cuts the reply off when the context is used up. The app does not look a
 - **It still finds decisions in a chat**: plans for a holiday, or that the talk moved on to the next subject.
 - **It answers "Cuma bitiyor, tamam mı?"** as if a promise was asked for, every time. Somebody at the table would perhaps say "tamam" as well.
 - **It makes a task of a remark**, such as that somebody's nephew may apply for a job, in every report on that meeting.
+- **A long answer about a meeting can hold a wrong detail.** "Ayın sekizi", said on December 22, became "8 Aralık" in 3 of 36 answers before, and after in 1 and in one report of nine. Once Ayşe was away instead of Selin. The count by words does not see that.
 - **It asks two questions in one** in a practice, 7 of 18 times.
 - **It promises things in the user's name** in automatic answers ("Evet, demoyu bu hafta yapabiliriz"). The request asks for a confident reply.
 - **A decision to leave something open** stands under the decisions, about one in each report.
@@ -111,7 +112,7 @@ A server cuts the reply off when the context is used up. The app does not look a
 
 - **Three made-up meetings** in `app/scripts/turkish-model`: a customer's pilot (17 minutes), a release with a speaker whom nobody knows (17), an office move and its budget with two of them (23). They have mistakes of speech recognition on purpose. At the end of each file stands what was decided, who took on what, and what must not be claimed.
 - **Six recorded calls** of a public Turkish data set, all of them chats. They are not in the repository.
-- `score.py` counts by words, such as "bursa" or "%90/yüzde doksan", and prints everything that it cannot match. All mails and answers, two whole reports of each kind and every unmatched decision and task were read by one person. That person also wrote the meetings.
+- `score.py` counts by words, such as "bursa" or "%90/yüzde doksan", and prints everything that it cannot match. One person has read all mails and all answers about meetings, two whole reports, and every decision and task on the made-up meetings that the count could not match. That person also wrote the meetings.
 - "Really at 8192" means that the server was told to stop when request and reply together had so many tokens. Without that it goes on, and the app looks better than it is.
 - The numbers vary: with small changes of the request the simulator gave 63, 63, 64 and 65 of 69. A difference of two or three proves nothing.
 - Nothing was heard or spoken. How a transcript of real sound changes the picture is not measured.
