@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptEvent {
     pub text: String,
@@ -15,6 +15,12 @@ pub struct TranscriptEvent {
     pub speaker: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// Where a finished sentence begins and ends, in ms of sound. The engine counts from the first sound that it was
+    /// given, and the session hands the event on with the times of its own clock. None when the engine does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<f64>,
 }
 
 pub enum SocketEvent {
@@ -45,8 +51,9 @@ pub trait TranscriptionSocket: Send + Sync {
     }
     /// Hands on at once anything finished but still being worked on (on-device: utterances in their second pass).
     fn flush(&self) {}
-    /// Hands on the words of each side's unfinished sentence as final text, and forgets them. Only right before `close`,
-    /// after `flush`: what the engine still says about these words is ignored.
+    /// Hands on the words of each side's unfinished sentence as final text, which ends where the sound that the engine was
+    /// given does, and forgets them. Only right before `close`, after `flush`: what the engine still says about these
+    /// words is ignored.
     fn hand_on_live(&self) {}
     fn close(&self);
 }

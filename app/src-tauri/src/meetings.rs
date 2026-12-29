@@ -19,6 +19,12 @@ pub struct Segment {
     pub speaker: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// Where it begins and ends in the sound of its session, in ms. Pauses are not in that sound. None when the engine
+    /// did not tell, and in meetings from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<f64>,
 }
 
 /// What a practice was about, in the user's words. Its feedback can be written again from this and the transcript.
@@ -261,6 +267,28 @@ mod tests {
         let written: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(written[0]["kind"], "practice");
         assert!(written[1].get("kind").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_meeting_from_before_the_times_in_its_sound_is_written_back_unchanged() {
+        let dir = folder("times");
+        let file = dir.join("meetings.json");
+        let line = |text: &str, channel: &str| serde_json::json!({ "text": text, "timestamp": 1.5, "confidence": 1.0, "speaker": null, "channel": channel });
+        let old = serde_json::json!([{
+            "id": "m", "title": "Launch", "startTime": 1.0, "endTime": 9.0, "duration": 8.0, "transcript": [line("Hello", "them"), line("Hi", "you")],
+            "fullTranscriptText": "Them: Hello\nYou: Hi", "language": "en", "status": "completed", "createdAt": 9.0, "updatedAt": 9.0
+        }]);
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let store = MeetingStore::new(file.clone());
+        store.update("m", true, |m| assert_eq!((m.transcript[0].from, m.transcript[1].to), (None, None)));
+        assert_eq!(records(&file), *old.as_array().unwrap());
+
+        // A new line keeps its place.
+        store.update("m", true, |m| m.transcript.push(Segment { text: "Bye".into(), from: Some(2000.0), to: Some(3500.0), ..Default::default() }));
+        let new = records(&file)[0]["transcript"][2].clone();
+        assert_eq!((new["from"].as_f64(), new["to"].as_f64()), (Some(2000.0), Some(3500.0)));
+        assert_eq!(MeetingStore::new(file).get("m"), store.get("m"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

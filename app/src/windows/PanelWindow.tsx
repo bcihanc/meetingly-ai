@@ -25,7 +25,7 @@ import {
 import { t } from "@shared/i18n"
 import { api, shortcutLabel } from "@/lib/api"
 import { useAudioCapture, useLiveTranscript, type Interim, type TranscriptLine } from "@/lib/capture"
-import { useEvent, useNotices, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
+import { useEvent, useFeatures, useNotices, useSessionState, useSettings, useSuggestions } from "@/lib/hooks"
 import { listAudioInputs, type AudioInputDevice, type AudioLevels } from "@/lib/audio"
 import { languageNames, percent } from "@/lib/format"
 import { speakerText, startsNewSession } from "@/lib/meetings"
@@ -621,6 +621,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
   onShortcuts: (open: boolean) => void
 }) {
   const languages = useMemo(() => languageNames(settings.uiLocale), [settings.uiLocale])
+  const features = useFeatures()
   const shortcuts = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (shortcutsOpen) shortcuts.current?.scrollIntoView({ block: "start" })
@@ -649,6 +650,11 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
         {settings.audioSource !== "system" && (
           <SettingRow label={t("Microphone")}>
             <MicPicker value={settings.audioDeviceId} onChange={(id) => void update({ audioDeviceId: id })} className={PICK} />
+          </SettingRow>
+        )}
+        {settings.audioSource === "both" && features.includes("echo") && (
+          <SettingRow label={t("Remove the other side’s voice from my microphone")} hint={t("For calls without headphones.")}>
+            <Toggle checked={settings.removeEcho} onChange={(on) => void update({ removeEcho: on })} label={t("Remove the other side’s voice from my microphone")} />
           </SettingRow>
         )}
         <SettingRow label={t("Auto-answer")} hint={t("Answers questions heard in the meeting by itself.")}>

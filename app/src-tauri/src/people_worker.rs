@@ -12,6 +12,7 @@
 //!
 //! A voice print is sensitive personal data. It goes through the pipe to the app, and never into a log line or a file.
 
+use crate::asr::history::SAMPLES_PER_MS;
 use crate::asr::read_frame;
 use crate::asr_model::{Download, SetModel};
 use crate::local_asr::Worker;
@@ -31,7 +32,6 @@ type Frame = (u8, Vec<u8>);
 const FRAME_START: u8 = 7;
 const FRAME_LISTEN: u8 = 8;
 
-const SAMPLES_PER_MS: usize = 16;
 /// The model looks at 10 s at once. In a shorter sound that is filled up with silence it recognises nobody, so the sound
 /// is repeated instead (docs/turkish-speakers.md).
 const SHORTEST: usize = 10_000 * SAMPLES_PER_MS;

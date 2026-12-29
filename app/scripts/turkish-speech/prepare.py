@@ -105,8 +105,8 @@ def delay(sound: np.ndarray, rows: list[dict]) -> float:
     return -max((np.corrcoef(active[max(0, k) : n + min(0, k)], said[max(0, -k) : n - max(0, k)])[0, 1], k) for k in range(-30, 31))[1] / 10
 
 
-def cut_call(sound: np.ndarray, rows: list[dict]) -> list[tuple[str, np.ndarray]]:
-    """One side of a call, from pause to pause: clips of 5 to 28 s with at least 7 words."""
+def cut_times(sound: np.ndarray, rows: list[dict]) -> list[tuple[str, int, int]]:
+    """Where to cut one side of a call, from pause to pause: clips of 5 to 28 s with at least 7 words, in samples."""
     behind = delay(sound, rows)
     n = len(sound) // FRAME
     db = 20 * np.log10(loudness(sound, FRAME) + 1e-6)
@@ -134,9 +134,13 @@ def cut_call(sound: np.ndarray, rows: list[dict]) -> list[tuple[str, np.ndarray]
         a = pause(lines[i - 1][1] - 0.3, lines[i][0] + 0.5) if i else None
         b = pause(lines[j][1] - 0.5, (lines[j + 1][0] if j + 1 < len(lines) else lines[j][1] + 2) + 0.3)
         if a and b and 5 <= b - a <= 28 and len(text.split()) >= 7:
-            clips.append((dotted(text), sound[int(a * RATE) : int(b * RATE)]))
+            clips.append((dotted(text), int(a * RATE), int(b * RATE)))
         i = j + 1
     return clips
+
+
+def cut_call(sound: np.ndarray, rows: list[dict]) -> list[tuple[str, np.ndarray]]:
+    return [(text, sound[a:b]) for text, a, b in cut_times(sound, rows)]
 
 
 def main(root: str) -> None:

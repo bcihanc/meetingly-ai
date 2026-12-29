@@ -1,7 +1,7 @@
 ---
 title: Turkish speech recognition, measured
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Turkish speech recognition, measured
@@ -322,7 +322,7 @@ Limits:
 - One computer. Windows, Linux and Macs without an Apple chip were not measured.
 - Loud voices behind the speaker make a sentence end late, see [Voices in the background](#voices-in-the-background).
 - A soft word right before or behind a sentence, which the gate misses and only the live model hears, is in the live text but not in the sound of the sentence. The better text then drops it.
-- Without headphones the other side comes out of the loudspeakers and into the microphone, and is written a second time as "you". That was so before, but the gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. It was not measured with real loudspeakers.
+- Without headphones the other side comes out of the loudspeakers and into the microphone. The gate hears softer speech than the live model: 50 dB below normal it brought 124 instead of 72 words. The app takes that sound out before the engine hears it, see [echo.md](echo.md).
 
 ## Sources
 

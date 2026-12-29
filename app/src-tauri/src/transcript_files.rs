@@ -427,7 +427,7 @@ mod tests {
         let count = |d: &Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
         let meeting = Arc::new(Mutex::new(Meeting {
             title: "Weekly sync".into(),
-            transcript: vec![crate::meetings::Segment { text: "hi".into(), timestamp: 0.0, confidence: 1.0, speaker: None, channel: None }],
+            transcript: vec![crate::meetings::Segment { text: "hi".into(), confidence: 1.0, ..Default::default() }],
             ..Default::default()
         }));
         let autosave = TranscriptAutosave::new(dir.clone(), private_dir.clone());
@@ -461,7 +461,7 @@ mod tests {
         let count = |d: &Path| std::fs::read_dir(d).map(|r| r.count()).unwrap_or(0);
         let meeting = Arc::new(Mutex::new(Meeting {
             title: "Weekly sync".into(),
-            transcript: vec![crate::meetings::Segment { text: "hi".into(), timestamp: 0.0, confidence: 1.0, speaker: None, channel: None }],
+            transcript: vec![crate::meetings::Segment { text: "hi".into(), confidence: 1.0, ..Default::default() }],
             ..Default::default()
         }));
         let autosave = TranscriptAutosave::new(dir.clone(), private_dir.clone());

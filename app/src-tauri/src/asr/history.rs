@@ -2,6 +2,10 @@
 //! channel's recent audio so a finished utterance can be transcribed again by a more accurate model.
 
 pub const SAMPLE_RATE: usize = 16_000;
+pub const SAMPLES_PER_MS: usize = SAMPLE_RATE / 1000;
+
+/// The first words of an utterance were said at most this long before the live model wrote them.
+pub const BEFORE_WORDS_MS: usize = 2000;
 
 /// The last `capacity` samples of one channel (float, mono, 16 kHz), with a running count of all samples seen.
 pub struct AudioHistory {
@@ -45,13 +49,13 @@ impl AudioHistory {
     }
 }
 
-/// The samples of an utterance that just ended at `end`. The window opens 2 s before the first words appeared, but
-/// never earlier than shortly (200 ms) before the previous utterance ended, and is at most 29.5 s long. When the live
-/// model had no words yet, they can only be in the last moment: then it is the last 10 s before the silence that the end
-/// adds, because a second model invents text over a long stretch of noise.
+/// The samples of an utterance that just ended at `end`. The window opens BEFORE_WORDS_MS before the first words
+/// appeared, but never earlier than shortly (200 ms) before the previous utterance ended, and is at most 29.5 s long.
+/// When the live model had no words yet, they can only be in the last moment: then it is the last 10 s before the
+/// silence that the end adds, because a second model invents text over a long stretch of noise.
 pub fn utterance_window(end: usize, prev_end: usize, first_text: Option<usize>) -> (usize, usize) {
     let ms = |n: usize| (n * SAMPLE_RATE / 1000) as i64;
-    let words = first_text.map_or(end as i64 - ms(10_000) - ms(1600), |first| first as i64 - ms(2000));
+    let words = first_text.map_or(end as i64 - ms(10_000) - ms(1600), |first| first as i64 - ms(BEFORE_WORDS_MS));
     let start = words.max(prev_end as i64 - ms(200)).max(end as i64 - ms(29_500)).max(0);
     ((start as usize).min(end), end)
 }

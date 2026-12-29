@@ -9,6 +9,11 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub(crate) fn read_wav_mono16(path: &str) -> Result<Vec<i16>, String> {
+    read_wav16(path, 1)
+}
+
+/// The samples of a WAV file with 16 kHz and 16 bits. With two channels they take turns.
+pub(crate) fn read_wav16(path: &str, wanted: u16) -> Result<Vec<i16>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("not a WAV file".into());
@@ -24,14 +29,36 @@ pub(crate) fn read_wav_mono16(path: &str) -> Result<Vec<i16>, String> {
             rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
             bits = u16::from_le_bytes([body[14], body[15]]);
         } else if id == b"data" {
-            if channels != 1 || rate != 16_000 || bits != 16 {
-                return Err(format!("need 16 kHz mono 16-bit, got {rate} Hz {channels} ch {bits} bit"));
+            if channels != wanted || rate != 16_000 || bits != 16 {
+                return Err(format!("need 16 kHz {wanted} ch 16 bit, got {rate} Hz {channels} ch {bits} bit"));
             }
             return Ok(body.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect());
         }
         at += 8 + size + (size & 1);
     }
     Err("no data chunk".into())
+}
+
+pub(crate) fn write_wav_mono16(path: &str, samples: &[i16]) -> Result<(), String> {
+    let size = samples.len() as u32 * 2;
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    bytes.extend(b"RIFF");
+    bytes.extend((36 + size).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    for field in [1u16, 1] {
+        bytes.extend(field.to_le_bytes()); // PCM, one channel
+    }
+    for field in [16_000u32, 32_000] {
+        bytes.extend(field.to_le_bytes()); // samples and bytes per second
+    }
+    for field in [2u16, 16] {
+        bytes.extend(field.to_le_bytes()); // bytes and bits per sample
+    }
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

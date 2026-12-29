@@ -4,7 +4,8 @@
 //! "microphone": the default or chosen input device. "system": what the user hears (WASAPI loopback on Windows,
 //! a CoreAudio tap on macOS 14.6+, see system_tap.rs, nothing on Linux). "both": one per channel. On Linux the other side
 //! is heard through a "Monitor of …" device that is chosen as the microphone.
-//! Not carried over from the browser: echo cancellation, noise suppression and automatic gain on the microphone.
+//! What the microphone hears of the other side is taken out while both are captured (echo.rs). Not carried over from the
+//! browser: noise suppression and automatic gain on the microphone.
 //!
 //! Devices come and go in the middle of a meeting. One thread owns the streams: it opens a side again when its device
 //! is gone or another one is the right one now, and says so while a side is missing. Another thread mixes what comes
@@ -14,6 +15,7 @@
 //! devices are looked at every second. The tap of a Mac hears every output, but a new output can bring another rate. On
 //! Linux "default" is a device of the sound server, which follows by itself.
 
+use crate::echo::EchoRemover;
 use crate::i18n::t;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
@@ -30,6 +32,8 @@ const CHUNK_FRAMES: usize = 1600;
 const LEVEL_EVERY: Duration = Duration::from_millis(120);
 /// A captured side that falls this far behind the other is padded with silence instead of holding the chunk.
 const MAX_LAG_FRAMES: usize = 4 * CHUNK_FRAMES;
+/// A microphone that would run ahead of the other side is held back by this much more than it has to be.
+const HOLD_FRAMES: usize = CHUNK_FRAMES;
 /// When neither side delivers anything for this long, silence takes its place.
 const MAX_LAG: Duration = Duration::from_millis(400);
 /// The mixing thread looks for new sound this often, so it needs little longer to hand on its last.
@@ -704,20 +708,27 @@ struct Mixer {
     waiting: [Vec<f32>; 2],
     /// When something came in last, or silence took its place.
     fed: Instant,
+    /// Takes the other side out of the microphone, while both are captured and the user wants it.
+    echo: Option<EchoRemover>,
 }
 
 impl Mixer {
     fn new(tracks: [Option<Track>; 2]) -> Mixer {
-        Mixer { tracks, waiting: Default::default(), fed: Instant::now() }
+        Mixer { tracks, waiting: Default::default(), fed: Instant::now(), echo: None }
     }
 
     fn collect(&mut self) {
         let mut came = false;
-        for (track, waiting) in self.tracks.iter_mut().zip(&mut self.waiting) {
+        let before = self.waiting[Side::Microphone as usize].len();
+        // The microphone last: what it hears of the other side must not be here before the other side itself.
+        for (track, waiting) in self.tracks.iter_mut().zip(&mut self.waiting).rev() {
             let Some(track) = track else { continue };
             let raw = std::mem::take(&mut track.inbox.lock().unwrap().samples);
             came |= !raw.is_empty();
             track.resampler.process(&raw, waiting);
+        }
+        if self.echo.is_some() {
+            self.hold_microphone_back(before);
         }
         // Time goes on when no device delivers anything: the sentence before ends then, and the next one comes later.
         let still = self.fed.elapsed();
@@ -732,10 +743,32 @@ impl Mixer {
         }
     }
 
-    /// What the device before has delivered stays.
+    /// An echo is found only behind its sound, and up to half a second behind it. A microphone that begins later than the
+    /// other side, or loses some sound on the way, brings the echo too early from then on. So silence takes the place of
+    /// what is missing, in front of what has just come, and of a little more, because each device brings its sound in
+    /// pieces and has a clock of its own.
+    fn hold_microphone_back(&mut self, before: usize) {
+        let [mic, sys] = &mut self.waiting;
+        if mic.len() > before && mic.len() < sys.len() {
+            let missing = sys.len() - mic.len() + HOLD_FRAMES;
+            mic.splice(before..before, std::iter::repeat_n(0.0, missing));
+        }
+    }
+
+    /// What the device before has delivered stays. Another device is heard on another way, which has to be learnt anew.
     fn change(&mut self, (side, track): Change) {
         self.collect();
         self.tracks[side as usize] = track;
+        self.echo = None;
+    }
+
+    /// Whether the other side is taken out of the microphone from now on. With one side there is nothing to take out.
+    fn remove_echo(&mut self, wanted: bool) {
+        if !wanted || self.tracks.iter().any(Option::is_none) {
+            self.echo = None;
+        } else if self.echo.is_none() {
+            self.echo = Some(EchoRemover::new());
+        }
     }
 
     /// 100 ms of each side, once there is enough.
@@ -756,7 +789,11 @@ impl Mixer {
             part
         };
         let [mic, sys] = &mut self.waiting;
-        Some((take(mic), take(sys)))
+        let (mut mic, sys) = (take(mic), take(sys));
+        if let Some(echo) = &mut self.echo {
+            echo.clean(&mut mic, &sys);
+        }
+        Some((mic, sys))
     }
 }
 
@@ -772,6 +809,8 @@ pub struct Listeners {
     pub on_hears: Arc<dyn Fn(bool) + Send + Sync>,
     /// What the user should know about the sound. None when all is well again, and at the end.
     pub on_notice: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    /// Asked all the time: whether the other side is to be taken out of the microphone (echo.rs).
+    pub removes_echo: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// What was said last: whether the other side is captured, and the notice.
@@ -965,6 +1004,7 @@ fn mix(mut mixer: Mixer, stop: &AtomicBool, hand_on: &mpsc::Receiver<oneshot::Se
         for change in changes.try_iter() {
             mixer.change(change);
         }
+        mixer.remove_echo((to.removes_echo)());
         hand_on_rest(&mut mixer);
         mixer.collect();
         while let Some(chunk) = mixer.next_chunk() {
@@ -1071,6 +1111,7 @@ fn start_on<D: Devices>(source: &str, heard: Heard, listeners: Listeners, pace: 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::echo::tests::{decibels, speech, through_a_room};
     use crate::session::tests::until;
     use std::collections::HashMap;
 
@@ -1314,6 +1355,7 @@ pub(crate) mod tests {
             on_levels: Arc::new(|_, _| {}),
             on_hears: Arc::new(move |hears| e.lock().unwrap().push(hears)),
             on_notice: Arc::new(move |notice| n.lock().unwrap().push(notice)),
+            removes_echo: Arc::new(|| false),
         };
         let capture = start_on(source, heard_before, listeners, pace, on)?;
         Ok(Try { devices, capture: Some(capture), heard, hears, notices })
@@ -1876,6 +1918,127 @@ pub(crate) mod tests {
         assert_eq!(t.notices.lock().unwrap().len(), said, "it is silent now");
     }
 
+    #[test]
+    fn the_switch_works_in_the_middle_of_a_capture() {
+        const SECOND: usize = 16_000;
+        let other = speech(24, 1);
+        let echo = through_a_room(&other, 60);
+        let (mic, sys) = (track(), track());
+        let devices = [(mic.inbox.clone(), echo.clone()), (sys.inbox.clone(), other)];
+        let (heard, stop, second) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)), Mutex::new(0));
+        let (h, stops) = (heard.clone(), stop.clone());
+        // Every time the mixer asks, the devices bring one more second. The user wants it from 8 to 16 s.
+        let wanted = move || {
+            let mut second = second.lock().unwrap();
+            for (inbox, sound) in &devices {
+                inbox.lock().unwrap().samples.extend(&sound[*second * SECOND..(*second + 1) * SECOND]);
+            }
+            *second += 1;
+            stops.store(*second == 24, Ordering::SeqCst);
+            (9..=16).contains(&*second)
+        };
+        let to = Listeners {
+            on_chunk: Arc::new(move |pcm| h.lock().unwrap().extend(pcm.chunks_exact(4).map(|f| f32::from(i16::from_le_bytes([f[0], f[1]])) / 32_767.0))),
+            on_levels: Arc::new(|_, _| {}),
+            on_hears: Arc::new(|_| {}),
+            on_notice: Arc::new(|_| {}),
+            removes_echo: Arc::new(wanted),
+        };
+        let ((_hand_on, asked), (_changes, changed)) = (mpsc::channel(), mpsc::channel());
+        mix(Mixer::new([Some(mic), Some(sys)]), &stop, &asked, &changed, &to);
+        let left = |from: usize, to: usize| decibels(&heard.lock().unwrap()[from * SECOND..to * SECOND], &echo[from * SECOND..to * SECOND]);
+        assert!(left(0, 8).abs() < 0.1 && left(17, 23).abs() < 0.1, "as it came: {} and {} dB", left(0, 8), left(17, 23));
+        assert!(left(12, 15) < -25.0, "{} dB", left(12, 15));
+    }
+
+    /// Puts this into the inboxes piece by piece, as devices do, and returns all chunks of the microphone.
+    fn play(m: &mut Mixer, microphone: &[f32], other: &[f32]) -> Vec<f32> {
+        let mut out = vec![];
+        for (you, them) in microphone.chunks(640).zip(other.chunks(640)) {
+            for (track, sound) in m.tracks.iter().zip([you, them]) {
+                if let Some(track) = track {
+                    track.inbox.lock().unwrap().samples.extend(sound);
+                }
+            }
+            m.collect();
+            while let Some((you, _)) = m.next_chunk() {
+                out.extend(you);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_side_that_is_opened_again_starts_a_new_remover() {
+        let other = speech(16, 1);
+        let echo = through_a_room(&other, 60);
+        let (first, second) = (0..128_000, 128_000..256_000);
+        let anew = |side: Option<Side>| {
+            let mut m = Mixer::new([Some(track()), Some(track())]);
+            m.remove_echo(true);
+            play(&mut m, &echo[first.clone()], &other[first.clone()]);
+            if let Some(side) = side {
+                m.change((side, Some(track())));
+                m.waiting = Default::default();
+                m.tracks = [Some(track()), Some(track())];
+                m.remove_echo(true);
+            }
+            play(&mut m, &echo[second.clone()], &other[second.clone()])
+        };
+        let mut fresh = Mixer::new([Some(track()), Some(track())]);
+        fresh.remove_echo(true);
+        let fresh = play(&mut fresh, &echo[second.clone()], &other[second.clone()]);
+        // The way from the loudspeaker to the microphone is another one now.
+        for side in [Side::Microphone, Side::System] {
+            let heard = anew(Some(side));
+            assert!(heard[1600..16_000] == fresh[1600..16_000], "{side:?}");
+        }
+        assert!(anew(None)[1600..16_000] != fresh[1600..16_000], "the old one knew the way");
+    }
+
+    #[test]
+    fn with_one_side_there_is_no_remover() {
+        let you = speech(4, 2);
+        for tracks in [[Some(track()), None], [Some(track()), Some(track())]] {
+            let both = tracks[1].is_some();
+            let mut m = Mixer::new(tracks);
+            m.remove_echo(true);
+            assert_eq!(m.echo.is_some(), both);
+            if both {
+                m.change((Side::System, None)); // the headphones are gone
+                m.remove_echo(true);
+            }
+            let heard = play(&mut m, &you, &you);
+            assert!(heard[..] == you[..heard.len()], "as it came");
+        }
+    }
+
+    #[test]
+    fn an_echo_that_comes_before_its_sound_is_found_all_the_same() {
+        let other = speech(20, 1);
+        let echo = through_a_room(&other, 30);
+        // The microphone was opened after the other side, or it stopped for a moment and lost what was said then. All that
+        // it brings stands 60 ms and more before the same moment of the other side.
+        for (lost, name) in [(0..1440, "opened late"), (80_000..96_000, "stalled")] {
+            let mut m = Mixer::new([Some(track()), Some(track())]);
+            m.remove_echo(true);
+            let mut out = vec![];
+            for at in (0..other.len()).step_by(160) {
+                let [you, them] = [0, 1].map(|side| m.tracks[side].as_ref().unwrap().inbox.clone());
+                if !lost.contains(&at) {
+                    you.lock().unwrap().samples.extend(&echo[at..at + 160]);
+                }
+                them.lock().unwrap().samples.extend(&other[at..at + 160]);
+                if at % 640 == 0 {
+                    m.collect();
+                    out.extend(std::iter::from_fn(|| m.next_chunk()).flat_map(|(you, _)| you));
+                }
+            }
+            let left = decibels(&out[12 * 16_000..], &echo[12 * 16_000..]);
+            assert!(left < -25.0, "{name}: {left} dB");
+        }
+    }
+
     /// A capture whose devices do not change: the test puts the microphone's sound into the inbox. The other side stays
     /// empty.
     fn capture(on_chunk: OnChunk) -> (AudioCapture, Arc<Mutex<Inbox>>) {
@@ -1884,7 +2047,7 @@ pub(crate) mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (hand_on, asked) = mpsc::channel();
         let stops = stop.clone();
-        let to = Listeners { on_chunk, on_levels: Arc::new(|_, _| {}), on_hears: Arc::new(|_| {}), on_notice: Arc::new(|_| {}) };
+        let to = Listeners { on_chunk, on_levels: Arc::new(|_, _| {}), on_hears: Arc::new(|_| {}), on_notice: Arc::new(|_| {}), removes_echo: Arc::new(|| false) };
         let (_, changes) = mpsc::channel();
         std::thread::spawn(move || mix(Mixer::new([Some(mic), Some(sys)]), &stops, &asked, &changes, &to));
         (AudioCapture { stop, hand_on, reports: Arc::new(Reports(Mutex::new(None))), goes_on: Mutex::new(None) }, inbox)

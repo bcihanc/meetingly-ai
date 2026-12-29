@@ -42,7 +42,7 @@ Still valid from before: own key only, Turkish quality is the measure, and the r
 
 ## Where it runs
 
-macOS on Apple chips. macOS 15 for screen recording, 14.6 for the rest, as system audio needs it already. Everywhere else the new controls are hidden and the app behaves as today. My call: this fork runs on the user's Mac, and nothing here was ever run on another system.
+macOS on Apple chips. macOS 15 for screen recording and for telling people apart (its model files need it), 14.6 for the rest, as system audio needs it already. Everywhere else the new controls are hidden and the app behaves as today. My call: this fork runs on the user's Mac, and nothing here was ever run on another system.
 
 ## Measured before this design
 
@@ -92,7 +92,7 @@ Without headphones the microphone hears the other side, and their words are writ
 
 - The pipeline of pyannote community-1 through `speakrs` 0.8.1 with Core ML (code Apache-2.0, models CC-BY-4.0, named in the licences of the app). It reads the right channel only, in a process of its own (`--people-worker`), because a native crash must not take the app along, as with the speech worker.
 - The models (under 300 MB) are downloaded with the app's own downloader, from a fixed revision with checksums. Without them, or when the worker fails, everybody stays "Them".
-- It runs after Finish and before the report, which waits 60 s at most.
+- It runs after Finish and before the report, which waits 5 minutes at most. A page that is opened meanwhile says so.
 - Each sentence of the other side gets the person who speaks longest between its `from` and `to`, if that is at least 60 percent of the speech in it. Otherwise it stays without a person. If the measurement finds two people in more than 5 percent of the app's own sentences, such a sentence is cut where the person changes and both parts are written again by the second model.
 - If the pass takes longer than the report waits, it still ends, and the page offers to write the report again.
 - **Data.** `speaker` of a segment, which exists and is empty today, holds the number. New on a meeting: `people: [{ speaker, name, confirmed, personId? }]`, with one entry for each person, also for a single one.

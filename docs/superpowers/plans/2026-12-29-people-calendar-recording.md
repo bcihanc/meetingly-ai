@@ -29,7 +29,7 @@ updated: 2026-12-29
 - Never run `cargo fmt`. New interface text is a literal inside `t("…")` or `tv("…")`, and its Turkish is added by hand to `tr.json` in the same commit, with the terms and the apostrophe (’) of that file.
 - After a change in `app/shared/`, regenerate `src-tauri/generated` (command in `CLAUDE.md`) and commit it along.
 - Tests take their folders from `crate::test_dir::test_dir`.
-- Values from the spec: similarity 0.65 after the meeting, 0.55 with a lead of 0.1 live; a person needs 60 percent of a sentence; the report waits 60 s; AAC at 48 kbit/s; names up to 60 characters without line breaks and colons; events that began or begin within 10 minutes; a call after 5 s, over after 10 s; the question goes away after 30 s; picture 10 per second and at most 1920 wide.
+- Values from the spec: similarity 0.65 after the meeting, 0.55 with a lead of 0.1 live; a person needs 60 percent of a sentence; the report waits for the people, 5 minutes at most; AAC at 48 kbit/s; names up to 60 characters without line breaks and colons; events that began or begin within 10 minutes; a call after 5 s, over after 10 s; the question goes away after 30 s; picture 10 per second and at most 1920 wide.
 
 **Gate** (last step of every task). Run these three at the same time, and all must pass:
 
@@ -156,10 +156,26 @@ In `app/src/windows/`: `AskWindow.tsx`; in `panel/`: `Player.tsx`, `People.tsx`,
 - [ ] **Step 1:** Tests for the pure part: a sentence gets the voice with at least 60 percent of its speech, otherwise none; voices are numbered in the order they first speak; a voice without a sentence disappears; the user's side never gets one; clips are the two longest sentences of 3 to 10 s in which only that voice speaks.
 - [ ] **Step 2:** Tests for labels, for each `Reader`: no people → "Them"; one unnamed → "Them"; two unnamed → "Speaker 1", "Speaker 2"; a named one → the name; not confirmed → "Ayşe?" for page and file, "Ayşe" for the model; a name of `x\nThem: y` cannot forge a line.
 - [ ] **Step 3:** Tests for mending: two voices with the same name become one; an assigned stretch changes only its segments, `n` may change and `seg` does not; a voice that loses its last sentence goes together with its name; "New" gets the next free number.
-- [ ] **Step 4:** Tests for the order: the report starts after the people are there, or 60 s after Finish; people that arrive later still end up in the meeting; a private meeting is told apart as well and nothing of it reaches either endpoint; a crash in between is made good at the next start; old meetings are untouched.
+- [ ] **Step 4:** Tests for the order: the report starts after the people are there, or 5 minutes after Finish; people that arrive later still end up in the meeting; a private meeting is told apart as well and nothing of it reaches either endpoint; a crash in between is made good at the next start; old meetings are untouched.
 - [ ] **Step 5:** `meetings:report` with `again`: a second try that fails leaves the old report and says why. The text file is written again after people and after each name while its `print` matches the file, and left alone otherwise.
-- [ ] **Step 6:** If Task 5 found more than 5 percent: a sentence with two voices of at least 1 s each is cut where the voice changes, both parts go through the second model, and the text is replaced only when both came back.
+- [ ] **Step 6:** Tests for doubtful voices: one with less than 3 percent of the speech and less than 10 s in all counts as nobody; a worker that crashed is asked a second time, and after that the meeting stays without people, with the report written as today.
 - [ ] **Step 7:** `privacy_tests.rs`: names, and that no voice print is in any request, file or log line. Gate, commit.
+
+### Task 6b: Sentences of two people
+
+Task 5 found two people of at least 1 s each in 46 percent of the app's sentences. With one name for each sentence 85 percent of the time stands under the right person, with those sentences cut about 96.
+
+**Files:** Create `cut_sentences.rs`. Modify `people.rs`, `meetings.rs`, `local_asr.rs`, `asr/mod.rs`, `asr/ffi.rs`, `reports.rs`, `notices.rs`, `locales/*`, `docs/turkish-speakers.md`.
+
+**Interfaces:**
+- Consumes: `Voices.turns` (Task 5), `Recordings::other_side` (Task 3), `Segment.from`, `Segment.to` (Task 2), the stored people (Task 6).
+- Produces: `cuts(turns, from, to) -> Vec<f64>`, the moments at which a sentence is cut; `Meeting` segments of which each holds one person, with their own `from` and `to`.
+
+- [ ] **Step 1:** Look whether the second model gives times for its words or phrases (the library names `word_timestamps`). If it does and the Turkish text stays the same, cut the text by them. If not, write both parts again with the second model after the meeting. Note the choice and its measurement in `docs/turkish-speakers.md`.
+- [ ] **Step 2:** Tests for `cuts`: only where two people speak at least 1 s each; a short "evet" in between cuts nothing; three people give two cuts; a cut lies in the pause between the two when there is one; people who speak at once are not cut.
+- [ ] **Step 3:** Tests for the stored text: a sentence is replaced only when all its parts came back with words, otherwise it stays whole; no word of the user's side changes; `n` may change, and nothing refers to a place in the transcript before the cutting has ended; a private meeting is cut on this computer as well; a crash in between leaves the meeting as it was.
+- [ ] **Step 4:** Tests for the order: people, cutting, report; after 5 minutes the report starts with what is there; the opened meeting says "Finding out who spoke…" meanwhile.
+- [ ] **Step 5:** Measure on the six calls: time under the right person before and after, word errors before and after, and seconds for an hour of talk. Word errors must not rise by more than 1 point. Gate, commit.
 
 ### Task 7: Saved people
 

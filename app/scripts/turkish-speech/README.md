@@ -34,4 +34,16 @@ python3 ../scripts/asr_wer.py dialog.jsonl /tmp/turkish/lists/dialog179.tsv
 - Of a list without speech, every text in `refined` is a mistake.
 - The other settings are in the head of `src/asr_bench.rs`.
 
+## People
+
 `speakers.py` is about who speaks: it makes and scores the calls of `docs/turkish-speakers.md`, where the commands are.
+
+## Echo
+
+`echo.py` measures what the app takes out of the microphone when the user wears no headphones (`docs/echo.md`). It makes its own clips from the same calls, lets the app write them and prints the result:
+
+```bash
+python3 echo.py /tmp/turkish ../../src-tauri/target/release/meetingly <folder with the models>
+```
+
+It writes 1200 clips, which took more than an hour on an M4 Pro that was busy with other work too. A second run goes on where the first one was stopped, list by list. Delete `echo/`, `lists/echo-*` and `results/` in the folder after a change of the app.
