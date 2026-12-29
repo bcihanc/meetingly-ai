@@ -8,7 +8,7 @@ use crate::documents::{DocumentStore, ANSWER_CHARS};
 use crate::events::Events;
 use crate::fit::RESERVED_TOKENS;
 use crate::i18n::t;
-use crate::llm::{ai_ready, describe_relay_error, describe_without_quotes, no_endpoint_message, spoken_language, Chat, LlmError, Message, Task};
+use crate::llm::{ai_ready, describe_relay_error, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
 use crate::meeting_questions::cancelled;
 use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingStore, PracticeAbout, Segment};
 use crate::practice_text::{clean_question, feedback_request, parse_feedback, question_request, stored_meeting, summary_of, turns_of, Material, Turn, MAX_ABOUT_CHARS};
@@ -655,7 +655,7 @@ impl PracticeService {
                 Some(pinned) => Model::private(pinned.ok()?),
                 None => self.main_model(),
             };
-            let language = spoken_language(&self.deps.settings, Some(&self.deps.settings.get().audio_language));
+            let language = crate::shared::language(&self.deps.settings.get().audio_language).said_aloud();
             let background = self.background(&run.about, model.budget);
             let request = question_request(&Material { about: &run.about, background: &background, turns }, n, run.total, &language, model.budget);
             tokio::select! {

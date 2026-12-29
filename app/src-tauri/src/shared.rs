@@ -15,6 +15,8 @@ pub struct Language {
     pub instruction: String,
     #[serde(default)]
     pub aloud: Option<String>,
+    #[serde(default)]
+    pub missing: Option<String>,
 }
 
 impl Language {

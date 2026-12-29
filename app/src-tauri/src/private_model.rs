@@ -2,10 +2,11 @@
 //! address and key, and each job pins them once, so its text can never take the main key's route.
 
 use crate::i18n::t;
-use crate::llm::{chat_over, policy, spoken_language, vision_over, Chat, LlmError, LlmResult, Message, OnChunk, Route, Task};
+use crate::llm::{chat_over, policy, vision_over, Chat, LlmError, LlmResult, Message, OnChunk, Route, Task};
 use crate::own_key::{self, host_of, normalize_base_url, OwnKeyInput, Saved};
 use crate::secret_box::{self, Slot};
 use crate::settings::{Origin, OwnKey, SettingsStore};
+use crate::shared::{language, Language};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -156,8 +157,8 @@ impl Chat for PinnedModel {
         vision_over(&self.http, &self.route, policy(Task::Report), base64_jpeg, prompt, system).await
     }
 
-    fn language_instruction(&self, code: Option<&str>) -> String {
-        spoken_language(&self.settings, code)
+    fn language(&self) -> &'static Language {
+        language(&self.settings.get().output_language)
     }
 }
 

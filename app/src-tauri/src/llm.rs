@@ -6,6 +6,7 @@ use crate::i18n::{t, tv};
 use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for, same_server, Why};
 use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
+use crate::shared::{language, Language};
 use crate::thinking;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -261,8 +262,8 @@ pub trait Chat: Send + Sync {
     /// Streams through `on_chunk` when given. `cancel` stops the request (the relay then stops the model too).
     async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError>;
     async fn vision(&self, base64_jpeg: &str, prompt: &str, system: Option<&str>) -> Result<LlmResult, LlmError>;
-    /// The sentence that names the language of answers that the user says aloud (spoken_language).
-    fn language_instruction(&self, code: Option<&str>) -> String;
+    /// The language of the answers, as it is set now.
+    fn language(&self) -> &'static Language;
 }
 
 /// Where one request goes and what it is signed with.
@@ -513,19 +514,13 @@ pub(crate) async fn vision_over(
 
 /// The sentence that tells the model which language to answer in: the answer language set now. For what is read.
 pub(crate) fn answer_language(settings: &SettingsStore) -> String {
-    crate::shared::language(&settings.get().output_language).instruction.clone()
-}
-
-/// The same for what is said aloud, in the language `code` when there is one.
-pub(crate) fn spoken_language(settings: &SettingsStore, code: Option<&str>) -> String {
-    let code = code.map(String::from).unwrap_or_else(|| settings.get().output_language);
-    crate::shared::language(&code).said_aloud()
+    language(&settings.get().output_language).instruction.clone()
 }
 
 #[async_trait::async_trait]
 impl Chat for Llm {
-    fn language_instruction(&self, code: Option<&str>) -> String {
-        spoken_language(&self.settings, code)
+    fn language(&self) -> &'static Language {
+        language(&self.settings.get().output_language)
     }
 
     async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {

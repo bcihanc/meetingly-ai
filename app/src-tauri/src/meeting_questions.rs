@@ -1372,8 +1372,8 @@ mod tests {
         async fn vision(&self, _: &str, _: &str, _: Option<&str>) -> Result<LlmResult, LlmError> {
             unreachable!()
         }
-        fn language_instruction(&self, _: Option<&str>) -> String {
-            String::new()
+        fn language(&self) -> &'static crate::shared::Language {
+            crate::shared::language("en")
         }
     }
 

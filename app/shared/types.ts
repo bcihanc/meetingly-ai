@@ -22,11 +22,14 @@ export interface Language {
   instruction: string
   /** What more to say when the answer is spoken and not read, as in a call or a practice. */
   aloud?: string
+  /** How an answer tells the user that it needs a fact that is not in their notes. A request has it word by word, because models
+   * leave it as it is. So it is only here for languages in which somebody has checked it. */
+  missing?: string
 }
 
 /** English first, then alphabetical. */
 export const LANGUAGES: Language[] = [
-  { code: "en", name: "English", deepgram: "en", asr: "en-US", instruction: "Respond in English." },
+  { code: "en", name: "English", deepgram: "en", asr: "en-US", instruction: "Respond in English.", missing: "Not in your notes:" },
   { code: "ar", name: "Arabic (العربية)", deepgram: "ar", asr: "ar-AR", instruction: "Respond in Arabic (العربية)." },
   { code: "bg", name: "Bulgarian (Български)", deepgram: "bg", asr: "bg-BG", instruction: "Respond in Bulgarian (Български)." },
   { code: "zh", name: "Chinese (中文)", deepgram: "zh", asr: "zh-CN", instruction: "Respond in Chinese (中文)." },
@@ -37,7 +40,7 @@ export const LANGUAGES: Language[] = [
   { code: "et", name: "Estonian (Eesti)", deepgram: "et", asr: "et-EE", instruction: "Respond in Estonian (Eesti)." },
   { code: "fi", name: "Finnish (Suomi)", deepgram: "fi", asr: "fi-FI", instruction: "Respond in Finnish (Suomi)." },
   { code: "fr", name: "French (Français)", deepgram: "fr", asr: "fr-FR", instruction: "Respond in French (Français)." },
-  { code: "de", name: "German (Deutsch)", deepgram: "de", asr: "de-DE", instruction: "Respond in German (Deutsch)." },
+  { code: "de", name: "German (Deutsch)", deepgram: "de", asr: "de-DE", instruction: "Respond in German (Deutsch).", missing: "Nicht in Ihren Notizen:" },
   { code: "hi", name: "Hindi (हिन्दी)", deepgram: "hi", asr: "hi-IN", instruction: "Respond in Hindi (हिन्दी)." },
   { code: "hu", name: "Hungarian (Magyar)", deepgram: "hu", asr: "hu-HU", instruction: "Respond in Hungarian (Magyar)." },
   { code: "it", name: "Italian (Italiano)", deepgram: "it", asr: "it-IT", instruction: "Respond in Italian (Italiano)." },
@@ -51,7 +54,7 @@ export const LANGUAGES: Language[] = [
   { code: "sk", name: "Slovak (Slovenčina)", deepgram: "sk", asr: "sk-SK", instruction: "Respond in Slovak (Slovenčina)." },
   { code: "es", name: "Spanish (Español)", deepgram: "es", asr: "es-US", instruction: "Respond in Spanish (Español)." },
   { code: "sv", name: "Swedish (Svenska)", deepgram: "sv", asr: "sv-SE", instruction: "Respond in Swedish (Svenska)." },
-  { code: "tr", name: "Turkish (Türkçe)", deepgram: "tr", asr: "tr-TR", instruction: 'Respond in Turkish (Türkçe): natural, fluent Turkish as an educated native speaker talks at work, never translated English. Use correct Turkish letters and endings. Keep technical terms in English when Turkish professionals say them in English. Say "siz" to the other side unless the conversation uses "sen".', aloud: 'Use short sentences and spoken verb forms (yapıyoruz, bakarız), not -mektedir, and no opener such as "Tabii ki".' },
+  { code: "tr", name: "Turkish (Türkçe)", deepgram: "tr", asr: "tr-TR", instruction: 'Respond in Turkish (Türkçe): natural, fluent Turkish as an educated native speaker talks at work, never translated English. Use correct Turkish letters and endings. Keep technical terms in English when Turkish professionals say them in English. Say "siz" to the other side unless the conversation uses "sen".', aloud: 'Use short sentences and spoken verb forms (yapıyoruz, bakarız), not -mektedir, and no opener such as "Tabii ki".', missing: "Notlarınızda yok:" },
   { code: "uk", name: "Ukrainian (Українська)", deepgram: "uk", asr: "uk-UA", instruction: "Respond in Ukrainian (Українська)." },
   { code: "vi", name: "Vietnamese (Tiếng Việt)", deepgram: "vi", asr: "vi-VN", instruction: "Respond in Vietnamese (Tiếng Việt)." }
 ]

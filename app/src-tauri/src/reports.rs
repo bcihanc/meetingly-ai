@@ -1436,8 +1436,8 @@ mod tests {
         async fn vision(&self, _: &str, _: &str, _: Option<&str>) -> Result<crate::llm::LlmResult, LlmError> {
             Err(LlmError::message("no"))
         }
-        fn language_instruction(&self, _: Option<&str>) -> String {
-            String::new()
+        fn language(&self) -> &'static crate::shared::Language {
+            crate::shared::language("en")
         }
     }
 

@@ -326,7 +326,7 @@ impl SuggestionService {
         if !notes.trim().is_empty() {
             system.push(format!("Background about the user:\n{}", notes.trim()));
         }
-        system.push(format!("Write the topic, the context and the questions, but not the JSON keys, in the language and the manner that this asks for: {}", self.llm.language_instruction(None)));
+        system.push(format!("Write the topic, the context and the questions, but not the JSON keys, in the language and the manner that this asks for: {}", self.llm.language().said_aloud()));
 
         let chars: Vec<char> = recent.chars().collect();
         // Nothing new (a refresh): the end of it counts as new.
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn the_prompt_names_the_language_and_keeps_the_keys_that_are_read() {
         let (service, _chat, fake) = setup();
-        *fake.language.lock().unwrap() = crate::shared::language("tr").instruction.clone();
+        *fake.language.lock().unwrap() = "tr".into();
         let system = service.messages("Them: Bir bakabilir misiniz", 0)[0].content.clone();
         assert!(system.contains("Respond in Turkish (Türkçe): natural"), "{system}");
         assert!(system.contains(r#"English keys: {"topic": "...", "context": "...", "questions": ["...", "..."]}"#), "{system}");
@@ -403,7 +403,7 @@ mod tests {
         /// The (minutes, floor) of every window read.
         asked: Mutex<Vec<(u32, usize)>>,
         on_read: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-        /// The sentence that names the answer language.
+        /// The code of the answer language; English without one.
         language: Mutex<String>,
         /// What the next request gets, when a test says.
         next: Mutex<Option<Result<LlmResult, LlmError>>>,
@@ -418,8 +418,8 @@ mod tests {
         async fn vision(&self, _b: &str, _p: &str, _s: Option<&str>) -> Result<LlmResult, LlmError> {
             Ok(LlmResult::default())
         }
-        fn language_instruction(&self, _code: Option<&str>) -> String {
-            self.language.lock().unwrap().clone()
+        fn language(&self) -> &'static crate::shared::Language {
+            crate::shared::language(&self.language.lock().unwrap())
         }
     }
 

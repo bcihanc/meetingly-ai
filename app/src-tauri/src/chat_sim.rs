@@ -1,14 +1,14 @@
 //! The auto-answer simulator (scripts/autoanswer-sim.ts) for the Rust chat code: scripted "them" utterances with
 //! real pauses through the Rust ChatService and the real model, comparing what was answered line by line. Dev tool only.
-//!   meetingly.exe --chat-sim <scenarios.json> [runs] [gapMs] [set: all|quality]
-//! scripts/chat-sim-tr.json has the Turkish scenarios; the others come from scripts/export-sim-scenarios.ts.
+//!   meetingly.exe --chat-sim <scenarios.json> [runs] [gapMs] [set: all|quality|en]
+//! scripts/chat-sim-tr.json has the Turkish scenarios, and some in English that ask for missing facts; the others come from scripts/export-sim-scenarios.ts.
 //! Env: UPSTREAM_BASE_URL, UPSTREAM_API_KEY, SIM_MODEL (default gpt-5.6-luna), SIM_MS_PER_CHAR (55), SIM_PARALLEL (6).
 
 use crate::chat::{gate_decision, Capture, ChatDeps, ChatService, ChatSettings, Gate, SessionView, Utterance};
 use crate::llm::{chat_over, policy, Chat, LlmError, LlmResult, Message, OnChunk, Route, Task};
 use crate::meetings::now_ms;
 use crate::settings::{OwnKey, Prompt};
-use crate::shared::SHARED;
+use crate::shared::{language, Language, SHARED};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,8 +53,8 @@ impl Chat for Upstream {
     async fn vision(&self, _b: &str, _p: &str, _s: Option<&str>) -> Result<LlmResult, LlmError> {
         Err(LlmError::message("not in the simulator"))
     }
-    fn language_instruction(&self, _code: Option<&str>) -> String {
-        crate::shared::language(&self.language).said_aloud()
+    fn language(&self) -> &'static Language {
+        language(&self.language)
     }
 }
 

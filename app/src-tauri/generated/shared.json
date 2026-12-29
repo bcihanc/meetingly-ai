@@ -5,7 +5,8 @@
       "name": "English",
       "deepgram": "en",
       "asr": "en-US",
-      "instruction": "Respond in English."
+      "instruction": "Respond in English.",
+      "missing": "Not in your notes:"
     },
     {
       "code": "ar",
@@ -82,7 +83,8 @@
       "name": "German (Deutsch)",
       "deepgram": "de",
       "asr": "de-DE",
-      "instruction": "Respond in German (Deutsch)."
+      "instruction": "Respond in German (Deutsch).",
+      "missing": "Nicht in Ihren Notizen:"
     },
     {
       "code": "hi",
@@ -181,7 +183,8 @@
       "deepgram": "tr",
       "asr": "tr-TR",
       "instruction": "Respond in Turkish (Türkçe): natural, fluent Turkish as an educated native speaker talks at work, never translated English. Use correct Turkish letters and endings. Keep technical terms in English when Turkish professionals say them in English. Say \"siz\" to the other side unless the conversation uses \"sen\".",
-      "aloud": "Use short sentences and spoken verb forms (yapıyoruz, bakarız), not -mektedir, and no opener such as \"Tabii ki\"."
+      "aloud": "Use short sentences and spoken verb forms (yapıyoruz, bakarız), not -mektedir, and no opener such as \"Tabii ki\".",
+      "missing": "Notlarınızda yok:"
     },
     {
       "code": "uk",
