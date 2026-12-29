@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cause {
-    /// Meetings or settings are not on the disk yet, or the sound of the meeting has stopped (recordings.rs).
+    /// Meetings or settings are not on the disk yet.
     Storage,
     /// Only a meeting's text file is not.
     TextFile,
@@ -18,6 +18,8 @@ pub enum Cause {
     Shortcut,
     /// A side of the conversation is not heard.
     Sound,
+    /// The sound of the meeting is no longer being recorded, while its transcript goes on. Until the user has seen it.
+    Recording,
     /// A speech model is being downloaded, or could not be.
     Model,
     /// The same for the model that tells people apart.
@@ -32,6 +34,7 @@ impl Cause {
             Cause::Damaged => "damaged",
             Cause::Shortcut => "shortcut",
             Cause::Sound => "sound",
+            Cause::Recording => "recording",
             Cause::Model => "model",
             Cause::People => "people",
         }

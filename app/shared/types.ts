@@ -441,8 +441,7 @@ export interface SessionState {
 
 /** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
 export interface Notices {
-  /** Meetings or settings could not be saved, which is tried again every minute. Or the sound of the meeting has
-   * stopped before its end. */
+  /** Meetings or settings could not be saved. Tried again every minute. */
   storage?: string
   /** The same for a meeting's text file: the meeting itself is saved. */
   textFile?: string
@@ -453,6 +452,9 @@ export interface Notices {
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. After
    * app:notice-seen the next one shows when something else is the matter. */
   sound?: string
+  /** The sound of the meeting is no longer being recorded, and its transcript goes on. Until the meeting is over, or
+   * app:notice-seen. */
+  recording?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
   model?: string
   /** The same for the model that tells the people on the other side apart. */

@@ -38,6 +38,12 @@ impl Unfinished {
         disk::damaged(&self.dir, NAME)
     }
 
+    /// Whether there is a copy of this meeting, also one that cannot be read, set aside or not. And when nobody can look.
+    pub fn has(&self, id: &str) -> bool {
+        let copy = format!("{NAME}{id}.json");
+        std::fs::read_dir(&self.dir).map_or(true, |files| files.flatten().any(|file| file.file_name().to_string_lossy().starts_with(&copy)))
+    }
+
     /// The file goes with every normal end: when the archive has the meeting or the practice, and when it is discarded.
     pub fn follow(self: &Arc<Self>, session: &RecordingSession, practice: &PracticeService, meetings: &Arc<MeetingStore>) {
         let (me, meetings_now) = (self.clone(), Arc::downgrade(meetings));

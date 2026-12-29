@@ -171,7 +171,7 @@ export function PanelWindow() {
                 status={session.status}
                 connected={session.connected}
                 source={session.audioSource}
-                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.model ?? notices.people ?? null}
+                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.recording ?? notices.model ?? notices.people ?? null}
                 lines={transcript.lines}
                 interim={transcript.interim}
                 onSource={(s) => void update({ audioSource: s })}

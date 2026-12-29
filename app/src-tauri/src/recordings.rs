@@ -7,6 +7,10 @@
 //! plays the wrong one.
 //!
 //! One thread writes and deletes everything here, in the order in which it was asked. Only `pack` works beside it.
+//!
+//! A folder has the mark `session.open` from its first moment until the archive has the meeting on the disk. Only a
+//! folder with this mark is ever deleted without the user. One without it was a meeting's, and stays also when the
+//! archive is lost or an old copy of it is back.
 //! Event: "problem", when `problem` has changed.
 
 use crate::disk;
@@ -16,9 +20,10 @@ use crate::meetings::MeetingStore;
 use crate::reports::ReportGenerator;
 use crate::session::{OnSound, OnSoundEnd};
 use crate::settings::SettingsStore;
-use crate::sound_file::{complete, convert, half_packed, header, read_right_side, LONGEST, SAMPLES, SECOND_BYTES};
+use crate::sound_file::{complete, convert, half_packed, header, read_right_side, seconds, LONGEST, SAMPLES, SECOND_BYTES};
+use crate::unfinished::Unfinished;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Error, ErrorKind, Write};
@@ -34,6 +39,8 @@ const PACKED: &str = "sound.m4a";
 const HALF_PACKED: &str = "sound.m4a.tmp";
 const UNPACKED: &str = "sound.wav.tmp";
 const VIDEO: &str = "meeting.mp4";
+/// The archive does not have this session on the disk yet.
+const NOT_STORED: &str = "session.open";
 /// A folder that is being deleted has its name and this.
 const GOING: &str = ".going";
 
@@ -92,18 +99,25 @@ pub struct Files {
 enum Job {
     Sound(String, Vec<u8>),
     Close(String),
+    /// It never becomes a meeting.
+    Discard(String),
+    /// The archive has it on the disk.
+    Stored(String),
     Ended(String, Stage),
     Delete(String, What, oneshot::Sender<Result<(), String>>),
-    /// Everything before it is done.
-    Tell(oneshot::Sender<()>),
+    /// Everything before it is done. The answer is the meeting that is going on.
+    Tell(oneshot::Sender<Option<String>>),
 }
 
 #[derive(Default)]
 struct Status {
     /// The meetings of this run.
     begun: HashSet<String>,
-    /// The meeting whose sound has ended before it did, and why, in words for the user.
-    stopped: Option<(String, String)>,
+    /// Those of all runs whose folder has the mark NOT_STORED.
+    not_stored: HashSet<String>,
+    /// The meetings whose sound has ended before they did, and why, in words for the user. None once the user has closed
+    /// the line about it. The newest meeting is the last one, because the ids begin with the time.
+    stopped: BTreeMap<String, Option<String>>,
 }
 
 /// What the writer shares with everybody else.
@@ -122,16 +136,16 @@ impl Shared {
     /// Nothing more of this sound is taken. False when that was so already.
     fn stop(&self, id: &str, why: String) -> bool {
         let mut status = self.status.lock().unwrap();
-        let goes_on = status.stopped.as_ref().is_none_or(|(of, _)| of != id);
+        let goes_on = !status.stopped.contains_key(id);
         if goes_on {
-            status.stopped = Some((id.into(), why));
+            status.stopped.insert(id.into(), Some(why));
         }
         goes_on
     }
 
     /// The meeting is over, and with it what was wrong with its sound.
     fn over(&self, id: &str) {
-        let stopped = self.status.lock().unwrap().stopped.take_if(|(of, _)| of == id);
+        let stopped = self.status.lock().unwrap().stopped.remove(id);
         if stopped.is_some() {
             self.tell();
         }
@@ -146,6 +160,7 @@ pub struct Recordings {
     dir: PathBuf,
     jobs: mpsc::Sender<Job>,
     shared: Arc<Shared>,
+    room: Room,
     /// One sound at a time is packed or unpacked.
     converts: tokio::sync::Mutex<()>,
     pub events: Arc<Events>,
@@ -159,9 +174,9 @@ impl Recordings {
     fn with_room(dir: PathBuf, settings: Arc<SettingsStore>, room: Room) -> Arc<Recordings> {
         let (jobs, todo) = mpsc::channel();
         let shared = Arc::<Shared>::default();
-        let writer = Writer { dir: dir.clone(), settings, shared: shared.clone(), room, open: None };
+        let writer = Writer { dir: dir.clone(), settings, shared: shared.clone(), room: room.clone(), open: None, begun: HashSet::new() };
         std::thread::spawn(move || writer.work(todo));
-        Arc::new(Recordings { dir, jobs, events: shared.events.clone(), shared, converts: Default::default() })
+        Arc::new(Recordings { dir, jobs, events: shared.events.clone(), shared, room, converts: Default::default() })
     }
 
     /// The ids come from the app, and also back from the page.
@@ -173,14 +188,41 @@ impl Recordings {
     /// For the session's `on_sound` and `on_sound_end`.
     pub fn hooks(self: &Arc<Self>) -> (OnSound, OnSoundEnd) {
         let (sound, end) = (self.clone(), self.clone());
-        let on_end = move |id: &str, kept| if kept { end.close(id) } else { drop(end.delete(id, What::All)) };
+        let on_end = move |id: &str, kept| if kept { end.close(id) } else { end.discard(id) };
         (Arc::new(move |id, pcm16| sound.sound(id, pcm16)), Arc::new(on_end))
     }
 
-    /// The report stage ends with every report, or without one.
-    pub fn follow(self: &Arc<Self>, reports: &ReportGenerator) {
+    /// The report stage ends with every report, or without one. And a sound belongs to its meeting as soon as the archive
+    /// has that on the disk.
+    pub fn follow(self: &Arc<Self>, reports: &ReportGenerator, meetings: &Arc<MeetingStore>) {
         let me = self.clone();
         reports.events.on("ended", move |id| me.ended(id.as_str().unwrap_or_default(), Stage::Report));
+        let (me, meetings_now) = (self.clone(), Arc::downgrade(meetings));
+        meetings.on_changed(move |_| {
+            if let Some(meetings) = meetings_now.upgrade() {
+                me.settle(&meetings);
+            }
+        });
+    }
+
+    /// Takes the mark NOT_STORED off every sound whose meeting the archive has on the disk by now. Also to be called when
+    /// the archive has tried a write again.
+    pub fn settle(&self, meetings: &MeetingStore) {
+        // Copied: the archive can be busy with the disk, and the capture waits for this lock.
+        let waiting: Vec<String> = self.shared.status.lock().unwrap().not_stored.iter().cloned().collect();
+        for id in waiting.into_iter().filter(|id| meetings.is_on_disk(id)) {
+            self.shared.status.lock().unwrap().not_stored.remove(&id);
+            let _ = self.jobs.send(Job::Stored(id));
+        }
+    }
+
+    /// The archive has the meeting, so its sound is packed now, in the background. When the app is `leaving` there is no
+    /// time for it, and the next start does it.
+    pub fn after_meeting(self: &Arc<Self>, id: &str, leaving: bool) {
+        if !leaving {
+            let (me, id) = (self.clone(), id.to_string());
+            tauri::async_runtime::spawn(async move { me.pack(&id).await });
+        }
     }
 
     /// Takes the next piece of a meeting's sound, as 16 kHz stereo PCM16. Returns at once, whatever the disk does.
@@ -190,11 +232,12 @@ impl Recordings {
         }
         {
             let mut status = self.shared.status.lock().unwrap();
-            if status.stopped.as_ref().is_some_and(|(of, _)| of == id) {
+            if status.stopped.contains_key(id) {
                 return;
             }
             if !status.begun.contains(id) {
                 status.begun.insert(id.into());
+                status.not_stored.insert(id.into());
             }
         }
         if self.shared.waiting.load(Ordering::SeqCst) + pcm16.len() > MOST_WAITING {
@@ -215,6 +258,12 @@ impl Recordings {
         let _ = self.jobs.send(Job::Close(id.into()));
     }
 
+    /// The session never becomes a meeting, so nothing of it stays.
+    fn discard(&self, id: &str) {
+        self.shared.status.lock().unwrap().not_stored.remove(id);
+        let _ = self.jobs.send(Job::Discard(id.into()));
+    }
+
     /// This stage needs the sound no more. After the last one it goes, when the user keeps no recordings. A stage counts
     /// once, so a report that is written again later does not touch the recording of an old meeting.
     pub fn ended(&self, id: &str, stage: Stage) {
@@ -223,7 +272,8 @@ impl Recordings {
         }
     }
 
-    /// Asked for at once. The answer comes when it is done, with an error in words for the user.
+    /// Asked for at once. The answer comes when it is done, with an error in words for the user. The meeting that is going
+    /// on is refused: without its beginning the rest of its sound would be in the wrong place.
     pub fn delete(&self, id: &str, what: What) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (done, is_done) = oneshot::channel();
         let refused = self.folder(id).err();
@@ -233,22 +283,40 @@ impl Recordings {
         async move {
             match refused {
                 Some(why) => Err(why),
-                None => is_done.await.unwrap_or(Ok(())),
+                None => is_done.await.unwrap_or_else(|_| Err(t("The recording could not be deleted."))),
             }
         }
     }
 
     /// Returns when everything is done that was asked for until now. On a disk that hangs that is never.
     pub fn written(&self) -> impl Future<Output = ()> + Send + 'static {
+        let going_on = self.going_on();
+        async move { drop(going_on.await) }
+    }
+
+    /// The same, and which meeting is going on then.
+    fn going_on(&self) -> impl Future<Output = Result<Option<String>, String>> + Send + 'static {
         let (done, is_done) = oneshot::channel();
         let _ = self.jobs.send(Job::Tell(done));
-        async move { drop(is_done.await) }
+        async move { is_done.await.map_err(|_| "nobody writes any more".into()) }
+    }
+
+    /// Returns when the file of this meeting is closed. An error while the meeting is going on: only the writer may touch
+    /// its file then.
+    async fn closed(&self, id: &str) -> Result<(), String> {
+        if self.going_on().await?.as_deref() == Some(id) { Err("the meeting is still going on".into()) } else { Ok(()) }
     }
 
     /// What the user should know: the meeting goes on, and its sound does not.
     pub fn problem(&self) -> Option<String> {
-        let why = self.shared.status.lock().unwrap().stopped.as_ref().map(|(_, why)| why.clone())?;
+        let why = self.shared.status.lock().unwrap().stopped.values().next_back()?.clone()?;
         Some(format!("{} {why} {}", t("The sound of this meeting is no longer being recorded."), t("The transcript goes on.")))
+    }
+
+    /// The user has closed the line. It does not come again in this meeting.
+    pub fn problem_seen(&self) {
+        self.shared.status.lock().unwrap().stopped.values_mut().for_each(|why| *why = None);
+        self.shared.tell();
     }
 
     /// Where the files of a meeting are. The sound can still be the unpacked one.
@@ -287,30 +355,39 @@ impl Recordings {
     }
 
     /// At the start of the app, once the archive has the meeting that the last run did not finish: deletes the sound of
-    /// sessions that never became a meeting, and packs what a crash or a quit left.
-    pub async fn tidy(&self, meetings: &MeetingStore) {
-        let mut stays = vec![];
+    /// sessions that never became a meeting, and packs what a crash or a quit left. A folder that the archive knows nothing
+    /// of stays, unless its mark says that the archive never had it, and there is no copy of its transcript either.
+    pub async fn tidy(&self, meetings: &MeetingStore, unfinished: &Unfinished) {
+        let mut to_pack = vec![];
         for name in self.left_behind() {
             if let Some(id) = name.strip_suffix(GOING) {
                 drop(self.delete(id, What::All));
                 continue;
             }
+            let Ok(folder) = self.folder(&name) else { continue };
+            let not_stored = folder.join(NOT_STORED).exists();
             match meetings.read(|all| all.iter().find(|m| m.id == name).map(|m| m.status == "processing")) {
-                // Its report is made again now, and says when it has ended.
-                Some(true) => stays.push(name),
-                Some(false) => {
-                    self.ended(&name, Stage::Report);
-                    stays.push(name);
+                Some(report_comes) => {
+                    if not_stored {
+                        self.shared.status.lock().unwrap().not_stored.insert(name.clone());
+                    }
+                    // An interrupted report is made again now, and says when it has ended.
+                    if !report_comes {
+                        self.ended(&name, Stage::Report);
+                    }
+                    to_pack.push(name);
                 }
-                // The name says that the app has made it (`new_meeting_id`).
-                None if name.starts_with("meeting_") && !meetings.may_have(&name) => {
-                    crate::info!("recordings", "a sound that belongs to no meeting is deleted");
+                None if not_stored && !unfinished.has(&name) => {
+                    crate::info!("recordings", "the sound of a session that never became a meeting is deleted");
                     drop(self.delete(&name, What::All));
                 }
+                // One in which there is nothing goes.
+                None if name.starts_with("meeting_") => drop(fs::remove_dir(&folder)),
                 None => {}
             }
         }
-        for id in stays {
+        self.settle(meetings);
+        for id in to_pack {
             let _ = self.pack(&id).await;
         }
     }
@@ -328,7 +405,7 @@ impl Recordings {
     async fn try_pack(&self, id: &str) -> Result<(), String> {
         let folder = self.folder(id)?;
         let [wav, half, packed] = [WAV, HALF_PACKED, PACKED].map(|name| folder.join(name));
-        self.written().await;
+        self.closed(id).await?;
         let _alone = self.converts.lock().await;
         let _ = fs::remove_file(folder.join(UNPACKED)); // of a run that was killed
         let samples = match OpenOptions::new().read(true).write(true).open(&wav) {
@@ -365,7 +442,7 @@ impl Recordings {
     pub async fn other_side(&self, id: &str) -> Result<Vec<f32>, String> {
         let folder = self.folder(id)?;
         let [wav, packed, unpacked] = [WAV, PACKED, UNPACKED].map(|name| folder.join(name));
-        self.written().await;
+        self.closed(id).await?;
         let _alone = self.converts.lock().await;
         if let Ok(file) = OpenOptions::new().read(true).write(true).open(&wav) {
             complete(&file).map_err(|e| e.to_string())?;
@@ -373,6 +450,10 @@ impl Recordings {
         }
         if !packed.exists() {
             return Err("this meeting has no sound".into());
+        }
+        let needs = (seconds(&packed).await? * SECOND_BYTES as f64) as u64;
+        if (self.room)(&self.dir).is_some_and(|free| free < needs + KEEPS_FREE) {
+            return Err("the disk has no room to unpack it".into());
         }
         let side = match convert(&["-f", "WAVE", "-d", "LEI16@16000"], &packed, &unpacked).await {
             Ok(()) => read_right_side(unpacked.clone()).await,
@@ -410,6 +491,8 @@ struct Writer {
     room: Room,
     /// The meeting that is going on.
     open: Option<Open>,
+    /// No sound is begun twice: the second beginning would be somewhere in the middle of the session.
+    begun: HashSet<String>,
 }
 
 impl Writer {
@@ -421,34 +504,48 @@ impl Writer {
                     self.shared.waiting.fetch_sub(pcm16.len(), Ordering::SeqCst);
                 }
                 Job::Close(id) => {
-                    if self.open.as_ref().is_some_and(|open| open.id == id) {
+                    if self.is_open(&id) {
                         self.close();
                     }
                     self.shared.over(&id);
+                }
+                Job::Discard(id) => {
+                    drop(self.open.take_if(|open| open.id == id));
+                    if let Err(e) = self.delete(&id, What::All) {
+                        crate::warn!("recordings", "the sound of a discarded session could not be deleted: {e}");
+                    }
+                    self.shared.over(&id);
+                }
+                Job::Stored(id) => {
+                    if let Err(e) = self.take_off(&id, NOT_STORED) {
+                        crate::warn!("recordings", "the mark of a stored meeting stays until the next start: {e}");
+                    }
                 }
                 Job::Ended(id, stage) => {
                     if let Err(e) = self.ended(&id, stage) {
                         crate::warn!("recordings", "a sound that nobody needs any more could not be deleted: {e}");
                     }
                 }
-                Job::Delete(id, what, done) => {
-                    let deleted = self.delete(&id, what);
-                    if let Err(e) = &deleted {
-                        crate::warn!("recordings", "a recording could not be deleted: {e}");
-                    }
-                    if what == What::All {
-                        self.shared.over(&id);
-                    }
-                    let _ = done.send(deleted.map_err(|e| disk::why(&e)));
+                Job::Delete(id, _, done) if self.is_open(&id) => {
+                    let _ = done.send(Err(t("This meeting is still going on. Its recording can be deleted when it is over.")));
                 }
-                Job::Tell(done) => drop(done.send(())),
+                Job::Delete(id, what, done) => {
+                    let deleted = self.delete(&id, what).inspect_err(|e| crate::warn!("recordings", "a recording could not be deleted: {e}"));
+                    let _ = done.send(deleted.map_err(|e| format!("{} {}", t("The recording could not be deleted."), disk::why(&e))));
+                }
+                Job::Tell(done) => drop(done.send(self.open.as_ref().map(|open| open.id.clone()))),
             }
         }
+    }
+
+    fn is_open(&self, id: &str) -> bool {
+        self.open.as_ref().is_some_and(|open| open.id == id)
     }
 
     fn sound(&mut self, id: &str, pcm16: &[u8]) {
         let mut open = match self.open.take_if(|open| open.id == id) {
             Some(open) => open,
+            None if !self.begun.insert(id.into()) => return,
             None => {
                 self.close();
                 let file = self.begin(id).inspect_err(|e| self.stop(id, 0, e)).ok();
@@ -465,26 +562,39 @@ impl Writer {
         self.open = Some(open);
     }
 
+    /// Everything that a folder begins with, or no folder.
     fn begin(&self, id: &str) -> std::io::Result<File> {
         let folder = self.dir.join(id);
-        disk::close_dir(&folder)?;
-        for stage in Stage::ALL {
-            new_file(&folder.join(stage.mark()))?;
+        if folder.exists() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        disk::close_dir(&folder).and_then(|_| self.begin_in(&folder)).inspect_err(|_| drop(fs::remove_dir_all(&folder)))
+    }
+
+    fn begin_in(&self, folder: &Path) -> std::io::Result<File> {
+        self.look_for_room()?;
+        for mark in [NOT_STORED, Stage::People.mark(), Stage::Report.mark()] {
+            new_file(&folder.join(mark))?;
         }
         let mut file = new_file(&folder.join(WAV))?;
         file.write_all(&header(0))?;
         Ok(file)
     }
 
+    fn look_for_room(&self) -> std::io::Result<()> {
+        let full = (self.room)(&self.dir).is_some_and(|free| free < KEEPS_FREE);
+        if full { Err(ErrorKind::StorageFull.into()) } else { Ok(()) }
+    }
+
     fn append(&self, file: &mut File, bytes: &mut u64, pcm16: &[u8]) -> std::io::Result<()> {
         let after = *bytes + pcm16.len() as u64;
-        let every = |seconds: u64| *bytes == 0 || *bytes / (seconds * SECOND_BYTES) != after / (seconds * SECOND_BYTES);
-        let (look_for_room, make_durable) = (every(10), every(60));
+        let every = |seconds: u64| *bytes / (seconds * SECOND_BYTES) != after / (seconds * SECOND_BYTES);
+        let make_durable = *bytes == 0 || every(60);
         if after > LONGEST {
             return Err(Error::other(t("A recording can be at most 18 hours long.")));
         }
-        if look_for_room && (self.room)(&self.dir).is_some_and(|free| free < KEEPS_FREE) {
-            return Err(ErrorKind::StorageFull.into());
+        if every(10) {
+            self.look_for_room()?;
         }
         file.write_all(pcm16)?;
         *bytes = after;
@@ -521,13 +631,18 @@ impl Writer {
             }
         }
         // After the sound, so that the next start sees what is left to do.
-        remove(&folder.join(stage.mark()))?;
+        self.take_off(id, stage.mark())
+    }
+
+    fn take_off(&self, id: &str, mark: &str) -> std::io::Result<()> {
+        let folder = self.dir.join(id);
+        remove(&folder.join(mark))?;
         // Only when nothing is left in it, such as a picture.
         let _ = fs::remove_dir(&folder);
         Ok(())
     }
 
-    fn delete(&mut self, id: &str, what: What) -> std::io::Result<()> {
+    fn delete(&self, id: &str, what: What) -> std::io::Result<()> {
         let folder = self.dir.join(id);
         let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
         if what == What::Picture {
@@ -535,7 +650,6 @@ impl Writer {
             let is_picture = |name: &str| !name.starts_with("sound.") && !name.ends_with(".open");
             return files.filter(|file| is_picture(&file.file_name().to_string_lossy())).try_for_each(|file| remove(&file.path()));
         }
-        drop(self.open.take_if(|open| open.id == id));
         // Renamed first. So it is gone in one step, and whoever still packs it cannot put anything into it.
         let going = self.dir.join(format!("{id}{GOING}"));
         let _ = fs::remove_dir_all(&going);
@@ -562,7 +676,8 @@ mod tests {
     use crate::test_server::{Reply, TestServer};
     use crate::transcription::TranscriptionSocket;
     use serde_json::json;
-    use std::time::Duration;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     const ID: &str = "meeting_1_a";
     const SECOND: usize = SECOND_BYTES as usize;
@@ -619,6 +734,9 @@ mod tests {
         session: Arc<RecordingSession>,
         socket: LastSocket,
         recordings: Arc<Recordings>,
+        unfinished: Arc<Unfinished>,
+        /// The app is on its way out, so nothing is packed: the tests look at the sound as it was heard.
+        leaving: Arc<AtomicBool>,
     }
 
     fn run(dir: &Path) -> Desk {
@@ -631,8 +749,10 @@ mod tests {
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
         let reports = ReportGenerator::new(Arc::new(Llm::new(settings.clone())), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
         let recordings = Recordings::with_room(dir.join("recordings"), settings.clone(), room);
-        recordings.follow(&reports);
+        recordings.follow(&reports, &meetings);
         let (on_sound, on_sound_end) = recordings.hooks();
+        let leaving = Arc::new(AtomicBool::new(true));
+        let (sounds, on_its_way_out) = (recordings.clone(), leaving.clone());
         let session = RecordingSession::new(SessionDeps {
             settings: settings.clone(),
             meetings: meetings.clone(),
@@ -640,14 +760,16 @@ mod tests {
             asr_model: None,
             refine: None,
             cloud_transcription: Arc::new(|| false),
-            on_finished: None,
+            on_finished: Some(Arc::new(move |m| sounds.after_meeting(&m.id, on_its_way_out.load(Ordering::SeqCst)))),
             on_discarded: None,
             on_started: None,
             on_sound: Some(on_sound),
             on_sound_end: Some(on_sound_end),
             create_socket: Some(engines),
         });
-        Desk { settings, meetings, reports, session, socket, recordings }
+        let draft = session.clone();
+        let unfinished = Unfinished::new(dir, Arc::new(move || draft.draft()));
+        Desk { settings, meetings, reports, session, socket, recordings, unfinished, leaving }
     }
 
     impl Desk {
@@ -666,6 +788,22 @@ mod tests {
             until("the end of the report", || !self.reports.is_running(&id)).await;
             self.recordings.written().await;
             id
+        }
+        /// What App does when it starts.
+        async fn begin(&self) {
+            self.unfinished.recover(&self.meetings, false);
+            self.recordings.tidy(&self.meetings, &self.unfinished).await;
+            self.recordings.written().await;
+        }
+        /// The session that runs, or the last one.
+        fn newest(&self) -> String {
+            self.recordings.shared.status.lock().unwrap().begun.iter().max().unwrap().clone()
+        }
+        fn folders(&self) -> Vec<String> {
+            names(&self.recordings.dir)
+        }
+        fn is_marked(&self, id: &str) -> bool {
+            self.recordings.dir.join(id).join("session.open").exists()
         }
         fn has_sound(&self, id: &str) -> bool {
             self.recordings.files(id).sound.is_some()
@@ -760,9 +898,9 @@ mod tests {
         let notices = Arc::new(Notices::default());
         let told = Arc::new(Mutex::new(vec![]));
         let log = told.clone();
-        notices.events.on("state", move |state| log.lock().unwrap().push(state["storage"].clone()));
+        notices.events.on("state", move |state| log.lock().unwrap().push(state["recording"].clone()));
         let (r, n) = (Arc::downgrade(&d.recordings), notices.clone());
-        d.recordings.events.on("problem", move |_| n.set(Cause::Storage, r.upgrade().unwrap().problem()));
+        d.recordings.events.on("problem", move |_| n.set(Cause::Recording, r.upgrade().unwrap().problem()));
 
         d.session.start().await.unwrap();
         let heard = sound(60);
@@ -794,10 +932,23 @@ mod tests {
         let next = d.meeting().await;
         assert!(d.has_sound(&next) && told.lock().unwrap().len() == 2);
         *left.lock().unwrap() = 0;
-        let none = d.meeting().await;
-        d.recordings.ended(&none, Stage::People);
-        d.recordings.pack(&none).await.unwrap();
-        assert!(!names(&dir.join("recordings")).contains(&none), "nothing of it stays, not even a folder");
+        d.session.start().await.unwrap();
+        d.session.send_audio(&heard[..SECOND]);
+        d.recordings.written().await;
+        assert!(!d.folders().contains(&d.newest()), "nothing of it stays, not even a folder");
+        // The user has read the line and closes it. It is about this meeting only, and does not come again in it.
+        assert!(notices.state()["recording"].is_string());
+        d.recordings.problem_seen();
+        assert_eq!(notices.state(), json!({}));
+        d.session.send_audio(&heard[..SECOND]);
+        d.recordings.written().await;
+        assert_eq!((notices.state(), d.recordings.problem()), (json!({}), None));
+        d.session.cancel();
+        *left.lock().unwrap() = 0;
+        d.session.start().await.unwrap();
+        d.session.send_audio(&heard[..SECOND]);
+        d.recordings.written().await;
+        assert!(notices.state()["recording"].is_string(), "the next meeting has a line of its own");
     }
 
     #[tokio::test]
@@ -844,7 +995,7 @@ mod tests {
         let dir = test_dir("recordings-long");
         fs::create_dir_all(&dir).unwrap();
         let mut file = File::create(dir.join(WAV)).unwrap();
-        let mut writer = Writer { dir, settings: settings_in(&test_dir("recordings-long-settings")), shared: Arc::default(), room: Arc::new(|_| None), open: None };
+        let mut writer = Writer { dir, settings: settings_in(&test_dir("recordings-long-settings")), shared: Arc::default(), room: Arc::new(|_| None), open: None, begun: HashSet::new() };
         let mut bytes = LONGEST - 4;
         assert!(writer.append(&mut file, &mut bytes, &[0; 4]).is_ok());
         assert_eq!(writer.append(&mut file, &mut bytes, &[0; 4]).unwrap_err().to_string(), "A recording can be at most 18 hours long.");
@@ -925,7 +1076,7 @@ mod tests {
                 d.session.start().await.unwrap();
                 d.session.send_audio(&sound(1));
                 d.hear("And one more thing");
-                let id = d.recordings.shared.status.lock().unwrap().begun.iter().find(|i| **i != id).unwrap().clone();
+                let id = d.newest();
                 d.recordings.ended(&id, Stage::People);
                 d.recordings.written().await;
                 assert!(d.has_sound(&id), "{what}");
@@ -952,8 +1103,7 @@ mod tests {
         assert!(d.has_sound(&id));
         let d = run(&after_a_kill(&dir));
         assert_eq!(d.recordings.waiting_for(Stage::People), [""; 0]);
-        d.recordings.tidy(&d.meetings).await;
-        d.recordings.written().await;
+        d.begin().await;
         assert!(d.has_sound(&id));
     }
 
@@ -972,8 +1122,7 @@ mod tests {
             d.meetings.save(Meeting { id: ID.into(), status: status.into(), local_only: private.then_some(true), full_transcript_text: "Them: hello".into(), ..Default::default() }, false);
             let people = d.recordings.waiting_for(Stage::People);
             assert_eq!(people, if before.is_none() { vec![ID] } else { vec![] }, "{what}");
-            d.recordings.tidy(&d.meetings).await;
-            d.recordings.written().await;
+            d.begin().await;
             // A report that a quit has interrupted is made again now. One that waits for the button has ended.
             assert_eq!(d.has_sound(ID), status == "processing" || before.is_none(), "{what}");
             d.reports.resume_unfinished().await;
@@ -1010,7 +1159,7 @@ mod tests {
         settings.update(&json!({ "keepRecordings": false }), Origin::Local);
         [Stage::Report, Stage::People].into_iter().for_each(|stage| r.ended(ID, stage));
         r.written().await;
-        assert_eq!(names(&folder), [VIDEO]);
+        assert_eq!(names(&folder), [VIDEO, "session.open"]);
         r.delete(ID, What::All).await.unwrap();
         assert_eq!((names(&dir.join("recordings")), r.bytes()), (vec![], 0));
         r.delete(ID, What::All).await.unwrap(); // gone already
@@ -1018,42 +1167,240 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_next_start_deletes_what_belongs_to_no_meeting_and_nothing_else() {
-        let dir = test_dir("recordings-tidy");
-        let r = recordings_in(&dir);
-        for id in ["meeting_1_known", "meeting_2_lost", "meeting_3_odd", "meeting_4_words"] {
-            hand_on(&r, id, &sound(1));
-            r.close(id);
+    async fn a_recording_stays_whatever_becomes_of_the_archive() {
+        let dir = test_dir("recordings-archive");
+        let d = run(&dir);
+        let first = d.meeting().await;
+        let older = fs::read(dir.join("meetings.json")).unwrap();
+        let second = d.meeting().await;
+        let newest = fs::read(dir.join("meetings.json")).unwrap();
+        let odd = json!([{ "id": first, "duration": null }, { "id": second, "status": "completed" }]).to_string().into_bytes();
+        assert!(!d.is_marked(&first) && !d.is_marked(&second));
+        // A third session is killed before it became a meeting. Nobody has its words.
+        d.session.start().await.unwrap();
+        d.session.send_audio(&sound(1));
+        d.recordings.written().await;
+        assert!(d.is_marked(&d.newest()) && d.folders().len() == 3);
+        for (what, archive) in [("as it was", Some(newest)), ("missing", None), ("an older copy", Some(older)), ("damaged", Some(b"[{".to_vec())), ("with a record that cannot be read", Some(odd))] {
+            let next = after_a_kill(&dir);
+            match archive {
+                Some(archive) => fs::write(next.join("meetings.json"), archive).unwrap(),
+                None => fs::remove_file(next.join("meetings.json")).unwrap(),
+            }
+            for start in ["first", "second"] {
+                let d = run(&next);
+                d.begin().await;
+                assert_eq!(d.folders(), [&first[..], &second], "{what}, {start} start");
+                assert!(d.has_sound(&first) && d.has_sound(&second) && d.recordings.bytes() > 0, "{what}, {start} start");
+            }
+            // Also long after the archive was damaged, a session that never became a meeting leaves nothing.
+            let d = run(&next);
+            d.session.start().await.unwrap();
+            d.session.send_audio(&sound(1));
+            d.recordings.written().await;
+            let d = run(&after_a_kill(&next));
+            d.begin().await;
+            assert_eq!(d.folders(), [&first[..], &second], "{what}, and later");
         }
-        r.written().await;
-        let next = after_a_kill(&dir);
-        fs::write(next.join("meetings.json"), r#"[{"id":"meeting_1_known","status":"completed"},{"id":"meeting_3_odd","duration":null}]"#).unwrap();
-        fs::write(next.join("unfinished-meeting_4_words.json.damaged-2026-12-29-101500"), "{").unwrap();
-        // Half deleted, and things that are not ours.
-        fs::create_dir_all(next.join("recordings/meeting_5_half.going")).unwrap();
-        fs::create_dir_all(next.join("recordings/my own")).unwrap();
-        fs::create_dir_all(next.join("recordings/backup")).unwrap();
-        fs::write(next.join("recordings/.DS_Store"), "").unwrap();
-        let d = run(&next);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sound_waits_for_a_transcript_that_cannot_be_read() {
+        let dir = test_dir("recordings-words");
+        let d = run(&dir);
+        d.session.start().await.unwrap();
+        d.session.send_audio(&sound(1));
+        d.hear("The launch is in May");
+        d.unfinished.save().unwrap();
+        d.recordings.written().await;
+        let id = d.newest();
+        for way in ["whole", "set aside", "in its place"] {
+            let next = after_a_kill(&dir);
+            if way != "whole" {
+                fs::write(next.join(format!("unfinished-{id}.json")), "{").unwrap();
+            }
+            let rights = |mode| fs::set_permissions(&next, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+            for start in ["first", "second"] {
+                let d = run(&next);
+                if way == "in its place" {
+                    rights(0o500);
+                    d.unfinished.recover(&d.meetings, false);
+                    rights(0o700);
+                    d.recordings.tidy(&d.meetings, &d.unfinished).await;
+                    d.recordings.written().await;
+                    assert!(next.join(format!("unfinished-{id}.json")).exists());
+                } else {
+                    d.begin().await;
+                }
+                assert_eq!((d.folders(), d.has_sound(&id), d.meetings.get(&id).is_some()), (vec![id.clone()], true, way == "whole"), "{way}, {start} start");
+                assert_eq!(d.is_marked(&id), way != "whole", "{way}: only a meeting in the archive is one");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sound_is_a_meetings_as_soon_as_the_disk_has_that_and_not_before() {
+        let dir = test_dir("recordings-mark");
+        let d = run(&dir);
+        // The archive cannot be written.
+        fs::create_dir_all(dir.join("meetings.json.tmp/x")).unwrap();
+        d.session.start().await.unwrap();
+        d.session.send_audio(&sound(1));
+        d.hear("The launch is in May");
+        d.unfinished.save().unwrap();
+        let id = d.session.finish().await.unwrap().id;
+        until("the end of the report", || !d.reports.is_running(&id)).await;
+        d.recordings.written().await;
+        assert!(d.meetings.get(&id).is_some() && d.is_marked(&id));
+        let killed = after_a_kill(&dir);
+        // A minute later it can.
+        fs::remove_dir_all(dir.join("meetings.json.tmp")).unwrap();
+        d.meetings.retry();
+        d.recordings.settle(&d.meetings);
+        d.recordings.written().await;
+        assert!(!d.is_marked(&id));
+
+        // Killed before that: the next start has the meeting from the copy of its transcript.
+        fs::remove_dir_all(killed.join("meetings.json.tmp")).unwrap();
+        // Or killed between the archive and the mark.
+        let between = after_a_kill(&dir);
+        fs::write(between.join("recordings").join(&id).join("session.open"), "").unwrap();
+        for next in [killed, between] {
+            let d = run(&next);
+            d.begin().await;
+            assert!(d.meetings.get(&id).is_some() && d.has_sound(&id) && !d.is_marked(&id));
+            fs::remove_file(next.join("meetings.json")).unwrap();
+            let d = run(&next);
+            d.begin().await;
+            assert!(d.meetings.list().is_empty() && d.has_sound(&id));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_leaves_alone_what_is_not_the_apps() {
+        let dir = test_dir("recordings-foreign");
+        let there = dir.join("recordings");
+        // Half deleted, one in which nothing was ever written, and things of the user.
+        for folder in ["meeting_5_half.going", "meeting_6_empty", "my own", "backup"] {
+            fs::create_dir_all(there.join(folder)).unwrap();
+        }
+        fs::write(there.join("meeting_5_half.going").join(WAV), "half").unwrap();
+        fs::write(there.join(".DS_Store"), "").unwrap();
+        let d = run(&dir);
         // The user was faster than the clean-up.
         d.session.start().await.unwrap();
         d.session.send_audio(&sound(1));
-        d.recordings.tidy(&d.meetings).await;
         d.recordings.written().await;
-        let running = d.recordings.shared.status.lock().unwrap().begun.iter().next().unwrap().clone();
-        let mut stay = [".DS_Store", "backup", "my own", "meeting_1_known", "meeting_3_odd", "meeting_4_words", &running];
+        let running = d.newest();
+        d.begin().await;
+        let mut stay = [".DS_Store", "backup", "my own", &running];
         stay.sort();
-        assert_eq!(names(&next.join("recordings")), stay);
+        assert_eq!(d.folders(), stay);
+    }
 
-        // The archive is damaged. Its recordings are all that is left, now and at the start after.
-        let next = after_a_kill(&dir);
-        fs::write(next.join("meetings.json"), "[{").unwrap();
-        for _ in 0..2 {
-            let d = run(&next);
-            d.recordings.tidy(&d.meetings).await;
-            d.recordings.written().await;
-            assert_eq!(names(&next.join("recordings")).len(), 4);
+    #[tokio::test]
+    async fn the_sound_of_a_running_session_is_not_broken_by_what_is_asked_meanwhile() {
+        let dir = test_dir("recordings-running");
+        let d = run(&dir);
+        let old = d.meeting().await;
+        let heard = sound(6);
+        d.session.start().await.unwrap();
+        d.session.send_audio(&heard[..3 * SECOND]);
+        d.recordings.written().await;
+        let id = d.newest();
+        // As when the user deletes all recordings.
+        d.recordings.delete(&old, What::All).await.unwrap();
+        for what in [What::All, What::Picture] {
+            assert_eq!(d.recordings.delete(&id, what).await.unwrap_err(), "This meeting is still going on. Its recording can be deleted when it is over.");
         }
+        assert!(d.recordings.pack(&id).await.is_err() && d.recordings.other_side(&id).await.is_err());
+        d.session.send_audio(&heard[3 * SECOND..]);
+        d.hear("And the price is forty");
+        d.session.finish().await.unwrap();
+        d.recordings.written().await;
+        assert!(fs::read(d.recordings.files(&id).sound.unwrap()).unwrap()[44..] == heard);
+        assert_eq!(d.folders(), [&id[..]]);
+        // Nothing that comes late brings it back.
+        d.recordings.delete(&id, What::All).await.unwrap();
+        d.recordings.sound(&id, &heard);
+        d.recordings.written().await;
+        assert_eq!(d.folders(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_one_meeting_does_not_let_the_next_go_on_behind_a_gap() {
+        let dir = test_dir("recordings-two");
+        let (go, may_go) = mpsc::channel::<Option<u64>>();
+        let may_go = Mutex::new(may_go);
+        // The disk hangs, and then has no room for the first meeting.
+        let r = Recordings::with_room(dir.join("recordings"), settings_in(&dir), Arc::new(move |_| may_go.lock().unwrap().recv().ok().flatten()));
+        let heard = sound(100);
+        hand_on(&r, "meeting_1_a", &heard[..SECOND]);
+        r.close("meeting_1_a");
+        hand_on(&r, "meeting_2_b", &heard[..80 * SECOND]);
+        assert!(r.problem().unwrap().contains("The disk does not answer."));
+        go.send(Some(0)).unwrap();
+        drop(go);
+        r.written().await;
+        assert!(r.problem().unwrap().contains("The disk does not answer."), "that is about the meeting that goes on");
+        hand_on(&r, "meeting_2_b", &heard[80 * SECOND..]);
+        r.close("meeting_2_b");
+        r.written().await;
+        let kept = fs::read(r.files("meeting_2_b").sound.unwrap()).unwrap()[44..].to_vec();
+        assert!(kept.len() > 50 * SECOND && heard.starts_with(&kept), "{} bytes", kept.len());
+        assert_eq!((r.problem(), names(&dir.join("recordings"))), (None, vec!["meeting_2_b".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_line_that_was_closed_stays_closed_and_the_sound_stays_ended() {
+        let heard = sound(80);
+        // The disk hangs, and the user closes the line about it. Then the disk answers, and has room or has none.
+        for left in [None, Some(0)] {
+            let dir = test_dir("recordings-seen");
+            let (go, may_go) = mpsc::channel::<()>();
+            let may_go = Mutex::new(may_go);
+            let room = move |_: &Path| may_go.lock().unwrap().recv().ok().map_or(left, |()| None);
+            let r = Recordings::with_room(dir.join("recordings"), settings_in(&dir), Arc::new(room));
+            hand_on(&r, ID, &heard[..70 * SECOND]);
+            assert!(r.problem().is_some());
+            r.problem_seen();
+            drop(go);
+            r.written().await;
+            hand_on(&r, ID, &heard[70 * SECOND..]);
+            r.written().await;
+            assert_eq!(r.problem(), None);
+            r.close(ID);
+            r.written().await;
+            let kept = r.files(ID).sound.map(|file| fs::read(file).unwrap()[44..].to_vec());
+            assert!(kept.is_none_or(|kept| left.is_none() && heard.starts_with(&kept)), "nothing goes on behind a gap");
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_is_told_that_something_is_deleted_when_nobody_did_it() {
+        let dir = test_dir("recordings-dead");
+        // Whoever writes breaks off.
+        let r = Recordings::with_room(dir.join("recordings"), settings_in(&dir), Arc::new(|_| panic!("on purpose")));
+        fs::create_dir_all(dir.join("recordings").join("meeting_0_old")).unwrap();
+        r.sound(ID, &sound(1));
+        assert_eq!(r.delete("meeting_0_old", What::All).await.unwrap_err(), "The recording could not be deleted.");
+        assert!(r.pack(ID).await.is_err());
+        r.written().await; // and nobody waits for it for ever
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_disk_that_takes_only_the_folder_keeps_nothing() {
+        let dir = test_dir("recordings-only-folder");
+        let folder = dir.join("recordings").join(ID);
+        let full = folder.clone();
+        // Looked at once the folder is there. From then on no file can be made in it.
+        let room = move |_: &Path| fs::set_permissions(&full, std::os::unix::fs::PermissionsExt::from_mode(0o500)).ok().and(None);
+        let r = Recordings::with_room(dir.join("recordings"), settings_in(&dir), Arc::new(room));
+        r.sound(ID, &sound(1));
+        r.written().await;
+        assert!(r.problem().is_some() && !folder.exists());
     }
 
     #[cfg(target_os = "macos")]
@@ -1079,14 +1426,14 @@ mod tests {
             r.close(ID);
             r.pack(ID).await.unwrap();
             let folder = dir.join("recordings").join(ID);
-            assert_eq!(names(&folder), ["people.open", "report.open", PACKED]);
+            assert_eq!(names(&folder), ["people.open", "report.open", "session.open", PACKED]);
             assert_eq!(r.files(ID).sound, Some(folder.join(PACKED)));
             assert!(r.bytes() < 48_000, "{} bytes", r.bytes());
             assert!((seconds(&folder.join(PACKED)).await.unwrap() - 3.0).abs() < 0.1);
 
             let right = r.other_side(ID).await.unwrap();
             assert!((right.len() as f64 / 16_000.0 - 3.0).abs() < 0.1);
-            assert_eq!(names(&folder).len(), 3, "what was unpacked for it is gone");
+            assert_eq!(names(&folder).len(), 4, "what was unpacked for it is gone");
             // Where it was, to 10 ms: the times of the lines are places in this sound.
             let loud = |samples: &[f32]| samples.chunks(160).map(|s| loudness(s) > 0.05).collect::<Vec<_>>();
             let place = |samples: &[f32]| (loud(samples).iter().position(|l| *l).unwrap() as i32, loud(samples).iter().rposition(|l| *l).unwrap() as i32);
@@ -1120,7 +1467,7 @@ mod tests {
             // Of another length: some of it is missing.
             assert!(checked(&folder.join(WAV), 3.05).await.is_ok() && checked(&folder.join(WAV), 3.2).await.is_err());
             r.pack(ID).await.unwrap();
-            assert_eq!(names(&folder), ["people.open", "report.open", PACKED]);
+            assert_eq!(names(&folder), ["people.open", "report.open", "session.open", PACKED]);
         }
 
         /// With a disk of its own, see `on_a_real_full_disk_nothing_that_was_saved_is_lost` in transcript_files.rs.
@@ -1146,7 +1493,7 @@ mod tests {
             assert!(kept.len() > 10 * SECOND && heard.starts_with(&kept));
             fs::remove_file(dir.join("filler")).unwrap();
             r.pack(ID).await.unwrap();
-            assert_eq!(names(&dir.join("recordings").join(ID)), ["people.open", "report.open", PACKED]);
+            assert_eq!(names(&dir.join("recordings").join(ID)), ["people.open", "report.open", "session.open", PACKED]);
             let _ = fs::remove_dir_all(dir);
         }
 
@@ -1167,11 +1514,46 @@ mod tests {
             for (id, private) in [("meeting_1_a", None), ("meeting_2_b", Some(true))] {
                 d.meetings.save(Meeting { id: id.into(), status: "completed".into(), local_only: private, ..Default::default() }, false);
             }
-            d.recordings.tidy(&d.meetings).await;
+            d.begin().await;
             for id in ["meeting_1_a", "meeting_2_b"] {
                 assert_eq!(names(&next.join("recordings").join(id)), ["people.open", PACKED]);
                 assert!((d.recordings.other_side(id).await.unwrap().len() as i64 - 48_000).abs() < 1_600);
             }
+        }
+
+        #[tokio::test]
+        async fn the_app_packs_a_sound_after_finish_and_on_its_way_out_leaves_that_to_the_next_start() {
+            let dir = test_dir("recordings-after");
+            let d = run(&dir);
+            for leaving in [false, true] {
+                d.leaving.store(leaving, Ordering::SeqCst);
+                let id = d.meeting().await;
+                let is_packed = |d: &Desk| d.recordings.files(&id).sound.unwrap().ends_with(PACKED);
+                if leaving {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert!(!is_packed(&d));
+                    let d = run(&after_a_kill(&dir));
+                    d.begin().await;
+                    assert!(is_packed(&d));
+                } else {
+                    until("the packed sound", || is_packed(&d)).await;
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_sound_is_not_unpacked_into_the_room_that_the_transcript_needs() {
+            let dir = test_dir("recordings-unpack");
+            let left = Arc::new(Mutex::new(u64::MAX));
+            let room = left.clone();
+            let r = Recordings::with_room(dir.join("recordings"), settings_in(&dir), Arc::new(move |_| Some(*room.lock().unwrap())));
+            hand_on(&r, ID, &tones());
+            r.close(ID);
+            r.pack(ID).await.unwrap();
+            *left.lock().unwrap() = KEEPS_FREE + 2 * SECOND_BYTES;
+            assert_eq!(r.other_side(ID).await.map(|side| side.len()), Err("the disk has no room to unpack it".into()));
+            *left.lock().unwrap() = KEEPS_FREE + 4 * SECOND_BYTES;
+            assert!(r.other_side(ID).await.is_ok());
         }
 
         #[tokio::test]
@@ -1195,6 +1577,7 @@ mod tests {
                         r.delete(&id, What::All).await.unwrap();
                     }
                     assert_eq!(pack.await.unwrap(), Ok(()));
+                    drop(r.jobs.send(Job::Stored(id)));
                     r.written().await;
                     assert_eq!(names(&dir.join("recordings")), [""; 0], "after {wait} ms, by the setting: {off}");
                 }

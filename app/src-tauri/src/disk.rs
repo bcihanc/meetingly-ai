@@ -152,11 +152,6 @@ impl JsonFile {
         })
     }
 
-    /// The file is there and could be neither read nor set aside.
-    pub fn is_in_the_way(&self) -> bool {
-        self.in_the_way
-    }
-
     /// Why the disk does not have the newest state. None when it has.
     pub fn unsaved(&self) -> Option<String> {
         self.unsaved.clone()
@@ -201,7 +196,7 @@ const DAMAGED: &str = ".damaged-";
 const SEEN: &str = "damaged-seen.json";
 
 /// The names of all files that were set aside in this folder.
-pub fn all_damaged(dir: &Path) -> Vec<String> {
+fn all_damaged(dir: &Path) -> Vec<String> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     files.map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.contains(DAMAGED)).collect()
 }

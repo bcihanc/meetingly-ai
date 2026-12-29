@@ -348,7 +348,7 @@ impl App {
         handle.manage(windows.clone());
 
         let recordings = Recordings::new(user_data.join("recordings"), settings.clone());
-        recordings.follow(&reports);
+        recordings.follow(&reports, &meetings);
 
         let plan = PlanService::new(settings.clone());
         let last_transcript: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
@@ -373,11 +373,7 @@ impl App {
                     }
                     // Nobody tells people apart yet.
                     sounds.ended(&m.id, Stage::People);
-                    // On the way out there is no time for it, and the next start does it.
-                    if !windows.is_quitting() {
-                        let (sounds, id) = (sounds.clone(), m.id.clone());
-                        tauri::async_runtime::spawn(async move { sounds.pack(&id).await });
-                    }
+                    sounds.after_meeting(&m.id, windows.is_quitting());
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
                 on_started: Some(Arc::new(move || autosave_s.forget())),
@@ -529,7 +525,7 @@ impl App {
             for id in me.recordings.waiting_for(Stage::People) {
                 me.recordings.ended(&id, Stage::People);
             }
-            me.recordings.tidy(&me.meetings).await;
+            me.recordings.tidy(&me.meetings, &me.unfinished).await;
         });
         if hosted_enabled() {
             // Reconnect to the linked account, if any. Never blocks startup.
@@ -619,6 +615,7 @@ impl App {
     /// Every minute: what is going on, and everything that the disk did not take before.
     fn save_all(&self) {
         self.meetings.retry();
+        self.recordings.settle(&self.meetings);
         self.unfinished.tidy(&self.meetings);
         self.settings.retry();
         self.save_unfinished();
@@ -635,9 +632,10 @@ impl App {
         if line.is_none() {
             self.asked_to_quit.store(false, Ordering::SeqCst);
         }
-        let tried_again = |line: String| format!("{line} {}", t("Meetingly tries again every minute."));
-        self.notices.set(Cause::Storage, line.map(tried_again).or_else(|| self.recordings.problem()));
-        self.notices.set(Cause::TextFile, self.autosave.problem().map(tried_again));
+        for (cause, line) in [(Cause::Storage, line), (Cause::TextFile, self.autosave.problem())] {
+            self.notices.set(cause, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
+        }
+        self.notices.set(Cause::Recording, self.recordings.problem());
     }
 
     /// Damaged files are told at every start until the user has closed the line.
@@ -860,7 +858,7 @@ impl App {
         let me = Arc::downgrade(self);
         self.recordings.events.on("problem", move |_| {
             if let Some(a) = me.upgrade() {
-                a.check_storage();
+                a.notices.set(Cause::Recording, a.recordings.problem());
             }
         });
         let me = Arc::downgrade(self);
@@ -1144,12 +1142,14 @@ impl App {
             "calendar:set" => self.calendar.choose(&s(0), arg(1) == true),
             "app:notices" => Ok(self.notices.state()),
             "app:notice-seen" => {
-                if s(0) == "sound" {
-                    self.notices.set(Cause::Sound, None);
-                } else {
-                    self.notices.set(Cause::Damaged, None);
-                    if let Err(e) = disk::damaged_seen(&self.user_data) {
-                        crate::warn!("app", "the line about a damaged file comes again: {e}");
+                match s(0).as_str() {
+                    "sound" => self.notices.set(Cause::Sound, None),
+                    "recording" => self.recordings.problem_seen(),
+                    _ => {
+                        self.notices.set(Cause::Damaged, None);
+                        if let Err(e) = disk::damaged_seen(&self.user_data) {
+                            crate::warn!("app", "the line about a damaged file comes again: {e}");
+                        }
                     }
                 }
                 ok

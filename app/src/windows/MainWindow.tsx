@@ -101,9 +101,9 @@ export function MainWindow() {
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
 
-  // A meeting that nobody hears is worse than a text file that is missing.
-  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.textFile ?? notices.damaged ?? updateNotice
-  const closes = line === notices.sound ? "sound" : line === notices.damaged ? "damaged" : null
+  // A meeting that nobody hears is worse than one without its sound, and that is worse than a missing text file.
+  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.recording ?? notices.textFile ?? notices.damaged ?? updateNotice
+  const closes = line === notices.sound ? "sound" : line === notices.recording ? "recording" : line === notices.damaged ? "damaged" : null
 
   return (
     <div ref={ref} className="inline-block p-1">

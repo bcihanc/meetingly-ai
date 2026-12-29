@@ -68,8 +68,8 @@ export interface InvokeMap {
   "calendar:set": (id: string, used: boolean) => CalendarState
   /** Rust app only. */
   "app:notices": () => Notices
-  /** The user has read the line about a damaged file. */
-  "app:notice-seen": (cause: "damaged" | "sound") => void
+  /** The user has closed this line. */
+  "app:notice-seen": (cause: "damaged" | "sound" | "recording") => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */

@@ -6,7 +6,7 @@
 //! the archive has at the next start.
 //! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
 //! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`) and where
-//! the packed `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
+//! its `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
 //! on this computer.
 
 use crate::app::App;
@@ -103,8 +103,13 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
     let saved = app.session.finish().await;
     report["finishMs"] = json!(t0.elapsed().as_millis() as u64);
     let Some(saved) = saved else { return Value::Null };
-    let _ = app.recordings.pack(&saved.id).await;
-    report["sound"] = json!(app.recordings.files(&saved.id).sound);
+    // The app packs it by itself. When it does not, the report names the unpacked one.
+    let sound = || app.recordings.files(&saved.id).sound;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sound().is_some_and(|file| file.extension().is_some_and(|kind| kind == "wav")) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    report["sound"] = json!(sound());
     let settings = app.settings.get();
     let gets_report = if saved.is_local_only() { settings.private_model.is_some() } else { ai_ready(&settings) };
     let deadline = Instant::now() + Duration::from_secs(30);
