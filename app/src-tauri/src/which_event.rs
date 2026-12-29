@@ -14,7 +14,7 @@ use crate::meetings::{now_ms, Meeting, MeetingEvent, MeetingStore};
 use crate::notices::{Cause, Notices};
 use crate::session::RecordingSession;
 use crate::settings::SettingsStore;
-use crate::transcript_files::{rename_after_title, TranscriptAutosave};
+use crate::transcript_files::{rename_after_title, text_changes, TranscriptAutosave};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -128,6 +128,7 @@ impl WhichEvent {
             if m.title != before {
                 rename_after_title(m); // or its file keeps the title of an event that it was not for
             }
+            text_changes(m);
         };
         self.meetings.update(id, true, change).ok_or_else(|| t("This meeting could not be found."))?;
         self.autosave.write_again(id);
@@ -201,7 +202,7 @@ mod tests {
             self.ear.answers.lock().unwrap().push_back(Ok(Voices { turns: vec![Turn { from: 0.0, to: 3000.0, voice: 0 }], prints: vec![a_voice()] }));
         }
 
-        async fn short_talk(&self) -> Meeting {
+        pub(crate) async fn short_talk(&self) -> Meeting {
             self.session.start().await.unwrap();
             self.one_person_speaks();
             self.session.finish().await.unwrap()

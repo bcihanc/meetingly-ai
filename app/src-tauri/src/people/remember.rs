@@ -8,6 +8,7 @@ use crate::i18n::t;
 use crate::meeting_event;
 use crate::meetings::{Meeting, Person};
 use crate::saved_people::{is_same_person, Remembered, Same, SavedPerson};
+use crate::transcript_files::text_changes;
 use crate::who_spoke::{self, Clip};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -136,6 +137,7 @@ impl People {
                 meeting_event::guess(m);
             }
             if names(m) != before {
+                text_changes(m);
                 renamed.push(m.id.clone());
             }
             has_changed
@@ -330,7 +332,12 @@ pub(crate) mod tests {
             let turn = |from: f64, to: f64, voice| Turn { from: from * 1000.0, to: to * 1000.0, voice };
             let turns = vec![turn(0.0, 12.0, 0), turn(12.0, 24.0, 1), turn(26.0, 32.0, 0), turn(32.0, 35.5, 1), turn(35.5, 36.0, 0)];
             self.ear.answers.lock().unwrap().push_back(Ok(Voices { turns, prints: vec![first, second] }));
+            // The sound stays unpacked: the packed one has other values, and they say which second it is.
+            self.leaving.store(true, Ordering::SeqCst);
             let id = self.session.finish().await.unwrap().id;
+            self.leaving.store(false, Ordering::SeqCst);
+            self.people.after_meeting(&id);
+            self.reports.after_meeting(&id);
             until("the people and the report", || !self.people.is_finding(&id) && !self.reports.is_running(&id)).await;
             self.recordings.written().await;
             self.meetings.get(&id).unwrap()
@@ -347,6 +354,10 @@ pub(crate) mod tests {
         /// (name, how many meetings) of everybody who is saved.
         fn everybody(&self) -> Vec<(String, usize)> {
             self.saved.all().iter().map(|p| (p.name.clone(), p.meetings())).collect()
+        }
+
+        fn text_of(&self, id: &str) -> String {
+            std::fs::read_to_string(self.meetings.get(id).unwrap().text_file.unwrap().path).unwrap()
         }
 
         fn view(&self, id: &str) -> Value {
@@ -395,6 +406,44 @@ pub(crate) mod tests {
         stays("a voice that is forgotten");
         let m = w.meetings.get(&id).unwrap();
         assert_eq!((&m.summary.as_ref().unwrap()["owners"], crate::archive::view(&m)["reportOutdated"] == true), (&json!(["Speaker 2"]), true));
+    }
+
+    #[tokio::test]
+    async fn whatever_a_kill_leaves_of_a_change_of_the_people_the_next_start_puts_into_the_text_files() {
+        type Change = fn(&World, &str, &str);
+        // In the first meeting she is certain, in the second one a guess.
+        let ways: [(&str, Change); 4] = [
+            ("another name", |w, first, _| w.people.name(first, 0, "Zeynep").unwrap()),
+            ("no name", |w, _, second| w.people.confirm(second, 0, false).unwrap()),
+            ("a sentence for somebody else", |w, first, _| w.people.assign(first, 1, 1, To::Person(0)).unwrap()),
+            ("another name for the saved voice", |w, _, _| futures_util::FutureExt::now_or_never(w.people.rename(&w.saved.all()[0].id, "Zeynep", None)).unwrap().unwrap()),
+        ];
+        for (way, change) in ways {
+            for changes in 0.. {
+                let dir = new_folder();
+                let w = world_in(&dir);
+                let first = w.talk_with_ayse().await.id;
+                let second = w.long_talk(a_voice(), another_voice()).await.id;
+                w.recordings.written().await;
+                let before = [&first, &second].map(|id| w.text_of(id));
+                let was_killed = crate::disk::is_killed_after(changes, || change(&w, &first, &second));
+
+                let next = world_in(&dir);
+                next.people.tidy_voices();
+                next.autosave.resume();
+                let mut has_changed = false;
+                for (id, before) in [&first, &second].into_iter().zip(before) {
+                    let (m, text) = (next.meetings.get(id).unwrap(), next.text_of(id));
+                    let lines = crate::transcript_files::transcript_text(&m);
+                    assert_eq!((text.as_str(), m.text_file.unwrap().renaming), (lines.as_str(), None), "{way}, killed after {changes} changes");
+                    has_changed |= text != before;
+                }
+                if !was_killed {
+                    assert!(has_changed && changes >= 3, "{way}: the archive, the text file, and the archive once more");
+                    break;
+                }
+            }
+        }
     }
 
     fn ayse(meetings: usize) -> Vec<(String, usize)> {

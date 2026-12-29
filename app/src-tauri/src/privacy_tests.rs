@@ -4,11 +4,13 @@
 
 use crate::after_meeting::tests::MadeUpPrinter;
 use crate::after_meeting::AfterMeeting;
-use crate::app::{log_lifecycle, utterance_heard, write_transcript};
+use crate::app::{log_lifecycle, utterance_heard};
 use crate::calendar::tests::{event, MadeUp as MadeUpDiary};
 use crate::calendar::{Access, Calendar, Event, Guest};
 use crate::chat::{Capture, ChatDeps, ChatService};
 use crate::desktop::tests::MadeUp as MadeUpDesktop;
+use crate::disk::tests::Question;
+use crate::finished::Finished;
 use crate::documents::{self, DocumentStore};
 use crate::live_names::LiveNames;
 use crate::llm::{Chat, Llm};
@@ -18,6 +20,7 @@ use crate::meetings::{now_ms, Meeting, MeetingStore};
 use crate::notices::Notices;
 use crate::people::tests::{a_voice, another_voice, FakeEar};
 use crate::people::{People, PATIENCE};
+use crate::people_worker::{Turn, Voices};
 use crate::practice::tests::{FakeVoice, QUICK};
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::private_model::PrivateModelService;
@@ -36,6 +39,7 @@ use crate::unfinished::Unfinished;
 use crate::which_event::WhichEvent;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +65,9 @@ pub(crate) struct World {
     pub live_ear: Arc<FakeEar>,
     pub saved: Arc<SavedPeople>,
     pub people: Arc<People>,
+    pub finished: Arc<Finished>,
+    /// The app is on its way out.
+    pub leaving: Arc<AtomicBool>,
     pub unfinished: Arc<Unfinished>,
     /// Not connected, until a test says so.
     pub diary: Arc<MadeUpDiary>,
@@ -102,20 +109,26 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     let saved = Arc::new(SavedPeople::new(dir.join("people.json"), KEY));
     let people = People::with_patience(ear.clone(), saved.clone(), recordings.clone(), meetings.clone(), autosave.clone(), patience);
     people.follow(&reports);
-    let (files, speakers) = (autosave.clone(), people.clone());
+    let (finished, leaving) = (Arc::new(Finished::new(people.clone(), recordings.clone(), reports.clone())), Arc::new(AtomicBool::new(false)));
+    let [files, files_f, files_d, files_s] = std::array::from_fn(|_| autosave.clone());
+    let (follows, on_its_way_out, settings_s) = (finished.clone(), leaving.clone(), settings.clone());
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
         meetings: meetings.clone(),
-        reports: Some(reports.clone()),
         asr_model: None,
         refine: None,
         cloud_transcription: Arc::new(|| false),
+        on_storing: Some(Arc::new(move |m| files.before_storing(m))),
         on_finished: Some(Arc::new(move |m| {
-            write_transcript(&files, m);
-            speakers.after_meeting(&m.id, false);
+            files_f.finish(m);
+            follows.go_on(&m.id, on_its_way_out.load(Ordering::SeqCst));
         })),
-        on_discarded: None,
-        on_started: None,
+        on_discarded: Some(Arc::new(move |id| files_d.discard(id))),
+        on_started: Some(Arc::new(move || {
+            if !settings_s.get().keep_meetings_local {
+                files_s.ask_for_the_folder();
+            }
+        })),
         on_sound: Some(on_sound),
         on_sound_end: Some(on_sound_end),
         names: Some(Arc::new(LiveNames::new(live_ear.clone(), saved.clone()))),
@@ -125,6 +138,8 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     autosave.set_draft(Arc::new(move || draft.upgrade()?.draft()));
     let (draft, files) = (Arc::downgrade(&session), autosave.clone());
     let unfinished = Unfinished::new(dir, Arc::new(move || Some(files.with_file(draft.upgrade()?.draft()?))));
+    let copy = Arc::downgrade(&unfinished);
+    autosave.before_a_change(move || drop(copy.upgrade().map(|copy| copy.save())));
     let documents = Arc::new(DocumentStore::new(dir.join("documents.json")));
     let background = documents.clone();
     let chat = ChatService::new(ChatDeps {
@@ -145,7 +160,7 @@ pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     let which_event = Arc::new(WhichEvent { calendar, session: session.clone(), meetings: meetings.clone(), autosave: autosave.clone(), settings: settings.clone(), notices: notices.clone(), told: Default::default() });
     let (looks, with) = (Arc::downgrade(&which_event), begins_with.clone());
     session.events.on("started", move |_| looks.upgrade().unwrap().begins(with.lock().unwrap().take()));
-    World { dir: dir.into(), settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, live_ear, saved, people, unfinished, diary, which_event, notices, begins_with }
+    World { dir: dir.into(), settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, live_ear, saved, people, finished, leaving, unfinished, diary, which_event, notices, begins_with }
 }
 
 impl World {
@@ -926,6 +941,178 @@ async fn the_log_holds_no_words_of_a_meeting_a_question_a_document_or_a_practice
     }
     let told: Vec<_> = lines.iter().filter(|l| l.to_lowercase().contains("walnut")).collect();
     assert!(told.is_empty(), "{told:#?}");
+}
+
+/// What the text files of both folders say.
+fn text_files(w: &World) -> Vec<String> {
+    let files = ["Documents", "transcripts"].map(|folder| std::fs::read_dir(w.dir.join(folder)));
+    files.into_iter().flatten().flatten().map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect()
+}
+
+impl World {
+    async fn after_the_meeting(&self, id: &str) {
+        until("the people and the report", || !self.people.is_finding(id) && !self.reports.is_running(id)).await;
+    }
+
+    /// The user presses Listen as soon as the toolbar shows it, while the last session is still being stored or deleted.
+    fn listens_at_once(&self) {
+        let (session, once) = (Arc::downgrade(&self.session), std::sync::Once::new());
+        self.session.events.on("state", move |state| {
+            if state["status"] == "idle" {
+                once.call_once(|| drop(futures_util::FutureExt::now_or_never(session.upgrade().unwrap().start())));
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_begins_while_the_last_one_is_stored_or_discarded_takes_none_of_its_files() {
+    for private in [false, true] {
+        for discarded in [false, true] {
+            let w = world();
+            keep_local(&w.session, private);
+            w.session.start().await.unwrap();
+            w.hear("The offer is SECRET-42.");
+            w.autosave.save();
+            assert_eq!(text_files(&w).len(), 1);
+            w.hear("And that stays between us.");
+            w.listens_at_once();
+            if discarded {
+                w.session.cancel();
+            } else {
+                let id = w.session.finish().await.unwrap().id;
+                w.after_the_meeting(&id).await;
+                let files = text_files(&w);
+                assert!(files.len() == 1 && files[0].contains("SECRET-42") && files[0].contains("And that stays between us."), "{files:?}");
+                assert_eq!(w.delete(&id).await, Ok(None));
+            }
+            assert_eq!(text_files(&w), Vec::<String>::new(), "private: {private}, discarded: {discarded}");
+
+            // The next one has a file of its own.
+            assert_eq!(w.session.status(), "recording");
+            w.hear("We decide in May.");
+            w.autosave.save();
+            w.session.finish().await.unwrap();
+            let files = text_files(&w);
+            assert!(files.len() == 1 && files[0].contains("We decide in May."), "{files:?}");
+        }
+    }
+}
+
+/// macOS holds whoever opens Documents until the user has answered it.
+#[tokio::test]
+async fn while_macos_asks_about_documents_everything_else_goes_on() {
+    let server = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**OVERVIEW:**\nIt was agreed.")]);
+    let w = world();
+    w.set("ownKey", &server);
+    w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+    w.autosave.write_apart();
+    let question = Question::about(&w.dir.join("Documents"));
+    w.session.start().await.unwrap();
+    until("the question, which comes with the press on Listen", || question.waiting() == 1).await;
+    w.session.send_audio(&[1; 3 * 64_000]);
+    w.hear_between("I send the offer on Friday.", "them", 0.0, 3000.0);
+    w.ear.answers.lock().unwrap().push_back(Ok(Voices { turns: vec![Turn { from: 0.0, to: 3000.0, voice: 0 }], prints: vec![a_voice()] }));
+    w.autosave.save(); // the first minute
+    until("the thread of the text files", || question.waiting() == 2).await;
+
+    let began = Instant::now();
+    assert_eq!(w.autosave.problem(), None);
+    w.hear_between("Then we decide in May.", "them", 3000.0, 3000.0);
+    w.unfinished.save().unwrap();
+    w.autosave.save(); // the second one
+    let first = w.session.finish().await.unwrap().id;
+    assert!(MeetingStore::new(w.dir.join("meetings.json")).get(&first).is_some_and(|m| m.transcript.len() == 2), "the archive on the disk has all of it");
+    w.after_the_meeting(&first).await;
+    assert!(w.meetings.get(&first).unwrap().summary.is_some());
+    w.unfinished.tidy(&w.meetings);
+    assert!(!w.unfinished.has(&first), "nobody needs the copy any more");
+    // The next one, a discarded one, and a name for somebody in the first.
+    w.session.start().await.unwrap();
+    w.hear("The second meeting.");
+    w.autosave.save();
+    let second = w.session.finish().await.unwrap().id;
+    w.session.start().await.unwrap();
+    w.hear("Nobody wants this one.");
+    w.autosave.save();
+    w.session.cancel();
+    w.people.name(&first, 0, "Ayşe").unwrap();
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    // Quit and a log out give it a moment, and go on.
+    assert!(tokio::time::timeout(Duration::from_millis(50), w.autosave.settled()).await.is_err());
+    assert!(!w.dir.join("Documents").exists() && w.autosave.problem().is_none());
+
+    drop(question);
+    w.autosave.settled().await;
+    let files = text_files(&w);
+    assert_eq!(files.len(), 2, "{files:?}");
+    let of = |id: &str| std::fs::read_to_string(w.meetings.get(id).unwrap().text_file.filter(|file| file.renaming.is_none()).unwrap().path).unwrap();
+    assert!(of(&first).contains("Ayşe: I send the offer on Friday.\r\nThem: Then we decide in May.") && of(&second).contains("The second meeting."), "{files:?}");
+}
+
+#[tokio::test]
+async fn a_deletion_that_waits_for_macos_keeps_nobody_else_waiting() {
+    let w = world();
+    w.autosave.write_apart();
+    w.session.start().await.unwrap();
+    w.hear("The offer is SECRET-42.");
+    let question = Question::about(&w.dir.join("Documents"));
+    let id = w.session.finish().await.unwrap().id;
+    w.after_the_meeting(&id).await;
+    until("the thread of the text files", || question.waiting() > 0).await;
+    let mut deletion = Box::pin(w.delete(&id));
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut deletion).await.is_err());
+    drop(question);
+    assert_eq!(deletion.await, Ok(None));
+    w.autosave.settled().await;
+    assert!(w.meetings.get(&id).is_none() && text_files(&w).is_empty());
+}
+
+/// When the app ends before the user has answered, or when the answer is no.
+#[tokio::test]
+async fn a_text_file_that_waits_for_macos_when_the_app_ends_is_written_by_the_next_start() {
+    let dir = new_folder();
+    let w = world_in(&dir);
+    w.session.start().await.unwrap();
+    w.hear("I send the offer on Friday.");
+    w.autosave.write_apart();
+    let question = Question::about(&dir.join("Documents"));
+    let id = w.session.finish().await.unwrap().id;
+    until("the thread of the text files", || question.waiting() == 1).await;
+    // The profile as it is now, without this run.
+    let next = new_folder();
+    std::fs::create_dir_all(&next).unwrap();
+    std::fs::copy(dir.join("meetings.json"), next.join("meetings.json")).unwrap();
+    let after = world_in(&next);
+    assert_eq!(after.unfinished.recover(&after.meetings, false).len(), 0);
+    after.autosave.resume();
+    assert!(text_files(&after)[0].contains("I send the offer on Friday."));
+    assert_eq!(after.delete(&id).await, Ok(None));
+    assert_eq!(text_files(&after), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_private_session_never_looks_into_documents_and_one_that_turns_private_leaves_nothing_there() {
+    for turns in [false, true] {
+        let w = world();
+        w.autosave.write_apart();
+        let question = Question::about(&w.dir.join("Documents"));
+        keep_local(&w.session, !turns);
+        w.session.start().await.unwrap();
+        w.hear("The offer is SECRET-42.");
+        w.autosave.save();
+        if turns {
+            until("the thread of the text files", || question.waiting() == 2).await;
+            keep_local(&w.session, true);
+            w.autosave.follow_privacy(&w.session);
+            drop(question);
+            w.autosave.settled().await;
+        } else {
+            w.autosave.settled().await;
+            assert_eq!(question.waiting(), 0);
+        }
+        assert_eq!((text_files(&w).len(), w.dir.join("Documents").exists()), (1, false), "turns private: {turns}");
+    }
 }
 
 /// The same for what goes wrong on the disk. The word is in a meeting that a crash cuts short, in every file that cannot

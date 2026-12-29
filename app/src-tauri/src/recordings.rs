@@ -135,6 +135,8 @@ struct Status {
     begun: HashSet<String>,
     /// Those of all runs whose folder has the mark NOT_STORED.
     not_stored: HashSet<String>,
+    /// Those whose people the archive has, and maybe only in memory.
+    found: HashSet<String>,
     /// The meetings whose sound has ended before they did, and why, in words for the user. None once the user has closed
     /// the line about it. The newest meeting is the last one, because the ids begin with the time.
     stopped: BTreeMap<String, Option<String>>,
@@ -245,24 +247,35 @@ impl Recordings {
         });
     }
 
-    /// Takes the mark NOT_STORED off every sound whose meeting the archive has on the disk by now. Also to be called when
-    /// the archive has tried a write again.
+    /// Takes the mark NOT_STORED off every sound whose meeting the archive has on the disk by now, and ends the stage of the
+    /// people for those whose people it has there. Also to be called when the archive has tried a write again.
     pub fn settle(&self, meetings: &MeetingStore) {
         // Copied: the archive can be busy with the disk, and the capture waits for this lock.
-        let waiting: Vec<String> = self.shared.status.lock().unwrap().not_stored.iter().cloned().collect();
+        let (waiting, found): (Vec<String>, Vec<String>) = {
+            let status = self.shared.status.lock().unwrap();
+            (status.not_stored.iter().cloned().collect(), status.found.iter().cloned().collect())
+        };
+        for id in found.into_iter().filter(|id| meetings.is_on_disk(id)) {
+            self.shared.status.lock().unwrap().found.remove(&id);
+            self.ended(&id, Stage::People);
+        }
         for id in waiting.into_iter().filter(|id| meetings.is_on_disk(id)) {
             self.shared.status.lock().unwrap().not_stored.remove(&id);
             let _ = self.jobs.send(Job::Stored(id));
         }
     }
 
-    /// The archive has the meeting, so its sound is packed now, in the background. When the app is `leaving` there is no
-    /// time for it, and the next start does it.
-    pub fn after_meeting(self: &Arc<Self>, id: &str, leaving: bool) {
-        if !leaving {
-            let (me, id) = (self.clone(), id.to_string());
-            self.in_background(async move { me.pack(&id).await });
-        }
+    /// The archive has the people of this meeting. Until it has them on the disk too, the mark of that stage stays, and the
+    /// next start would find them again.
+    pub fn people_found(&self, id: &str, meetings: &MeetingStore) {
+        self.shared.status.lock().unwrap().found.insert(id.into());
+        self.settle(meetings);
+    }
+
+    /// The archive has the meeting, so its sound is packed now, in the background.
+    pub fn after_meeting(self: &Arc<Self>, id: &str) {
+        let (me, id) = (self.clone(), id.to_string());
+        self.in_background(async move { me.pack(&id).await });
     }
 
     /// A test holds it to have a deletion wait.
@@ -722,15 +735,20 @@ pub(crate) mod tests {
         recordings.follow(&reports, &meetings);
         let (on_sound, on_sound_end) = recordings.hooks();
         let leaving = Arc::new(AtomicBool::new(true));
-        let (sounds, on_its_way_out) = (recordings.clone(), leaving.clone());
+        let (sounds, after, on_its_way_out) = (recordings.clone(), reports.clone(), leaving.clone());
         let session = RecordingSession::new(SessionDeps {
             settings: settings.clone(),
             meetings: meetings.clone(),
-            reports: Some(reports.clone()),
             asr_model: None,
             refine: None,
             cloud_transcription: Arc::new(|| false),
-            on_finished: Some(Arc::new(move |m| sounds.after_meeting(&m.id, on_its_way_out.load(Ordering::SeqCst)))),
+            on_storing: None,
+            on_finished: Some(Arc::new(move |m| {
+                if !on_its_way_out.load(Ordering::SeqCst) {
+                    sounds.after_meeting(&m.id);
+                }
+                after.after_meeting(&m.id);
+            })),
             on_discarded: None,
             on_started: None,
             on_sound: Some(on_sound),

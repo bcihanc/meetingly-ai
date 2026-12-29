@@ -14,7 +14,6 @@ use crate::llm::relay_identity;
 use crate::local_asr::LocalAsrSocket;
 use crate::meeting_event;
 use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingEvent, MeetingStore, Segment};
-use crate::reports::ReportGenerator;
 use crate::settings::SettingsStore;
 use crate::speakers::name_in_a_request;
 use crate::suggestions::TranscriptSource;
@@ -46,15 +45,19 @@ pub type CreateSocket = Arc<dyn Fn(String, String, SocketSink, bool) -> Arc<dyn 
 pub struct SessionDeps {
     pub settings: Arc<SettingsStore>,
     pub meetings: Arc<MeetingStore>,
-    pub reports: Option<Arc<ReportGenerator>>,
     /// The on-device model; without it the session always uses the cloud.
     pub asr_model: Option<Arc<AsrModel>>,
     pub refine: Option<Arc<RefineModels>>,
     /// Whether the plan includes cloud transcription (Unlimited); otherwise the setting is ignored.
     pub cloud_transcription: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Completes the meeting right before the archive gets it. Finish waits for it.
+    pub on_storing: Option<Arc<dyn Fn(Meeting) -> Meeting + Send + Sync>>,
+    /// The archive has the meeting: everything that comes after it, such as the report, begins here. The next session can have
+    /// begun by now.
     pub on_finished: Option<Arc<dyn Fn(&Meeting) + Send + Sync>>,
-    pub on_discarded: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// A new session begins (not a resume).
+    /// Gets the id that the meeting would have had. The next session can have begun by now.
+    pub on_discarded: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// A new meeting begins (not a resume, and no practice).
     pub on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Gets a meeting's id and its sound, piece by piece in order: exactly the sound that moves the session's clock, so
     /// nothing of a pause and nothing of a practice. After Finish or Discard has begun nothing more comes.
@@ -556,7 +559,7 @@ impl RecordingSession {
             st.event = None;
             st.session
         };
-        if let Some(f) = &self.deps.on_started {
+        if let (Some(f), false) = (&self.deps.on_started, practice) {
             f();
         }
         self.events.emit("started", &Value::Null);
@@ -791,15 +794,12 @@ impl RecordingSession {
         if local {
             saved.status = "completed".into();
         }
-        self.deps.meetings.save(saved.clone(), false);
+        let complete = |m: Meeting| self.deps.on_storing.as_ref().map_or_else(|| m.clone(), |f| f(m.clone()));
+        self.deps.meetings.save(complete(saved.clone()), false);
         self.state.lock().unwrap().storing = None;
         self.events.emit("stored", &Value::Null);
         if let Some(f) = &self.deps.on_finished {
             f(&saved);
-        }
-        // The report runs in the background; the meeting syncs to the dashboard when it's done.
-        if let Some(reports) = &self.deps.reports {
-            reports.after_meeting(&saved.id);
         }
         Some(saved)
     }
@@ -839,9 +839,10 @@ impl RecordingSession {
                     st.pending.clear();
                 }
             }
-        } else if self.begin_ending(session) && self.end(session, false, None) {
-            if let Some(f) = &self.deps.on_discarded {
-                f();
+        } else if self.begin_ending(session) {
+            let id = self.state.lock().unwrap().meeting_id.clone();
+            if let (true, Some(f)) = (self.end(session, false, None), &self.deps.on_discarded) {
+                f(&id);
             }
         }
         self.state()
@@ -1502,12 +1503,12 @@ pub(crate) mod tests {
         let session = RecordingSession::new(SessionDeps {
             settings,
             meetings: meetings.clone(),
-            reports: None,
             asr_model: None,
             refine: None,
             cloud_transcription: Arc::new(|| true),
+            on_storing: None,
             on_finished: None,
-            on_discarded,
+            on_discarded: on_discarded.map(|f| Arc::new(move |_: &str| f()) as Arc<dyn Fn(&str) + Send + Sync>),
             on_started,
             on_sound,
             on_sound_end,
@@ -2533,7 +2534,7 @@ pub(crate) mod tests {
         assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
 
         let meeting = session.finish().await.unwrap();
-        let file = autosave.finish(&meeting).unwrap();
+        let file = autosave.finish_now(&meeting).unwrap();
         assert!(file.starts_with(&private));
         assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
         let _ = std::fs::remove_dir_all(root);
@@ -2568,12 +2569,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_new_session_leaves_the_file_of_an_unfinished_one() {
-        let slot: Arc<Mutex<Option<Arc<TranscriptAutosave>>>> = Arc::new(Mutex::new(None));
-        let s = slot.clone();
-        let (session, socket, _m) = setup_with(Some(Arc::new(move || s.lock().unwrap().as_ref().unwrap().forget())));
+        let (session, socket, _m) = setup();
         let root = std::env::temp_dir().join(format!("meetingly-idle-{}-{}", std::process::id(), crate::chat::new_id()));
         let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
-        *slot.lock().unwrap() = Some(autosave.clone());
         let d = session.clone();
         autosave.set_draft(Arc::new(move || d.draft()));
         let texts = || {
@@ -2591,8 +2589,9 @@ pub(crate) mod tests {
         // Session B is discarded before its first save: A's file is not B's to remove.
         session.start().await.unwrap();
         said(&current(), "Discarded words", "them", true);
+        let id = session.state.lock().unwrap().meeting_id.clone();
         session.cancel();
-        autosave.discard();
+        autosave.discard(&id);
         assert_eq!(texts().len(), 1);
 
         session.start().await.unwrap();
@@ -2735,10 +2734,10 @@ pub(crate) mod tests {
         let session = RecordingSession::new(SessionDeps {
             settings: settings.clone(),
             meetings: Arc::new(MeetingStore::new(dir.join("meetings.json"))),
-            reports: None,
             asr_model: Some(AsrModel::new(dir.clone(), &ASR_MODEL)),
             refine: Some(RefineModels::new(dir.clone(), Arc::new(|_| {}))),
             cloud_transcription: Arc::new(|| true),
+            on_storing: None,
             on_finished: None,
             on_discarded: None,
             on_started: None,
@@ -3358,23 +3357,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn of_two_starts_at_once_only_one_goes_on() {
         // The page starts a practice while the "listen" shortcut starts a meeting: here, from within the first start.
-        let slot: Arc<Mutex<Option<Arc<RecordingSession>>>> = Arc::default();
-        let (s, seen) = (slot.clone(), Arc::new(Mutex::new(vec![])));
-        let log = seen.clone();
-        let (session, _socket, _m) = setup_hooked(
-            Some(Arc::new(move || {
-                let session = s.lock().unwrap().clone().unwrap();
-                log.lock().unwrap().push(());
-                if log.lock().unwrap().len() == 1 {
-                    futures_util::future::FutureExt::now_or_never(session.start());
-                }
-            })),
-            None,
-        );
-        *slot.lock().unwrap() = Some(session.clone());
+        let (session, _socket, _m) = setup();
+        let (s, begun) = (Arc::downgrade(&session), Arc::new(Mutex::new(0)));
+        let log = begun.clone();
+        session.events.on("started", move |_| {
+            *log.lock().unwrap() += 1;
+            futures_util::future::FutureExt::now_or_never(s.upgrade().unwrap().start());
+        });
         session.start_practice().await.unwrap();
-        assert_eq!((seen.lock().unwrap().len(), session.is_practice()), (1, true), "a practice that lost its flag would be saved as a meeting");
-        slot.lock().unwrap().take();
+        assert_eq!((*begun.lock().unwrap(), session.is_practice()), (1, true), "a practice that lost its flag would be saved as a meeting");
     }
 
     #[tokio::test]
