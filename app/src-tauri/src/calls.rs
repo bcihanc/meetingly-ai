@@ -110,12 +110,17 @@ impl Calls {
         }
         // Whoever has just taken the microphone is perhaps the program in which the same call goes on. So no call is over
         // before that is clear.
-        if self.held.iter().any(|held| !held.is_call) {
+        if self.is_unclear() {
             return None;
         }
         let over = self.held.iter().position(|held| now - held.last >= OVER_AFTER)?;
         let over = self.held.remove(over);
         Some(CallEvent::Ended(over.program, over.since, over.last))
+    }
+
+    /// A program has had the microphone for a moment, and nobody knows yet whether that is a call.
+    pub fn is_unclear(&self) -> bool {
+        self.held.iter().any(|held| !held.is_call)
     }
 
     /// When this call took the microphone. None when it is over.

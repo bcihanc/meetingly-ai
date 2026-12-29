@@ -85,6 +85,8 @@ struct Session {
     call: Recorded,
     /// Only a call that took the microphone after this moment can still become the session's.
     after: Option<Instant>,
+    /// Begun by "Join and record". From one call to the next in the same program the microphone can stay taken.
+    joined: bool,
     /// The session's last call is over.
     over: Option<Over>,
 }
@@ -174,13 +176,15 @@ impl State {
                     Some(Ask::Call { program, .. }) => Some(program),
                     _ => None,
                 };
-                let (call, after) = match self.wanted.take() {
+                let wanted = self.wanted.take();
+                let joined = matches!(wanted, Some(Wanted::Join(_)));
+                let (call, after) = match wanted {
                     _ if session.practice => (Recorded::Practice, None),
                     Some(Wanted::Join(pressed)) => (Recorded::NoneYet, Some(pressed)),
                     Some(Wanted::Call(program)) => (Recorded::Call(program), None),
                     None => (asked.or_else(|| self.newest_call(ignored)).map_or(Recorded::NoneYet, Recorded::Call), None),
                 };
-                self.session = Some(Session { number: session.number, began: now, ending: session.ending, call, after, over: None });
+                self.session = Some(Session { number: session.number, began: now, ending: session.ending, call, after, joined, over: None });
                 // A question that has to go without an answer comes again, unless this is its call.
                 self.waiting.extend(asked);
                 self.record(call);
@@ -231,7 +235,10 @@ impl State {
         }
         // Not only when one begins: a call that was there before the session can have been without the microphone then.
         let first = self.session.as_ref().filter(|session| session.call == Recorded::NoneYet && !session.ending).and_then(|session| {
-            self.calls.going_on().find(|(program, took)| session.takes(*took) && !is_ignored(ignored, *program))
+            let calls = || self.calls.going_on().filter(|(program, _)| !is_ignored(ignored, *program));
+            // When no new call has come in time, an older one that goes on must be the one that the user has joined.
+            let is_late = session.joined && now > session.began + TAKES_WITHIN && !self.calls.is_unclear();
+            calls().find(|(_, took)| session.takes(*took)).or_else(|| calls().filter(|(_, took)| is_late && Some(*took) <= session.after).last())
         });
         if let Some((program, _)) = first {
             self.record(Recorded::Call(program));
@@ -339,6 +346,7 @@ impl State {
                     if let Some(session) = &mut self.session {
                         session.call = Recorded::NoneYet;
                         session.after = session.over.map(|over| over.until);
+                        session.joined = false;
                     }
                 }
                 (None, None)
@@ -559,6 +567,7 @@ mod tests {
     const ZOOM: &str = "us.zoom.xos";
     const DISCORD: &str = "com.hnc.Discord";
     const CHROME: &str = "com.google.Chrome.helper";
+    const TEAMS: &str = "com.microsoft.teams2";
 
     fn with_calendar(diary: MadeUp) -> World {
         let settings = Arc::new(SettingsStore::new(crate::test_dir::test_dir("asks").join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
@@ -1155,6 +1164,92 @@ mod tests {
         w.begins(28);
         w.quiet(28..400, &[ZOOM]);
         assert_eq!(w.pass(400..412, &[]), "over zoom");
+    }
+
+    /// "Join and record" at 602, out of a call in this program that the user did not want recorded.
+    async fn joined_out_of(older: &str) -> World {
+        let w = with_events(vec![with_link(event("weekly", 11.0))]).await;
+        w.pass(0..8, &[older]);
+        w.say(Say::No);
+        w.quiet(8..560, &[older]);
+        w.read(560).await;
+        assert_eq!(w.pass(560..602, &[older]), "event weekly");
+        w.say(Say::Yes);
+        w.begins(602);
+        w
+    }
+
+    #[tokio::test]
+    async fn from_one_call_to_the_next_in_the_same_program_the_end_is_asked_about() {
+        // Teams lets go of the microphone for a moment, or never. That looks like one call, and after five minutes without
+        // another one it must be the one that the user has joined.
+        for free in [0, 4, 8] {
+            let w = joined_out_of(TEAMS).await;
+            w.quiet(602..620, &[TEAMS]);
+            w.quiet(620..620 + free, &[]);
+            w.quiet(620 + free..1000, &[TEAMS]);
+            assert_eq!(w.pass(1000..1012, &[]), "over teams", "free for {free}");
+            // Then the matter is settled.
+            w.say(Say::No);
+            w.quiet(1012..1100, &[]);
+        }
+        // Longer, and it is a new call.
+        let w = joined_out_of(TEAMS).await;
+        w.quiet(602..620, &[TEAMS]);
+        w.quiet(620..632, &[]);
+        w.quiet(632..700, &[TEAMS]);
+        assert_eq!(w.pass(700..712, &[]), "over teams");
+    }
+
+    #[tokio::test]
+    async fn an_older_call_is_the_sessions_only_when_no_new_one_comes_in_five_minutes() {
+        const WHATSAPP: &str = "net.whatsapp.WhatsApp";
+        // It ends before that.
+        let w = joined_out_of(WHATSAPP).await;
+        w.quiet(602..880, &[WHATSAPP]);
+        w.quiet(880..1000, &[]);
+        // It goes on beside the new one, which comes at once or in the last moment.
+        for joined in [610, 898, 900, 902] {
+            let w = joined_out_of(WHATSAPP).await;
+            w.quiet(602..joined, &[WHATSAPP]);
+            w.quiet(joined..1000, &[WHATSAPP, ZOOM]);
+            w.quiet(1000..1100, &[ZOOM]);
+            assert_eq!(w.pass(1100..1112, &[]), "over zoom", "joined at {joined}");
+            w.say(Say::No);
+            w.quiet(1112..1200, &[]);
+        }
+        // Later than that the new one is another matter.
+        let w = joined_out_of(WHATSAPP).await;
+        w.quiet(602..904, &[WHATSAPP]);
+        w.quiet(904..1000, &[WHATSAPP, ZOOM]);
+        assert_eq!(w.pass(1000..1012, &[ZOOM]), "over whatsapp");
+        // When the new one is over and the user goes on, the older one does not take its place.
+        let w = joined_out_of(WHATSAPP).await;
+        w.quiet(602..610, &[WHATSAPP]);
+        w.quiet(610..1000, &[WHATSAPP, ZOOM]);
+        assert_eq!(w.pass(1000..1012, &[WHATSAPP]), "over zoom");
+        w.say(Say::No);
+        w.quiet(1012..1100, &[WHATSAPP]);
+        w.quiet(1100..1200, &[]);
+        // One that is ignored is never taken.
+        let w = with_events(vec![with_link(event("weekly", 1.0))]).await;
+        w.settings.update(&json!({ "ignoredPrograms": ["whatsapp"] }), Origin::Local);
+        assert_eq!(w.pass(0..8, &[WHATSAPP]), "event weekly");
+        w.say(Say::Yes);
+        w.begins(8);
+        w.quiet(8..1000, &[WHATSAPP]);
+        w.quiet(1000..1100, &[]);
+        // Only after "Join and record": whoever goes on without a call does not want the one that they have refused.
+        let w = world();
+        w.pass(0..8, &[WHATSAPP]);
+        w.say(Say::No);
+        assert_eq!(w.pass(8..16, &[WHATSAPP, CHROME]), "call chrome");
+        w.say(Say::Yes);
+        w.begins(16);
+        assert_eq!(w.pass(16..34, &[WHATSAPP]), "over chrome");
+        w.say(Say::No);
+        w.quiet(34..1000, &[WHATSAPP]);
+        w.quiet(1000..1100, &[]);
     }
 
     #[test]
