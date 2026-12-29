@@ -8,7 +8,7 @@
 //! said, so for its words the loudness of the sound tells it (loudness.rs).
 
 use super::engine::Engine;
-use super::history::{utterance_window, AudioHistory, BEFORE_WORDS_MS};
+use super::history::{utterance_window, AudioHistory, BEFORE_WORDS_MS, SAMPLES_PER_MS};
 use super::loudness::Loudness;
 use super::speech_gate::{GateEvent, SpeechGate, FRAME};
 use regex::Regex;
@@ -29,7 +29,6 @@ const HISTORY_MS: usize = 40_000;
 const LOOKAHEAD: usize = 480 * SAMPLES_PER_MS;
 /// Its text is read after each block. With chunks of 100 ms a block has at most this many samples.
 const READ_EVERY: usize = 3200;
-const SAMPLES_PER_MS: usize = super::history::SAMPLE_RATE / 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -280,15 +279,16 @@ impl<E: Engine> Segmenter<E> {
     }
 
     /// Where the open sentence was said, when only the model has heard it. `all` are its words, with those that came only
-    /// at the end.
-    fn spoken(&self, all: &str) -> Range<usize> {
+    /// at the end, and `window` is where its sound begins.
+    fn spoken(&self, all: &str, window: usize) -> Range<usize> {
         let end = self.loudness.total;
         // Not in words, because Chinese and Japanese have no spaces between them.
         let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).count();
         // What comes only now was said right before.
         let last = if letters(all) > letters(&self.text) { end } else { said_before((self.last_change_ms * SAMPLES_PER_MS as f64) as usize) };
         let first = self.first_text.map_or(last, said_before);
-        let earliest = self.first_text.unwrap_or(end).saturating_sub(BEFORE_WORDS_MS * SAMPLES_PER_MS);
+        // The window of a sentence of 30 s begins after its first word.
+        let earliest = self.first_text.map_or(window, |first| first.saturating_sub(BEFORE_WORDS_MS * SAMPLES_PER_MS));
         self.loudness.spoken(earliest.max(self.prev_spoken)..end, first, last)
     }
 
@@ -346,7 +346,7 @@ impl<E: Engine> Segmenter<E> {
         if let Some(gate) = self.gate.as_mut() {
             gate.skip_to(end);
         }
-        let spoken = self.spoken(&text);
+        let spoken = self.spoken(&text, start);
         self.forget_sentence(end, spoken.end);
         self.stats.utterances += 1;
         out.push(Event::Final { channel: self.channel, text, speech_final, audio, clear: self.gate.is_some().then_some(false), from_ms: ms(spoken.start), to_ms: ms(spoken.end) });
@@ -860,17 +860,19 @@ mod gate_tests {
         out.into_iter().filter_map(place).collect()
     }
 
+    /// Where a word begins and ends.
+    fn place(parts: &[(usize, i16)], word: &str) -> (u64, u64) {
+        let level = word[1..].parse::<i16>().unwrap() + if word.starts_with('w') { LOUD } else { SOFT };
+        let at = parts.iter().position(|part| part.1 == level).unwrap();
+        let from: usize = parts[..at].iter().map(|part| part.0).sum();
+        (from as u64, (from + parts[at].0) as u64)
+    }
+
     /// Each sentence is where its first and its last word are, give or take 200 ms.
     fn check_places(what: &str, parts: &[(usize, i16)], done: &[(String, u64, u64)]) {
-        let place = |word: &str| {
-            let level = word[1..].parse::<i16>().unwrap() + if word.starts_with('w') { LOUD } else { SOFT };
-            let at = parts.iter().position(|part| part.1 == level).unwrap();
-            let from: usize = parts[..at].iter().map(|part| part.0).sum();
-            (from as u64, (from + parts[at].0) as u64)
-        };
         for (text, from, to) in done {
             let words: Vec<&str> = text.split(' ').collect();
-            let (begins, ends) = (place(words[0]).0, place(words[words.len() - 1]).1);
+            let (begins, ends) = (place(parts, words[0]).0, place(parts, words[words.len() - 1]).1);
             assert!(from.abs_diff(begins) <= 200 && to.abs_diff(ends) <= 200, "{what}: \"{text}\" was said from {begins} to {ends}, not from {from} to {to}");
         }
     }
@@ -901,11 +903,31 @@ mod gate_tests {
             let done = placed(s, &parts);
             assert!(done.len() >= 3, "{way}");
             assert!(done.windows(2).all(|two| two[1].1.abs_diff(two[0].2) <= 616), "{way}: nothing is between them but a pause, {done:?}");
-            match way {
-                "gate" => check_places(way, &parts, &done),
-                // The limit of 30 s cuts a word in two.
-                _ => check_places(way, &parts, &[(done[0].0.split_once(' ').unwrap().0.into(), done[0].1, done[0].1 + 1000)]),
+            if way == "gate" {
+                check_places(way, &parts, &done);
+                continue;
             }
+            // The limit of 30 s can cut a word in two. The model then writes it in both parts, and they meet inside it.
+            for two in done.windows(2) {
+                let (last, first) = (two[0].0.rsplit(' ').next().unwrap(), two[1].0.split(' ').next().unwrap());
+                let ((from, to), next) = (place(&parts, last), place(&parts, first));
+                if last == first {
+                    assert!(two[0].2 == two[1].1 && (from..to).contains(&two[0].2), "{way}: {last} was said from {from} to {to}, {two:?}");
+                } else {
+                    assert!(two[0].2.abs_diff(to) <= 200 && two[1].1.abs_diff(next.0) <= 200, "{way}: {last} ended at {to} and {first} began at {}, {two:?}", next.0);
+                }
+            }
+            let end = done.last().unwrap();
+            assert!(done[0].1 == 800 && end.0.ends_with("w60") && end.2.abs_diff(place(&parts, "w60").1) <= 16, "{way}: {done:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_right_before_the_end_is_where_it_was_said() {
+        // The model has not written it when Finish comes, so nothing but the end brings it out.
+        for (way, s) in ways() {
+            let parts = [(800, ROOM), (480, LOUD + 1), (3000, ROOM), (900, LOUD + 2)];
+            check_places(way, &parts, &placed(s, &parts));
         }
     }
 
@@ -923,6 +945,22 @@ mod gate_tests {
         // Somebody softer who goes on behind a speaker is not in the speaker's sentence.
         let done = placed(segmenter(), &[(800, ROOM), (1600, 20_000), (4800, MUMBLED)]);
         assert!(done[0].1 == 800 && (2400..=2600).contains(&done[0].2), "{done:?}");
+    }
+
+    #[test]
+    fn behind_a_louder_speaker_a_line_ends_after_it_begins_and_nothing_is_heard_twice() {
+        // 2 s of a speaker, 25 s of somebody 12 dB softer who is cut at the limit, and 4 s for which there are no words.
+        let words = (1..=24).flat_map(|word| [(1000, LOUD + word), (48, ROOM)]);
+        let parts: Vec<(usize, i16)> = [(800, ROOM), (2000, 11_400)].into_iter().chain(words).chain([(4000, MUMBLED + 800), (1600, ROOM)]).collect();
+        let mut s = segmenter();
+        let mut out = hear(&mut s, &parts);
+        s.finish(&mut out).unwrap();
+        let lines: Vec<(String, usize, u64, u64)> = out.into_iter().filter_map(|e| if let Event::Final { text, audio, from_ms, to_ms, .. } = e { Some((text, audio.unwrap().len() / MS, from_ms, to_ms)) } else { None }).collect();
+        assert!(lines.len() >= 2 && lines.iter().all(|(_, sound, from, to)| *sound as u64 >= to - from && from < to), "{lines:?}");
+        assert!(lines.windows(2).all(|two| two[0].3 <= two[1].2), "{lines:?}");
+        assert_eq!(lines.iter().map(|line| line.1).sum::<usize>(), 256 + 2000 + 24 * 1048 + 4000 + 256, "all of the sound, and none of it twice: {lines:?}");
+        let said: Vec<&str> = lines.iter().flat_map(|line| line.0.split_whitespace()).collect();
+        assert_eq!(said, ["w8400".to_string()].into_iter().chain((1..=24).map(|n| format!("w{n}"))).collect::<Vec<_>>(), "{lines:?}");
     }
 
     /// Whatever is said, in whatever order and however loud: each sound that the gate hears is in exactly one sentence,
@@ -1049,5 +1087,49 @@ mod same_as_before {
             hash.update(format!("{:?}", s.stats));
         }
         assert_eq!(format!("{:x}", hash.finalize()), "b3847d3cb2ca6fa2c79c1441a451b87912785bc6f52fed198d78f7e48e5eb949");
+    }
+}
+
+#[cfg(test)]
+mod random_places {
+    use super::same_as_before::{Moody, Random};
+    use super::*;
+
+    /// Whatever the model writes, and whoever is louder: no line ends before it begins, and those of one side are in order
+    /// and never overlap. That holds with a gate and without one.
+    #[test]
+    fn the_lines_of_a_side_never_overlap_or_go_backwards() {
+        let mut lines = 0;
+        for stream in 0..90 {
+            let mut random = Random(stream);
+            let engine = Moody { random: Random(stream + 1000), words: vec![] };
+            let mut s = match stream % 3 {
+                0 => Segmenter::new(engine, 1),
+                1 => Segmenter::with_audio(engine, 1, true),
+                _ => Segmenter::by_sound(engine, 1, SpeechGate::with(Box::new(|frame| if frame.iter().any(|x| x.abs() > 1000.0 / 32768.0) { 0.95 } else { 0.1 }))),
+            };
+            let mut out = vec![];
+            for _ in 0..4 {
+                // A speaker, somebody 10 to 18 dB softer, and a pause that ends the sentence or does not.
+                for (level, ms) in [(20_000, random.below(28_000)), ([6300, 5000, 3500, 2500][random.below(4) as usize], random.below(30_000)), (0, random.below(2000))] {
+                    let mut heard = 0;
+                    while heard < ms {
+                        let (word, pause) = (96 + random.below(1200), 16 + random.below(300));
+                        let room = random.below(90) as i16;
+                        let sound: Vec<i16> = (0..word * 16).map(|_| level).chain((0..pause * 16).map(|_| room)).collect();
+                        for chunk in sound.chunks([1600, 777, 4000][random.below(3) as usize]) {
+                            s.push(chunk, &mut out).unwrap();
+                        }
+                        heard += word + pause;
+                    }
+                }
+            }
+            if stream % 4 == 0 { s.end_utterance(true, &mut out).unwrap() } else { s.finish(&mut out).unwrap() }
+            let places: Vec<(u64, u64)> = out.iter().filter_map(|e| if let Event::Final { from_ms, to_ms, .. } = e { Some((*from_ms, *to_ms)) } else { None }).collect();
+            // This model also writes words where nothing is heard. Such a word has a moment and no length.
+            assert!(places.iter().all(|(from, to)| from <= to) && places.windows(2).all(|two| two[0].1 <= two[1].0), "stream {stream}: {places:?}");
+            lines += places.len();
+        }
+        assert!(lines > 500, "{lines}");
     }
 }

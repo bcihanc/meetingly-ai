@@ -2,6 +2,7 @@
 //! channel's recent audio so a finished utterance can be transcribed again by a more accurate model.
 
 pub const SAMPLE_RATE: usize = 16_000;
+pub const SAMPLES_PER_MS: usize = SAMPLE_RATE / 1000;
 
 /// The first words of an utterance were said at most this long before the live model wrote them.
 pub const BEFORE_WORDS_MS: usize = 2000;

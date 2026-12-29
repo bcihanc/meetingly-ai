@@ -3,6 +3,7 @@
 //! Events: "started" (a new session, not a resume), "stored" (the archive has the finished meeting), "state", "transcript" (TranscriptEvent),
 //! "utterance" (Utterance).
 
+use crate::asr::history::SAMPLES_PER_MS;
 use crate::asr_model::{AsrModel, RefineModels};
 use crate::chat::{SessionView, Utterance};
 use crate::deepgram::DeepgramSocket;
@@ -29,7 +30,6 @@ const SETTLE_CHECK: Duration = Duration::from_millis(50);
 const FINISH_LIMIT: Duration = Duration::from_secs(3);
 /// A sample of both sides: 16-bit left and right.
 const SAMPLE_BYTES: usize = 4;
-const SAMPLES_PER_MS: u64 = 16;
 /// How much sound waits for an engine that is not ready, as 16 kHz stereo PCM16. The oldest goes first.
 const MAX_EARLY_BYTES: usize = 60 * 16_000 * SAMPLE_BYTES;
 /// A second model that arrives during a meeting waits this long at most for the end of a sentence.
@@ -52,8 +52,9 @@ pub struct SessionDeps {
     /// A new session begins (not a resume).
     pub on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Gets a meeting's id and its sound, piece by piece in order: exactly the sound that moves the session's clock, so
-    /// nothing of a pause and nothing of a practice. After Finish or Discard has begun nothing more comes. The capture
-    /// waits for it, and it must not call the session.
+    /// nothing of a pause and nothing of a practice. After Finish or Discard has begun nothing more comes.
+    /// It may only hand the sound on, for example to a thread that writes it, and must not call the session. Whoever is
+    /// next waits for it without a limit: the capture, a change of the engine, Finish, Discard, Quit and a log out.
     pub on_sound: Option<OnSound>,
     /// Injectable for tests.
     pub create_socket: Option<CreateSocket>,
@@ -149,12 +150,26 @@ impl State {
         }
     }
 
-    /// The event with its times on the session's clock. No sentence ends after it: some engines hear silence that is not
-    /// in the sound.
+    /// How far the clock was before the sound that still waits for an engine.
+    fn clock_before_early(&self) -> u64 {
+        self.clock - (self.early.iter().map(Vec::len).sum::<usize>() / SAMPLE_BYTES) as u64
+    }
+
+    /// The event with its times on the session's clock. No sentence ends after the sound that its engine was given: some
+    /// engines add silence. The lines of one side follow each other, so one that ends before it begins, or begins in the
+    /// line before it, has wrong times. It is better off without any.
     fn on_the_clock(&self, event: TranscriptEvent) -> TranscriptEvent {
-        let began = self.engine_began.unwrap_or(self.clock) / SAMPLES_PER_MS;
-        let place = |ms: f64| (began as f64 + ms).min((self.clock / SAMPLES_PER_MS) as f64);
-        TranscriptEvent { from: event.from.map(place), to: event.to.map(place), ..event }
+        let (Some(from), Some(to)) = (event.from, event.to) else { return TranscriptEvent { from: None, to: None, ..event } };
+        let ms = |samples: u64| (samples / SAMPLES_PER_MS as u64) as f64;
+        let given = self.clock_before_early();
+        let place = |at: f64| (ms(self.engine_began.unwrap_or(given)) + at).min(ms(given));
+        let (from, to) = (place(from), place(to));
+        let before = self.segments.iter().rev().filter(|s| s.channel == event.channel).find_map(|s| s.to).unwrap_or(0.0);
+        if before <= from && from <= to {
+            return TranscriptEvent { from: Some(from), to: Some(to), ..event };
+        }
+        crate::warn!("session", "a line from {from} to {to} ms, after one that ends at {before} ms, is kept without its times");
+        TranscriptEvent { from: None, to: None, ..event }
     }
 
     /// `practice` alone also holds after the practice has ended.
@@ -516,9 +531,8 @@ impl RecordingSession {
                     return;
                 }
                 st.handing_over = true;
-                let waited = st.early.iter().map(Vec::len).sum::<usize>() / SAMPLE_BYTES;
-                let clock = st.clock;
-                st.engine_began.get_or_insert(clock - waited as u64);
+                let began = st.clock_before_early();
+                st.engine_began.get_or_insert(began);
                 std::mem::take(&mut st.early)
             };
             early.iter().for_each(|pcm16| hear(&**socket, pcm16));
@@ -843,6 +857,8 @@ impl RecordingSession {
             old
         };
         if let Some(old) = old {
+            // Sound that was meant for it may still be on its way.
+            drop(self.sound_turn());
             old.finish_speech(FINISH_LIMIT).await;
         }
         self.take_last_words(session);
@@ -2613,14 +2629,15 @@ pub(crate) mod tests {
         session.sync_engine();
         until("the old engine to be asked", || !first.finished.lock().unwrap().is_empty()).await;
         capture(&session, 10..12);
-        said_at(&first, 8000.0, 9500.0);
-        assert_eq!(last_place(&session), (Some(8000.0), Some(9500.0)));
+        // It adds silence to end the sentence. That is not in its sound, and what waits is the next one's.
+        said_at(&first, 8000.0, 11_600.0);
+        assert_eq!(last_place(&session), (Some(8000.0), Some(10_000.0)));
         done.send(()).unwrap();
         until("the next engine", || engines.count() == 2).await;
         capture(&session, 12..14);
         engines.ready().await;
-        said_at(&engines.get(1), 500.0, 2500.0);
-        assert_eq!(last_place(&session), (Some(10_500.0), Some(12_500.0)));
+        said_at(&engines.get(1), 0.0, 2500.0);
+        assert_eq!(last_place(&session), (Some(10_000.0), Some(12_500.0)));
     }
 
     #[tokio::test]
@@ -2657,6 +2674,29 @@ pub(crate) mod tests {
         session.finish().await.unwrap();
         capture(&session, 20..25);
         assert_eq!(engines.kept(&session).len(), 20 * SECOND);
+    }
+
+    #[tokio::test]
+    async fn a_line_whose_times_cannot_be_right_is_kept_without_them() {
+        let (session, engines, _m) = SlowEngines::setup();
+        engines.recording(&session).await;
+        capture(&session, 0..20);
+        let shown = Arc::new(Mutex::new(vec![]));
+        let log = shown.clone();
+        session.events.on("transcript", move |e| log.lock().unwrap().push(e["from"].is_null() && e["to"].is_null()));
+        let line = |side: &str, from: f64, to: f64| {
+            (engines.get(0).sink)(SocketEvent::Transcript(TranscriptEvent { text: "Yes.".into(), is_final: true, channel: Some(side.into()), from: Some(from), to: Some(to), ..Default::default() }));
+            last_place(&session)
+        };
+        let (kept, none) = (|from, to| (Some(from), Some(to)), (None, None));
+        assert_eq!(line("them", 1000.0, 4000.0), kept(1000.0, 4000.0));
+        assert_eq!(line("you", 2000.0, 3000.0), kept(2000.0, 3000.0), "the two sides speak at the same time");
+        assert_eq!(line("them", 9000.0, 6000.0), none, "it ends before it begins");
+        assert_eq!(line("them", 3500.0, 6000.0), none, "it begins in the line before it");
+        assert_eq!(line("them", 500.0, 900.0), none, "it goes backwards");
+        assert_eq!(line("them", 4000.0, 6000.0), kept(4000.0, 6000.0), "the last one with times counts");
+        assert_eq!(*shown.lock().unwrap(), [false, false, true, true, true, false], "the page is told the same");
+        assert_eq!(session.finish().await.unwrap().transcript.len(), 6, "and no words are lost");
     }
 
     #[tokio::test]
@@ -2730,6 +2770,34 @@ pub(crate) mod tests {
         assert_eq!(*thrown_away.lock().unwrap(), Some(kept.len()), "nothing comes after Discard has thrown everything away");
         let engine: Vec<u8> = last.lock().unwrap().clone().unwrap().audio.lock().unwrap().chunks(4).map(|c| c[0]).collect();
         assert_eq!(engine, kept.iter().map(|(_, n)| *n).collect::<Vec<_>>(), "the engine hears the same");
+    }
+
+    #[tokio::test]
+    async fn a_piece_on_its_way_reaches_the_old_engine_before_that_finishes() {
+        // Somebody takes the sound slowly, and the language changes meanwhile.
+        let (arrived, has_arrived) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let (arrived, may_go) = (Mutex::new(arrived), Mutex::new(may_go));
+        let on_sound: OnSound = Arc::new(move |_, _| {
+            let _ = arrived.lock().unwrap().send(());
+            let _ = may_go.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        });
+        let last = LastSocket::default();
+        let (session, _m) = setup_engines(None, None, Some(on_sound), fake_sockets(last.clone()));
+        session.start().await.unwrap();
+        let first = last.lock().unwrap().clone().unwrap();
+        let s = session.clone();
+        let capture = std::thread::spawn(move || s.send_audio(&[1; 4]));
+        has_arrived.recv().unwrap();
+        session.deps.settings.update(&json!({ "audioLanguage": "tr" }), Origin::Local);
+        session.sync_engine();
+        until("the change", || session.state.lock().unwrap().opening || !first.finished.lock().unwrap().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(first.finished.lock().unwrap().is_empty(), "told that no more comes, it would not take this in");
+        go.send(()).unwrap();
+        capture.join().unwrap();
+        until("the next engine", || !Arc::ptr_eq(last.lock().unwrap().as_ref().unwrap(), &first)).await;
+        assert_eq!((first.audio.lock().unwrap().len(), first.finished.lock().unwrap().len()), (4, 1));
     }
 
     #[tokio::test]

@@ -46,12 +46,13 @@ impl Loudness {
     /// are the moments at which the first and the last of them were said, as far as the model tells. They are the
     /// answer when nothing in the stretch is louder than the rest.
     pub fn spoken(&self, stretch: Range<usize>, first: usize, last: usize) -> Range<usize> {
+        let last = last.max(first);
         let within = |sample: usize| sample.clamp(stretch.start, stretch.end.max(stretch.start));
         let sounds = self.sounds(&stretch);
         let nearest = |sample: usize| sounds.iter().min_by_key(|sound| sound.start.saturating_sub(sample).max(sample.saturating_sub(sound.end)));
         match (nearest(first), nearest(last)) {
             (Some(first), Some(last)) => within(first.start)..within(last.end),
-            _ => within(first)..within(last.max(first)),
+            _ => within(first)..within(last),
         }
     }
 

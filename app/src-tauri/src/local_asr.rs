@@ -3,7 +3,7 @@
 //! out as final (the live words stay the streaming model's). If that is slow, fails or writes what nobody said, the
 //! live text goes out. Sentences that are cut by sound can have no live text; then nothing goes out.
 
-use crate::asr::history::{BEFORE_WORDS_MS, SAMPLE_RATE};
+use crate::asr::history::{BEFORE_WORDS_MS, SAMPLES_PER_MS};
 use crate::asr::{refine_payload, worker_command, write_frame, FRAME_AUDIO, FRAME_FINISH, FRAME_REFINE, FRAME_START, FRAME_START_REFINE, FRAME_STOP};
 use crate::asr_model::{AsrModel, RefineOptions};
 use crate::i18n::{t, tv};
@@ -239,7 +239,7 @@ pub struct LocalAsrSocket {
     /// How much sound the live worker was given, as samples of each side.
     given: AtomicU64,
     /// The words of each side's unfinished sentence, in the order the sentences began, and the ms of sound that the
-    /// worker had been given when there were words.
+    /// worker had heard when there were words. It can be far behind the sound that it was given.
     live: Mutex<Vec<(u8, String, u64)>>,
     sides: Mutex<HashMap<u8, Side>>,
     /// The sides on which somebody is speaking, with words or without. Only known when sentences are cut by sound.
@@ -299,15 +299,15 @@ impl LocalAsrSocket {
     }
 
     fn given_ms(&self) -> u64 {
-        self.given.load(Ordering::SeqCst) * 1000 / SAMPLE_RATE as u64
+        self.given.load(Ordering::SeqCst) / SAMPLES_PER_MS as u64
     }
 
     /// Without words the side has no unfinished sentence.
-    fn set_live(&self, channel: u8, text: &str) {
+    fn set_live(&self, channel: u8, text: &str, heard_ms: u64) {
         let mut live = self.live.lock().unwrap();
         match live.iter_mut().find(|(side, ..)| *side == channel) {
             Some((_, words, _)) => *words = text.into(),
-            None => live.push((channel, text.into(), self.given_ms())),
+            None => live.push((channel, text.into(), heard_ms)),
         }
         live.retain(|(_, words, _)| !words.is_empty());
     }
@@ -326,7 +326,7 @@ impl LocalAsrSocket {
                     return;
                 }
                 let channel = msg["channel"].as_u64().unwrap_or(1) as u8;
-                self.set_live(channel, msg["text"].as_str().unwrap_or(""));
+                self.set_live(channel, msg["text"].as_str().unwrap_or(""), msg["heard"].as_u64().unwrap_or(0));
                 self.emit_partial(channel);
             }
             "speaking" => {
@@ -340,7 +340,7 @@ impl LocalAsrSocket {
                     return;
                 }
                 let channel = msg["channel"].as_u64().unwrap_or(1) as u8;
-                self.set_live(channel, "");
+                self.set_live(channel, "", 0);
                 let audio: Option<Vec<i16>> = msg["audio"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).map(|bytes| bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect());
                 let f = FinalText { channel, text: msg["text"].as_str().unwrap_or("").to_string(), speech_final: msg["speechFinal"] == true, clear: msg["clear"] == true, from: msg["from"].as_u64().unwrap_or(0), to: msg["to"].as_u64().unwrap_or(0) };
                 self.sides.lock().unwrap().insert(channel, Side { ended: f.to, began: None });
@@ -757,7 +757,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn words_that_are_still_being_spoken_end_where_the_sound_does() {
-        let live = |asr: &Arc<LocalAsrSocket>, channel: u8, text: &str| asr.says(json!({ "type": "partial", "channel": channel, "text": text }));
+        let live = |asr: &Arc<LocalAsrSocket>, channel: u8, text: &str, heard: u64| asr.says(json!({ "type": "partial", "channel": channel, "text": text, "heard": heard }));
         let ended = |asr: &Arc<LocalAsrSocket>, from: u64, to: u64| asr.says(json!({ "type": "final", "channel": 1, "text": "We ship.", "speechFinal": true, "from": from, "to": to }));
 
         // The worker has told when somebody began to speak, and the first words came later. Since then it was lost.
@@ -765,9 +765,9 @@ mod tests {
         asr.is_given(20_000);
         ended(&asr, 3000, 5000);
         asr.says(json!({ "type": "speaking", "channel": 1, "from": 14_000 }));
-        live(&asr, 1, "And who");
+        live(&asr, 1, "And who", 20_000);
         asr.is_given(3000);
-        live(&asr, 1, "And who owns it");
+        live(&asr, 1, "And who owns it", 23_000);
         asr.speaking.lock().unwrap().clear();
         asr.ends();
         assert_eq!(out.lock().unwrap()[1..], [at("And who owns it", 14_000, 23_000)]);
@@ -777,11 +777,11 @@ mod tests {
             let (asr, out) = placed(None);
             asr.is_given(10_000);
             ended(&asr, 3000, last_end);
-            live(&asr, 0, "Uh");
-            live(&asr, 0, ""); // taken back
-            live(&asr, 1, "And who");
+            live(&asr, 0, "Uh", 9800);
+            live(&asr, 0, "", 9900); // taken back
+            live(&asr, 1, "And who", 10_000);
             asr.is_given(60_000);
-            live(&asr, 0, "Yes");
+            live(&asr, 0, "Yes", 70_000);
             asr.is_given(500);
             asr.ends();
             assert_eq!(out.lock().unwrap()[1..], [at("And who", from, 70_500), at("Yes", 68_000, 70_500)]);
@@ -793,9 +793,16 @@ mod tests {
         asr.says(json!({ "type": "speaking", "channel": 1, "from": 1000 }));
         ended(&asr, 1000, 28_000);
         asr.says(json!({ "type": "speaking", "channel": 1, "from": 28_200 }));
-        live(&asr, 1, "And who");
+        live(&asr, 1, "And who", 30_000);
         asr.ends();
         assert_eq!(out.lock().unwrap()[1..], [at("And who", 28_200, 30_000)]);
+
+        // The worker still catches up with the sound that has waited for it.
+        let (asr, out) = placed(None);
+        asr.is_given(60_000);
+        live(&asr, 1, "And who", 9000);
+        asr.ends();
+        assert_eq!(*out.lock().unwrap(), [at("And who", 7000, 60_000)]);
     }
 
     #[test]

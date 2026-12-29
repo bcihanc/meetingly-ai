@@ -217,7 +217,11 @@ impl SpeechGate {
         }
         let wait = |b: &Background| if self.words_rest { b.at_rest } else { b.wait };
         let done = BACKGROUND.iter().zip(open.strong).find(|(b, strong)| self.now - strong >= wait(b)).map(|(_, strong)| strong);
-        if let Some(strong) = done {
+        if done.is_some_and(|strong| strong < open.from + WITHIN) {
+            // This part begins at a cut, and nothing of the speaker is in it (the loudness reaches back by WITHIN frames).
+            // So nothing ends here: the part is the sentence of whoever goes on.
+            *open = Open { to: open.to, ..Open::new(open.from, self.now, open.reference()) };
+        } else if let Some(strong) = done {
             let open = self.open.take().expect("open");
             if self.voiced.count_ones() < BEGIN_FRAMES {
                 return self.end(open);
@@ -228,7 +232,7 @@ impl SpeechGate {
             self.open = Some(Open::new(at, self.now, open.reference()));
             return self.give(open.from, strong, at);
         }
-        if self.now - open.from >= LONGEST { self.cut() } else { GateEvent::Nothing }
+        if self.open.as_ref().is_some_and(|open| self.now - open.from >= LONGEST) { self.cut() } else { GateEvent::Nothing }
     }
 
     /// Gives out a sentence whose speaker was done at `done`.
@@ -269,8 +273,9 @@ impl SpeechGate {
         // With only somebody in the background behind the cut, the speaker was done before it.
         let done = if open.to > at { open.strong[0].min(at) } else { open.to };
         if self.cut {
-            // The rest counts as clear when the whole was.
+            // The rest counts as clear when the whole was. Whoever was not heard in it yet was done at the cut.
             open.from = at;
+            open.strong = open.strong.map(|strong| strong.max(at));
             self.open = Some(open);
         } else if open.to > at {
             self.open = Some(Open { to: open.to, ..Open::new(at, self.now, open.reference()) });
@@ -574,6 +579,88 @@ mod tests {
         assert_eq!(cut.len(), 2, "{cut:?}");
         assert!((27_504..27_648).contains(&cut[0].end) && cut[1].start == cut[0].end && cut[1].end >= 30_848, "{cut:?}");
         assert!(!g.was_clear(), "what goes on is not clear beside the speaker");
+    }
+
+    /// Hears the sound to its end. Before a frame `rest` says whether the live words rest. Gives (sound, voice, clear) of
+    /// each sentence in ms, which are in order, never overlap, and end after they begin.
+    fn in_order(what: &str, sound: &[f32], rest: impl Fn(usize) -> bool) -> Vec<(Range<usize>, Range<usize>, bool)> {
+        let mut g = fine_gate();
+        let ms = |r: Range<usize>| r.start / MS..r.end / MS;
+        let mut all = vec![];
+        for (n, frame) in sound.chunks(FRAME).enumerate() {
+            g.words_rest(rest(n * FRAME / MS));
+            if let GateEvent::Ended { audio } = g.push(frame) {
+                all.push((ms(audio), ms(g.spoken()), g.was_clear()));
+            }
+        }
+        while let GateEvent::Ended { audio } = g.finish() {
+            all.push((ms(audio), ms(g.spoken()), g.was_clear()));
+        }
+        for (audio, voice, _) in &all {
+            assert!(audio.start <= voice.start && voice.start < voice.end && voice.end <= audio.end && audio.len() <= 28_000, "{what}: {voice:?} in {audio:?}, {all:?}");
+        }
+        assert!(all.windows(2).all(|two| two[0].0.end <= two[1].0.start), "{what}: {all:?}");
+        all
+    }
+
+    #[test]
+    fn a_softer_voice_that_is_there_at_the_cut_is_heard_once() {
+        // The speaker stops before the limit, and somebody goes on so loudly that the cut cannot tell them apart yet.
+        for softer in 10..=18 {
+            for stops in [2000, 24_000, 26_000, 27_500] {
+                for rests in [0, 26_000, 29_000, 40_000] {
+                    let what = format!("{softer} dB softer from {stops} on, the words rest from {rests} on");
+                    let level = 0.5 * 10f32.powf(-(softer as f32) / 20.0);
+                    // Words with short pauses, so that there is a quietest point.
+                    let words = |ms: usize, level: f32| std::iter::repeat_n([(944, level), (56, 0.001)], ms / 1000).flatten();
+                    let parts: Vec<(usize, f32)> = words(stops, 0.5).chain(words(45_000 - stops, level)).chain([(1600, 0.0)]).collect();
+                    let all = in_order(&what, &sound(&parts), |at| at >= rests);
+                    assert!(all.windows(2).all(|two| two[0].0.end == two[1].0.start), "{what}: nothing is lost, {all:?}");
+                    assert!(all.iter().all(|(audio, ..)| audio.len() > 1000), "{what}: a scrap, {all:?}");
+                }
+            }
+        }
+    }
+
+    /// The same for talk of any kind: long, with few pauses, and with voices that are 10 to 18 dB apart.
+    #[test]
+    fn whoever_goes_on_behind_whom_the_sentences_are_in_order() {
+        let mut seed = 5u32;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for round in 0..60 {
+            let mut parts: Vec<(usize, f32)> = vec![];
+            let mut rests: Vec<Range<usize>> = vec![];
+            let mut at = 0;
+            // Three times a speaker, and behind them somebody who is softer.
+            for softer in [0, 10 + random(9), 0, 10 + random(9), 0, 10 + random(9)] {
+                let level = 0.5 * 10f32.powf(-(softer as f32) / 20.0);
+                let end = at + if softer == 0 { random(28_000) } else { 5000 + random(30_000) };
+                while at < end {
+                    let (word, pause) = (16 * (6 + random(80)), 16 * (1 + random(20)));
+                    // The room is not the same all the time, so the quietest pause can be anywhere.
+                    parts.extend([(word, level), (pause, (1 + random(20)) as f32 * 0.0002)]);
+                    at += word + pause;
+                }
+                if softer > 0 {
+                    // At some time the live model has no new words for the softer one.
+                    rests.push(at.saturating_sub(random(30_000))..at);
+                    parts.push((1600, 0.001));
+                    at += 1600;
+                }
+            }
+            let all = in_order(&format!("round {round}"), &sound(&parts), |at| rests.iter().any(|rest| rest.contains(&at)));
+            let mut at = 0;
+            for (ms, level) in parts {
+                if level > 0.005 {
+                    let missed = (at..at + ms).step_by(16).filter(|t| !all.iter().any(|(audio, ..)| audio.contains(t))).count();
+                    assert_eq!(missed, 0, "round {round}: a voice of {level} at {at} for {ms} ms, {all:?}");
+                }
+                at += ms;
+            }
+        }
     }
 
     /// The same with voices of any loudness, some of them in the background, and sentences that are too long.
