@@ -13,6 +13,7 @@ use crate::deletion::Deletion;
 use crate::disk;
 use crate::documents::{self, DocumentStore};
 use crate::cloud::CloudSync;
+use crate::finished::Finished;
 use crate::i18n::{self, t, tv};
 use crate::live_names::LiveNames;
 use crate::llm::{ai_ready, hosted_enabled, Llm};
@@ -41,7 +42,7 @@ use crate::who_spoke::To;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,6 +83,7 @@ pub struct App {
     pub refine: Arc<RefineModels>,
     pub people_worker: Arc<PeopleWorker>,
     pub people: Arc<People>,
+    finished: Arc<Finished>,
     pub saved_people: Arc<SavedPeople>,
     damaged: disk::Told,
     pub autosave: Arc<TranscriptAutosave>,
@@ -98,7 +100,8 @@ pub struct App {
     notices: Arc<Notices>,
     audio: Arc<CurrentCapture>,
     follower: SessionFollower,
-    last_transcript: Arc<Mutex<Option<PathBuf>>>,
+    /// The meeting that was finished last in this run.
+    last_finished: Arc<Mutex<Option<String>>>,
     own_key_pending: AtomicBool,
     /// The meeting `meetings:show` asked for, until the panel takes it.
     meeting_pending: Mutex<Option<String>>,
@@ -321,19 +324,10 @@ pub fn log_lifecycle(session: &RecordingSession, chat: &ChatService, settings: &
     settings.on_change(|s, _| crate::info!("settings", "changed source={} autoAnswer={} answerLength={} audioLanguage={} outputLanguage={} stealth={}", s.audio_source, s.auto_answer, s.answer_length, s.audio_language, s.output_language, s.stealth));
 }
 
-/// Writes the text file of a finished meeting. Returns where it is.
-pub fn write_transcript(autosave: &TranscriptAutosave, meeting: &Meeting) -> Option<PathBuf> {
-    match autosave.finish(meeting) {
-        Ok(path) => {
-            // Not the file's name: it is made from what was said.
-            crate::info!("session", "transcript saved in {}", path.parent().unwrap_or(&path).display());
-            Some(path)
-        }
-        Err(e) => {
-            crate::warn!("session", "could not save the transcript file: {e}");
-            None
-        }
-    }
+/// The folder of the text files, which can be missing before the first one.
+fn open_folder(app: &AppHandle, dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = app.opener().open_path(dir.to_string_lossy(), None::<&str>);
 }
 
 impl App {
@@ -377,6 +371,7 @@ impl App {
         let transcripts = dirs::document_dir().unwrap_or_else(|| user_data.clone()).join("Meetingly");
         let autosave = TranscriptAutosave::new(transcripts, user_data.join("transcripts"));
         autosave.follow(&meetings);
+        autosave.write_apart();
         let windows = Arc::new(WindowManager::new(handle.clone(), bridge));
         handle.manage(windows.clone());
 
@@ -385,33 +380,35 @@ impl App {
         let saved_people = Arc::new(SavedPeople::new(user_data.join("people.json"), crate::smoke::safe()));
         let people = People::new(people_worker.clone(), saved_people.clone(), recordings.clone(), meetings.clone(), autosave.clone());
         people.follow(&reports);
+        let finished = Arc::new(Finished::new(people.clone(), recordings.clone(), reports.clone()));
 
         let plan = PlanService::new(settings.clone());
-        let last_transcript: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let last_finished: Arc<Mutex<Option<String>>> = Default::default();
         let session = {
             let plan = plan.clone();
-            let autosave_f = autosave.clone();
-            let autosave_d = autosave.clone();
-            let autosave_s = autosave.clone();
-            let last = last_transcript.clone();
+            let [files, files_f, files_d, files_s] = std::array::from_fn(|_| autosave.clone());
+            let (last, settings_s) = (last_finished.clone(), settings.clone());
             let (on_sound, on_sound_end) = CAN_RECORD.then(|| recordings.hooks()).unzip();
-            let (sounds, speakers, windows) = (recordings.clone(), people.clone(), windows.clone());
+            let (follows, windows) = (finished.clone(), windows.clone());
             RecordingSession::new(SessionDeps {
                 settings: settings.clone(),
                 meetings: meetings.clone(),
-                reports: Some(reports.clone()),
                 asr_model: Some(asr_model.clone()),
                 refine: Some(refine.clone()),
                 cloud_transcription: Arc::new(move || plan.plan_name().as_deref() == Some("unlimited")),
+                on_storing: Some(Arc::new(move |m| files.before_storing(m))),
                 on_finished: Some(Arc::new(move |m| {
-                    if let Some(path) = write_transcript(&autosave_f, m) {
-                        *last.lock().unwrap() = Some(path);
-                    }
-                    speakers.after_meeting(&m.id, windows.is_quitting());
-                    sounds.after_meeting(&m.id, windows.is_quitting());
+                    files_f.finish(m);
+                    *last.lock().unwrap() = Some(m.id.clone());
+                    follows.go_on(&m.id, windows.is_quitting());
                 })),
-                on_discarded: Some(Arc::new(move || autosave_d.discard())),
-                on_started: Some(Arc::new(move || autosave_s.forget())),
+                on_discarded: Some(Arc::new(move |id| files_d.discard(id))),
+                on_started: Some(Arc::new(move || {
+                    // A private one has nothing to do with Documents.
+                    if !settings_s.get().keep_meetings_local {
+                        files_s.ask_for_the_folder();
+                    }
+                })),
                 on_sound,
                 on_sound_end,
                 names: Some(Arc::new(LiveNames::new(live_ear, saved_people.clone()))),
@@ -470,7 +467,7 @@ impl App {
             Unfinished::new(&user_data, Arc::new(move || session.draft().map(|m| files.with_file(m)).or_else(|| practice.draft())))
         };
         let copy = Arc::downgrade(&unfinished);
-        autosave.before_a_move(move || {
+        autosave.before_a_change(move || {
             if let Some(Err(e)) = copy.upgrade().map(|copy| copy.save()) {
                 crate::warn!("session", "could not save the unfinished meeting: {e}");
             }
@@ -539,6 +536,7 @@ impl App {
             refine,
             people_worker,
             people,
+            finished,
             saved_people,
             damaged: Default::default(),
             autosave,
@@ -550,7 +548,7 @@ impl App {
             notices,
             audio,
             follower: Default::default(),
-            last_transcript: last_transcript.clone(),
+            last_finished,
             own_key_pending: AtomicBool::new(false),
             meeting_pending: Mutex::new(None),
             last_shortcuts: Mutex::new(String::new()),
@@ -601,9 +599,7 @@ impl App {
             me.people.resume();
             me.reports.resume_unfinished().await;
         });
-        let autosave = self.autosave.clone();
-        // Apart, because it can wait for the user's answer to macOS.
-        tauri::async_runtime::spawn_blocking(move || autosave.resume());
+        self.autosave.resume();
         let me = self.clone();
         tauri::async_runtime::spawn(async move { me.recordings.tidy(&me.meetings, &me.unfinished).await });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {
@@ -625,7 +621,9 @@ impl App {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                me.save_all();
+                // The disk can take its time, and the threads of the runtime have the timers.
+                let me = me.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || me.save_all()).await;
             }
         });
         let me = Arc::downgrade(self);
@@ -704,9 +702,8 @@ impl App {
         self.unfinished.tidy(&self.meetings);
         self.settings.retry();
         self.save_unfinished();
+        // It writes that copy once more before the text file is another one, so that the next start finds it.
         self.autosave.save();
-        // Once more, because the text file is another one now, and the next start must find it.
-        self.save_unfinished();
         self.check_storage();
     }
 
@@ -1004,6 +1001,7 @@ impl App {
                 }
             }
             a.forget_old_model();
+            a.notices.set(Cause::Late, a.session.is_late().then(|| t("The computer is busy, so the transcript is late. Finish the meeting when this line is gone, or its last minutes will be missing.")));
             a.tell_session();
         });
         if let Some(screen) = &self.screen {
@@ -1067,6 +1065,12 @@ impl App {
         self.unfinished.follow(&self.session, &self.practice, &self.meetings);
         let me = Arc::downgrade(self);
         self.meetings.on_changed(move |_| {
+            if let Some(a) = me.upgrade() {
+                a.check_storage();
+            }
+        });
+        let me = Arc::downgrade(self);
+        self.autosave.events.on("worked", move |_| {
             if let Some(a) = me.upgrade() {
                 a.check_storage();
             }
@@ -1198,8 +1202,9 @@ impl App {
                 "toggle" => a.windows.toggle_all(),
                 "transcript" => a.windows.show_panel("transcript", false),
                 "transcripts" => {
-                    let _ = std::fs::create_dir_all(&a.autosave.dir);
-                    let _ = app.opener().open_path(a.autosave.dir.to_string_lossy(), None::<&str>);
+                    // Apart, because this is the thread of the windows, and macOS can ask about the folder first.
+                    let (app, dir) = (app.clone(), a.autosave.dir.clone());
+                    tauri::async_runtime::spawn_blocking(move || open_folder(&app, &dir));
                 }
                 "web" | "guide" => {
                     let cloud = a.cloud.clone();
@@ -1266,7 +1271,7 @@ impl App {
     fn stay(self: &Arc<Self>) {
         crate::warn!("app", "not quitting: the archive is not on the disk");
         self.windows.set_quitting(false);
-        self.people.stay();
+        self.finished.stay();
         self.register_shortcuts(None);
         let why = self.meetings.unsaved().unwrap_or_default();
         let what_now = if why == disk::full() { t("Free some space and quit again. If you quit now, the last meeting is lost.") } else { t("Quit again if you want to leave anyway. The last meeting is then lost.") };
@@ -1289,6 +1294,8 @@ impl App {
                 screen.settled().await;
             }
             self.recordings.written().await;
+            // Last, because it can wait for the user. The archive says what is left of it.
+            self.autosave.settled().await;
         })
         .await;
         self.recordings.leaving();
@@ -1373,16 +1380,13 @@ impl App {
                 ok
             }
             "transcripts:reveal" => {
-                let last = self.last_transcript.lock().unwrap().clone();
-                match last.filter(|p| p.exists()) {
-                    Some(p) => {
-                        let _ = self.handle.opener().reveal_item_in_dir(p);
-                    }
-                    None => {
-                        let _ = std::fs::create_dir_all(&self.autosave.dir);
-                        let _ = self.handle.opener().open_path(self.autosave.dir.to_string_lossy(), None::<&str>);
-                    }
-                }
+                let last = self.last_finished.lock().unwrap().clone().and_then(|id| self.meetings.get(&id)?.text_file);
+                let (app, dir) = (self.handle.clone(), self.autosave.dir.clone());
+                // Apart, because macOS can ask about the folder first.
+                tauri::async_runtime::spawn_blocking(move || match last.and_then(|file| file.places().map(PathBuf::from).find(|place| place.exists())) {
+                    Some(file) => drop(app.opener().reveal_item_in_dir(file)),
+                    None => open_folder(&app, &dir),
+                });
                 ok
             }
             "app:features" => Ok(json!(self.features())),
@@ -1575,15 +1579,8 @@ impl App {
             }
             "meetings:events-near" => self.which_event.near(&s(0)).await,
             "meetings:event" => {
-                let file = || Some(PathBuf::from(self.meetings.get(&s(0))?.text_file?.path));
-                let before = file();
                 self.which_event.choose(&s(0), arg(1).as_str()).await?;
-                // The text file can have another name now.
-                let mut last = self.last_transcript.lock().unwrap();
-                if last.is_some() && *last == before {
-                    *last = file();
-                }
-                Ok(Value::Null)
+                ok
             }
             // Deleting came with the recordings, and so did the people. Both were tried only where sound is recorded, and the
             // page does not show them elsewhere.
@@ -1671,9 +1668,11 @@ impl App {
                 ok
             }
             "people:list" => {
-                let people = self.people.list();
+                let people = self.people.clone();
+                // Apart, because it can wait for the user, whom the keychain asks.
+                let listed = tauri::async_runtime::spawn_blocking(move || people.list()).await.map_err(|e| e.to_string())?;
                 self.voices_changed();
-                people
+                listed
             }
             "people:names" => Ok(self.meetings.read(|all| json!(archive::names_given(all)))),
             "people:forget" | "people:forget-all" => {

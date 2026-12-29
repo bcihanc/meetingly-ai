@@ -79,6 +79,16 @@ pub(crate) fn is_killed_after(changes: usize, work: impl FnOnce()) -> bool {
     }
 }
 
+/// Looks into a folder, and does no more. At the first look into Documents macOS asks the user, and whoever looks waits for the
+/// answer. When the folder is not there yet, the one that it will be in is as good.
+pub fn look_into(dir: &Path) {
+    #[cfg(test)]
+    tests::wait_for_the_answer(dir);
+    if let (Err(_), Some(parent)) = (std::fs::read_dir(dir), dir.parent()) {
+        let _ = std::fs::read_dir(parent);
+    }
+}
+
 /// Puts this content in the place of the file, in one step. When that fails, the file is as it was.
 pub fn replace(file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
     put(Some(file), file, content, access, || Ok(()))
@@ -90,6 +100,8 @@ pub fn replace(file: &Path, content: &[u8], access: Access) -> std::io::Result<(
 /// is, and the error is `AlreadyExists`. `look` comes last before anything changes, and can still stop it.
 pub fn put(before: Option<&Path>, file: &Path, content: &[u8], access: Access, look: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
+        #[cfg(test)]
+        tests::wait_for_the_answer(dir);
         if access == Access::Private { create_private_dir(dir)? } else { std::fs::create_dir_all(dir)? }
     }
     let mut name = file.file_name().unwrap_or_default().to_os_string();
@@ -218,7 +230,7 @@ impl JsonFile {
 
     /// An error is in words for the user, and `unsaved` has it until a write works.
     pub fn write(&mut self, content: &impl Serialize) -> Result<(), String> {
-        let written = self.clear_the_way().and_then(|_| replace(&self.file, &serde_json::to_vec_pretty(content)?, Access::Private));
+        let written = self.clear_the_way().and_then(|_| replace(&self.file, &serde_json::to_vec(content)?, Access::Private));
         self.unsaved = written.as_ref().err().map(why);
         written.map_err(|e| {
             crate::error!("disk", "{} cannot be written: {e}", self.file.display());
@@ -347,8 +359,46 @@ pub fn set_aside(file: &Path) -> std::io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    static HELD: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(vec![]);
+
+    /// Whoever looks into this folder, or writes there, waits until this is dropped, as macOS has them wait for the user.
+    pub(crate) struct Question(PathBuf);
+
+    impl Question {
+        pub(crate) fn about(dir: &Path) -> Question {
+            HELD.lock().unwrap().push((dir.into(), 0));
+            Question(dir.into())
+        }
+
+        /// How many wait for the answer.
+        pub(crate) fn waiting(&self) -> usize {
+            HELD.lock().unwrap().iter().find(|(dir, _)| *dir == self.0).unwrap().1
+        }
+    }
+
+    impl Drop for Question {
+        fn drop(&mut self) {
+            HELD.lock().unwrap().retain(|(dir, _)| *dir != self.0);
+        }
+    }
+
+    pub(super) fn wait_for_the_answer(dir: &Path) {
+        let mut waits = false;
+        loop {
+            match HELD.lock().unwrap().iter_mut().find(|(held, _)| held == dir) {
+                None => return,
+                Some(held) if !waits => {
+                    held.1 += 1;
+                    waits = true;
+                }
+                Some(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 
     fn folder(name: &str) -> PathBuf {
         crate::test_dir::test_dir(&format!("disk-{name}"))

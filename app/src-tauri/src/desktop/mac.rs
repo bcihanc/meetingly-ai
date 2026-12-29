@@ -34,7 +34,8 @@ impl MacDesktop {
     }
 }
 
-/// As the app's own windows in stealth mode: the name of the file has the title of the meeting.
+/// As the app's own windows in stealth mode, and no surer than there (`set_stealth` in windows.rs): the name of the file has
+/// the title of the meeting.
 fn protect(dialog: &NSSavePanel, is_hidden: bool) {
     dialog.setSharingType(if is_hidden { NSWindowSharingType::None } else { NSWindowSharingType::ReadOnly });
 }

@@ -979,10 +979,10 @@ pub(crate) mod tests {
         let session = RecordingSession::new(SessionDeps {
             settings: settings.clone(),
             meetings: meetings.clone(),
-            reports: None,
             asr_model: None,
             refine: None,
             cloud_transcription: Arc::new(|| false),
+            on_storing: None,
             on_finished: None,
             on_discarded: None,
             on_started: None,

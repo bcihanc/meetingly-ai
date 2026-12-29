@@ -28,6 +28,8 @@ const NAME_WORDS: usize = 4;
 static NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([^()]*)\)").unwrap());
 /// What stands between several people, and a note, which can have the same in it.
 static BETWEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\([^()]*\)|\s+(?:ve|and|ile)\s+|\s*[/&]\s*|\s*,\s+").unwrap());
+/// "Unknown" among others, with what stands between it and them.
+static UNKNOWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*Unknown(?:\s+(?:ve|and|ile)\s+|\s*[/&]\s*|\s*,\s+)|(?:\s+(?:ve|and|ile)\s+|\s*[/&]\s*|\s*,\s+)Unknown\b").unwrap());
 /// Between two owners as they are stored.
 const AND: &str = ", ";
 
@@ -43,9 +45,15 @@ pub fn assign(task: String, m: &Meeting, user: &str) -> (String, Option<String>)
         None if data_word(who).is_some() => (what.trim_start().into(), None),
         None => match several(who, m, user) {
             Some((who, owners)) => (format!("{who}:{what}"), Some(owners)),
-            None => (task, None),
+            None => (without_unknown(who, what), None),
         },
     }
+}
+
+/// "Unknown ve rapor ekibi: …" has no owner, so nobody would translate the word.
+fn without_unknown(who: &str, what: &str) -> String {
+    let others = UNKNOWN.replace_all(who, "");
+    if data_word(&others).is_some() { what.trim_start().into() } else { format!("{others}:{what}") }
 }
 
 /// "Siz ve Ayşe (satış)" as it is stored, "You ve Ayşe (satış)", and the owners in it.
@@ -424,8 +432,12 @@ mod tests {
         assert_eq!(assign("Unknown: takvimi güncelle".into(), &meeting(SAID), ""), ("takvimi güncelle".into(), None));
         assert_eq!(in_language("tr", || assign("Bilinmeyen konuşmacı: ara".into(), &meeting(SAID), "")), ("ara".into(), None));
         // Beside others it is still nobody.
-        for (task, owners) in [("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz")), ("You ve Unknown: ara", Some("You")), ("Unknown ve rapor ekibi: ara", None), ("Unknown/Unknown: ara", None)] {
+        for (task, owners) in [("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz")), ("You ve Unknown: ara", Some("You"))] {
             assert_eq!(assign(task.into(), &meeting(SAID), ""), (task.to_string(), owners.map(String::from)), "{task}");
+        }
+        // Without an owner the page translates nothing, and a Turkish user would read "Unknown".
+        for (task, stored) in [("Unknown ve rapor ekibi: ara", "rapor ekibi: ara"), ("rapor ekibi, satış ve Unknown: ara", "rapor ekibi, satış: ara"), ("Unknown/Unknown: ara", "ara")] {
+            assert_eq!(assign(task.into(), &meeting(SAID), ""), (stored.to_string(), None), "{task}");
         }
         assert_eq!(in_language("tr", || as_read("Unknown ve Ayşe: ara", Some("Ayşe Yılmaz")).into_owned()), "Bilinmeyen konuşmacı ve Ayşe: ara");
     }

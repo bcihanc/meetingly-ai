@@ -25,6 +25,7 @@ pub mod events;
 pub mod evidence;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod film;
+pub mod finished;
 pub mod fit;
 pub mod i18n;
 pub mod llm;

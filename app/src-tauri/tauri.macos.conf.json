@@ -1,7 +1,8 @@
 {
   "bundle": {
     "resources": {
-      "../vendor/transcribe/mac-arm64/": "transcribe/"
+      "../vendor/transcribe/mac-arm64/": "transcribe/",
+      "infoplist/tr.lproj/InfoPlist.strings": "tr.lproj/InfoPlist.strings"
     },
     "macOS": {
       "entitlements": "../build/entitlements.mac.plist",

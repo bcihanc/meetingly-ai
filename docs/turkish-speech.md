@@ -120,7 +120,7 @@ The app does that. It also keeps the live text when the better text is in anothe
 The second model only got a sentence when the live model wrote something. In conversation it often writes nothing: 22 of 179 clean clips and 91 of 179 call clips had no text at all. No choice of a model gets those back. So a detector finds the speech now, and the live text only shows what is being said (`asr/speech_gate.rs`).
 
 - A sentence begins when 6 of 10 frames of 16 ms sound like a voice, and ends after a pause of 0.7 s. It gets 0.25 s of sound on both sides.
-- After 28 s it is cut at its quietest point. The live model goes on in its text then, and the moment at which it wrote a word tells to which sentence the word belongs.
+- After 28 s it is cut at its quietest point. The live model goes on in its text then, and the moment at which it wrote a word tells to which sentence the word belongs. When the speaker was done before the cut and only somebody softer goes on behind it, what follows is the softer one's sentence. No empty rest of the speaker is left at the cut.
 - It also ends when only somebody in the background still speaks, see [Voices in the background](#voices-in-the-background). That is a sentence of its own.
 - Words that only the live model hears, such as very soft speech, still make a sentence as before.
 - While the second worker starts, a sentence without live words waits for it, 8 s at most. macOS needs up to 16 s for that when it compiles. A second worker that is not ready after 60 s is stopped, in every language, and the live text goes on.
@@ -269,7 +269,7 @@ The 858 clips and 80 made ones. In those a person speaks, a murmur goes on 15 dB
 
 **What remains:**
 
-- Voices that are at most 10 dB softer than the speaker can still delay the end by seconds. The longest delay here was 11 s. If they are louder still, only the limit of 28 s ends the sentence, and auto-answer waits for a later one.
+- Voices that are at most 10 dB softer than the speaker can still delay the end by seconds. The longest delay here was 11 s. If they are louder still, only the limit of 28 s ends the sentence. What goes on behind it is their sentence, and auto-answer waits until that one has ended.
 - The better text suffers, too. In rec05 with the six voices Whisper was guessing in one sentence of 20 s, so its text was refused and the poor live text stayed. A question in it was lost.
 - A knock or a cough that is 12 dB louder than the voice ends the sentence 2 s later, although the speaker goes on.
 - Before the second model is downloaded (620 MB, once) a meeting has the live text only, which gets 68 instead of 20 words in 100 wrong in conversation. The Transcript tab shows the progress, or why it failed. When the model arrives during a meeting, it joins at the end of a sentence. What the live model did not hear until then stays lost.

@@ -1,0 +1,7 @@
+/* What macOS shows a Turkish user when it asks for a permission. The English texts are in Info.plist. */
+NSMicrophoneUsageDescription = "Meetingly, toplantılarınızı kaydetmek ve dökümünü çıkarmak için mikrofonunuzu kullanır.";
+NSAudioCaptureUsageDescription = "Meetingly, görüşmelerde karşı tarafın sesini kaydetmek ve dökümünü çıkarmak için bilgisayarın sesini kullanır.";
+NSScreenCaptureUsageDescription = "Meetingly, siz istediğinizde ekranınızdakileri analiz eder ve görüşme penceresini kaydeder.";
+NSCalendarsFullAccessUsageDescription = "Meetingly, toplantıların başlığını ve davetlilerini takviminizden alır. Takviminizde değişiklik yapmaz.";
+NSRemindersFullAccessUsageDescription = "Meetingly, toplantıdan çıkan görevleri siz istediğinizde anımsatıcılarınıza ekler.";
+NSDocumentsFolderUsageDescription = "Meetingly, her toplantının dökümünü Belgeler/Meetingly klasörüne metin dosyası olarak kaydeder.";

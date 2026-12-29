@@ -6,7 +6,7 @@ use crate::disk::{self, Access};
 use crate::meetings::{Meeting, MeetingEvent, MeetingStore, TextFile};
 use crate::practice::PracticeService;
 use crate::session::RecordingSession;
-use crate::transcript_files::rename_after_title;
+use crate::transcript_files::last_words_to_come;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -154,8 +154,8 @@ impl Unfinished {
             m.unfinished = Some(true);
             if private {
                 m.local_only = Some(true);
-                rename_after_title(&mut m); // its text file can be in Documents
             }
+            last_words_to_come(&mut m); // or it is still in Documents
             if m.is_local_only() && !m.is_practice() {
                 m.status = "completed".into(); // as Finish does: its report waits for the button
             }
@@ -359,7 +359,10 @@ mod tests {
             d.unfinished.save().unwrap();
         }
         let next = run(dir.clone());
-        assert_eq!(next.unfinished.recover(&next.meetings, false)[0].text_file, with_file("2").text_file);
+        // And the archive the mark that its last words are still to be written.
+        let mut m = with_file("2");
+        last_words_to_come(&mut m);
+        assert_eq!(next.unfinished.recover(&next.meetings, false)[0].text_file, m.text_file);
         let _ = std::fs::remove_dir_all(dir);
     }
 

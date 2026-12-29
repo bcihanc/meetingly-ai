@@ -4,8 +4,8 @@
 //! reason nothing is decided here.
 //!
 //! macOS asks for the permission in the app's name, and again every month. A window that is captured this way is whole also
-//! when others lie on it. This app's own windows are left out by the filter of a screen: the protection of stealth mode
-//! (`sharingType`) means nothing to ScreenCaptureKit any more.
+//! when others lie on it. This app's own windows are left out by the filter of a screen, because the protection of stealth
+//! mode (`sharingType`) may mean nothing to ScreenCaptureKit any more (`set_stealth` in windows.rs).
 
 use super::{Clock, Part, Screen, Size, Source, Stopped, Why, WindowInfo};
 use crate::film::{told, Film};

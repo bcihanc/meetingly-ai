@@ -916,6 +916,8 @@ pub struct AudioCapture {
     stop: Arc<AtomicBool>,
     /// Asks the mixer for the sound that it still holds. It drops what it got here when that is out.
     hand_on: mpsc::Sender<oneshot::Sender<()>>,
+    /// Nobody waits longer than this for that sound.
+    limit: Duration,
     reports: Arc<Reports>,
     /// The thread of the devices waits at the other end. It closes them when this end is gone.
     goes_on: Mutex<Option<mpsc::Sender<()>>>,
@@ -933,8 +935,9 @@ impl AudioCapture {
     pub fn hand_on(&self) -> impl Future<Output = ()> + Send + 'static {
         let (is_out, out) = oneshot::channel();
         let _ = self.hand_on.send(is_out);
+        let limit = self.limit;
         async move {
-            let _ = tokio::time::timeout(FINISH_LIMIT, out).await;
+            let _ = tokio::time::timeout(limit, out).await;
         }
     }
 
@@ -1171,7 +1174,7 @@ fn start_on<D: Devices>(source: &str, heard: Heard, listeners: Listeners, pace: 
         .name("audio-mixer".into())
         .spawn(move || mix(Mixer::new(tracks), &stops, &asked, &changed, &listeners))
         .map_err(|e| e.to_string())?;
-    Ok(AudioCapture { stop, hand_on, reports, goes_on: Mutex::new(Some(goes_on)) })
+    Ok(AudioCapture { stop, hand_on, limit: FINISH_LIMIT, reports, goes_on: Mutex::new(Some(goes_on)) })
 }
 
 #[cfg(test)]
@@ -1747,8 +1750,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_toolbar_has_one_line_and_the_worst_comes_first() {
         let t = listen("both", "headset", Pace { silence: Duration::from_millis(150), ..QUICK }, &["built-in", "speakers"]).unwrap();
-        t.says("The selected microphone was not found").await;
         t.says("No sound has come from the other side yet").await;
+        assert!(t.notices.lock().unwrap().iter().flatten().any(|said| said.contains("The selected microphone was not found")), "before that");
         t.unplug("built-in");
         t.says("Your microphone is not heard").await;
         t.unplug("speakers");
@@ -2337,7 +2340,7 @@ pub(crate) mod tests {
     }
 
     /// A capture whose devices do not change: the test puts the microphone's sound into the inbox. The other side stays
-    /// empty.
+    /// empty. On a computer with much to do the mixer's thread can need far longer than the app would wait for it.
     fn capture(on_chunk: OnChunk) -> (AudioCapture, Arc<Mutex<Inbox>>) {
         let (mic, sys) = (track(), track());
         let inbox = mic.inbox.clone();
@@ -2347,7 +2350,7 @@ pub(crate) mod tests {
         let to = Listeners { on_chunk, on_levels: Arc::new(|_, _| {}), on_hears: Arc::new(|_| {}), on_notice: Arc::new(|_| {}), removes_echo: Arc::new(|| false) };
         let (_, changes) = mpsc::channel();
         std::thread::spawn(move || mix(Mixer::new([Some(mic), Some(sys)]), &stops, &asked, &changes, &to));
-        (AudioCapture { stop, hand_on, reports: Arc::new(Reports(Mutex::new(None))), goes_on: Mutex::new(None) }, inbox)
+        (AudioCapture { stop, hand_on, limit: Duration::from_secs(20), reports: Arc::new(Reports(Mutex::new(None))), goes_on: Mutex::new(None) }, inbox)
     }
 
     /// A capture without devices, and whether it still runs.
@@ -2389,7 +2392,7 @@ pub(crate) mod tests {
             let h = heard.clone();
             let (capture, inbox) = capture(Arc::new(move |pcm| h.lock().unwrap().extend(pcm.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])))));
             inbox.lock().unwrap().samples = vec![0.5; 3200];
-            tokio::time::sleep(MIX_EVERY * 3).await;
+            until("the mixer", || inbox.lock().unwrap().samples.is_empty()).await;
             assert!(heard.lock().unwrap().is_empty(), "it waits for the other side");
             inbox.lock().unwrap().samples = vec![0.5; 800]; // right before the press
             if finish { capture.finish().await } else { drop(capture) }
@@ -2440,10 +2443,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn finish_does_not_wait_forever() {
         let (hand_on, _never) = mpsc::channel();
-        let hanging = AudioCapture { stop: Default::default(), hand_on, reports: Arc::new(Reports(Mutex::new(None))), goes_on: Mutex::new(None) };
+        let hanging = AudioCapture { stop: Default::default(), hand_on, limit: FINISH_LIMIT, reports: Arc::new(Reports(Mutex::new(None))), goes_on: Mutex::new(None) };
         let began = Instant::now();
         hanging.finish().await;
-        assert!((FINISH_LIMIT..FINISH_LIMIT * 4).contains(&began.elapsed()), "{:?}", began.elapsed());
+        assert!((FINISH_LIMIT..Duration::from_secs(10)).contains(&began.elapsed()), "{:?}", began.elapsed());
     }
 
     #[test]

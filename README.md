@@ -9,7 +9,31 @@ It adds:
 - **A private model.** A second endpoint, such as Ollama on your computer. After a meeting that you keep on this computer, only this model gets its text, for the report and for your questions.
 - **Documents.** Your CV and notes as PDF, DOCX, TXT or MD files, as background for answers.
 - **Practice.** The app asks questions aloud, you answer aloud, and it writes feedback.
+- **Notes of a call that say who spoke.** After a meeting the people on the other side are told apart, you give them names, and voices that you choose to remember get their names in later meetings. The other side's voice is taken out of your microphone, for calls without headphones.
+- **Recordings.** The sound of each meeting stays on your computer until you delete it, and a click on a line of the transcript plays it. A button on the toolbar also records the call's window.
+- **Your calendar and your calls.** A meeting gets its title and guests from the Mac's Calendar app. The app asks whether to record when a call begins, and whether to finish when it is over. It never records without a press.
+- **Reports with evidence.** Each point shows when it was said, and a click opens that place. In Turkish and English a question mark warns of a point that does not fit its place. It finds about two of three wrong ones, so check what matters. A report can become a PDF, a draft of a mail or tasks in the Reminders app.
 - **Your own shortcuts.** They work in every app: Ctrl+Option on a Mac, Alt+Shift on Windows and Linux, together with L (listen), S (answers), Enter (analyze the screen), B (hide or show the windows) or Space (toolbar). The end of *Settings* changes them or turns them off. Moving the toolbar can get keys there too.
+
+Most of that needs a Mac with an Apple chip. Elsewhere its controls are hidden. macOS asks for each permission when it is first needed, and the app goes on without those that you refuse:
+
+| What | macOS | Permission, and when macOS asks |
+|---|---|---|
+| Your microphone | any | Microphone, at the first *Listen* |
+| The other side of a call | 14.6 | System audio recording, at the first *Listen* |
+| Taking the other side out of your microphone | 14.6 | none of its own |
+| Recordings | any | none of their own |
+| Telling people apart (downloads 152 MB once) | 15 | none |
+| The text file of a meeting | any | The *Documents* folder, when the first one is saved there |
+| Your API key and the voices that you remember | any | Your keychain, when a new build of the app reads them |
+| Noticing a call | 14.4 | none |
+| Calendar | 14 | Calendars, at *Connect* in *Settings* |
+| Analyzing the screen | any | Screen recording, at the first press |
+| Picture of a call | 15.2 | Screen recording, at the first press, and again every month |
+| Reminders | 14 | Reminders, at *Add to Reminders* |
+| A report as a PDF, a draft of a mail | any | none |
+
+An app that you have built yourself is signed for your computer only, so macOS can ask again after each new build. In many countries you must tell the others that you record them. *Copy a notice* gives you a sentence for the chat of the call.
 
 There are no installers. After the steps in [Development](#development), build the app in `app/` (macOS):
 

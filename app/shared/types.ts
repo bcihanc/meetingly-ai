@@ -536,6 +536,9 @@ export interface Notices {
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. After
    * app:notice-seen the next one shows when something else is the matter. */
   sound?: string
+  /** The transcript is far behind the sound, because the computer is busy. What it has not written at Finish is missing. Until
+   * it has caught up. */
+  late?: string
   /** The sound of the meeting is no longer being recorded, and its transcript goes on. Until the meeting is over, or
    * app:notice-seen. */
   recording?: string
@@ -723,8 +726,8 @@ export interface Meeting {
   kind?: "practice"
   /** What the practice was about, for writing its feedback again. */
   practice?: { who: string; topic: string; useDocuments: boolean }
-  /** Its text file, and the SHA-256 of what was written there. `renaming` while it is to get another name. Rust app only. */
-  textFile?: { path: string; print: string; renaming?: "wanted" | { to: { path: string; print: string } } }
+  /** Its text file, and the SHA-256 of what was written there. `renaming` until it has the right name and content. Rust app only. */
+  textFile?: { path: string; print: string; renaming?: "new" | "wanted" | { to: { path: string; print: string } } }
   /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
   people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; offered?: string[]; invited?: boolean; refused?: boolean }[]
   /** The names that went into the report, the guests that it knew, and the SHA-256 of its transcript. Rust app only. */

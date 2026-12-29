@@ -14,7 +14,6 @@ use crate::llm::relay_identity;
 use crate::local_asr::LocalAsrSocket;
 use crate::meeting_event;
 use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingEvent, MeetingStore, Segment};
-use crate::reports::ReportGenerator;
 use crate::settings::SettingsStore;
 use crate::speakers::name_in_a_request;
 use crate::suggestions::TranscriptSource;
@@ -46,15 +45,19 @@ pub type CreateSocket = Arc<dyn Fn(String, String, SocketSink, bool) -> Arc<dyn 
 pub struct SessionDeps {
     pub settings: Arc<SettingsStore>,
     pub meetings: Arc<MeetingStore>,
-    pub reports: Option<Arc<ReportGenerator>>,
     /// The on-device model; without it the session always uses the cloud.
     pub asr_model: Option<Arc<AsrModel>>,
     pub refine: Option<Arc<RefineModels>>,
     /// Whether the plan includes cloud transcription (Unlimited); otherwise the setting is ignored.
     pub cloud_transcription: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Completes the meeting right before the archive gets it. Finish waits for it.
+    pub on_storing: Option<Arc<dyn Fn(Meeting) -> Meeting + Send + Sync>>,
+    /// The archive has the meeting: everything that comes after it, such as the report, begins here. The next session can have
+    /// begun by now.
     pub on_finished: Option<Arc<dyn Fn(&Meeting) + Send + Sync>>,
-    pub on_discarded: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// A new session begins (not a resume).
+    /// Gets the id that the meeting would have had. The next session can have begun by now.
+    pub on_discarded: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// A new meeting begins (not a resume, and no practice).
     pub on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Gets a meeting's id and its sound, piece by piece in order: exactly the sound that moves the session's clock, so
     /// nothing of a pause and nothing of a practice. After Finish or Discard has begun nothing more comes.
@@ -94,6 +97,8 @@ struct State {
     session: u64,
     /// Bumped for every engine opened: events from an older one are ignored.
     generation: u64,
+    /// The engine, by its generation, whose text is late.
+    late: Option<u64>,
     reconnects: u32,
     reconnect_pending: bool,
     segments: Vec<Segment>,
@@ -556,7 +561,7 @@ impl RecordingSession {
             st.event = None;
             st.session
         };
-        if let Some(f) = &self.deps.on_started {
+        if let (Some(f), false) = (&self.deps.on_started, practice) {
             f();
         }
         self.events.emit("started", &Value::Null);
@@ -791,15 +796,12 @@ impl RecordingSession {
         if local {
             saved.status = "completed".into();
         }
-        self.deps.meetings.save(saved.clone(), false);
+        let complete = |m: Meeting| self.deps.on_storing.as_ref().map_or_else(|| m.clone(), |f| f(m.clone()));
+        self.deps.meetings.save(complete(saved.clone()), false);
         self.state.lock().unwrap().storing = None;
         self.events.emit("stored", &Value::Null);
         if let Some(f) = &self.deps.on_finished {
             f(&saved);
-        }
-        // The report runs in the background; the meeting syncs to the dashboard when it's done.
-        if let Some(reports) = &self.deps.reports {
-            reports.after_meeting(&saved.id);
         }
         Some(saved)
     }
@@ -813,6 +815,12 @@ impl RecordingSession {
     fn newest(&self) -> (u64, bool) {
         let st = self.state.lock().unwrap();
         (st.session, st.practice)
+    }
+
+    /// The engine that is there now is far behind the sound. What it has not written when the meeting is finished is missing.
+    pub fn is_late(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.over() && st.late == Some(st.generation) && st.socket.as_ref().is_some_and(|s| s.is_open())
     }
 
     /// The meeting so far, until the archive has it. The text file and the copy for the next start are written from it
@@ -839,9 +847,10 @@ impl RecordingSession {
                     st.pending.clear();
                 }
             }
-        } else if self.begin_ending(session) && self.end(session, false, None) {
-            if let Some(f) = &self.deps.on_discarded {
-                f();
+        } else if self.begin_ending(session) {
+            let id = self.state.lock().unwrap().meeting_id.clone();
+            if let (true, Some(f)) = (self.end(session, false, None), &self.deps.on_discarded) {
+                f(&id);
             }
         }
         self.state()
@@ -1126,6 +1135,10 @@ impl RecordingSession {
             SocketEvent::Error(e) => crate::warn!("asr", "{e}"),
             SocketEvent::Progress(p) => {
                 self.state.lock().unwrap().notice = Some(tv("Downloading the speech model, {percent}%. This happens once.", &[("percent", p.to_string())]));
+                self.emit_state();
+            }
+            SocketEvent::Late(late) => {
+                self.state.lock().unwrap().late = late.then_some(generation);
                 self.emit_state();
             }
             SocketEvent::Close { by_us, .. } => {
@@ -1502,12 +1515,12 @@ pub(crate) mod tests {
         let session = RecordingSession::new(SessionDeps {
             settings,
             meetings: meetings.clone(),
-            reports: None,
             asr_model: None,
             refine: None,
             cloud_transcription: Arc::new(|| true),
+            on_storing: None,
             on_finished: None,
-            on_discarded,
+            on_discarded: on_discarded.map(|f| Arc::new(move |_: &str| f()) as Arc<dyn Fn(&str) + Send + Sync>),
             on_started,
             on_sound,
             on_sound_end,
@@ -1701,6 +1714,38 @@ pub(crate) mod tests {
     pub(crate) fn keep_local(session: &RecordingSession, on: bool) {
         session.deps.settings.update(&json!({ "keepMeetingsLocal": on }), Origin::Local);
         session.sync_privacy(); // what the settings listener in App::start does
+    }
+
+    #[tokio::test]
+    async fn the_text_is_late_until_that_engine_has_caught_up_or_is_gone() {
+        let (session, socket, _m) = setup();
+        let current = || socket.lock().unwrap().clone().unwrap();
+        let read = Arc::new(Mutex::new(false)); // what the page was told last
+        let (told, s) = (read.clone(), Arc::downgrade(&session));
+        session.events.on("state", move |_| *told.lock().unwrap() = s.upgrade().unwrap().is_late());
+        session.start().await.unwrap();
+        let first = current();
+        (first.sink)(SocketEvent::Late(true));
+        assert!(*read.lock().unwrap());
+        session.pause();
+        assert!(*read.lock().unwrap(), "also in a pause, because Finish would lose the same words");
+        session.resume();
+        (first.sink)(SocketEvent::Late(false));
+        assert!(!*read.lock().unwrap());
+
+        // It is ended because it is too slow, and what the user reads then is that the next one begins.
+        (first.sink)(SocketEvent::Late(true));
+        first.open.store(false, Ordering::SeqCst);
+        (first.sink)(SocketEvent::Close { code: 9, reason: "gone".into(), by_us: false });
+        assert!(!*read.lock().unwrap());
+        until("the next engine", || !Arc::ptr_eq(&current(), &first) && session.status() == "recording").await;
+        (first.sink)(SocketEvent::Late(true));
+        assert!(!*read.lock().unwrap(), "the one before says nothing about the next");
+        (current().sink)(SocketEvent::Late(true));
+        assert!(*read.lock().unwrap());
+        said(&current(), "The launch is in May.", "them", true);
+        session.finish().await.unwrap();
+        assert!(!*read.lock().unwrap());
     }
 
     #[tokio::test]
@@ -2533,7 +2578,7 @@ pub(crate) mod tests {
         assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
 
         let meeting = session.finish().await.unwrap();
-        let file = autosave.finish(&meeting).unwrap();
+        let file = autosave.finish_now(&meeting).unwrap();
         assert!(file.starts_with(&private));
         assert_eq!((names(&documents).len(), names(&private).len()), (0, 1));
         let _ = std::fs::remove_dir_all(root);
@@ -2568,12 +2613,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_new_session_leaves_the_file_of_an_unfinished_one() {
-        let slot: Arc<Mutex<Option<Arc<TranscriptAutosave>>>> = Arc::new(Mutex::new(None));
-        let s = slot.clone();
-        let (session, socket, _m) = setup_with(Some(Arc::new(move || s.lock().unwrap().as_ref().unwrap().forget())));
+        let (session, socket, _m) = setup();
         let root = std::env::temp_dir().join(format!("meetingly-idle-{}-{}", std::process::id(), crate::chat::new_id()));
         let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
-        *slot.lock().unwrap() = Some(autosave.clone());
         let d = session.clone();
         autosave.set_draft(Arc::new(move || d.draft()));
         let texts = || {
@@ -2591,8 +2633,9 @@ pub(crate) mod tests {
         // Session B is discarded before its first save: A's file is not B's to remove.
         session.start().await.unwrap();
         said(&current(), "Discarded words", "them", true);
+        let id = session.state.lock().unwrap().meeting_id.clone();
         session.cancel();
-        autosave.discard();
+        autosave.discard(&id);
         assert_eq!(texts().len(), 1);
 
         session.start().await.unwrap();
@@ -2610,14 +2653,13 @@ pub(crate) mod tests {
         std::thread::spawn(f).join().expect("no panic on a plain thread");
     }
 
+    /// The limit is for something that never comes, and not for a computer that is busy.
     pub(crate) async fn until(what: &str, done: impl Fn() -> bool) {
-        for _ in 0..500 {
-            if done() {
-                return;
-            }
+        let begun = Instant::now();
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(60), "waited a minute for {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("waited 5 seconds for {what}");
     }
 
     #[tokio::test]
@@ -2736,10 +2778,10 @@ pub(crate) mod tests {
         let session = RecordingSession::new(SessionDeps {
             settings: settings.clone(),
             meetings: Arc::new(MeetingStore::new(dir.join("meetings.json"))),
-            reports: None,
             asr_model: Some(AsrModel::new(dir.clone(), &ASR_MODEL)),
             refine: Some(RefineModels::new(dir.clone(), Arc::new(|_| {}))),
             cloud_transcription: Arc::new(|| true),
+            on_storing: None,
             on_finished: None,
             on_discarded: None,
             on_started: None,
@@ -3359,23 +3401,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn of_two_starts_at_once_only_one_goes_on() {
         // The page starts a practice while the "listen" shortcut starts a meeting: here, from within the first start.
-        let slot: Arc<Mutex<Option<Arc<RecordingSession>>>> = Arc::default();
-        let (s, seen) = (slot.clone(), Arc::new(Mutex::new(vec![])));
-        let log = seen.clone();
-        let (session, _socket, _m) = setup_hooked(
-            Some(Arc::new(move || {
-                let session = s.lock().unwrap().clone().unwrap();
-                log.lock().unwrap().push(());
-                if log.lock().unwrap().len() == 1 {
-                    futures_util::future::FutureExt::now_or_never(session.start());
-                }
-            })),
-            None,
-        );
-        *slot.lock().unwrap() = Some(session.clone());
+        let (session, _socket, _m) = setup();
+        let (s, begun) = (Arc::downgrade(&session), Arc::new(Mutex::new(0)));
+        let log = begun.clone();
+        session.events.on("started", move |_| {
+            *log.lock().unwrap() += 1;
+            futures_util::future::FutureExt::now_or_never(s.upgrade().unwrap().start());
+        });
         session.start_practice().await.unwrap();
-        assert_eq!((seen.lock().unwrap().len(), session.is_practice()), (1, true), "a practice that lost its flag would be saved as a meeting");
-        slot.lock().unwrap().take();
+        assert_eq!((*begun.lock().unwrap(), session.is_practice()), (1, true), "a practice that lost its flag would be saved as a meeting");
     }
 
     #[tokio::test]

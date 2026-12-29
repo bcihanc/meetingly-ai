@@ -141,7 +141,7 @@ struct Parts {
 unsafe impl Send for Parts {}
 
 /// Whether this macOS has taps. The class is older than the functions, and a call of a function that is not there ends
-/// the app.
+/// the app. Users are told 14.6, as cpal says of its loopback: nobody has tried an older one.
 pub fn is_possible() -> bool {
     NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 14, minorVersion: 2, patchVersion: 0 })
 }

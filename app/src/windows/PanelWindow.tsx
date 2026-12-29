@@ -176,7 +176,7 @@ export function PanelWindow() {
                 status={session.status}
                 connected={session.connected}
                 source={session.audioSource}
-                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.recording ?? notices.model ?? notices.people ?? notices.screen ?? notices.voices ?? notices.calendar ?? null}
+                notice={capture.error ?? session.notice ?? notices.sound ?? notices.late ?? capture.warnings[0] ?? notices.recording ?? notices.model ?? notices.people ?? notices.screen ?? notices.voices ?? notices.calendar ?? null}
                 lines={transcript.lines}
                 interim={transcript.interim}
                 onSource={(s) => void update({ audioSource: s })}
@@ -716,7 +716,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
         <PrivateModelRow current={settings.privateModel} />
         {features.includes("calls") && <CallSettings settings={settings} update={update} />}
         {features.includes("calendar") && <CalendarSettings reminds={settings.remindEvents} onReminds={(on) => void update({ remindEvents: on })} />}
-        <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Try it before you rely on it.")}>
+        <SettingRow label={t("Stealth mode")} hint={t("Normally hidden from screen sharing, recordings and screenshots. Newer versions of macOS can show the windows all the same, so try it before you rely on it.")}>
           <Toggle checked={settings.stealth} onChange={(on) => void update({ stealth: on })} label={t("Stealth mode")} />
         </SettingRow>
         <div ref={shortcuts}>

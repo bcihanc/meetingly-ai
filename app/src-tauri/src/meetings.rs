@@ -91,7 +91,8 @@ pub struct TextFile {
     pub path: String,
     /// The SHA-256 of what was written. When the file has another one, somebody has changed it.
     pub print: String,
-    /// Set until the file has the name and the folder that it is to have. What one run does not finish the next start does.
+    /// Set until the file has the name, the folder and the content that it is to have. What one run does not finish the next
+    /// start does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renaming: Option<Renaming>,
 }
@@ -103,16 +104,19 @@ impl TextFile {
             Some(Renaming::To { path, .. }) => Some(path.as_str()),
             _ => None,
         };
-        [self.path.as_str()].into_iter().chain(next)
+        [self.path.as_str()].into_iter().chain(next).filter(|place| !place.is_empty())
     }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Renaming {
+    /// Nothing of it is written yet, or it is at `path` already. That is empty before anybody has looked for a free name.
+    New,
     /// The file is to have the title that the meeting has now in its name, and to be in the folder where such a meeting's belongs.
     Wanted,
-    /// The file can be here already, with its old content or with that of this print.
+    /// The file can be here already, with its old content or with that of this print. When the place is the old one, only the
+    /// content is another. An empty place is as `Wanted`, and the file can have that content already where it is.
     To { path: String, print: String },
 }
 

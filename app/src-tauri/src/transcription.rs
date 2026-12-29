@@ -38,6 +38,8 @@ pub enum SocketEvent {
     Error(String),
     /// Percent of the speech model downloaded (first use only).
     Progress(u8),
+    /// The engine is far behind the sound, because the computer is busy, or it has caught up.
+    Late(bool),
     Close { code: i32, reason: String, by_us: bool },
 }
 

@@ -23,7 +23,7 @@ use crate::people_worker::{Ear, Voices};
 use crate::recordings::{Recordings, Stage};
 use crate::reports::{Claim, ReportGenerator, Running};
 use crate::saved_people::{best, SavedPeople, AFTER_A_MEETING};
-use crate::transcript_files::TranscriptAutosave;
+use crate::transcript_files::{text_changes, TranscriptAutosave};
 use crate::who_spoke::{self, To};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -48,8 +48,6 @@ pub struct People {
     claims: Running,
     /// The meetings whose people are being found, or wait for their turn.
     finding: watch::Sender<HashSet<String>>,
-    /// The meetings that were left to the next start.
-    left: Mutex<Vec<String>>,
     /// Two presses of the user at once are done one after the other.
     mending: Mutex<()>,
     /// Whom the app is listening to, to remember their voice. The user can still say no.
@@ -87,7 +85,7 @@ impl People {
     }
 
     pub(crate) fn with_patience(ear: Arc<dyn Ear>, saved: Arc<SavedPeople>, recordings: Arc<Recordings>, meetings: Arc<MeetingStore>, autosave: Arc<TranscriptAutosave>, patience: Duration) -> Arc<People> {
-        Arc::new(People { ear, saved, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), left: Default::default(), mending: Default::default(), wishes: Default::default(), events: Default::default() })
+        Arc::new(People { ear, saved, recordings, meetings, autosave, patience, claims: Default::default(), finding: Default::default(), mending: Default::default(), wishes: Default::default(), events: Default::default() })
     }
 
     /// From here on every report waits for the people of its meeting.
@@ -106,12 +104,8 @@ impl People {
         })
     }
 
-    /// The meeting has just been stored. When the app is `leaving`, the next start does it.
-    pub fn after_meeting(self: &Arc<Self>, id: &str, leaving: bool) {
-        if leaving {
-            self.left.lock().unwrap().push(id.into());
-            return;
-        }
+    /// The meeting has just been stored.
+    pub fn after_meeting(self: &Arc<Self>, id: &str) {
         if self.ear.is_ready() {
             return self.find(vec![id.into()]);
         }
@@ -119,12 +113,6 @@ impl People {
         if self.ear.is_ready() {
             self.model_has_come(); // in between
         }
-    }
-
-    /// The app was `leaving` and stays after all.
-    pub fn stay(self: &Arc<Self>) {
-        let left = std::mem::take(&mut *self.left.lock().unwrap());
-        left.iter().for_each(|id| self.after_meeting(id, false));
     }
 
     /// At the start of the app, before the reports of the last run are looked for.
@@ -202,6 +190,7 @@ impl People {
                 }
                 // After the voices, which say more than an invitation.
                 meeting_event::guess(m);
+                text_changes(m);
             });
             drop((voices, in_turn));
             let Some(m) = stored else { return };
@@ -209,10 +198,7 @@ impl People {
         }
         // Also when an earlier run has stored the people and was killed before this.
         self.autosave.write_again(id);
-        // Until the disk has them, the next start does it again.
-        if self.meetings.is_on_disk(id) {
-            self.recordings.ended(id, Stage::People);
-        }
+        self.recordings.people_found(id, &self.meetings);
     }
 
     /// The worker has crashed once in some hundred sounds, for no reason that is known, so it is asked a second time.
@@ -291,6 +277,7 @@ impl People {
             if !m.is_practice() {
                 result = change(m);
                 meeting_event::guess(m);
+                text_changes(m);
             }
         });
         result?;
@@ -609,6 +596,7 @@ pub(crate) mod tests {
         w.ear.ready.store(false, Ordering::SeqCst);
         let id = quick_talk_with_an_answer(&w).await;
         w.found(&id).await;
+        w.reported(&id).await;
         w.people.assign(&id, 1, 1, To::New).unwrap();
         w.people.name(&id, 1, "Ayşe").unwrap();
         let mended = w.meetings.get(&id).unwrap();
@@ -811,24 +799,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn on_its_way_out_the_app_leaves_it_to_the_next_start() {
-        let w = world_in(&new_folder());
-        w.ear.ready.store(false, Ordering::SeqCst); // so that the world's own hook does not begin
+    async fn when_the_disk_takes_the_people_later_their_mark_goes_then() {
+        let dir = new_folder();
+        let w = world_in(&dir);
+        w.ear.ready.store(false, Ordering::SeqCst); // so that the disk has the meeting before anybody is found
         let id = w.finished_talk().await.id;
         w.ear.ready.store(true, Ordering::SeqCst);
-        w.people.after_meeting(&id, true);
-        assert!(!w.people.is_finding(&id));
-        w.people.after_meeting(&id, false);
-        assert!(w.people.is_finding(&id));
+        w.reported(&id).await; // from here on nobody writes the archive
+        w.recordings.written().await;
+        let folder = w.recordings.folder(&id).unwrap();
+        std::fs::write(folder.join("people.open"), "").unwrap();
+        // Where the new archive would be written there is a folder.
+        let in_the_way = dir.join("meetings.json.tmp");
+        std::fs::create_dir_all(in_the_way.join("x")).unwrap();
+        w.people.after_meeting(&id);
         w.found(&id).await;
-
-        // Or to the moment in which it stays after all, because the disk did not take the archive.
-        w.meetings.update(&id, true, |m| m.people.clear());
-        w.people.after_meeting(&id, true);
-        w.people.stay();
-        assert_eq!(text(&w.found(&id).await), TOLD);
-        w.people.stay();
-        assert!(!w.people.is_finding(&id), "once");
+        w.recordings.written().await;
+        assert!(w.meetings.unsaved().is_some() && folder.join("people.open").exists(), "after a kill the next start finds them again");
+        // The next minute.
+        std::fs::remove_dir_all(in_the_way).unwrap();
+        w.meetings.retry();
+        w.recordings.settle(&w.meetings);
+        w.recordings.written().await;
+        assert!(!folder.join("people.open").exists());
     }
 
     #[tokio::test]
@@ -900,12 +893,15 @@ pub(crate) mod tests {
         // And nobody begins with one that is being deleted.
         let id = { w.ear.ready.store(false, Ordering::SeqCst); w.finished_talk().await.id };
         w.reported(&id).await;
+        w.found(&id).await;
         w.ear.ready.store(true, Ordering::SeqCst);
         let deletion = w.deletion();
         let mut deleting = Box::pin(deletion.delete(&id));
-        let _ = futures_util::poll!(deleting.as_mut());
-        w.people.after_meeting(&id, false);
+        let held = w.recordings.held();
+        assert!(futures_util::poll!(deleting.as_mut()).is_pending());
+        w.people.after_meeting(&id);
         assert!(!w.people.is_finding(&id));
+        drop(held);
         assert_eq!(deleting.await, Ok(None));
         w.people.model_has_come();
         w.recordings.written().await;

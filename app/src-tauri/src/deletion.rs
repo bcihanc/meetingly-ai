@@ -19,11 +19,12 @@ use crate::session::RecordingSession;
 use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
 use crate::unfinished::Unfinished;
+use std::sync::Arc;
 
 /// Everybody who has something of a meeting.
 pub struct Deletion<'a> {
-    pub meetings: &'a MeetingStore,
-    pub autosave: &'a TranscriptAutosave,
+    pub meetings: &'a Arc<MeetingStore>,
+    pub autosave: &'a Arc<TranscriptAutosave>,
     pub recordings: &'a Recordings,
     pub unfinished: &'a Unfinished,
     pub reports: &'a ReportGenerator,
@@ -57,7 +58,9 @@ impl Deletion<'_> {
         // An id that no folder can have is refused here, before anything of the meeting is gone.
         self.recordings.folder(id)?;
 
-        let text_file = self.autosave.delete_of(&m, self.meetings)?;
+        // Apart, because it can wait for the user's answer to macOS.
+        let (autosave, meetings, start) = (self.autosave.clone(), self.meetings.clone(), m.start_time);
+        let text_file = tauri::async_runtime::spawn_blocking(move || autosave.delete_of(&m, &meetings)).await.map_err(|e| e.to_string())??;
         self.recordings.delete(id, What::All).await?;
         self.unfinished.forget(id).map_err(|e| {
             crate::warn!("session", "the copy of a meeting could not be deleted: {e}");
@@ -70,7 +73,7 @@ impl Deletion<'_> {
         if self.session.forget(id) {
             session_started(self.chat, self.suggestions);
         }
-        let damaged = self.meetings.damaged_with(m.start_time);
+        let damaged = self.meetings.damaged_with(start);
         let copy = (!damaged.is_empty()).then(|| tv("A damaged list of meetings in the app's own folder can still have its words: {file}", &[("file", damaged.join(", "))]));
         let stays: Vec<String> = [text_file, copy].into_iter().flatten().collect();
         Ok((!stays.is_empty()).then(|| format!("{} {}", t("It is deleted."), stays.join("\n"))))
@@ -110,7 +113,7 @@ mod tests {
             self.deletion().delete(id).await
         }
 
-        /// A meeting with a second of sound in which this was said, until its report has ended.
+        /// A meeting with a second of sound in which this was said, until its report has ended and nobody looks for its people.
         async fn meeting(&self, words: &str) -> Meeting {
             self.session.start().await.unwrap();
             self.session.send_audio(&[1; 64_000]);
@@ -119,6 +122,7 @@ mod tests {
             self.unfinished.save().unwrap();
             let id = self.session.finish().await.unwrap().id;
             until("the end of the report", || !self.reports.is_running(&id)).await;
+            until("the people", || !self.people.is_finding(&id)).await;
             self.recordings.written().await;
             self.meetings.get(&id).unwrap()
         }
@@ -259,8 +263,10 @@ mod tests {
         // The deletion waits for whoever writes the recordings, and the button is pressed meanwhile.
         let deletion = w.deletion();
         let mut deleting = Box::pin(deletion.delete(&m.id));
-        let _ = futures_util::poll!(deleting.as_mut());
+        let held = w.recordings.held();
+        assert!(futures_util::poll!(deleting.as_mut()).is_pending());
         w.reports.make(&m.id, false).unwrap();
+        drop(held);
         assert_eq!(deleting.await, Ok(None));
         until("the end of the report", || !w.reports.is_running(&m.id)).await;
         assert_eq!((w.meetings.list().len(), answers.requests().len()), (0, 0));
