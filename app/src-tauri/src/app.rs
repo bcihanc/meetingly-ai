@@ -23,7 +23,8 @@ use crate::people_worker::PeopleWorker;
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
-use crate::recordings::{Recordings, Stage, What};
+use crate::recordings::{Files, Recordings, Stage, What};
+use crate::screen_recorder::{self, ScreenRecorder};
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, Settings, SettingsStore};
@@ -73,6 +74,8 @@ pub struct App {
     pub people: Arc<PeopleWorker>,
     pub autosave: Arc<TranscriptAutosave>,
     pub recordings: Arc<Recordings>,
+    /// None where there is no picture to be had.
+    screen: Option<Arc<ScreenRecorder>>,
     unfinished: Arc<Unfinished>,
     /// Why the last copy of it could not be written.
     unfinished_failed: Mutex<Option<String>>,
@@ -118,11 +121,11 @@ pub fn user_data_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Meetingly")
 }
 
-const EDITABLE: [&str; 20] = [
+const EDITABLE: [&str; 21] = [
     "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "answerMemoryMinutes",
     "suggestions",
     "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
-    "noticeCalls", "ignoredPrograms", "remindEvents",
+    "noticeCalls", "ignoredPrograms", "remindEvents", "recordScreen",
 ];
 
 const CAN_REMOVE_ECHO: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
@@ -131,7 +134,7 @@ const CAN_RECORD: bool = CAN_REMOVE_ECHO;
 
 /// What this app can do only on some computers. The interface shows the controls of these (`Feature` in shared/types.ts).
 fn features(people: &PeopleWorker) -> Vec<&'static str> {
-    [("echo", CAN_REMOVE_ECHO), ("recordings", CAN_RECORD), ("people", people.is_ready()), ("calendar", calendar::is_possible()), ("calls", calls::is_possible())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
+    [("echo", CAN_REMOVE_ECHO), ("recordings", CAN_RECORD), ("people", people.is_ready()), ("calendar", calendar::is_possible()), ("calls", calls::is_possible()), ("screen", CAN_RECORD && screen_recorder::of_this_computer().is_some())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
 }
 
 /// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
@@ -146,7 +149,7 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
         if !EDITABLE.contains(&k.as_str()) {
             continue;
         }
-        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "noticeCalls", "remindEvents"].contains(&k.as_str()) && !v.is_boolean() {
+        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "noticeCalls", "remindEvents", "recordScreen"].contains(&k.as_str()) && !v.is_boolean() {
             return Err(format!("Invalid {k}: expected a boolean"));
         }
         out.insert(k.clone(), v.clone());
@@ -467,6 +470,11 @@ impl App {
         let app = Arc::new(App {
             handle: handle.clone(),
             user_data,
+            screen: screen_recorder::of_this_computer().filter(|_| CAN_RECORD).map(|screen| {
+                let (session, asks) = (session.clone(), asks.clone());
+                let program = move || asks.call().or_else(|| calls::of_this_computer().holders().iter().find_map(|bundle| calls::program(bundle)));
+                ScreenRecorder::new(screen, move || session.heard(), program, recordings.clone(), settings.clone())
+            }),
             settings,
             meetings,
             chat,
@@ -544,6 +552,9 @@ impl App {
         });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {
             self.asks.start();
+        }
+        if let (Some(screen), false) = (&self.screen, smoke) {
+            screen.begin();
         }
         if hosted_enabled() {
             // Reconnect to the linked account, if any. Never blocks startup.
@@ -917,8 +928,18 @@ impl App {
                 }
             }
             a.forget_old_model();
-            a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
+            a.tell_session();
         });
+        if let Some(screen) = &self.screen {
+            let follows = screen.clone();
+            self.session.events.on("state", move |_| follows.session_changed());
+            let me = Arc::downgrade(self);
+            screen.events.on("state", move |_| {
+                let Some(a) = me.upgrade() else { return };
+                a.notices.set(Cause::Screen, a.screen.as_ref().and_then(|screen| screen.problem()));
+                a.tell_session();
+            });
+        }
         let asks = self.asks.clone();
         self.session.events.on("state", move |_| asks.session_changed());
         let me = Arc::downgrade(self);
@@ -1029,8 +1050,20 @@ impl App {
             }
             a.windows.broadcast("settings:changed", a.settings.view());
             // Session state carries the audio source, so the capture restarts when it changes mid-session.
-            a.follower.tell(&a.session, |state| a.windows.broadcast("session:state", state));
+            a.tell_session();
         });
+    }
+
+    fn tell_session(&self) {
+        self.follower.tell(&self.session, |state| self.windows.broadcast("session:state", self.with_picture(state)));
+    }
+
+    /// The state of the session, and whether its picture is recorded.
+    fn with_picture(&self, mut session: Value) -> Value {
+        if let Some(screen) = &self.screen {
+            session["screen"] = json!(screen.state());
+        }
+        session
     }
 
     /// The menu that a Mac app has even when it shows none: Cmd+C and Cmd+V come from it, and Cmd+Q. The system's own
@@ -1169,7 +1202,14 @@ impl App {
         } else {
             self.session.finish().await;
         }
-        let _ = tokio::time::timeout(SOUND_LIMIT, self.recordings.written()).await;
+        let _ = tokio::time::timeout(SOUND_LIMIT, async {
+            if let Some(screen) = &self.screen {
+                screen.settled().await;
+            }
+            self.recordings.written().await;
+        })
+        .await;
+        self.recordings.leaving();
     }
 
     /// The app ends now, whoever wanted that: after `quit` there is nothing left to do, but a log out or a restart of
@@ -1280,6 +1320,11 @@ impl App {
                 match s(0).as_str() {
                     "sound" => self.notices.set(Cause::Sound, None),
                     "recording" => self.recordings.problem_seen(),
+                    "screen" => {
+                        if let Some(screen) = &self.screen {
+                            screen.problem_seen();
+                        }
+                    }
                     _ => {
                         self.notices.set(Cause::Damaged, None);
                         if let Err(e) = disk::damaged_seen(&self.user_data) {
@@ -1306,12 +1351,19 @@ impl App {
                 logger::log(level, &format!("ui:{}", e["scope"].as_str().unwrap_or("")), &logger::without_quotes(e["message"].as_str().unwrap_or("")), data.as_ref());
                 ok
             }
-            "session:state" => Ok(self.session.state()),
+            "session:state" => Ok(self.with_picture(self.session.state())),
             "session:start" => self.listen(None).await,
-            "session:pause" => Ok(self.session.pause()),
-            "session:resume" => Ok(self.session.resume()),
+            "session:pause" => Ok(self.with_picture(self.session.pause())),
+            "session:resume" => Ok(self.with_picture(self.session.resume())),
             "session:finish" => Ok(serde_json::to_value(self.finish().await).unwrap_or(Value::Null)),
-            "session:cancel" => Ok(self.session.cancel()),
+            "session:cancel" => Ok(self.with_picture(self.session.cancel())),
+            "screen:start" | "screen:stop" => {
+                let screen = self.screen.clone().ok_or_else(|| format!("{channel} is not possible on this computer"))?;
+                let starts = channel == "screen:start";
+                // Not waited for: the user can take a while to choose a window.
+                tauri::async_runtime::spawn(async move { if starts { screen.start().await } else { screen.stop().await } });
+                ok
+            }
             "session:audio" => ok, // the Rust app captures audio itself (audio:start)
             "session:transcript" => Ok(json!(self.session.transcript())),
             "session:last-utterance" => Ok(serde_json::to_value(self.session.last_to_answer()).unwrap_or(Value::Null)),
@@ -1446,6 +1498,14 @@ impl App {
                 self.recordings.delete(&s(0), what).await?;
                 ok
             }
+            "recordings:reveal" => {
+                let Files { video, parts, .. } = self.recordings.files(&s(0));
+                match video.or_else(|| parts.into_iter().next()) {
+                    Some(picture) => self.handle.opener().reveal_item_in_dir(picture).map_err(|_| t("The file could not be shown."))?,
+                    None => return Err(t("The picture is not there any more.")),
+                }
+                ok
+            }
             "recordings:size" => Ok(json!(self.recordings.bytes())),
             "recordings:delete-all" => Ok(json!(self.recordings.delete_all().await?)),
             "meetings:report" => {
@@ -1530,7 +1590,7 @@ mod tests {
         let patch = renderer_settings_patch(&json!({ "answerLength": "short", "cloud": { "token": "x" }, "ownKey": {}, "privateModel": {}, "deviceId": "abc" })).unwrap();
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
-        for ours in ["removeEcho", "keepRecordings", "noticeCalls", "remindEvents"] {
+        for ours in ["removeEcho", "keepRecordings", "noticeCalls", "remindEvents", "recordScreen"] {
             assert_eq!(renderer_settings_patch(&json!({ ours: false })).unwrap(), json!({ ours: false }));
             assert!(renderer_settings_patch(&json!({ ours: "no" })).is_err());
         }
@@ -1539,7 +1599,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_interface_hears_what_this_computer_can_do_and_again_when_a_model_has_come() {
-        let (without, and_people) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { (vec!["echo", "recordings", "calendar", "calls"], vec!["echo", "recordings", "people", "calendar", "calls"]) } else { (vec![], vec!["people"]) };
+        let (mut without, mut and_people) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { (vec!["echo", "recordings", "calendar", "calls"], vec!["echo", "recordings", "people", "calendar", "calls"]) } else { (vec![], vec!["people"]) };
+        // Only since macOS 15.
+        if screen_recorder::of_this_computer().is_some() {
+            [&mut without, &mut and_people].into_iter().for_each(|all| all.push("screen"));
+        }
         // On a computer that cannot run the model it does not count that the files are there.
         assert_eq!(features(&with_its_model(false)), without);
         assert_eq!(features(&with_its_model(true)), and_people);

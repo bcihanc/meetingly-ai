@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { pressDiscard, tooSoon, type Asking } from "../src/lib/toolbar"
+import { pressDiscard, pressPicture, tooSoon, type Asking } from "../src/lib/toolbar"
 
 /** Presses the X at these moments, in ms, and says at which of them the session was discarded. */
 function presses(at: number[], heard = true): number[] {
@@ -39,6 +39,16 @@ describe("the X of the toolbar", () => {
 
   it("discards at once when nothing was heard", () => {
     expect(presses([1000], false)).toEqual([1000])
+  })
+})
+
+describe("the button for the picture of the call", () => {
+  it("begins with a press, and ends with the next one, also while a window is being looked for", () => {
+    expect((["off", "starting", "on"] as const).map((picture) => pressPicture(picture, 0, 1000))).toEqual(["screen:start", "screen:stop", "screen:stop"])
+  })
+
+  it("does not end at once what a double click has begun", () => {
+    expect([1000, 1399, 1400].map((now) => pressPicture("on", 1000, now))).toEqual([null, null, "screen:stop"])
   })
 })
 

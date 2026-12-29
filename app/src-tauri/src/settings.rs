@@ -85,6 +85,7 @@ pub struct Settings {
     pub keep_meetings_local: bool,
     pub remove_echo: bool,
     pub keep_recordings: bool,
+    pub record_screen: bool,
     pub calendars_left_out: Vec<LeftOutCalendar>,
     pub notice_calls: bool,
     pub ignored_programs: Vec<String>,
@@ -202,7 +203,7 @@ pub fn normalize(s: &Value) -> Settings {
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
         "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
-        "calendarsLeftOut", "noticeCalls", "ignoredPrograms", "remindEvents",
+        "calendarsLeftOut", "noticeCalls", "ignoredPrograms", "remindEvents", "recordScreen",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
@@ -225,6 +226,7 @@ pub fn normalize(s: &Value) -> Settings {
         keep_meetings_local: matches!(s.get("keepMeetingsLocal"), Some(Value::Bool(true))),
         remove_echo: !matches!(s.get("removeEcho"), Some(Value::Bool(false))),
         keep_recordings: !matches!(s.get("keepRecordings"), Some(Value::Bool(false))),
+        record_screen: matches!(s.get("recordScreen"), Some(Value::Bool(true))),
         calendars_left_out,
         notice_calls: !matches!(s.get("noticeCalls"), Some(Value::Bool(false))),
         ignored_programs: s.get("ignoredPrograms").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
@@ -706,6 +708,17 @@ mod tests {
         for ours in ["removeEcho", "keepRecordings"] {
             assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == ours), "{ours} is about this computer, so it is not synced");
         }
+    }
+
+    #[test]
+    fn the_screen_is_recorded_only_when_the_user_has_switched_that_on() {
+        let file = tmp("screen");
+        std::fs::write(&file, r#"{"__v":4,"answerLength":"short"}"#).unwrap();
+        let store = SettingsStore::new(file.clone(), meta());
+        assert!(!store.get().record_screen && !normalize(&json!({ "recordScreen": "yes" })).record_screen);
+        store.update(&json!({ "recordScreen": true }), Origin::Local);
+        assert!(SettingsStore::new(file, meta()).get().record_screen);
+        assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "recordScreen"), "another computer asks its own user");
     }
 
     #[test]

@@ -35,7 +35,8 @@ export function clock(seconds: number): string {
   return h ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`
 }
 
-/** The sound of an opened meeting, when it has one. */
-export function soundOf({ id, recording }: MeetingView): string | null {
-  return recording?.sound ? recordingAddress(id, "sound", recording.bytes) : null
+/** What an opened meeting plays: its picture, which has the sound in it, or the sound alone. */
+export function playedOf({ id, recording }: MeetingView): { src: string; picture: boolean } | null {
+  if (!recording || !(recording.video || recording.sound)) return null
+  return { src: recordingAddress(id, recording.video ? "video" : "sound", recording.bytes), picture: recording.video }
 }

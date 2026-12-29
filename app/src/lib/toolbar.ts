@@ -1,3 +1,5 @@
+import type { SessionState } from "@shared/types"
+
 /** The question on the toolbar's X, "Discard?": when it was first asked, and the last press on it. In ms of one clock. */
 export interface Asking {
   since: number
@@ -21,6 +23,15 @@ export function pressDiscard(asking: Asking | null, heard: boolean, now: number)
   // Counted from the last press, so that clicking on and on is no answer either.
   if (now - asking.pressed < DOUBLE_CLICK_MS) return { discard: false, asking: { ...asking, pressed: now } }
   return { discard: true, asking: null }
+}
+
+/**
+ * What a press on the button for the picture of the call does, or null for the second half of a double click. `pressed`
+ * is when it was pressed last.
+ */
+export function pressPicture(picture: SessionState["screen"], pressed: number, now: number): "screen:start" | "screen:stop" | null {
+  if (now - pressed < DOUBLE_CLICK_MS) return null
+  return picture === "off" ? "screen:start" : "screen:stop"
 }
 
 /**

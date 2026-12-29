@@ -25,7 +25,7 @@ let settings = {
 
 // 200 stored meetings, newest first: meeting 0 has a full report, 1 is private, 2 is old (no speakers),
 // 3 is long, 4 has a report being made and 5 a failed one; after that the statuses repeat.
-// All have a sound, 1 also a picture, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
+// All have a sound, 1 also a picture, 8 one that is not put together, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
 // of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
 const SECONDS_A_LINE = 4
 const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
@@ -65,7 +65,7 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     localOnly: i === 1,
     kind: null,
     unfinished: i === 6,
-    recording: i === 2 || i === 7 ? null : { sound: true, video: i === 1, bytes: i === 1 ? 1_240_000_000 : 21_600_000 },
+    recording: i === 2 || i === 7 ? null : { sound: true, video: i === 1, parts: i === 8, notice: i === 8 ? "The picture could not be put together. Meetingly tries again at its next start." : null, bytes: i === 1 || i === 8 ? 1_240_000_000 : 21_600_000 },
     summary: hasReport ? REPORT : null,
     reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
     lines
@@ -97,11 +97,13 @@ for (const [i, more] of [
 const stored = (id) => meetings.find((m) => m.id === id)
 const item = ({ summary, feedback, reportError, lines, recording, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
-// line. It is always muted. window.mock.failSound = true makes the next one fail.
+// line. It is always muted. window.mock.failSound = true makes the next one fail, and window.mock.film is the address of a film
+// for the meeting that has a picture.
 const tones = {}
 const toneOf = (address) => {
   const id = new URL(address.replace("recording:", "http:")).pathname.split("/")[1]
   if (window.mock.failSound) return "data:audio/wav;base64,AAAA"
+  if (window.mock.film && address.includes("/video?")) return window.mock.film
   return (tones[id] ??= (() => {
     const rate = 8000
     const lines = stored(id).lines.length - (id === "m5" ? 3 : 0)
@@ -174,6 +176,7 @@ const finishReport = (m) => {
   emit("meetings:changed")
 }
 
+const setPicture = (screen) => emit("session:state", (answers["session:state"] = { ...answers["session:state"], screen }))
 const answers = {
   "meetings:list": () => meetings.map(item),
   "meetings:search": (query) => {
@@ -217,9 +220,10 @@ const answers = {
   },
   "meetings:delete-recording": (id, what) => {
     const m = stored(id)
-    m.recording = what === "picture" && m.recording?.sound ? { sound: true, video: false, bytes: 21_600_000 } : null
+    m.recording = what === "picture" && m.recording?.sound ? { sound: true, video: false, parts: false, notice: null, bytes: 21_600_000 } : null
     emit("meetings:changed")
   },
+  "recordings:reveal": null,
   "recordings:size": () => meetings.reduce((sum, m) => sum + (m.recording?.bytes ?? 0), 0),
   "recordings:delete-all": () => {
     meetings.forEach((m) => (m.recording = null))
@@ -273,7 +277,13 @@ const answers = {
   },
   "shortcuts:pause": null,
   "windows:state": { chat: true, panelTab: "answers" },
-  "session:state": { status: "idle", startedAt: null, notice: null, connected: false, audioSource: "both", audioDeviceId: "" },
+  "session:state": { status: "idle", startedAt: null, notice: null, connected: false, audioSource: "both", audioDeviceId: "", screen: "off" },
+  // Finds the window after a second: window.mock.set("screen:start", () => emit("app:notices", { screen: "…" })) refuses it.
+  "screen:start": () => {
+    setPicture("starting")
+    setTimeout(() => answers["session:state"].screen === "starting" && setPicture("on"), 1000)
+  },
+  "screen:stop": () => setPicture("off"),
   "session:last-utterance": null,
   "session:transcript": "",
   "chat:history": [],
@@ -312,8 +322,8 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar", "calls"]).
-  "app:features": ["echo", "recordings", "calendar", "calls"],
+  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar", "calls", "screen"]).
+  "app:features": ["echo", "recordings", "calendar", "calls", "screen"],
   "calendar:state": () => calendar,
   "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
   "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),

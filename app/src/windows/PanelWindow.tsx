@@ -175,7 +175,7 @@ export function PanelWindow() {
                 status={session.status}
                 connected={session.connected}
                 source={session.audioSource}
-                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.recording ?? notices.model ?? notices.people ?? null}
+                notice={capture.error ?? session.notice ?? notices.sound ?? capture.warnings[0] ?? notices.recording ?? notices.model ?? notices.people ?? notices.screen ?? null}
                 lines={transcript.lines}
                 interim={transcript.interim}
                 onSource={(s) => void update({ audioSource: s })}
@@ -696,6 +696,14 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
         {features.includes("recordings") && (
           <SettingRow label={t("Keep recordings of meetings")} hint={t("The sound stays on this computer, in the app's own folder. When this is off, it is deleted after the meeting, once the report is done.")}>
             <Toggle checked={settings.keepRecordings} onChange={(on) => void update({ keepRecordings: on })} label={t("Keep recordings of meetings")} />
+          </SettingRow>
+        )}
+        {features.includes("screen") && (
+          <SettingRow
+            label={t("Record the call’s window in every meeting")}
+            hint={t("A picture of the window that has the call, and never of the whole screen by itself. An hour takes up to 700 MB, and it stays also when recordings are not kept. macOS asks for the permission in Meetingly’s name, and again every month.")}
+          >
+            <Toggle checked={settings.recordScreen} onChange={(on) => void update({ recordScreen: on })} label={t("Record the call’s window in every meeting")} />
           </SettingRow>
         )}
         {features.includes("recordings") && <RecordingSettings />}

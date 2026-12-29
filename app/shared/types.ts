@@ -221,6 +221,11 @@ export interface Settings {
    * ended. Rust app only. Not synced.
    */
   keepRecordings: boolean
+  /**
+   * Record the window of the call in every meeting, as soon as a call is noticed. Off, only after a press on the toolbar's
+   * button. Rust app only. Not synced.
+   */
+  recordScreen: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */
   calendarsLeftOut: { ids: string[]; title: string; account: string; beside: string[] }[]
   /**
@@ -385,6 +390,7 @@ export const DEFAULT_SETTINGS: Settings = {
   keepMeetingsLocal: false,
   removeEcho: true,
   keepRecordings: true,
+  recordScreen: false,
   calendarsLeftOut: [],
   noticeCalls: true,
   ignoredPrograms: [],
@@ -496,6 +502,11 @@ export interface SessionState {
   finishing?: boolean
   /** False until the first words of this session: then Discard loses nothing and need not ask. Rust app only. */
   heard?: boolean
+  /**
+   * The picture of the call's window. "starting" also while the user chooses a window, and "on" also in a pause, because
+   * the picture goes on after it. Only with the feature "screen".
+   */
+  screen?: "off" | "starting" | "on"
 }
 
 /** What needs the user's attention, one line for each cause, for as long as it lasts. Rust app only. */
@@ -514,6 +525,8 @@ export interface Notices {
   /** The sound of the meeting is no longer being recorded, and its transcript goes on. Until the meeting is over, or
    * app:notice-seen. */
   recording?: string
+  /** The same for the picture of the call: its window was closed, macOS does not allow it, or the disk is nearly full. */
+  screen?: string
   /** A speech model is being downloaded, or could not be. Only for the Transcript tab. */
   model?: string
   /** The same for the model that tells the people on the other side apart. */
@@ -695,8 +708,11 @@ export interface MeetingView extends MeetingItem {
   reportError: string | null
   /** The app ended while it was going on, so its end can be missing. */
   unfinished: boolean
-  /** The files of its recording; `bytes` is the size of both. Null when there is none. */
-  recording: { sound: boolean; video: boolean; bytes: number } | null
+  /**
+   * The files of its recording; `bytes` is the size of all. Null when there is none. `parts`: there is a picture, but it is
+   * not put together, and `notice` says why, or when it will be.
+   */
+  recording: { sound: boolean; video: boolean; parts: boolean; notice: string | null; bytes: number } | null
   lines: MeetingLine[]
 }
 

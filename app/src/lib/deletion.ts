@@ -22,7 +22,8 @@ export function deletions(meeting: MeetingView, answers: boolean, textFile: Text
     return stays ? [goes, stays, t("This cannot be undone.")].join("\n") : `${goes} ${t("This cannot be undone.")}`
   }
   const out: Deletion[] = []
-  if (recording?.video) {
+  const picture = Boolean(recording?.video || recording?.parts)
+  if (picture) {
     out.push({
       what: "picture",
       label: t("Picture only"),
@@ -32,9 +33,9 @@ export function deletions(meeting: MeetingView, answers: boolean, textFile: Text
   if (recording?.sound) {
     out.push({
       what: "all",
-      label: recording.video ? t("Sound and picture") : t("Sound only"),
+      label: picture ? t("Sound and picture") : t("Sound only"),
       question: question([
-        recording.video
+        picture
           ? t("The sound and the picture of this meeting will be deleted ({size}).", { size })
           : t("The sound of this meeting will be deleted ({size}).", { size }),
         t("Everything else stays.")

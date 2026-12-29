@@ -3,6 +3,7 @@ import { Pause, Play } from "lucide-react"
 import { getLocale, t } from "@shared/i18n"
 import { useEvent, useSessionState } from "@/lib/hooks"
 import { SPEEDS, clock } from "@/lib/player"
+import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Select } from "@/components/ui/fields"
 
@@ -10,11 +11,11 @@ import { Select } from "@/components/ui/fields"
 const STEP = 5
 
 /**
- * The sound of an opened meeting at `src`, or null without one. It stops when the user goes to another tab or closes the
+ * The recording of an opened meeting at `src`, or null without one. It stops when the user goes to another tab or closes the
  * panel, and by itself when its page goes. While the app listens nothing plays, because the app would record it.
  */
 export function usePlayer(src: string | null) {
-  const element = useRef<HTMLAudioElement>(null)
+  const element = useRef<HTMLVideoElement>(null)
   // Where to go as soon as the sound is there.
   const wanted = useRef<number | null>(null)
   const [playing, setPlaying] = useState(false)
@@ -72,20 +73,20 @@ export function usePlayer(src: string | null) {
     if (element.current) element.current.defaultPlaybackRate = element.current.playbackRate = speed
   }, [speed, length])
 
-  const audio = {
+  const media = {
     ref: element,
     src: src ?? undefined,
     preload: "metadata",
-    onLoadedMetadata: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+    onLoadedMetadata: (e: React.SyntheticEvent<HTMLVideoElement>) => {
       setLength(e.currentTarget.duration)
       if (wanted.current !== null) e.currentTarget.currentTime = wanted.current
       wanted.current = null
     },
-    onTimeUpdate: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+    onTimeUpdate: (e: React.SyntheticEvent<HTMLVideoElement>) => {
       if (wanted.current === null) setTime(e.currentTarget.currentTime)
     },
     onPlay: () => setPlaying(true),
-    onPause: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+    onPause: (e: React.SyntheticEvent<HTMLVideoElement>) => {
       setPlaying(false)
       if (wanted.current === null) setTime(e.currentTarget.currentTime)
     },
@@ -95,7 +96,7 @@ export function usePlayer(src: string | null) {
     }
   }
   return {
-    audio,
+    media,
     playing,
     time,
     length,
@@ -113,9 +114,12 @@ export function usePlayer(src: string | null) {
   }
 }
 
-/** The controls. `onMove` is called with the place where the user starts the sound, or goes to in it. */
-export function Player({ player, onMove }: { player: ReturnType<typeof usePlayer>; onMove: (seconds: number) => void }) {
-  const { audio, playing, time, length, speed, failed, listening } = player
+/**
+ * The controls, below the picture when there is one. `onMove` is called with the place where the user starts the recording,
+ * or goes to in it.
+ */
+export function Player({ player, picture, onMove }: { player: ReturnType<typeof usePlayer>; picture: boolean; onMove: (seconds: number) => void }) {
+  const { media, playing, time, length, speed, failed, listening } = player
   const end = length ?? 0
   const go = (seconds: number) => {
     const place = Math.min(Math.max(seconds, 0), end)
@@ -124,7 +128,8 @@ export function Player({ player, onMove }: { player: ReturnType<typeof usePlayer
   }
   return (
     <div className="mt-1">
-      <audio {...audio} />
+      {/* The same element for a sound alone: it goes on playing when the picture takes the place of the sound. */}
+      <video {...media} playsInline className={cn("mb-1 max-h-[40vh] w-full rounded bg-black", !picture && "hidden")} />
       <div className="flex items-center gap-1.5">
         <Button
           variant="secondary"

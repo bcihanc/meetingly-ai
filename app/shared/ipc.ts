@@ -76,7 +76,7 @@ export interface InvokeMap {
   /** Rust app only. */
   "app:notices": () => Notices
   /** The user has closed this line. */
-  "app:notice-seen": (cause: "damaged" | "sound" | "recording") => void
+  "app:notice-seen": (cause: "damaged" | "sound" | "recording" | "screen") => void
   /** Reveal the log file in the OS file manager. */
   "app:open-logs": () => void
   /** Write a renderer diagnostic into the app log. */
@@ -89,6 +89,12 @@ export interface InvokeMap {
   /** Stops transcription, saves the meeting, returns it (null when nothing was said). */
   "session:finish": () => Meeting | null
   "session:cancel": () => SessionState
+  /**
+   * Records the window of the call, or lets the user choose one. Returns at once: session:state says how it goes, and
+   * app:notices why it did not. Only with the feature "screen".
+   */
+  "screen:start": () => void
+  "screen:stop": () => void
   "session:audio": (pcm16: ArrayBuffer) => void
   "session:transcript": () => string
   /** The most recent finished utterance, if any. */
@@ -158,6 +164,8 @@ export interface InvokeMap {
   "meetings:delete": (id: string) => string | null
   /** "all" is picture and sound. The meeting stays. */
   "meetings:delete-recording": (id: string, what: "picture" | "all") => void
+  /** Shows the picture of this meeting in the Finder, or its parts. */
+  "recordings:reveal": (id: string) => void
   /** How many bytes all recordings take. */
   "recordings:size": () => number
   /** Every recording but that of the meeting that is going on; a line for the user when there is one. */
@@ -275,6 +283,8 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "session:resume",
   "session:finish",
   "session:cancel",
+  "screen:start",
+  "screen:stop",
   "session:audio",
   "session:transcript",
   "session:last-utterance",
@@ -309,6 +319,7 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:text-file",
   "meetings:delete",
   "meetings:delete-recording",
+  "recordings:reveal",
   "recordings:size",
   "recordings:delete-all",
   "meetings:show",

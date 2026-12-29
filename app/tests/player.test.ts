@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { MeetingLine, MeetingView, TextFate } from "../shared/types"
 import { deletions } from "../src/lib/deletion"
-import { clock, lineOf, playable, playedLine, recordingAddress } from "../src/lib/player"
+import { clock, lineOf, playable, playedLine, playedOf, recordingAddress } from "../src/lib/player"
 
 /** Lines that begin at these places in the recording, in ms. */
 const beginning = (...from: (number | null)[]): MeetingLine[] =>
@@ -69,7 +69,24 @@ const meeting = (more: Partial<MeetingView> = {}): MeetingView => ({
   id: "m", title: "Weekly", startTime: 0, duration: 0, status: "completed", hasReport: false, localOnly: false, kind: null,
   summary: null, feedback: null, reportError: null, unfinished: false, recording: null, lines: [], ...more
 })
-const both = { sound: true, video: true, bytes: 1_200_000_000 }
+const both = { sound: true, video: true, parts: false, notice: null, bytes: 1_200_000_000 }
+
+describe("playedOf", () => {
+  const played = (more: object) => playedOf(meeting({ id: "m", recording: { ...both, ...more } }))
+  it("is the picture when there is one, because the sound is in it", () => {
+    expect(played({})).toEqual({ src: "recording://localhost/m/video?bytes=1200000000", picture: true })
+    // Recordings are not kept, and the picture was asked for.
+    expect(played({ sound: false })?.picture).toBe(true)
+  })
+  it("is the sound as long as the picture is not put together", () => {
+    expect(played({ video: false, parts: true })).toEqual({ src: "recording://localhost/m/sound?bytes=1200000000", picture: false })
+  })
+  it("is nothing when nothing can be played", () => {
+    expect(played({ video: false, sound: false, parts: true })).toBeNull()
+    expect(playedOf(meeting())).toBeNull()
+  })
+})
+
 const choices = (more: Partial<MeetingView>, answers = false) => deletions(meeting(more), answers, null).map(({ what, label }) => [what, label])
 const goes: TextFate = { goes: true, stays: null }
 const question = (what: string, more: Partial<MeetingView>, textFile: TextFate | null = goes, answers = false) =>
@@ -81,6 +98,11 @@ describe("deletions", () => {
     expect(choices({ recording: { ...both, video: false } })).toEqual([["all", "Sound only"], ["meeting", "Whole meeting"]])
     expect(choices({ recording: { ...both, sound: false } })).toEqual([["picture", "Picture only"], ["meeting", "Whole meeting"]])
     expect(choices({})).toEqual([["meeting", "Whole meeting"]])
+  })
+  it("offers a picture that is not put together like any other", () => {
+    const parts = { ...both, video: false, parts: true }
+    expect(choices({ recording: parts })).toEqual([["picture", "Picture only"], ["all", "Sound and picture"], ["meeting", "Whole meeting"]])
+    expect(question("all", { recording: parts })).toContain("The sound and the picture of this meeting will be deleted")
   })
   it("names everything that goes, and what stays", () => {
     expect(question("picture", { recording: both })).toBe("The picture of this meeting will be deleted. Everything else stays. This cannot be undone.")

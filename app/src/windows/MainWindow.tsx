@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
-import { Camera, Captions, Check, EyeOff, MessageSquare, Mic, Pause, Play, Power, Settings, X } from "lucide-react"
+import { Camera, Captions, Check, EyeOff, MessageSquare, Mic, MonitorDot, Pause, Play, Power, Settings, X } from "lucide-react"
 import { DEFAULT_SHORTCUTS } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api, isMac, shortcutLabel } from "@/lib/api"
@@ -7,7 +7,7 @@ import { useElapsed, useEvent, useFitWindow, useNotices, useSessionState, useSet
 import type { PanelTab, UpdateState } from "@shared/types"
 import { Button } from "@/components/ui/button"
 import { Dot } from "@/components/ui/badge"
-import { ASK_MS, pressDiscard, tooSoon, type Asking } from "@/lib/toolbar"
+import { ASK_MS, pressDiscard, pressPicture, tooSoon, type Asking } from "@/lib/toolbar"
 import { cn } from "@/lib/utils"
 
 /** The always-on-top toolbar. Everything else hangs off it. */
@@ -96,14 +96,24 @@ export function MainWindow() {
   }, [asking])
   useEffect(() => setAsking(null), [session.startedAt])
 
+  // Pictures of the call's window are only there where the app says how it stands with them.
+  const picturePressed = useRef(0)
+  const picture = () => {
+    const press = pressPicture(session.screen, picturePressed.current, performance.now())
+    if (!press) return
+    picturePressed.current = performance.now()
+    void run(() => api.invoke(press))
+  }
+  const pictureTitle = session.screen === "on" ? t("Stop recording the call’s window") : session.screen === "starting" ? t("Looking for the call’s window. Press to leave it.") : t("Record the call’s window")
+
   const finishing = Boolean(session.finishing)
   const live = session.status === "recording"
   const paused = session.status === "paused"
   const connecting = session.status === "connecting"
 
-  // A meeting that nobody hears is worse than one without its sound, and that is worse than a missing text file.
-  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.recording ?? notices.textFile ?? notices.damaged ?? updateNotice
-  const closes = line === notices.sound ? "sound" : line === notices.recording ? "recording" : line === notices.damaged ? "damaged" : null
+  // A meeting that nobody hears is worse than one without its sound, and that is worse than a missing text file or picture.
+  const line = error ?? notices.shortcut ?? notices.storage ?? session.notice ?? notices.sound ?? notices.recording ?? notices.textFile ?? notices.screen ?? notices.damaged ?? updateNotice
+  const closes = line === notices.sound ? "sound" : line === notices.recording ? "recording" : line === notices.screen ? "screen" : line === notices.damaged ? "damaged" : null
 
   return (
     <div ref={ref} className="inline-block p-1">
@@ -150,6 +160,21 @@ export function MainWindow() {
                 <Play className="h-4 w-4" />
               </Button>
             )}
+            {/* The same place and size in every state, because the user presses it in the middle of a call. */}
+            {session.screen && !session.practice && (
+              <Button
+                variant="ghost"
+                size="icon"
+                disabled={finishing}
+                aria-pressed={session.screen === "on"}
+                className={cn(session.screen === "on" && (paused ? "bg-amber-400/15 text-amber-300 hover:text-amber-200" : "bg-rose-500/20 text-rose-300 hover:text-rose-200"))}
+                onClick={picture}
+                title={pictureTitle}
+                aria-label={pictureTitle}
+              >
+                <MonitorDot className={cn("h-4 w-4", session.screen === "starting" && "animate-pulse text-sky-300")} />
+              </Button>
+            )}
             {!session.practice && (
               <Button variant="ghost" size="icon" disabled={finishing} className="text-emerald-300 hover:text-emerald-200" onClick={finish} title={t("Finish and save meeting")}>
                 <Check className="h-4 w-4" />
@@ -190,7 +215,8 @@ export function MainWindow() {
         <Grip />
       </div>
       {line && (
-        <div className="mt-1 flex max-w-[520px] items-start gap-1 rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200">
+        // While something runs, a line is as wide as the buttons: a wider one would move them under the pointer.
+        <div className={cn("mt-1 flex items-start gap-1 rounded-md bg-black/80 px-3 py-1 text-xs text-amber-200", session.status === "idle" ? "max-w-[520px]" : "w-0 min-w-full")}>
           <p className="line-clamp-3 min-w-0 flex-1" title={line}>{line}</p>
           {closes && (
             <button type="button" className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white" title={t("Close")} onClick={() => void api.invoke("app:notice-seen", closes)}>

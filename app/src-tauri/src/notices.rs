@@ -20,6 +20,8 @@ pub enum Cause {
     Sound,
     /// The sound of the meeting is no longer being recorded, while its transcript goes on. Until the user has seen it.
     Recording,
+    /// The picture of the call is not, or no longer, recorded. Until the user has seen it.
+    Screen,
     /// A speech model is being downloaded, or could not be.
     Model,
     /// The same for the model that tells people apart.
@@ -35,6 +37,7 @@ impl Cause {
             Cause::Shortcut => "shortcut",
             Cause::Sound => "sound",
             Cause::Recording => "recording",
+            Cause::Screen => "screen",
             Cause::Model => "model",
             Cause::People => "people",
         }

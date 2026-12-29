@@ -8,7 +8,7 @@
 //! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`) and where
 //! its `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
 //! on this computer.
-//! IGPT_SMOKE=play instead opens each stored meeting that has a sound, and prints SMOKE_PLAY {json} with what the page can do
+//! IGPT_SMOKE=play instead opens each stored meeting that has a sound or a picture, and prints SMOKE_PLAY {json} with what the page can do
 //! with it (see `play`). Nothing is heard.
 
 use crate::app::App;
@@ -112,17 +112,20 @@ window.smokePlay = null;
       await wait(50);
     }
   };
-  const sound = await until(() => [...document.querySelectorAll("audio")].find((a) => a.src.includes(ID)));
+  const sound = await until(() => [...document.querySelectorAll("video")].find((a) => a.src.includes(ID)));
   // As a text: a number that JSON does not have would end the app.
   const tell = (out) => (window.smokePlay = JSON.stringify({ page: document.visibilityState, ...out }));
-  if (!sound) return tell({ error: "no such sound" });
+  if (!sound) return tell({ error: "nothing plays it" });
   sound.muted = true;
   await until(() => sound.readyState || sound.error);
   if (!sound.readyState) return tell({ error: sound.error?.code ?? "not loaded" });
-  const out = { length: sound.duration };
+  const { width, height } = sound.getBoundingClientRect();
+  const out = { length: sound.duration, picture: sound.videoWidth ? [sound.videoWidth, sound.videoHeight] : null, shown: [width, height], panel: [innerWidth, innerHeight] };
+  const jumped = performance.now();
   sound.currentTime = sound.duration * 0.9;
   await until(() => !sound.seeking && sound.readyState >= 2);
   out.lands = sound.currentTime;
+  out.jumpMs = Math.round(performance.now() - jumped);
   out.refused = await sound.play().then(() => undefined, String);
   await wait(1000);
   out.runs = sound.currentTime - out.lands;
@@ -137,11 +140,18 @@ window.smokePlay = null;
 })();
 "#;
 
-/// Whether the page loads the sounds of the profile's stored meetings, knows their length and can jump in them.
+/// Whether the page loads the recordings of the profile's stored meetings, knows their length and can jump in them. A film
+/// that is muted only `runs` when its `page` is visible: with a locked screen WebKit keeps it paused.
 fn play(app: Arc<App>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(4)).await;
-        for id in app.meetings.list().into_iter().map(|m| m.id).filter(|id| app.recordings.files(id).sound.is_some()) {
+        // The start puts the pictures together that are still in parts.
+        let in_parts = || app.meetings.list().iter().any(|m| app.recordings.of(&m.id).is_some_and(|it| it.parts));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while in_parts() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for id in app.meetings.list().into_iter().map(|m| m.id).filter(|id| app.recordings.of(id).is_some_and(|it| it.sound || it.video)) {
             app.show_meeting(id.clone());
             let Some(page) = app.windows.get("chat") else { break };
             let _ = page.eval(PLAY.replace("ID", &json!(id).to_string()));

@@ -1,5 +1,5 @@
-//! One film of the parts of a picture and a sound. Nothing is encoded again, so an hour takes a second or two, and as much
-//! room as the parts.
+//! One film of the parts of a picture and a sound. Nothing is encoded again, so an hour (680 MB) takes 5 seconds, and as much room
+//! as the parts.
 
 use super::{known, ms, told, url};
 use crate::objc::careful;
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// 18 hours take less than a minute, so whatever takes this long hangs.
+/// 18 hours take two minutes at most, so whatever takes this long hangs.
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How far a track of the film may be from what it was made of, in ms.
 const TOLERANCE_MS: u64 = 250;
@@ -198,9 +198,15 @@ pub fn length(file: &Path) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::film::tests::{part, shown};
+    use crate::film::tests::{grey, part, shown, Hand};
+    use crate::film::{Clock, Film};
+    use crate::screen_recorder::Size;
     use crate::sound_file::{half_packed, header, right_side, SAMPLES};
     use crate::test_dir::test_dir;
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     /// A packed sound with a short tone at the beginning of each second, and nothing between them.
     pub async fn sound(file: &Path, seconds: u64) {
@@ -321,5 +327,96 @@ pub(crate) mod tests {
         for lacks in [film(59_000, 90_000), film(60_000, 0), film(0, 90_000), film(60_000, 30_000)] {
             assert!(!lacks.is_like(&expected), "{lacks:?}");
         }
+    }
+
+    /// A slide that changes now and then, with four faces that never stand still and have the noise of a camera.
+    fn busy(size: Size, n: u64) -> CFRetained<CVPixelBuffer> {
+        let picture = grey(size, 220);
+        let (width, height) = (size.width as usize, size.height as usize);
+        unsafe {
+            CVPixelBufferLockBaseAddress(&picture, CVPixelBufferLockFlags(0));
+            let (row, plane) = (CVPixelBufferGetBytesPerRowOfPlane(&picture, 0), CVPixelBufferGetBaseAddressOfPlane(&picture, 0).cast::<u8>());
+            let put = |x: usize, y: usize, shade: u8| *plane.add(y.min(height - 1) * row + x.min(width - 1)) = shade;
+            // Lines of letters.
+            let slide = (n / 300) as usize;
+            for y in (60..height - 60).filter(|y| y % 28 < 12) {
+                for x in 60..width * 3 / 4 {
+                    if (x * 7 + y / 28 * 13 + slide * 31) % 11 < 4 && (x / 9 + y / 28 + slide) % 5 != 0 {
+                        put(x, y, 40);
+                    }
+                }
+            }
+            for face in 0..4 {
+                let (top, left) = (40 + face * (height - 80) / 4, width * 3 / 4 + 40);
+                let mut noise = n * 4 + face as u64 + 1;
+                let sway = ((n as f64 / 7.0 + face as f64).sin() * 14.0 + 14.0) as usize;
+                for y in 0..height / 5 {
+                    for x in 0..width / 6 {
+                        noise = noise.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        put(left + x + sway, top + y, (90 + (x + y + sway) * 100 / (width / 6 + height / 5) + (noise >> 60) as usize) as u8);
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&picture, CVPixelBufferLockFlags(0));
+        }
+        picture
+    }
+
+    /// Seconds of processor time that the programs with this name have used so far.
+    fn used(name: &str) -> f64 {
+        let list = std::process::Command::new("ps").args(["-A", "-o", "time=,command="]).output().unwrap().stdout;
+        let seconds = |time: &str| time.split(':').fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap_or(0.0));
+        String::from_utf8_lossy(&list).lines().filter(|line| line.contains(name)).map(|line| seconds(line.trim().split(' ').next().unwrap())).sum()
+    }
+
+    /// What a call costs: `cargo test --lib what_an_hour_costs -- --ignored --nocapture`. With MEETINGLY_FILM_OUT
+    /// the film stays in that folder, with its sound.
+    #[tokio::test]
+    #[ignore = "measures, and takes some minutes"]
+    async fn what_an_hour_costs() {
+        const SIZE: Size = Size { width: 1920, height: 1200 };
+        let dir = std::env::var("MEETINGLY_FILM_OUT").map_or_else(|_| folder("an-hour"), PathBuf::from);
+        fs::create_dir_all(&dir).unwrap();
+        let ring: Vec<_> = (0..40).map(|n| busy(SIZE, n)).collect();
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+
+        // In real time, 10 pictures a second.
+        let began = Instant::now();
+        let clock: Clock = Arc::new(move || Some(began.elapsed().as_millis() as u64));
+        let film = Film::begin(&dir.join("load.mp4"), SIZE, clock, || panic!("it broke")).unwrap();
+        let show = film.projector();
+        let before = (used(&me), used("VTEncoder"));
+        for n in 0..300 {
+            show(&ring[n % ring.len()]);
+            tokio::time::sleep(Duration::from_millis((n as u64 + 1) * 100).saturating_sub(began.elapsed())).await;
+        }
+        let (ours, encoder) = (used(&me) - before.0, used("VTEncoder") - before.1);
+        film.end(false).await.unwrap();
+        fs::remove_file(dir.join("load.mp4")).unwrap();
+        println!("writing 10 pictures a second for 30 s takes {:.1}% of a core in the app and {:.1}% in the encoder's own process", ours / 0.3, encoder / 0.3);
+
+        // An hour in three parts, as fast as the encoder takes the pictures.
+        let mut parts = vec![];
+        for from in [0, 1_200_000, 2_400_000] {
+            let (hand, file) = (Hand::default(), dir.join(format!("picture-{from:09}.mp4")));
+            let film = Film::begin(&file, SIZE, hand.clock(), || panic!("it broke")).unwrap();
+            let show = film.projector();
+            for n in 0..12_000u64 {
+                hand.set(n * 100);
+                if n % 300 < 40 && from == 0 { show(&busy(SIZE, n)) } else { show(&ring[n as usize % ring.len()]) }
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+            hand.set(1_200_000);
+            film.end(false).await.unwrap();
+            parts.push((from, file));
+        }
+        let size = |file: &PathBuf| fs::metadata(file).unwrap().len() / 1_000_000;
+        let picture: u64 = parts.iter().map(|(_, file)| size(file)).sum();
+        let (sound_of_it, out) = (dir.join("sound.m4a"), dir.join("meeting.mp4"));
+        sound(&sound_of_it, 3600).await;
+        let began = Instant::now();
+        join(parts.clone(), Some(sound_of_it.clone()), out.clone()).await.unwrap();
+        println!("an hour: {picture} MB of pictures, {} MB of sound, a film of {} MB, put together in {} ms", size(&sound_of_it), size(&out), began.elapsed().as_millis());
+        parts.iter().for_each(|(_, file)| fs::remove_file(file).unwrap());
     }
 }

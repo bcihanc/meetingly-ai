@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, Check, Copy } from "lucide-react"
+import { ArrowLeft, Check, Copy, FolderOpen } from "lucide-react"
 import type { MeetingLine, MeetingView as Meeting, PracticeFeedback } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
 import { useEvent, useFeatures, useSettings } from "@/lib/hooks"
 import { meetingDuration, reportSections, reportText, transcriptText } from "@/lib/meetings"
-import { playedLine, soundOf } from "@/lib/player"
+import { playedLine, playedOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
@@ -74,8 +74,8 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
     return true
   }
 
-  const sound = meeting ? soundOf(meeting) : null
-  const player = usePlayer(sound)
+  const played = meeting ? playedOf(meeting) : null
+  const player = usePlayer(played?.src ?? null)
   const heard = meeting && (player.playing || player.time > 0) ? playedLine(meeting.lines, player.time) : null
   const follow = (seconds: number) => {
     follows.current = true
@@ -102,7 +102,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
       if (!bring(line, true)) return
       observer.disconnect()
       const opened = meeting?.lines.find((l) => l.n === line)
-      if (at.play && sound && opened) playFrom(opened)
+      if (at.play && played && opened) playFrom(opened)
     })
     observer.observe(el)
     return () => observer.disconnect()
@@ -128,10 +128,17 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           <div className="min-w-0 flex-1 pt-0.5">
             <h2 className="selectable truncate text-[12.5px] font-semibold text-white" title={meeting.title}>{meeting.title || t("Untitled meeting")}</h2>
             <p className="text-[10.5px] text-white/40">{formatDate(meeting.startTime)} · {meetingDuration(meeting.duration)}</p>
-            {sound && <Player player={player} onMove={follow} />}
+            {played && <Player player={player} picture={played.picture} onMove={follow} />}
+            {meeting.recording?.notice && <p className="mt-1 break-words text-[10.5px] leading-snug text-white/50">{meeting.recording.notice}</p>}
             <div className={cn("mt-1 flex flex-wrap gap-1", answering && "hidden")}>
               {(meeting.summary || meeting.feedback) && <CopyButton label={meeting.feedback ? t("Copy feedback") : t("Copy report")} text={() => reportText(meeting)} />}
               {meeting.lines.length > 0 && <CopyButton label={t("Copy transcript")} text={() => transcriptText(meeting)} />}
+              {(meeting.recording?.video || meeting.recording?.parts) && (
+                <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void api.invoke("recordings:reveal", id).then(() => setLoadError(null), (err: Error) => setLoadError(err.message))}>
+                  <FolderOpen className="h-3 w-3" />
+                  {t("Show in Finder")}
+                </Button>
+              )}
               {canDelete && <DeleteButton deleting={deleting} />}
             </div>
             {!answering && <DeleteChoices deleting={deleting} />}
@@ -156,7 +163,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
-              <Transcript lines={meeting.lines} opened={at.line} heard={heard} length={sound && !player.listening ? player.length : undefined} onPlay={playFrom} />
+              <Transcript lines={meeting.lines} opened={at.line} heard={heard} length={played && !player.listening ? player.length : undefined} onPlay={playFrom} />
             </section>
           )}
         </div>

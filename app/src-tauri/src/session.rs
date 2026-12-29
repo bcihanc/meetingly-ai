@@ -181,6 +181,11 @@ impl State {
         (!self.practice).then(|| self.meeting_id.clone())
     }
 
+    /// While an engine starts, a meeting's sound waits for it. A practice begins with its first question.
+    fn takes_sound(&self) -> bool {
+        (self.status == "recording" || (self.status == "connecting" && !self.practice)) && !self.ending
+    }
+
     /// `practice` alone also holds after the practice has ended.
     fn practising(&self) -> bool {
         self.practice && self.status != "idle"
@@ -212,6 +217,17 @@ pub struct GoingOn {
     pub practice: bool,
     /// Finish waits for the last sentence. Until that is stored no other session can begin.
     pub ending: bool,
+}
+
+/// What the picture of a meeting hangs on (screen_recorder.rs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    /// Its id in the archive.
+    pub meeting: String,
+    /// Where the clock is, in ms.
+    pub ms: u64,
+    /// Sound is taken now: not in a pause, and not after Finish or Discard has begun.
+    pub runs: bool,
 }
 
 /// How a start went, when the engine did not fail.
@@ -393,6 +409,13 @@ impl RecordingSession {
         (st.status != "idle").then_some(GoingOn { number: st.session, practice: st.practice, ending: st.ending })
     }
 
+    /// The meeting that is there, and its clock. A practice is none.
+    pub fn heard(&self) -> Option<Heard> {
+        let st = self.state.lock().unwrap();
+        let there = st.status != "idle" && !st.practice;
+        there.then(|| Heard { meeting: st.meeting_id.clone(), ms: st.clock / SAMPLES_PER_MS as u64, runs: st.takes_sound() })
+    }
+
     /// The meeting that the last session became is deleted, and nothing of it goes along with a request any more. False when
     /// it was another one's.
     pub fn forget(&self, meeting: &str) -> bool {
@@ -526,8 +549,7 @@ impl RecordingSession {
         let _turn = self.sound_turn();
         let (ready, muted, meeting) = {
             let mut st = self.state.lock().unwrap();
-            let listens = st.status == "recording" || (st.status == "connecting" && !st.practice);
-            if !listens || st.ending {
+            if !st.takes_sound() {
                 return;
             }
             let ready = st.socket.clone().filter(|s| s.is_open() && !st.opening);
@@ -2754,6 +2776,27 @@ pub(crate) mod tests {
         session.finish().await.unwrap();
         capture(&session, 20..25);
         assert_eq!(engines.kept(&session).len(), 20 * SECOND);
+    }
+
+    #[tokio::test]
+    async fn the_picture_hears_which_meeting_it_belongs_to_and_where_its_clock_is() {
+        let (session, engines, _m) = SlowEngines::setup();
+        assert_eq!(session.heard(), None);
+        engines.recording(&session).await;
+        let heard = || session.heard().map(|heard| (heard.ms, heard.runs));
+        let meeting = session.heard().unwrap().meeting;
+        capture(&session, 0..10);
+        said_at(&engines.get(0), 1000.0, 2000.0);
+        assert_eq!(heard(), Some((10_000, true)));
+        session.pause();
+        capture(&session, 50..55);
+        assert_eq!(heard(), Some((10_000, false)), "a pause is not on the clock");
+        session.resume();
+        assert!(heard().unwrap().1, "the sound waits for the new engine, and the picture goes on");
+        capture(&session, 10..20);
+        assert_eq!((heard(), session.heard().unwrap().meeting), (Some((20_000, true)), meeting.clone()));
+        assert_eq!(session.finish().await.unwrap().id, meeting, "the id in the archive");
+        assert_eq!(session.heard(), None);
     }
 
     #[tokio::test]
