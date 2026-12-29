@@ -238,7 +238,7 @@ impl Recordings {
 mod tests {
     use super::*;
     use crate::recordings::tests::{after_a_kill, names, run_joining, sound, Desk};
-    use crate::recordings::{Files, What, GOING};
+    use crate::recordings::{Files, What, GOING, PEOPLE_LATER as LATER};
     use crate::session::tests::until;
     use crate::test_dir::test_dir;
     use serde_json::json;
@@ -355,6 +355,47 @@ mod tests {
         // And once is enough.
         d.recordings.join(&id).await.unwrap();
         assert_eq!(table.asked(), 1);
+    }
+
+    /// The model that tells people apart can come days later. The film does not wait for that, and its sound stays for it.
+    #[tokio::test]
+    async fn the_film_does_not_wait_for_people_who_are_told_apart_later() {
+        let (dir, table) = (test_dir("pictures-later"), Table::new());
+        let d = table.run(&dir);
+        session_with(&d, &TWO).await;
+        // The report has ended before, as without a model for it.
+        let id = d.finish().await;
+        done(&d, &id).await;
+        assert_eq!(table.asked(), 0);
+        d.recordings.people_later(&id);
+        until("the film", || d.recordings.files(&id).video.is_some()).await;
+        done(&d, &id).await;
+        assert!(table.asked.lock().unwrap()[0].1, "with its sound");
+        assert_eq!((names(&folder(&d, &id)), d.recordings.for_later()), (vec![VIDEO.to_string(), LATER.into(), PACKED.into()], vec![id.clone()]));
+        // They are found, and everything is as if they had been at once.
+        d.recordings.ended(&id, Stage::People);
+        done(&d, &id).await;
+        assert_eq!((names(&folder(&d, &id)), table.asked()), (vec![VIDEO.to_string(), PACKED.into()], 1));
+    }
+
+    /// Whoever deletes a recording deletes its marks too, or its people would be looked for at every start.
+    #[tokio::test]
+    async fn nothing_of_a_deleted_recording_waits_for_its_people() {
+        for picture_first in [false, true] {
+            let (dir, table) = (test_dir("pictures-later-deleted"), Table::new());
+            let d = table.run(&dir);
+            session_with(&d, &TWO).await;
+            let id = d.finish().await;
+            d.recordings.people_later(&id);
+            until("the film", || d.recordings.files(&id).video.is_some()).await;
+            done(&d, &id).await;
+            if picture_first {
+                d.recordings.delete(&id, What::Picture).await.unwrap();
+                assert_eq!((names(&folder(&d, &id)), d.recordings.for_later()), (vec![LATER.to_string(), PACKED.into()], vec![id.clone()]), "the sound still waits");
+            }
+            d.recordings.delete(&id, What::All).await.unwrap();
+            assert_eq!((names(&dir.join("recordings")), d.recordings.for_later()), (vec![], vec![]));
+        }
     }
 
     #[tokio::test]

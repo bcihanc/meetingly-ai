@@ -688,6 +688,7 @@ impl CloudSync {
             // server's newer time hid it and the meeting stayed on "processing".
             let mut m = listed;
             for _attempt in 0..3 {
+                // Without `people`: the names of others go nowhere before somebody has decided that they may.
                 let body = json!({
                     "deviceId": self.settings.device_id(), "title": m.title, "startTime": m.start_time, "endTime": m.end_time,
                     "duration": m.duration, "language": m.language, "status": m.status, "transcript": m.transcript,
@@ -748,7 +749,10 @@ impl CloudSync {
                 return;
             }
         }
-        let transcript: Vec<Segment> = serde_json::from_value(r["transcript"].clone()).unwrap_or_default();
+        // The account is not told who spoke (`push_meetings` sends no names), so the people stay, and with them the
+        // sentences that say which of them it was.
+        let told_apart = existing.as_ref().filter(|e| !e.people.is_empty());
+        let transcript: Vec<Segment> = told_apart.map_or_else(|| serde_json::from_value(r["transcript"].clone()).unwrap_or_default(), |e| e.transcript.clone());
         let meeting = Meeting {
             id: local_id.into(),
             remote_id: r["id"].as_str().map(String::from),
@@ -767,6 +771,8 @@ impl CloudSync {
             practice: existing.as_ref().and_then(|e| e.practice.clone()),
             unfinished: existing.as_ref().and_then(|e| e.unfinished),
             text_file: existing.as_ref().and_then(|e| e.text_file.clone()),
+            people: told_apart.map(|e| e.people.clone()).unwrap_or_default(),
+            reported: existing.as_ref().and_then(|e| e.reported.clone()),
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(|| parse_time(r["created"].as_str().unwrap_or(""))),
             updated_at: updated,
             extra: Default::default(),
@@ -912,6 +918,33 @@ mod tests {
         let m = meetings.get("long").unwrap();
         assert_eq!((m.status.as_str(), m.remote_id.as_deref()), ("completed", Some("r1")));
         assert_eq!(m.summary.unwrap()["overview"], "o");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_people_of_a_meeting_stay_here_and_its_copy_from_the_account_leaves_them_alone() {
+        let dir = crate::test_dir::test_dir("cloud-people");
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
+        let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        let said = Segment { text: "hello".into(), channel: Some("them".into()), speaker: Some(0), ..Default::default() };
+        let people = vec![crate::meetings::Person { name: Some("Ayşe".into()), confirmed: true, person_id: Some("saved".into()), ..Default::default() }];
+        let reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], print: "0".into() });
+        meetings.save(Meeting { id: "m".into(), status: "completed".into(), full_transcript_text: "Them: hello".into(), transcript: vec![said], people, reported, ..Default::default() }, false);
+        let before = meetings.get("m").unwrap();
+        let sent = Arc::new(Mutex::new(vec![]));
+        let log = sent.clone();
+        let (url, _) = server(move |_, body| log.lock().unwrap().push(body.to_string())).await;
+        settings.update(&json!({ "cloud": { "url": url, "token": "t", "userId": "u", "email": "a@b", "linkedAt": 1 } }), Origin::Cloud);
+        let cloud = CloudSync::new(settings, meetings.clone(), "1".into(), Arc::new(|_| {}));
+        cloud.push_meetings().await;
+        let sent = sent.lock().unwrap().join("");
+        assert!(sent.contains("Them: hello") && !sent.contains("Ayşe") && !sent.contains("people") && !sent.contains("saved"), "{sent}");
+
+        // Renamed in the dashboard, which knows nothing of who spoke.
+        let copy = json!({ "id": "r1", "localId": "m", "title": "Renamed", "status": "completed", "transcript": [{ "text": "hello", "channel": "them" }], "fullTranscriptText": "Them: hello", "updated": (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc3339() });
+        cloud.import_meeting(&copy);
+        let after = meetings.get("m").unwrap();
+        assert_eq!((after.title.as_str(), &after.people, &after.reported, &after.transcript), ("Renamed", &before.people, &before.reported, &before.transcript));
         let _ = std::fs::remove_dir_all(dir);
     }
 

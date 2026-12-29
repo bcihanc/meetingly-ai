@@ -1,6 +1,6 @@
 import { memo, useRef } from "react"
 import type { MeetingLine } from "@shared/types"
-import { speakerText } from "@/lib/meetings"
+import { isYou, lineSpeaker } from "@/lib/meetings"
 import { playable } from "@/lib/player"
 import { cn } from "@/lib/utils"
 
@@ -55,8 +55,9 @@ export const Transcript = memo(
         )}
         {...(plays(line) && { tabIndex: line === stop ? 0 : -1, onClick: (e) => click(e, line), onKeyDown: (e) => key(e, line) })}
       >
-        {line.label && line.label !== lines[i - 1]?.label && (
-          <span className={cn("mt-1 block text-[10.5px] font-medium", line.label === "You" ? "text-sky-300/70" : "text-white/40")}>{speakerText(line.label)}</span>
+        {/* Two voices can have the same name as long as one of them is a guess. */}
+        {line.label && (line.label !== lines[i - 1]?.label || line.speaker !== lines[i - 1]?.speaker) && (
+          <span className={cn("mt-1 block text-[10.5px] font-medium", isYou(line) ? "text-sky-300/70" : "text-white/40")}>{lineSpeaker(line)}</span>
         )}
         <p className="break-words text-white/80">{line.text}</p>
       </div>

@@ -250,11 +250,70 @@ impl Query {
     }
 }
 
+/// Words of a question that can never be what it asks about, in Turkish and in English. When one of them is wrong here, the
+/// only topic of a question can be lost; when one is missing, a few lines too many are read. So these are not in the list:
+/// nouns that often do not matter (toplantı, özet, zaman, neden, olur, en, meeting, talk), English words that are another
+/// word in Turkish, also when that is typed without its own letters (is: iş, on: ön, at, it, his, an, had), "şu", which is
+/// "su" then, and names (Can, Ben, Will, Said).
+const FILLERS: &str = "
+    ne neler neyi neye neyin neydi nedir niye nasıl kim kime kimi kimin kimler hangi hangisi kaç kadar nerede mi mı mu mü
+    dedi dediler dediği dediğini dedikleri demiş demişti diyor diyordu der denildi söyledi söylediler söylediği söylemiş söylüyor söyler söylendi
+    anlattı anlatmış anlatıyor konuştu konuştular konuştuk konuşuldu konuşulan konuşmuş konuşuyor bahsetti bahsedildi belirtti sordu sormuş
+    hakkında hakkındaki ilgili ilişkin dair üzerine konusunda konuda için ile ve veya ya da de ki bu bunu o onu onun onlar biz siz bir her
+    çok daha gibi sonra önce var yok oldu olacak olmuş acaba peki lütfen özetle toplantıda toplantılarda
+    what which who whom whose when where why how did do does done are was were be been has have would could should
+    say says saying tell tells told talked talking mention mentioned speak speaks spoke spoken think thinks thought
+    about regarding of in to for from with by and or the a that this he she they her their him them there please summarize";
+
+/// What a word of a question is there for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    Topic,
+    /// It is, or can be, the name of somebody.
+    Name,
+    Filler,
+}
+
+/// Which of these names a question has, and what each of its words is there for. The names can have Turkish endings, because
+/// that goes by the language of the question and not by that of the meeting.
+pub fn roles(query: &str, names: &[&str]) -> (Vec<bool>, Vec<Role>) {
+    let mut query = Query::new(query, false);
+    let is_filler = |word: &Wanted| FILLERS.split_whitespace().any(|listed| Word { folded: &word.folded, written: &word.written }.is(listed));
+    let mut roles: Vec<Role> = query.words.iter().map(|word| if is_filler(word) { Role::Filler } else { Role::Topic }).collect();
+    let is_named = |name: &&str| {
+        let mut found = false;
+        each_word(name, |folded, at| {
+            for &(i, fit) in query.fits(folded, &name[at.clone()], true) {
+                if fit > Fit::Beginning && roles[i] != Role::Filler {
+                    (roles[i], found) = (Role::Name, true);
+                }
+            }
+            true
+        });
+        found
+    };
+    let is_named = names.iter().map(is_named).collect();
+    (is_named, roles)
+}
+
 /// A text to rank, and whether it is Turkish.
 pub type Text<'a> = (&'a str, bool);
 
-/// The texts that share a word with the query, as (index, score), best first (BM25).
+/// A text that shares a word with the query.
+pub struct Ranked {
+    pub text: usize,
+    pub score: f32,
+    /// What each word of the query has given to the score.
+    pub by_word: Vec<f32>,
+}
+
+/// The texts that share a word with the query, as (index, score), best first.
 pub fn rank(query: &str, texts: &[Text]) -> Vec<(usize, f32)> {
+    ranked(query, texts).into_iter().map(|found| (found.text, found.score)).collect()
+}
+
+/// The same with what each word has done for it (BM25).
+pub fn ranked(query: &str, texts: &[Text]) -> Vec<Ranked> {
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
     // By Fit: the same beginning, other letters, unfinished (not here), the word.
@@ -287,13 +346,10 @@ pub fn rank(query: &str, texts: &[Text]) -> Vec<(usize, f32)> {
             (1.0 + (docs.len() as f32 - holding + 0.5) / (holding + 0.5)).ln()
         })
         .collect();
-    let mut ranked: Vec<(usize, f32)> = docs
-        .iter()
-        .enumerate()
-        .filter(|(_, (counts, _))| !counts.is_empty())
-        .map(|(i, (counts, length))| (i, counts.iter().zip(&weights).map(|(n, weight)| weight * n * (K1 + 1.0) / (n + K1 * (1.0 - B + B * length / average))).sum()))
-        .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let by_word = |counts: &[f32], length: f32| -> Vec<f32> { counts.iter().zip(&weights).map(|(n, weight)| weight * n * (K1 + 1.0) / (n + K1 * (1.0 - B + B * length / average))).collect() };
+    let holding = docs.iter().enumerate().filter(|(_, (counts, _))| !counts.is_empty()).map(|(text, (counts, length))| (text, by_word(counts, *length)));
+    let mut ranked: Vec<Ranked> = holding.map(|(text, by_word)| Ranked { text, score: by_word.iter().sum(), by_word }).collect();
+    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.text.cmp(&b.text)));
     ranked
 }
 

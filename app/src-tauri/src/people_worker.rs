@@ -117,6 +117,8 @@ pub fn alike(a: &[f32], b: &[f32]) -> f32 {
 /// Tells voices apart, in 16 kHz mono sound.
 #[async_trait::async_trait]
 pub trait Ear: Send + Sync {
+    /// Whether it can be asked now.
+    fn is_ready(&self) -> bool;
     /// Everybody who speaks in it.
     async fn people(&self, sound: Vec<f32>) -> Result<Voices, String>;
     /// The voice that speaks longest in it.
@@ -178,11 +180,6 @@ impl PeopleWorker {
 
     fn with(model: Arc<SetModel>, command: MakeCommand, rest_after: Duration) -> PeopleWorker {
         PeopleWorker { possible: is_possible(), events: Events::default(), model, command, rest_after, running: Default::default(), jobs: Default::default(), prefetched: Default::default() }
-    }
-
-    /// Whether it can be asked now.
-    pub fn is_ready(&self) -> bool {
-        self.possible && self.model.is_ready()
     }
 
     /// Makes it ready in the background, once: the first meeting should wait neither for the download nor for macOS,
@@ -282,6 +279,10 @@ async fn end_after(job: u64, running: &tokio::sync::Mutex<Option<Running>>, jobs
 
 #[async_trait::async_trait]
 impl Ear for PeopleWorker {
+    fn is_ready(&self) -> bool {
+        self.possible && self.model.is_ready()
+    }
+
     async fn people(&self, sound: Vec<f32>) -> Result<Voices, String> {
         let started = Instant::now();
         let ms = sound.len() as f64 / SAMPLES_PER_MS as f64;

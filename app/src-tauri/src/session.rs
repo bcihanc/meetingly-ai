@@ -1108,7 +1108,7 @@ impl RecordingSession {
                 st.open_sentences.insert(key.clone());
             }
             let close = event.is_final && {
-                let segment = Segment { text: event.text, timestamp: now_ms(), confidence: event.confidence, speaker: event.speaker, channel: event.channel, from: event.from, to: event.to };
+                let segment = Segment { text: event.text, timestamp: now_ms(), confidence: event.confidence, speaker: event.speaker, channel: event.channel, from: event.from, to: event.to, one_voice: false };
                 st.segments.push(segment.clone());
                 let pending = st.pending.entry(key.clone()).or_default();
                 pending.push(segment);
@@ -1389,6 +1389,11 @@ pub(crate) mod tests {
     }
 
     /// The engine has finished a sentence. Its live words are gone with it; those of another sentence are not.
+    /// A finished sentence with its place in the sound, in ms.
+    pub(crate) fn said_between(engine: &FakeSocket, text: &str, channel: &str, from: f64, to: f64) {
+        (engine.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: true, speech_final: true, channel: Some(channel.into()), from: Some(from), to: Some(to), ..Default::default() }));
+    }
+
     pub(crate) fn said(socket: &FakeSocket, text: &str, channel: &str, speech_final: bool) {
         socket.live.lock().unwrap().retain(|(side, words)| side != channel || !text.starts_with(words.as_str()));
         (socket.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: true, speech_final, confidence: 1.0, channel: Some(channel.into()), ..Default::default() }));
@@ -2670,7 +2675,7 @@ pub(crate) mod tests {
 
     /// The engine has finished a sentence and says where in its sound it was.
     fn said_at(engine: &FakeSocket, from: f64, to: f64) {
-        (engine.sink)(SocketEvent::Transcript(TranscriptEvent { text: "The price is forty.".into(), is_final: true, speech_final: true, channel: Some("them".into()), from: Some(from), to: Some(to), ..Default::default() }));
+        said_between(engine, "The price is forty.", "them", from, to);
     }
 
     /// Where the last line is on the session's clock.

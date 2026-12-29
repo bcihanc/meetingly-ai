@@ -33,6 +33,7 @@ pub mod notices;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod objc;
 pub mod own_key;
+pub mod people;
 pub mod people_worker;
 pub mod plan;
 pub mod practice;
@@ -53,6 +54,7 @@ pub mod settings;
 pub mod shared;
 pub mod smoke;
 pub mod sound_file;
+pub mod speakers;
 pub mod speech_out;
 pub mod suggestions;
 #[cfg(target_os = "macos")]
@@ -66,6 +68,7 @@ pub mod transcript_files;
 pub mod transcription;
 pub mod unfinished;
 pub mod updater;
+pub mod who_spoke;
 pub mod windows;
 mod asr_bench;
 mod asr_spike;

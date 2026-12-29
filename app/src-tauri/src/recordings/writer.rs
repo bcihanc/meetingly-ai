@@ -1,7 +1,7 @@
 //! The one thread that writes and deletes everything of the recordings, in the order in which it was asked (recordings.rs).
 
 use super::pictures::{is_waited_for, part_at, parts_in, remove_pictures};
-use super::{folders, is_link, is_ours, new_file, remove, remove_empty, remove_files, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, UNPACKED, WAV};
+use super::{folders, is_link, is_ours, new_file, remove, remove_empty, remove_files, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, PEOPLE_LATER, UNPACKED, WAV};
 use crate::disk;
 use crate::i18n::t;
 use crate::settings::SettingsStore;
@@ -26,6 +26,7 @@ pub(super) enum Job {
     /// The archive has it on the disk.
     Stored(String),
     Ended(String, Stage),
+    PeopleLater(String),
     Delete(String, What, oneshot::Sender<Result<(), String>>),
     /// The answer is whether one stays, because its meeting is going on.
     DeleteAll(oneshot::Sender<Result<bool, String>>),
@@ -94,6 +95,12 @@ impl Writer {
                 Job::Ended(id, stage) => {
                     if let Err(e) = self.ended(&id, stage) {
                         crate::warn!("recordings", "a sound that nobody needs any more could not be deleted: {e}");
+                    }
+                    self.settled(&id);
+                }
+                Job::PeopleLater(id) => {
+                    if let Err(e) = self.people_later(&id) {
+                        crate::warn!("recordings", "the people of a meeting stay untold: {e}");
                     }
                     self.settled(&id);
                 }
@@ -214,8 +221,23 @@ impl Writer {
         }
     }
 
+    fn people_later(&self, id: &str) -> std::io::Result<()> {
+        let folder = self.dir.join(id);
+        let (open, later) = (folder.join(Stage::People.mark()), folder.join(PEOPLE_LATER));
+        if later.exists() {
+            return Ok(()); // put off before, when it was kept
+        }
+        if !self.settings.get().keep_recordings {
+            return self.ended(id, Stage::People);
+        }
+        fs::rename(open, later).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    }
+
     fn ended(&self, id: &str, stage: Stage) -> std::io::Result<()> {
         let folder = self.dir.join(id);
+        if stage == Stage::People {
+            remove(&folder.join(PEOPLE_LATER))?;
+        }
         let is_open = |stage: Stage| folder.join(stage.mark()).exists();
         if !is_open(stage) {
             return Ok(());

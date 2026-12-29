@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowLeft, Check, Copy, FolderOpen } from "lucide-react"
-import type { MeetingLine, MeetingView as Meeting, PracticeFeedback } from "@shared/types"
+import type { MeetingLine, MeetingView as Meeting, PracticeFeedback, TranscriptPlace } from "@shared/types"
 import { t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { formatDate } from "@/lib/format"
 import { useEvent, useFeatures, useSettings } from "@/lib/hooks"
 import { meetingDuration, reportSections, reportText, transcriptText } from "@/lib/meetings"
-import { playedLine, playedOf } from "@/lib/player"
+import { lineOf, playedLine, playedOf } from "@/lib/player"
 import { cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { AskBox, Answers, type Asking } from "./AskMeetings"
@@ -14,9 +14,9 @@ import { DeleteButton, DeleteChoices, useDeleting } from "./DeleteMeeting"
 import { Player, usePlayer } from "./Player"
 import { Transcript } from "./Transcript"
 
-/** Where a meeting is opened: at a line (`lineOf` in lib/player.ts finds that of a segment), and played from there. */
+/** Where a meeting is opened: at a sentence, or at the top without one, and played from there. */
 export interface Place {
-  line: number | null
+  at: TranscriptPlace | null
   play?: boolean
 }
 
@@ -34,9 +34,9 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   /** `stays` is a line for the user when something of it stays. */
   onDeleted: (stays: string | null) => void
 }) {
-  // `fromAnswer`: a citation led to the line, so Back goes to the answer and not to the list. Every new object scrolls
-  // there again, also to the same line.
-  const [at, setAt] = useState<Place & { fromAnswer: boolean }>({ ...place, fromAnswer: false })
+  // `fromAnswer`: a citation led there, so Back goes to the answer and not to the list. Every new object scrolls
+  // there again, also to the same sentence.
+  const [opened, setOpened] = useState<Place & { fromAnswer: boolean }>({ ...place, fromAnswer: false })
   const [settings] = useSettings()
   // undefined while loading, null when there is no such meeting.
   const [meeting, setMeeting] = useState<Meeting | null | undefined>(undefined)
@@ -95,29 +95,32 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
   }
 
   const loaded = Boolean(meeting)
+  // Looked for in every new version of the meeting: people who are found put its lines together in another way.
+  const openedLine = meeting && opened.at ? lineOf(meeting.lines, opened.at) : null
+  const wanted = useRef<MeetingLine | undefined>(undefined)
+  wanted.current = meeting?.lines.find((line) => line.n === openedLine)
   useEffect(() => {
     const el = box.current
-    const line = at.line
-    if (!el || line === null) return
+    if (!el || !opened.at) return
     // Once, as soon as the view has a height: the tab may still be hidden when the data arrives.
     const observer = new ResizeObserver(() => {
-      if (!bring(line, true)) return
+      const line = wanted.current
+      if (line && !bring(line.n, true)) return
       observer.disconnect()
-      const opened = meeting?.lines.find((l) => l.n === line)
-      if (at.play && played && opened) playFrom(opened)
+      if (opened.play && played && line) playFrom(line)
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [loaded, at])
+  }, [loaded, opened])
 
   // Deleting came with the recordings, and the app refuses it where they are not possible.
   const canDelete = useFeatures().includes("recordings")
   const deleting = useDeleting(meeting, asking.shows(id) || asking.shows(""), onDeleted)
   const conversation = asking.shows(id)
   // An opened line is read first, also when there is an answer.
-  const answering = conversation && at.line === null
-  const backToAnswer = conversation && at.fromAnswer
-  const back = backToAnswer ? () => setAt({ line: null, fromAnswer: false }) : onBack
+  const answering = conversation && opened.at === null
+  const backToAnswer = conversation && opened.fromAnswer
+  const back = backToAnswer ? () => setOpened({ at: null, fromAnswer: false }) : onBack
   const host = settings?.privateModel?.destination
 
   return (
@@ -148,6 +151,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
         )}
       </div>
       {loadError && <p className="px-2.5 py-1 text-[11px] text-rose-300">{loadError}</p>}
+      {meeting && opened.at && openedLine === null && <p role="status" className="px-2.5 py-1 text-[11px] text-amber-200">{t("This place is no longer in the transcript.")}</p>}
       {meeting === null && <p className="px-4 py-6 text-center text-[11.5px] text-white/45">{t("This meeting is no longer there.")}</p>}
       {meeting && (
         <div
@@ -165,14 +169,14 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
               <h3 className={HEADING}>{t("Transcript")}</h3>
-              <Transcript lines={meeting.lines} opened={at.line} heard={heard} length={played && !player.listening ? player.length : undefined} onPlay={playFrom} />
+              <Transcript lines={meeting.lines} opened={openedLine} heard={heard} length={played && !player.listening ? player.length : undefined} onPlay={playFrom} />
             </section>
           )}
         </div>
       )}
       {meeting && (
         <>
-          <Answers asking={asking} hidden={!answering} onSource={(source) => setAt({ line: source.line, fromAnswer: true })} />
+          <Answers asking={asking} hidden={!answering} onSource={(source) => setOpened({ at: source.place, fromAnswer: true })} />
           <AskBox
             asking={asking}
             scope={id}
@@ -180,7 +184,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
             includePrivate={false}
             disabled={meeting.localOnly && !host}
             onScreen={answering}
-            onAsk={() => setAt({ line: null, fromAnswer: false })}
+            onAsk={() => setOpened({ at: null, fromAnswer: false })}
           >
             {/* Nothing is said about the private model before the settings are here. */}
             {meeting.localOnly && settings && (

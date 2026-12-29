@@ -263,3 +263,30 @@ fn an_ending_behind_an_apostrophe_is_not_a_word_of_the_query() {
     assert_eq!(words("'da' ve de"), ["da", "ve", "de"]);
     assert_eq!(rank("Ayşe'nin raporu", &[("Bora'nın notu", true), ("Ayşe raporu bitirdi", true)]).iter().map(|r| r.0).collect::<Vec<_>>(), [1]);
 }
+
+#[test]
+fn a_question_has_names_topics_and_words_that_ask_for_nothing() {
+    use Role::{Filler, Name, Topic};
+    let names = ["Ayşe Yılmaz", "Mehmet", "Can", "Kim"];
+    let named = |question: &str| {
+        let (is_named, roles) = roles(question, &names);
+        (names.into_iter().zip(is_named).filter(|(_, is_named)| *is_named).map(|(name, _)| name).collect::<Vec<_>>(), roles)
+    };
+    assert_eq!(named("Ayşe'nin bütçe için dediği neydi?"), (vec!["Ayşe Yılmaz"], vec![Name, Topic, Filler, Filler, Filler]));
+    assert_eq!(named("mehmete ve yilmaza ne kaldi"), (vec!["Ayşe Yılmaz", "Mehmet"], vec![Name, Filler, Name, Filler, Topic]));
+    assert_eq!(named("What did Can say about the offer?"), (vec!["Can"], vec![Filler, Filler, Name, Filler, Filler, Filler, Topic]));
+    // Kim is "who" in Turkish, and these words only begin like a name.
+    assert_eq!(named("Kim ne dedi?").0, [""; 0]);
+    assert_eq!(named("Ayşegül canlı yayında mıydı?").0, [""; 0]);
+    assert_eq!(named(""), (vec![], vec![]));
+    let role = |word: &str| named(word).1[0];
+    // As it is written, or without its Turkish letters.
+    for word in ["için", "icin", "İçin", "İÇİN", "hakkında", "HAKKINDA", "hakkinda", "söyledi", "soyledi", "kim", "KİM", "KIM", "what"] {
+        assert_eq!(role(word), Filler, "{word}");
+    }
+    // These are the English "is", "on" and "at", or the Turkish "şu", only when nobody looks at the letters. And who types
+    // "is" or "on" can mean "iş" or "ön".
+    for word in ["iş", "İş", "is", "su", "şu", "ön", "on", "at", "it", "IT", "his", "an", "en", "toplantı", "toplanti", "meeting", "özet", "ozet", "zaman", "talk", "neden", "olur", "Said"] {
+        assert_eq!(role(word), Topic, "{word}");
+    }
+}

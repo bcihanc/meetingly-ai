@@ -27,6 +27,8 @@ let settings = {
 // 3 is long, 4 has a report being made and 5 a failed one; after that the statuses repeat.
 // All have a sound, 1 also a picture, 8 one that is not put together, but not 2 (no places in its lines either) and 7 (its recording is deleted). The sound
 // of 5 ended before the meeting did. The text file of 6 was edited, that of 2 is not found, and that of 8 cannot be read.
+// Meeting 0 has two people on the other side, Ayşe, which is a guess that its report has too, and one without a name. 1 has
+// one person and 3 has three. In all others nobody was told apart. window.mock.find("m0") tells them apart once more, in 5 s.
 const SECONDS_A_LINE = 4
 const TITLES = ["Weekly sync", "Acme pricing call", "Design review", "Interview with a candidate for the platform team", "Planning"]
 const SAID = ["Shall we start with the pricing?", "I can send the offer on Friday.", "The release moves to next week.", "Who takes the follow-up?"]
@@ -42,6 +44,7 @@ const REPORT = {
   generatedAt: Date.now(),
   language: "en"
 }
+const stored = (id) => meetings.find((m) => m.id === id)
 const meetings = Array.from({ length: 200 }, (_, i) => {
   const status = i === 4 ? "processing" : i === 5 ? "failed" : i > 5 && i % 9 === 0 ? "failed" : "completed"
   const hasReport = i === 0 || (i > 5 && status === "completed" && i % 3 !== 0)
@@ -51,9 +54,10 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     label: i === 2 ? "" : ["Them", "You", "Speaker 2", "Unknown"][i === 3 ? n % 4 : n % 2],
     text: i === 3 ? `${n}. ${SAID.join(" ")}`.repeat(1 + (n % 3)) : SAID[n % SAID.length],
     at: startTime + n * 20_000,
-    seg: n,
-    lastSeg: n,
-    from: i === 2 ? null : n * SECONDS_A_LINE * 1000
+    // The imported one has only a text.
+    ...(i === 2
+      ? { seg: null, lastSeg: null, from: null, parts: [] }
+      : { seg: n, lastSeg: n, from: n * SECONDS_A_LINE * 1000, parts: [{ seg: n, from: n * SECONDS_A_LINE * 1000, to: n * SECONDS_A_LINE * 1000 + 3500 }] })
   }))
   return {
     id: `m${i}`,
@@ -68,9 +72,63 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     recording: i === 2 || i === 7 ? null : { sound: true, video: i === 1, parts: i === 8, notice: i === 8 ? "The picture could not be put together. Meetingly tries again at its next start." : null, bytes: i === 1 || i === 8 ? 1_240_000_000 : 21_600_000 },
     summary: hasReport ? REPORT : null,
     reportError: i === 5 ? "localhost:11434 is not answering. Is the server running?" : null,
-    lines
+    people: [],
+    findingPeople: false,
+    namesOpen: false,
+    reportOutdated: false,
+    lines: lines.map((line) => ({ ...line, isName: false, speaker: null }))
   }
 })
+// Who says each segment of the other side. The labels and the clips follow from that, as in the app.
+const spoken = Object.fromEntries(
+  [[0, 2], [1, 1], [3, 3]].map(([i, count]) => {
+    const m = meetings[i]
+    m.people = Array.from({ length: count }, (_, speaker) => ({ speaker, name: i === 0 && speaker === 0 ? "Ayşe" : null, confirmed: false, clips: [] }))
+    let next = 0
+    // Every seventh one has two people in it, so it is nobody's.
+    return [m.id, m.lines.map((line) => (line.label === "You" ? undefined : ++next % 7 ? next % count : null))]
+  })
+)
+const relabel = (m) => {
+  const who = spoken[m.id]
+  m.people = m.people.filter((p) => who.includes(p.speaker))
+  m.lines.forEach((line) => {
+    if (who[line.seg] === undefined) return
+    const person = m.people.find((p) => p.speaker === who[line.seg])
+    const alone = m.people.length < 2
+    line.isName = Boolean(person?.name)
+    line.label = person?.name ? person.name + (person.confirmed ? "" : "?") : person && !alone ? `Speaker ${person.speaker + 1}` : "Them"
+    line.speaker = line.label === "Them" ? null : person.speaker
+  })
+  for (const p of m.people) {
+    p.clips = m.lines.filter((line) => who[line.seg] === p.speaker).slice(0, 2).map(({ from }) => ({ from, to: from + 3500 }))
+  }
+  m.namesOpen = Boolean(m.summary) && m.people.some((p) => p.name === "Ayşe" && !p.confirmed)
+}
+Object.keys(spoken).forEach((id) => relabel(stored(id)))
+// Changes the people of a meeting as the user has asked for it, and tells the page.
+const mend = (id, change, saysSomethingElse = true) => {
+  const m = stored(id)
+  if (m.findingPeople) throw new Error("Meetingly is still finding out who spoke. Try again when that is done.")
+  change(m, (speaker) => {
+    const person = m.people.find((p) => p.speaker === speaker)
+    if (!person) throw new Error("This person is no longer in the meeting.")
+    return person
+  })
+  relabel(m)
+  m.reportOutdated ||= Boolean(m.summary) && saysSomethingElse
+  emit("meetings:changed")
+}
+// Two people of whom the user has said that they have the same name are one.
+const joinNames = (m) => {
+  const same = (a, b) => a.confirmed && b.confirmed && a.name.toLowerCase() === b.name.toLowerCase()
+  for (const p of [...m.people]) {
+    const first = m.people.find((other) => same(other, p))
+    if (!first || first === p) continue
+    spoken[m.id] = spoken[m.id].map((speaker) => (speaker === p.speaker ? first.speaker : speaker))
+    m.people = m.people.filter((other) => other !== p)
+  }
+}
 // Practices: p1 has its feedback, p2 lost it to an error, p3 is private and has none yet.
 const FEEDBACK = {
   worked: ["You answered directly and kept it short."],
@@ -90,12 +148,12 @@ for (const [i, more] of [
   meetings.splice(i, 0, {
     id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
     status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null,
-    lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, ...line }))),
+    people: [], findingPeople: false, namesOpen: false, reportOutdated: false,
+    lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, parts: [{ seg: 2 * n + i, from: null, to: null }], isName: false, speaker: null, ...line }))),
     ...more
   })
 }
-const stored = (id) => meetings.find((m) => m.id === id)
-const item = ({ summary, feedback, reportError, lines, recording, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, namesOpen, reportOutdated, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
 // line. It is always muted. window.mock.failSound = true makes the next one fail, and window.mock.film is the address of a film
 // for the meeting that has a picture ("data:video/mp4;base64,AAAA" is one that cannot be played).
@@ -128,7 +186,8 @@ HTMLMediaElement.prototype.setAttribute = function (name, value) {
   Element.prototype.setAttribute.call(this, name, name === "src" && value.startsWith("recording:") ? toneOf(value) : value)
 }
 // A question with "slow" in it takes 8 seconds, one with "fail" is rejected. The sources' numbers have a gap.
-const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, line })
+const placeOf = ({ n, seg, from, label }) => ({ n, seg, from, you: label === "You" })
+const source = (n, id, line) => ({ n, meetingId: id, title: stored(id).title, startTime: stored(id).startTime, place: placeOf(stored(id).lines[line]) })
 const answerFor = ({ meetingId, includePrivate }) => ({
   text: [
     meetingId ? "**The offer goes out on Friday** [1]." : "**The offer goes out on Friday** [1], and the release moved [3].",
@@ -172,7 +231,7 @@ const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
 const finishReport = (m) => {
-  Object.assign(m, { status: "completed", hasReport: true, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: REPORT }) })
+  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: REPORT }) })
   emit("meetings:changed")
 }
 
@@ -188,19 +247,42 @@ const answers = {
     }
     return meetings.flatMap((m) => {
       const line = m.lines.find((l) => l.text.toLowerCase().includes(word))
-      if (line) return [{ id: m.id, line: line.n, snippet: parts(line.text) }]
-      return m.title.toLowerCase().includes(word) ? [{ id: m.id, line: null, snippet: parts(m.title) }] : []
+      const person = m.people.find((p) => p.name?.toLowerCase().includes(word))
+      const hit = { id: m.id, place: null, who: person ? parts(person.name + (person.confirmed ? "" : "?")) : [], snippet: [] }
+      if (line) return [{ ...hit, place: placeOf(line), snippet: parts(line.text) }]
+      if (m.title.toLowerCase().includes(word)) return [{ ...hit, snippet: parts(m.title) }]
+      return person ? [hit] : []
     })
   },
   // A copy each time, as over the real bridge.
   "meetings:get": (id) => structuredClone(stored(id) ?? null),
-  "meetings:report": (id) => {
+  // An old report stays until the new one is there.
+  "meetings:report": (id, again) => {
     const m = stored(id)
+    if (m.summary && !again) return
     if (m.localOnly && !settings.privateModel) throw new Error("Set a private model in Settings to make this report.")
     Object.assign(m, { status: "processing", reportError: null })
     emit("meetings:changed")
     setTimeout(() => finishReport(m), 1500)
   },
+  "meetings:name": (id, speaker, typed) =>
+    mend(id, (m, person) => {
+      const name = typed.replace(/[\s:]+/g, " ").trim().slice(0, 60)
+      if (/^(you|them|unknown|speaker ?\d+)$/i.test(name)) throw new Error("The transcript already uses this word for somebody else. Enter a name.")
+      Object.assign(person(speaker), { name: name || null, confirmed: Boolean(name) })
+      joinNames(m)
+    }),
+  "meetings:confirm": (id, speaker, yes) =>
+    mend(id, (m, person) => {
+      Object.assign(person(speaker), yes ? { confirmed: true } : { name: null, confirmed: false })
+      joinNames(m)
+    }, !yes),
+  "meetings:assign": (id, fromSeg, toSeg, to) =>
+    mend(id, (m, person) => {
+      const speaker = to === "new" ? Math.max(-1, ...m.people.map((p) => p.speaker)) + 1 : person(to).speaker
+      if (to === "new") m.people.push({ speaker, name: null, confirmed: false, clips: [] })
+      spoken[id] = (spoken[id] ?? []).map((who, seg) => (who !== undefined && seg >= fromSeg && seg <= toSeg ? speaker : who))
+    }),
   "meetings:text-file": async (id) => {
     if (id === "m8") throw new Error("The meeting's text file could not be read. The system refused access.")
     const stays = {
@@ -212,6 +294,7 @@ const answers = {
   "meetings:delete": async (id) => {
     const m = stored(id)
     if (!m) throw new Error("This meeting could not be found.")
+    if (m.findingPeople) throw new Error("Meetingly is still finding out who spoke. Try again when that is done.")
     if (m.status === "processing") throw new Error("Meetingly is still writing the report or the feedback. Delete it when that is done.")
     const { stays } = await answers["meetings:text-file"](id)
     meetings.splice(meetings.indexOf(m), 1)
@@ -382,6 +465,14 @@ window.api = {
 window.mock = {
   calls,
   emit,
+  find: (id) => {
+    const found = (findingPeople) => {
+      stored(id).findingPeople = findingPeople
+      emit("meetings:changed")
+    }
+    found(true)
+    setTimeout(() => found(false), 5000)
+  },
   set: (channel, valueOrFunction) => {
     answers[channel] = valueOrFunction
   }

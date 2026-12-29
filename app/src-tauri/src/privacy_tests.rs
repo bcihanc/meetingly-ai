@@ -8,12 +8,14 @@ use crate::documents::{self, DocumentStore};
 use crate::llm::{Chat, Llm};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
+use crate::people::tests::FakeEar;
+use crate::people::{People, PATIENCE};
 use crate::practice::tests::{FakeVoice, QUICK};
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::private_model::PrivateModelService;
 use crate::recordings::Recordings;
 use crate::reports::ReportGenerator;
-use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, until, LastSocket};
+use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, said_between, until, LastSocket};
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, SettingsStore};
 use crate::suggestions::SuggestionService;
@@ -42,6 +44,8 @@ pub(crate) struct World {
     documents: Arc<DocumentStore>,
     pub autosave: Arc<TranscriptAutosave>,
     pub recordings: Arc<Recordings>,
+    pub ear: Arc<FakeEar>,
+    pub people: Arc<People>,
     pub unfinished: Arc<Unfinished>,
 }
 
@@ -55,6 +59,11 @@ fn world() -> World {
 
 /// One run of the app with this data folder.
 pub(crate) fn world_in(dir: &Path) -> World {
+    world_with(dir, PATIENCE)
+}
+
+/// The same, whose reports wait only so long for the people.
+pub(crate) fn world_with(dir: &Path, patience: Duration) -> World {
     let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "0".into(), platform: "darwin".into(), locale: "en".into() }));
     let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
     let llm: Arc<dyn Chat> = Arc::new(Llm::new(settings.clone()));
@@ -67,7 +76,10 @@ pub(crate) fn world_in(dir: &Path) -> World {
     let recordings = Recordings::new(dir.join("recordings"), settings.clone());
     recordings.follow(&reports, &meetings);
     let (on_sound, on_sound_end) = recordings.hooks();
-    let files = autosave.clone();
+    let ear = FakeEar::new(true);
+    let people = People::with_patience(ear.clone(), recordings.clone(), meetings.clone(), autosave.clone(), patience);
+    people.follow(&reports);
+    let (files, speakers) = (autosave.clone(), people.clone());
     let session = RecordingSession::new(SessionDeps {
         settings: settings.clone(),
         meetings: meetings.clone(),
@@ -77,6 +89,7 @@ pub(crate) fn world_in(dir: &Path) -> World {
         cloud_transcription: Arc::new(|| false),
         on_finished: Some(Arc::new(move |m| {
             write_transcript(&files, m);
+            speakers.after_meeting(&m.id, false);
         })),
         on_discarded: None,
         on_started: None,
@@ -103,7 +116,7 @@ pub(crate) fn world_in(dir: &Path) -> World {
     let suggestions = SuggestionService::new(settings.clone(), llm.clone(), session.clone(), chat.clone());
     connect(&session, &chat, &suggestions, Default::default(), utterance_heard);
     let practice = PracticeService::with_timing(PracticeDeps { session: session.clone(), llm, private, meetings: meetings.clone(), settings: settings.clone(), documents: documents.clone(), voice: FakeVoice::new(), hand_on_sound: Arc::new(|| Box::pin(async {})) }, QUICK);
-    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, unfinished }
+    World { settings, meetings, session, socket, chat, suggestions, reports, questions, practice, documents, autosave, recordings, ear, people, unfinished }
 }
 
 impl World {
@@ -113,6 +126,11 @@ impl World {
 
     pub fn hear(&self, text: &str) {
         said(&self.socket.lock().unwrap().clone().unwrap(), text, "them", true);
+    }
+
+    /// The same with its place in the sound, in ms.
+    pub fn hear_between(&self, text: &str, channel: &str, from: f64, to: f64) {
+        said_between(&self.socket.lock().unwrap().clone().unwrap(), text, channel, from, to);
     }
 
     /// Asks in chat; the question must have reached `main`, because chat drops one without a word while it is busy.
@@ -141,7 +159,7 @@ impl World {
         if self.private_meeting().summary.is_some() {
             self.meetings.update(&id, true, |m| m.summary = None);
         }
-        self.reports.make(&id).unwrap();
+        self.reports.make(&id, false).unwrap();
         until("the end of the report", || !self.reports.is_running(&id)).await;
         self.private_meeting()
     }
@@ -210,8 +228,8 @@ async fn after_a_private_meeting_only_the_private_model_gets_its_text() {
     assert_eq!(w.make_report().await.title, "Codename Walrus");
     assert_eq!(private.requests().len(), 4);
 
-    // The app was closed during a report and starts again.
-    w.meetings.update(&meeting.id, true, |m| m.status = "processing".into());
+    // The app was closed during its report and starts again.
+    w.meetings.update(&meeting.id, true, |m| (m.status, m.summary) = ("processing".into(), None));
     let restarted = ReportGenerator::new(Arc::new(Llm::new(w.settings.clone())), PrivateModelService::new(w.settings.clone()), w.meetings.clone(), w.settings.clone());
     restarted.resume_unfinished().await;
     assert_eq!(w.private_meeting().status, "failed");
@@ -316,7 +334,7 @@ async fn without_a_private_model_nothing_is_sent_at_all() {
     w.private_meeting_running(&main).await;
     let before = main.requests().len();
     w.session.finish().await.unwrap();
-    assert_eq!(w.reports.make(&w.private_meeting().id).unwrap_err(), "Set a private model in Settings to make this report.");
+    assert_eq!(w.reports.make(&w.private_meeting().id, false).unwrap_err(), "Set a private model in Settings to make this report.");
     tokio::time::sleep(Duration::from_millis(2600)).await;
     let meeting = w.private_meeting();
     assert_eq!((meeting.status.as_str(), &meeting.summary), ("completed", &None));
@@ -417,7 +435,7 @@ async fn a_private_practice_reaches_only_the_private_model() {
     assert_eq!(w.private_meeting().status, "failed");
     // No report by any other way either.
     w.reports.after_meeting(&practice.id);
-    assert!(w.reports.make(&practice.id).is_err());
+    assert!(w.reports.make(&practice.id, false).is_err());
 
     // The feedback, written again from what is stored.
     w.practice.write_feedback(&practice.id).unwrap();
@@ -474,8 +492,88 @@ async fn a_running_report_keeps_the_private_model_it_began_with() {
     // Removed: the button says what is missing, and nothing goes anywhere else.
     w.settings.update(&json!({ "privateModel": Value::Null }), Origin::Local);
     w.meetings.update("p", true, |m| m.summary = None);
-    assert!(w.reports.make("p").is_err());
+    assert!(w.reports.make("p", false).is_err());
     assert!(main.requests().is_empty());
+}
+
+/// Every file of a run.
+#[cfg(unix)]
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+    entries.flat_map(|path| if path.is_dir() { files_in(&path) } else { vec![path] }).collect()
+}
+
+/// A voice print as somebody would write it down.
+#[cfg(unix)]
+const PRINT_DIGITS: [&str; 2] = ["0.123456", "0.12345"];
+
+#[cfg(unix)]
+fn no_file_has_a_voice_print(dir: &Path) {
+    let bytes = crate::people::tests::PRINT.to_le_bytes();
+    let files = files_in(dir);
+    assert!(files.iter().any(|file| file.ends_with("meetings.json")), "{files:?}");
+    for file in files {
+        let content = std::fs::read(&file).unwrap();
+        let text = String::from_utf8_lossy(&content);
+        assert!(!PRINT_DIGITS.iter().any(|digits| text.contains(digits)) && !content.windows(4).any(|four| four == bytes), "a voice print is in {file:?}");
+    }
+}
+
+/// The user calls both people on the other side MACADAMIA.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_goes_where_the_transcript_goes_and_a_voice_print_goes_nowhere() {
+    let main = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**OVERVIEW:**\nIt was agreed.")]);
+    let private = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**OVERVIEW:**\nMACADAMIA sends it.")]);
+    let dir = new_folder();
+    let w = world_in(&dir);
+    w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+    w.set("ownKey", &main);
+    w.set("privateModel", &private);
+    let over = |id: &str| {
+        let (id, people, reports) = (id.to_string(), w.people.clone(), w.reports.clone());
+        async move { until("the people and the report", || !people.is_finding(&id) && !reports.is_running(&id)).await }
+    };
+    for (is_private, model) in [(true, &private), (false, &main)] {
+        keep_local(&w.session, is_private);
+        w.talk().await;
+        let id = w.session.finish().await.unwrap().id;
+        over(&id).await;
+        assert_eq!(w.meetings.get(&id).unwrap().people.len(), 2);
+        no_file_has_a_voice_print(&dir); // a new name would take away what is kept with an old one
+        w.people.name(&id, 0, "Ayşe MACADAMIA").unwrap();
+        // The text file cannot be written, and that is in the log.
+        let folder = dir.join(if is_private { "transcripts" } else { "Documents" });
+        let rights = |mode| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        rights(0o500);
+        w.people.name(&id, 1, "Mehmet MACADAMIA").unwrap();
+        rights(0o700);
+        crate::log_failure("meetings:name", &w.people.name(&id, 7, "Zeynep MACADAMIA").unwrap_err());
+
+        let before = model.requests().len();
+        w.reports.make(&id, true).unwrap();
+        over(&id).await;
+        w.ask_meetings("Who sends the offer?", Some(&id), false).await.unwrap();
+        // About all meetings the main model is asked, and it is told of the private one only that it was left out.
+        if !is_private {
+            w.ask_meetings("Who sends the offer?", None, false).await.unwrap();
+        }
+        assert_eq!(model.requests()[before..].iter().filter(|body| body.contains("Ayşe MACADAMIA: I send the offer")).count(), if is_private { 2 } else { 3 });
+        if is_private {
+            w.ask(&main, "Write a mail about it").await;
+            assert!(!main.requests().is_empty() && main.requests().iter().all(|body| !body.contains("MACADAMIA")), "a name reached the main endpoint");
+        }
+    }
+
+    assert_eq!(w.ear.asked.lock().unwrap().len(), 2, "there were voice prints");
+    for body in main.requests().iter().chain(&private.requests()) {
+        assert!(!PRINT_DIGITS.iter().any(|digits| body.contains(digits)), "{body}");
+    }
+    no_file_has_a_voice_print(&dir);
+    let lines = crate::logger::lines();
+    assert!(lines.iter().any(|l| l.contains("the text file of a meeting could not be written again")));
+    let told: Vec<_> = lines.iter().filter(|l| l.contains("MACADAMIA") || PRINT_DIGITS.iter().any(|digits| l.contains(digits))).collect();
+    assert!(told.is_empty(), "{told:#?}");
 }
 
 /// Everything that is said, asked, answered or read in it has the word WALNUT, and the log then has it nowhere.
@@ -515,7 +613,7 @@ async fn the_log_holds_no_words_of_a_meeting_a_question_a_document_or_a_practice
     for server in [&echo, &echo_all, &answers] {
         w.set("ownKey", server);
         until("the report before", || !w.reports.is_running(&id)).await;
-        w.reports.make(&id).unwrap();
+        w.reports.make(&id, false).unwrap();
         until("the report", || !w.reports.is_running(&id)).await;
         assert_eq!(w.meetings.get(&id).unwrap().status, "failed");
         let asked = w.ask_meetings("Who decided to let WALNUT go, and when was that exactly?", None, false).await;

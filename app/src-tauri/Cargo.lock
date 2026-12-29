@@ -2983,6 +2983,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "unicode-normalization",
  "url",
  "uuid",
  "windows 0.61.3",

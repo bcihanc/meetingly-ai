@@ -1,4 +1,5 @@
-import type { MeetingLine, MeetingView } from "@shared/types"
+import type { MeetingLine, MeetingView, TranscriptPlace } from "@shared/types"
+import { isYou } from "./meetings"
 
 export const SPEEDS = [1, 1.25, 1.5, 1.75, 2]
 
@@ -17,9 +18,23 @@ export function playedLine(lines: MeetingLine[], seconds: number): number | null
   return played && played.n
 }
 
-/** The line (its `n`) in which a segment of the stored transcript begins. */
-export function lineOf(lines: MeetingLine[], seg: number): number | null {
-  return lines.find((line) => line.seg !== null && line.lastSeg !== null && line.seg <= seg && seg <= line.lastSeg)?.n ?? null
+/**
+ * The line (its `n`) that has a place now, or null when none has. What was heard at a moment stays the same when lines are
+ * put together in another way and when a sentence is cut, so that decides where it is known. Sentences of one side can
+ * overlap a little: then it is the one that began last.
+ */
+export function lineOf(lines: MeetingLine[], { n, seg, from, you }: TranscriptPlace): number | null {
+  if (seg === null) return lines.find((line) => line.seg === null && line.n === n)?.n ?? null
+  if (from === null) return lines.find((line) => line.parts.some((part) => part.seg === seg))?.n ?? null
+  let found: { n: number; from: number } | null = null
+  for (const line of lines) {
+    if (isYou(line) !== you) continue
+    for (const part of line.parts) {
+      const has = part.from !== null && (part.from === from || (part.from < from && part.to !== null && from < part.to))
+      if (has && (!found || part.from! > found.from)) found = { n: line.n, from: part.from! }
+    }
+  }
+  return found && found.n
 }
 
 /** Whether a line has its place in a sound of this length. A full disk can have ended the sound before the meeting. */

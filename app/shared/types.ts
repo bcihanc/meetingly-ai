@@ -546,7 +546,10 @@ export interface TranscriptSegment {
   text: string
   timestamp: number
   confidence: number
-  /** Diarized speaker index (0-based) when known. */
+  /**
+   * Who of `Meeting.people` says it, when it is the other side's. Without a channel the number (from 0) that the engine
+   * gave.
+   */
   speaker: number | null
   channel?: Channel | null
   /**
@@ -555,6 +558,8 @@ export interface TranscriptSegment {
    */
   from?: number
   to?: number
+  /** Nobody but the speaker is heard in it. Rust app only. */
+  oneVoice?: boolean
 }
 
 export interface TranscriptEvent {
@@ -682,6 +687,10 @@ export interface Meeting {
   practice?: { who: string; topic: string; useDocuments: boolean }
   /** Its text file, and the SHA-256 of what was written there. Rust app only. */
   textFile?: { path: string; print: string }
+  /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
+  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string }[]
+  /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
+  reported?: { names: string[]; print: string }
   createdAt: number
   updatedAt: number
 }
@@ -705,8 +714,8 @@ export interface MeetingView extends MeetingItem {
   summary: MeetingSummary | null
   feedback: PracticeFeedback | null
   /**
-   * Why the last report failed; null when it did not, or when nobody knows. A practice whose feedback could not be
-   * written again keeps the old one: then `status` is "completed", and this says why nothing changed.
+   * Why the last report failed; null when it did not, or when nobody knows. A report, or the feedback of a practice, that
+   * could not be written again keeps the old one: then `status` is "completed", and this says why nothing changed.
    */
   reportError: string | null
   /** The app ended while it was going on, so its end can be missing. */
@@ -716,7 +725,26 @@ export interface MeetingView extends MeetingItem {
    * not put together, and `notice` says why, or when it will be.
    */
   recording: { sound: boolean; video: boolean; parts: boolean; notice: string | null; bytes: number } | null
+  /** Who speaks on the other side, also when it is only one. Empty when nobody was told apart. */
+  people: MeetingPerson[]
+  /** The people are being told apart right now, and the report waits for that. */
+  findingPeople: boolean
+  /** The report has a name in it that nobody has confirmed. */
+  namesOpen: boolean
+  /** Somebody was named, or lines went to somebody else, since the report was written. */
+  reportOutdated: boolean
   lines: MeetingLine[]
+}
+
+/** Somebody on the other side of a meeting. */
+export interface MeetingPerson {
+  /** Their number, which stays when others come or go. "Speaker 1" has 0. */
+  speaker: number
+  name: string | null
+  /** False while the name is a guess, which the page shows with a question mark. */
+  confirmed: boolean
+  /** Up to two sentences in which nobody else speaks, as places in the recording in ms. */
+  clips: { from: number; to: number }[]
 }
 
 /** What deleting a meeting does to its text file. */
@@ -726,19 +754,40 @@ export interface TextFate {
   stays: string | null
 }
 
+/**
+ * A sentence of a stored transcript, for whatever points to it from outside. `lineOf` in src/lib/player.ts finds the line
+ * that has it: people who are found, named or mended put the lines together in another way, and a sentence can be cut.
+ */
+export interface TranscriptPlace {
+  /** The line it was in. That stays the same only in a meeting without segments. */
+  n: number
+  /** Its segment. Null in a meeting without them. */
+  seg: number | null
+  /** Where it was heard, in ms. Null in a meeting without such places. */
+  from: number | null
+  /** The user said it. Both sides can speak at the same moment. */
+  you: boolean
+}
+
 /** One line of an opened meeting's transcript. */
 export interface MeetingLine {
-  /** Its place in the list. Lines can be put together in another way later. */
+  /** Its place in the list. Lines can be put together in another way later, so nothing keeps it (`TranscriptPlace`). */
   n: number
-  /** The places of its first and its last segment in the stored transcript, which never change. Null in old meetings. */
+  /** The places of its first and its last segment in the stored transcript. Null in old meetings. */
   seg: number | null
   lastSeg: number | null
-  /** "You", "Them", "Speaker 2" or empty. */
+  /** "You", "Them", "Speaker 2", empty, or somebody's name. */
   label: string
+  /** The label is a name, so it is shown as it is and not translated. */
+  isName: boolean
+  /** Whose line it is in `MeetingView.people`. Null for the user, and as long as the label is "Them". */
+  speaker: number | null
   text: string
   at: number
   /** Where it begins in the recording, in ms. Null when nobody knows. */
   from: number | null
+  /** The segments that it is put together from, or the piece of a long one, with where they were heard, in ms. */
+  parts: { seg: number; from: number | null; to: number | null }[]
 }
 
 /** What the model says about a practice, in the answer language. Only `better` is in the language that was spoken. */
@@ -782,12 +831,18 @@ export interface PracticeState {
   error: string | null
 }
 
-/** A search result: at most one for each meeting. `line` is null when only the title or the report matched. */
+/** A text in parts: those with `mark` are what was found. */
+export type MarkedText = { text: string; mark: boolean }[]
+
+/** A search result: at most one for each meeting. */
 export interface MeetingHit {
   id: string
-  line: number | null
-  /** The text around it, in parts: those with `mark` are what was found. */
-  snippet: { text: string; mark: boolean }[]
+  /** Null when no line has what was found, or the title or the report has it better. */
+  place: TranscriptPlace | null
+  /** The names of people on the other side that were found, a guess with its question mark. Empty when there are none. */
+  who: MarkedText
+  /** The text around the place. Empty when only names were found. */
+  snippet: MarkedText
 }
 
 /** A question about one meeting, or about all of them when `meetingId` is null. */
@@ -801,8 +856,8 @@ export interface MeetingAsk {
 export interface MeetingAnswer {
   /** Cites its sources as [1] or [2][3]: one number in each pair of brackets, and each is the `n` of a source. */
   text: string
-  /** The passages that the text cites; `line` is the line to open the meeting at (`n` in MeetingView). */
-  sources: { n: number; meetingId: string; title: string; startTime: number; line: number }[]
+  /** The passages that the text cites; `place` is where to open the meeting. */
+  sources: { n: number; meetingId: string; title: string; startTime: number; place: TranscriptPlace }[]
   /** Private meetings that were not looked at, because includePrivate was off. */
   leftOut: number
 }

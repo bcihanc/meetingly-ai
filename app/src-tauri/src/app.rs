@@ -19,11 +19,12 @@ use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore};
 use crate::notices::{Cause, Notices};
 use crate::own_key::{OwnKeyInput, OwnKeyService, Saved};
-use crate::people_worker::PeopleWorker;
+use crate::people::People;
+use crate::people_worker::{Ear, PeopleWorker};
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
-use crate::recordings::{Files, Recordings, Stage, What};
+use crate::recordings::{Files, Recordings, What};
 use crate::screen_recorder::{self, ScreenRecorder};
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
@@ -32,6 +33,7 @@ use crate::speech_out::SystemVoice;
 use crate::suggestions::SuggestionService;
 use crate::transcript_files::TranscriptAutosave;
 use crate::unfinished::Unfinished;
+use crate::who_spoke::To;
 use crate::windows::{WindowManager, SUGGESTIONS_WIDTH};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -71,7 +73,8 @@ pub struct App {
     pub windows: Arc<WindowManager>,
     pub asr_model: Arc<AsrModel>,
     pub refine: Arc<RefineModels>,
-    pub people: Arc<PeopleWorker>,
+    pub people_worker: Arc<PeopleWorker>,
+    pub people: Arc<People>,
     pub autosave: Arc<TranscriptAutosave>,
     pub recordings: Arc<Recordings>,
     /// None where there is no picture to be had.
@@ -200,6 +203,11 @@ fn tray_tooltip(shortcuts: &BTreeMap<String, String>, mac: bool) -> String {
         Some(keys) => tv("Meetingly ({key} shows the toolbar)", &[("key", keys_label(keys, mac))]),
         None => "Meetingly".into(),
     }
+}
+
+/// The number of a person or of a line, as the page sends it.
+fn number<N: TryFrom<i64>>(arg: &Value) -> Result<N, String> {
+    arg.as_i64().and_then(|n| n.try_into().ok()).ok_or_else(|| "Expected a number".into())
 }
 
 /// SavedEndpoint in shared/types.ts.
@@ -348,7 +356,7 @@ impl App {
         let documents = Arc::new(DocumentStore::new(user_data.join("documents.json")));
         let model_dir = std::env::var("MEETINGLY_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|_| user_data.join("models"));
         let asr_model = AsrModel::new(model_dir.clone(), &ASR_MODEL);
-        let people = Arc::new(PeopleWorker::new(Arc::new(SetModel::new(&model_dir, &PEOPLE_MODEL))));
+        let people_worker = Arc::new(PeopleWorker::new(Arc::new(SetModel::new(&model_dir, &PEOPLE_MODEL))));
         let refine = RefineModels::new(model_dir, Arc::new(crate::local_asr::warm_up));
         let lib_dir = handle.path().resource_dir().map(|d| d.join("transcribe")).ok().filter(|d| d.join(if cfg!(windows) { "transcribe.dll" } else if cfg!(target_os = "macos") { "libtranscribe.dylib" } else { "libtranscribe.so" }).exists());
         crate::local_asr::set_native_lib_dir(lib_dir.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("transcribe").join(dev_platform_dir())));
@@ -362,6 +370,8 @@ impl App {
 
         let recordings = Recordings::new(user_data.join("recordings"), settings.clone());
         recordings.follow(&reports, &meetings);
+        let people = People::new(people_worker.clone(), recordings.clone(), meetings.clone(), autosave.clone());
+        people.follow(&reports);
 
         let plan = PlanService::new(settings.clone());
         let last_transcript: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
@@ -372,7 +382,7 @@ impl App {
             let autosave_s = autosave.clone();
             let last = last_transcript.clone();
             let (on_sound, on_sound_end) = CAN_RECORD.then(|| recordings.hooks()).unzip();
-            let (sounds, windows) = (recordings.clone(), windows.clone());
+            let (sounds, speakers, windows) = (recordings.clone(), people.clone(), windows.clone());
             RecordingSession::new(SessionDeps {
                 settings: settings.clone(),
                 meetings: meetings.clone(),
@@ -384,8 +394,7 @@ impl App {
                     if let Some(path) = write_transcript(&autosave_f, m) {
                         *last.lock().unwrap() = Some(path);
                     }
-                    // Nobody tells people apart yet.
-                    sounds.ended(&m.id, Stage::People);
+                    speakers.after_meeting(&m.id, windows.is_quitting());
                     sounds.after_meeting(&m.id, windows.is_quitting());
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
@@ -494,6 +503,7 @@ impl App {
             windows,
             asr_model,
             refine,
+            people_worker,
             people,
             autosave,
             recordings,
@@ -539,16 +549,12 @@ impl App {
         tauri::async_runtime::spawn(async move {
             // Reads the whole archive, so not on the way to the first window.
             me.tell_damaged();
+            // First, because those reports wait for the people.
+            me.people.resume();
             me.reports.resume_unfinished().await;
         });
         let me = self.clone();
-        tauri::async_runtime::spawn(async move {
-            // Nobody tells people apart yet, so that is over for the meetings of the last run too.
-            for id in me.recordings.waiting_for(Stage::People) {
-                me.recordings.ended(&id, Stage::People);
-            }
-            me.recordings.tidy(&me.meetings, &me.unfinished).await;
-        });
+        tauri::async_runtime::spawn(async move { me.recordings.tidy(&me.meetings, &me.unfinished).await });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {
             self.asks.start();
         }
@@ -661,6 +667,7 @@ impl App {
             recordings: &self.recordings,
             unfinished: &self.unfinished,
             reports: &self.reports,
+            people: &self.people,
             practice: &self.practice,
             questions: &self.meeting_questions,
             session: &self.session,
@@ -725,7 +732,7 @@ impl App {
             return;
         }
         let notices = self.notices.clone();
-        self.people.prefetch(move |download| {
+        self.people_worker.prefetch(move |download| {
             let line = match download {
                 Download::Percent(p) => Some(tv("Downloading the model that tells people apart, {percent}%. This happens once.", &[("percent", p.to_string())])),
                 Download::Ready => None,
@@ -1019,10 +1026,13 @@ impl App {
         let w12 = w.clone();
         self.notices.events.on("state", move |s| w12.broadcast("app:notices", s.clone()));
         let me = Arc::downgrade(self);
-        self.people.events.on("ready", move |_| {
+        self.people_worker.events.on("ready", move |_| {
             let Some(a) = me.upgrade() else { return };
-            a.windows.broadcast("app:features", json!(features(&a.people)));
+            a.windows.broadcast("app:features", json!(features(&a.people_worker)));
+            a.people.model_has_come();
         });
+        let w14 = w.clone();
+        self.people.events.on("changed", move |_| w14.broadcast("meetings:changed", Value::Null));
         let w9 = w.clone();
         self.plan.events.on("state", move |s| w9.broadcast("plan:state", s.clone()));
         let w10 = w.clone();
@@ -1184,6 +1194,7 @@ impl App {
     fn stay(self: &Arc<Self>) {
         crate::warn!("app", "not quitting: the archive is not on the disk");
         self.windows.set_quitting(false);
+        self.people.stay();
         self.register_shortcuts(None);
         let why = self.meetings.unsaved().unwrap_or_default();
         let what_now = if why == disk::full() { t("Free some space and quit again. If you quit now, the last meeting is lost.") } else { t("Quit again if you want to leave anyway. The last meeting is then lost.") };
@@ -1302,7 +1313,7 @@ impl App {
                 }
                 ok
             }
-            "app:features" => Ok(json!(features(&self.people))),
+            "app:features" => Ok(json!(features(&self.people_worker))),
             "calendar:state" => Ok(self.calendar.state().await),
             "calendar:connect" => self.calendar.connect().await,
             "calendar:set" => self.calendar.choose(&s(0), arg(1) == true),
@@ -1475,11 +1486,15 @@ impl App {
                 let mut view = self.meetings.read(|all| all.iter().find(|m| m.id == s(0)).map(archive::view).unwrap_or(Value::Null));
                 if !view.is_null() {
                     view["recording"] = json!(self.recordings.of(&s(0)));
+                    view["findingPeople"] = json!(self.people.is_finding(&s(0)));
                 }
                 Ok(view)
             }
-            // Deleting came with the recordings and was tried only where they are. The page does not show it elsewhere.
-            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" if !CAN_RECORD => Err(format!("{channel} is not possible on this computer")),
+            // Deleting came with the recordings, and so did the people. Both were tried only where sound is recorded, and the
+            // page does not show them elsewhere.
+            "meetings:text-file" | "meetings:delete" | "meetings:delete-recording" | "recordings:delete-all" | "meetings:name" | "meetings:confirm" | "meetings:assign" if !CAN_RECORD => {
+                Err(format!("{channel} is not possible on this computer"))
+            }
             "meetings:text-file" => {
                 let Some(m) = self.meetings.get(&s(0)) else { return Err(t("This meeting could not be found.")) };
                 let (autosave, meetings) = (self.autosave.clone(), self.meetings.clone());
@@ -1511,8 +1526,21 @@ impl App {
                 if self.meetings.read(|all| all.iter().any(|m| m.id == s(0) && m.is_practice())) {
                     self.practice.write_feedback(&s(0))?;
                 } else {
-                    self.reports.make(&s(0))?;
+                    self.reports.make(&s(0), arg(1) == true)?;
                 }
+                ok
+            }
+            "meetings:name" => {
+                self.people.name(&s(0), number(&arg(1))?, &s(2))?;
+                ok
+            }
+            "meetings:confirm" => {
+                self.people.confirm(&s(0), number(&arg(1))?, arg(2) == true)?;
+                ok
+            }
+            "meetings:assign" => {
+                let to = if arg(3) == "new" { To::New } else { To::Person(number(&arg(3))?) };
+                self.people.assign(&s(0), number(&arg(1))?, number(&arg(2))?, to)?;
                 ok
             }
             "meetings:show" => {
@@ -1615,6 +1643,14 @@ mod tests {
         people.prefetch(|_| {});
         let told = tokio::time::timeout(std::time::Duration::from_secs(60), told.recv()).await.expect("the page is not told");
         assert_eq!(told, Some(and_people));
+    }
+
+    #[test]
+    fn what_is_no_number_is_refused() {
+        assert_eq!((number::<i64>(&json!(-3)), number::<usize>(&json!(7))), (Ok(-3), Ok(7)));
+        for wrong in [json!(null), json!("1"), json!(1.5), json!(-1)] {
+            assert!(number::<usize>(&wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

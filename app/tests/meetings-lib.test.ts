@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView, PracticeFeedback, PracticeState } from "../shared/types"
+import { setLocale } from "../shared/i18n"
+import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState } from "../shared/types"
 import {
   deafMicrophone, fileRefusal, groupByDay, meetingStatus, practiceArrival, practiceControls, practiceModel, reportText,
   startsNewSession, transcriptText
@@ -58,7 +59,7 @@ const report: MeetingSummary = {
   followUpQuestions: [], topics: ["release"], generatedAt: 0, language: "en"
 }
 const view = (more: Partial<MeetingView> = {}): MeetingView => ({
-  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, lines: [], ...more
+  ...item("Weekly sync", new Date(2026, 0, 1)), summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, namesOpen: false, reportOutdated: false, lines: [], ...more
 })
 
 describe("reportText", () => {
@@ -72,10 +73,20 @@ describe("reportText", () => {
   })
 })
 
+const line = (n: number, label: string, isName = false): MeetingLine => ({ n, seg: n, lastSeg: n, label, isName, speaker: null, text: `t${n}`, at: 0, from: null, parts: [] })
+
 describe("transcriptText", () => {
   it("writes one plain line each, with the speaker where the meeting has one", () => {
-    const lines = ["You", "Speaker 2", "Unknown", ""].map((label, n) => ({ n, seg: n, lastSeg: n, label, text: `t${n}`, at: 0, from: null }))
-    expect(transcriptText(view({ lines }))).toBe("You: t0\nSpeaker 2: t1\nUnknown: t2\nt3")
+    expect(transcriptText(view({ lines: ["You", "Speaker 2", "Unknown", ""].map((label, n) => line(n, label)) }))).toBe("You: t0\nSpeaker 2: t1\nUnknown: t2\nt3")
+  })
+  it("translates its own labels and never a name", () => {
+    setLocale("tr")
+    try {
+      const lines = [line(0, "You"), line(1, "Speaker 2"), line(2, "Ayşe?", true), line(3, "You", true)]
+      expect(transcriptText(view({ lines }))).toBe("Siz: t0\nKonuşmacı 2: t1\nAyşe?: t2\nYou: t3")
+    } finally {
+      setLocale("en")
+    }
   })
 })
 

@@ -149,9 +149,23 @@ export interface InvokeMap {
   "meetings:get": (id: string) => MeetingView | null
   /**
    * Make the report, or the feedback of a practice, or try again. Returns once it has started; meetings:changed brings
-   * the result.
+   * the result. A report that is there is only written once more with `again`, and stays until the new one is there; when
+   * that fails, `reportError` says why.
    */
-  "meetings:report": (id: string) => void
+  "meetings:report": (id: string, again?: boolean) => void
+  /**
+   * Rust app only: names somebody on the other side, by the number in `MeetingView.people`. An empty name takes the name
+   * away, and a name that somebody else has already makes the two one person. meetings:changed brings the result. Like the
+   * next two it is refused while `findingPeople`.
+   */
+  "meetings:name": (id: string, speaker: number, name: string) => void
+  /** Whether a name that is a guess is right. "No" takes it away. */
+  "meetings:confirm": (id: string, speaker: number, yes: boolean) => void
+  /**
+   * Gives the other side's lines from one segment to another, both included, to somebody else: `seg` of the first line
+   * and `lastSeg` of the last one. Who has no line left is no longer among the people.
+   */
+  "meetings:assign": (id: string, fromSeg: number, toSeg: number, to: number | "new") => void
   /**
    * For the question before a meeting is deleted. It looks into Documents, and macOS can ask the user whether the app may,
    * so it is not part of "meetings:get".
@@ -316,6 +330,9 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:search",
   "meetings:get",
   "meetings:report",
+  "meetings:name",
+  "meetings:confirm",
+  "meetings:assign",
   "meetings:text-file",
   "meetings:delete",
   "meetings:delete-recording",
