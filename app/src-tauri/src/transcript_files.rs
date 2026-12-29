@@ -1747,6 +1747,29 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_old_file_that_cannot_be_moved_or_deleted_leaves_one_new_one() {
+        let (root, autosave, meeting) = going_on("held");
+        let documents = autosave.dir.clone();
+        let rights = |mode| std::fs::set_permissions(&documents, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        let files = || (texts(&documents).len(), texts(&root.join("private")).len());
+        say(&meeting, "The salary is confidential.");
+        autosave.save();
+        rights(0o500); // on Windows a program that has the file open is enough
+        meeting.lock().unwrap().local_only = Some(true);
+        for minute in 1..=3 {
+            say(&meeting, "And it stays that way.");
+            autosave.save();
+            assert_eq!(files(), (1, 1), "minute {minute}");
+        }
+        assert_eq!(autosave.with_file(Meeting::default()).text_file.unwrap().places().count(), 2, "the meeting knows both");
+        rights(0o700);
+        autosave.save();
+        assert_eq!((files(), autosave.problem()), ((0, 1), None));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// With a disk of its own: `hdiutil create -size 6m -fs APFS -volname full /tmp/full && hdiutil attach /tmp/full.dmg`,
     /// then `MEETINGLY_FULL_DISK=/Volumes/full cargo test --lib full_disk -- --ignored`.
     #[test]

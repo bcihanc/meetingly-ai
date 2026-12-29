@@ -129,19 +129,16 @@ pub fn put(before: Option<&Path>, file: &Path, content: &[u8], access: Access, l
 /// Moves a file to where none is. When there is one, the system itself refuses, so that none is lost that came a moment ago.
 /// Only on a drive that cannot do that, as some network drives, a look has to do.
 fn move_to_free(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     let moved = rustix::fs::renameat_with(rustix::fs::CWD, from, rustix::fs::CWD, to, rustix::fs::RenameFlags::NOREPLACE);
-    #[cfg(not(target_os = "macos"))]
-    let moved = move_by_link(from, to);
+    #[cfg(windows)]
+    let moved = {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+        // No flag, so also not the one that lets it take the place of another file, which `std::fs::rename` sets.
+        unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVE_FILE_FLAGS(0)) }
+    };
     moved.or_else(|_| if std::fs::symlink_metadata(to).is_ok() { Err(ErrorKind::AlreadyExists.into()) } else { std::fs::rename(from, to) })
-}
-
-/// For Windows and Linux, where `rename` takes the place of another file. A second name for a file never does. It has both
-/// for a moment.
-#[cfg(any(test, not(target_os = "macos")))]
-fn move_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from).inspect_err(|_| drop(std::fs::remove_file(to)))
 }
 
 fn write_new(file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
@@ -272,6 +269,7 @@ pub fn why(e: &std::io::Error) -> String {
     match e.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => full(),
         ErrorKind::PermissionDenied => t("The system refused access."),
+        ErrorKind::AlreadyExists => t("Another file has this name."),
         _ => e.to_string(),
     }
 }
@@ -378,11 +376,9 @@ mod tests {
             assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
             both_are_there();
         }
-        // On Windows and Linux.
-        assert_eq!(move_by_link(&ours, &theirs).unwrap_err().kind(), ErrorKind::AlreadyExists);
-        both_are_there();
+        assert_eq!(why(&ErrorKind::AlreadyExists.into()), "Another file has this name.");
         let free = dir.join("free");
-        move_by_link(&ours, &free).unwrap();
+        move_to_free(&ours, &free).unwrap();
         assert_eq!((read(&free), ours.exists()), ("old".into(), false));
 
         // The last look comes when the new content is complete, and before anything else has changed.
