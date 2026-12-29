@@ -1,10 +1,12 @@
 //! What the Meetings tab shows of the stored meetings: the list, one meeting in numbered lines, and search.
 //! No state and no I/O. The full transcript leaves only through `view`, one meeting at a time.
 
-use crate::meetings::{Meeting, Segment};
+use crate::meetings::{Meeting, Person, Segment};
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
-use crate::session::segment_label;
+use crate::speakers::{has_speakers, label, who, Reader, Who};
+use crate::transcript_files::print_of;
+use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
@@ -24,8 +26,11 @@ pub struct Line {
     /// later, and these stay, so whatever is kept about a line points to them. None in a meeting without segments.
     pub seg: Option<usize>,
     pub last_seg: Option<usize>,
-    /// "You", "Them", "Speaker 2" or empty; the page translates it.
+    /// "You", "Them", "Speaker 2" or empty; the page translates it, unless it is a name.
     pub label: String,
+    pub is_name: bool,
+    /// Whose line it is among `Meeting::people`. None for the user, and as long as the label is "Them".
+    pub speaker: Option<i64>,
     pub text: String,
     /// When it was said, in ms since 1970 (the meeting's start when the record does not say).
     pub at: f64,
@@ -69,8 +74,8 @@ fn begins(segment: &Segment, before: usize) -> Option<f64> {
     }
 }
 
-/// The transcript in numbered lines. The same record always gives the same lines.
-pub fn lines(m: &Meeting) -> Vec<Line> {
+/// The transcript in numbered lines. The same record always gives the same lines, with the same numbers for every reader.
+pub fn lines(m: &Meeting, reader: Reader) -> Vec<Line> {
     let mut out: Vec<Line> = vec![];
     if m.transcript.is_empty() {
         for line in m.full_transcript_text.lines() {
@@ -78,17 +83,17 @@ pub fn lines(m: &Meeting) -> Vec<Line> {
             out.extend(pieces(text).map(|piece| Line { label: label.into(), text: piece.into(), at: m.start_time, ..Default::default() }));
         }
     }
-    let named = m.transcript.iter().any(|s| s.channel.is_some() || s.speaker.is_some());
-    // Of the last line, in characters.
-    let mut length = 0;
+    let has_speakers = has_speakers(m);
+    // Of the last line: whose it is, and how many characters it has.
+    let (mut last, mut length) = (None, 0);
     for (seg, segment) in m.transcript.iter().enumerate() {
-        let label = if named { segment_label(segment).unwrap_or_else(|| "Unknown".into()) } else { String::new() };
+        let now = has_speakers.then(|| who(m, segment));
         let mut before = 0;
         for piece in pieces(&segment.text) {
             let (chars, from) = (piece.chars().count(), begins(segment, before));
             before += chars;
             match out.last_mut() {
-                Some(line) if line.label == label && length + 1 + chars <= LINE_CHARS => {
+                Some(line) if last == now && length + 1 + chars <= LINE_CHARS => {
                     line.text.push(' ');
                     line.text.push_str(piece);
                     line.last_seg = Some(seg);
@@ -96,8 +101,13 @@ pub fn lines(m: &Meeting) -> Vec<Line> {
                     length += 1 + chars;
                 }
                 _ => {
-                    out.push(Line { seg: Some(seg), last_seg: Some(seg), label: label.clone(), text: piece.into(), at: segment.timestamp, from, ..Default::default() });
-                    length = chars;
+                    let label = now.map(|who| label(m, who, reader)).unwrap_or_default();
+                    let speaker = match now {
+                        Some(Who::Speaker(n) | Who::Named(n)) => m.people.iter().find(|p| p.speaker == n).map(|p| p.speaker),
+                        _ => None,
+                    };
+                    out.push(Line { seg: Some(seg), last_seg: Some(seg), label: label.text, is_name: label.is_name, speaker, text: piece.into(), at: segment.timestamp, from, ..Default::default() });
+                    (last, length) = (now, chars);
                 }
             }
         }
@@ -180,16 +190,33 @@ pub fn item(m: &Meeting) -> Value {
     })
 }
 
-/// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, and the numbered
-/// transcript.
+/// Whether a name went into the report that the user has not confirmed yet.
+fn names_open(m: &Meeting) -> bool {
+    let in_report = |name: &String| m.reported.as_ref().is_some_and(|reported| reported.names.contains(name));
+    has_report(m) && m.people.iter().any(|p| !p.confirmed && p.name.as_ref().is_some_and(in_report))
+}
+
+/// Whether the transcript says something else by now than the one that the report was written from.
+fn report_outdated(m: &Meeting) -> bool {
+    has_report(m) && m.reported.as_ref().is_some_and(|reported| reported.print != print_of(m.text(Reader::Model).as_bytes()))
+}
+
+/// One opened meeting: the list entry, the report (of a practice: the feedback) or why it failed, the people on the other
+/// side, and the numbered transcript.
 pub fn view(m: &Meeting) -> Value {
     let mut out = item(m);
     out["summary"] = if m.is_practice() { Value::Null } else { report(m) };
     out["feedback"] = feedback(m);
     out["reportError"] = json!(m.report_error);
     out["unfinished"] = json!(m.unfinished == Some(true));
-    out["recording"] = Value::Null; // whoever knows the files fills it in (app.rs)
-    out["lines"] = json!(lines(m));
+    // Whoever knows fills these two in (app.rs).
+    out["recording"] = Value::Null;
+    out["findingPeople"] = json!(false);
+    let person = |p: &Person| json!({ "speaker": p.speaker, "name": p.name, "confirmed": p.confirmed, "clips": clips(m, p.speaker) });
+    out["people"] = m.people.iter().map(person).collect();
+    out["namesOpen"] = json!(names_open(m));
+    out["reportOutdated"] = json!(report_outdated(m));
+    out["lines"] = json!(lines(m, Reader::Page));
     out
 }
 
@@ -262,7 +289,7 @@ fn hit(m: &Meeting, query: &mut Query) -> Option<(Fit, Value)> {
         }
     }
     let mut said: Option<(Fit, usize, String)> = None;
-    for line in lines(m) {
+    for line in lines(m, Reader::Page) {
         if said.as_ref().is_some_and(|(fit, ..)| *fit == Fit::Word) && matches.perfect() {
             break;
         }
@@ -319,7 +346,7 @@ mod tests {
     }
 
     fn labels_and_texts(m: &Meeting) -> Vec<(String, String)> {
-        lines(m).into_iter().map(|l| (l.label, l.text)).collect()
+        lines(m, Reader::Page).into_iter().map(|l| (l.label, l.text)).collect()
     }
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -330,23 +357,23 @@ mod tests {
     fn a_speaker_s_words_join_up_to_400_characters_with_numbers_that_stay() {
         let long = words(50); // 249 characters
         let m = meeting("a", 0.0, vec![said("them", "Hello", 1.0), said("them", "there", 2.0), said("you", &long, 3.0), said("you", &long, 4.0), said("them", "Bye", 5.0)]);
-        let all = lines(&m);
+        let all = lines(&m, Reader::Page);
         assert_eq!(all.iter().map(|l| (l.n, l.label.as_str(), l.at)).collect::<Vec<_>>(), [(0, "Them", 1.0), (1, "You", 3.0), (2, "You", 4.0), (3, "Them", 5.0)]);
         assert_eq!(all[0].text, "Hello there");
-        assert_eq!(all, lines(&m));
+        assert_eq!(all, lines(&m, Reader::Page));
     }
 
     #[test]
     fn a_line_says_which_segments_it_is_and_where_in_the_recording_it_begins() {
         let heard = |channel: &str, text: &str, from: Option<f64>| Segment { from, to: from.map(|from| from + 1000.0), ..said(channel, text, 1.0) };
-        let places = |m: &Meeting| lines(m).iter().map(|l| (l.seg, l.last_seg, l.from)).collect::<Vec<_>>();
+        let places = |m: &Meeting| lines(m, Reader::Page).iter().map(|l| (l.seg, l.last_seg, l.from)).collect::<Vec<_>>();
         let mut m = meeting("a", 0.0, vec![heard("them", "Hello", None), heard("them", "there", Some(2000.0)), heard("them", "all", Some(4000.0)), heard("you", "Hi", Some(5500.0)), heard("them", "Bye", None)]);
         // The engine did not tell where the first one was, so the line begins with the next one that has a place.
         assert_eq!(places(&m), [(Some(0), Some(2), Some(2000.0)), (Some(3), Some(3), Some(5500.0)), (Some(4), Some(4), None)]);
         // Nothing was heard in an empty segment, but it has its place.
         m.transcript[1].text = " ".into();
         assert_eq!(places(&m)[0], (Some(0), Some(2), Some(4000.0)));
-        assert_eq!(view(&m)["lines"][1], json!({ "n": 1, "seg": 3, "lastSeg": 3, "label": "You", "text": "Hi", "at": 1.0, "from": 5500.0 }));
+        assert_eq!(view(&m)["lines"][1], json!({ "n": 1, "seg": 3, "lastSeg": 3, "label": "You", "isName": false, "speaker": null, "text": "Hi", "at": 1.0, "from": 5500.0 }));
         assert_eq!(places(&imported("Them: hi")), [(None, None, None)]);
     }
 
@@ -355,7 +382,7 @@ mod tests {
         // 700 characters in 28 seconds: the second line has the last 301 of them and the next segment.
         let long = Segment { from: Some(10_000.0), to: Some(38_000.0), ..said("them", &words(140), 1.0) };
         let m = meeting("a", 0.0, vec![long, Segment { from: Some(39_000.0), ..said("them", "Right", 2.0) }]);
-        let all = lines(&m);
+        let all = lines(&m, Reader::Page);
         assert_eq!(all.iter().map(|l| (l.seg, l.last_seg)).collect::<Vec<_>>(), [(Some(0), Some(0)), (Some(0), Some(1))]);
         assert_eq!(all[0].from, Some(10_000.0));
         assert!((all[1].from.unwrap() - 26_000.0).abs() < 200.0, "{:?}", all[1].from);
@@ -371,13 +398,13 @@ mod tests {
     fn a_long_stretch_is_cut_at_spaces() {
         let m = meeting("a", 0.0, vec![said("them", &words(300), 1.0)]);
         let old = imported(&format!("Them: {}", words(300)));
-        for all in [lines(&m), lines(&old)] {
+        for all in [lines(&m, Reader::Page), lines(&old, Reader::Page)] {
             assert_eq!(all.len(), 4);
             assert!(all.iter().all(|l| l.label == "Them" && l.text.chars().count() <= 400 && l.text.starts_with("word") && l.text.ends_with("word")));
             assert_eq!(all.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "), words(300));
         }
         // No space to cut at.
-        let lengths: Vec<usize> = lines(&imported(&"あ".repeat(900))).iter().map(|l| l.text.chars().count()).collect();
+        let lengths: Vec<usize> = lines(&imported(&"あ".repeat(900)), Reader::Page).iter().map(|l| l.text.chars().count()).collect();
         assert_eq!(lengths, [400, 400, 100]);
     }
 
@@ -390,16 +417,76 @@ mod tests {
         assert_eq!(labels_and_texts(&plain), pairs(&[("", "one two")]));
     }
 
+    /// Ayşe, whose name is a guess, and somebody without a name.
+    fn with_people() -> Meeting {
+        let them = |speaker, text: &str, from: f64| Segment { speaker, from: Some(from), to: Some(from + 4000.0), one_voice: speaker.is_some(), ..said("them", text, 1.0) };
+        let mut m = meeting("a", 1.0, vec![them(Some(0), "Hello", 0.0), them(Some(0), "everybody", 5000.0), them(Some(1), "Hi", 10_000.0), them(None, "Yes", 15_000.0), said("you", "Fine", 1.0)]);
+        m.people = vec![Person { name: Some("Ayşe".into()), ..Default::default() }, Person { speaker: 1, ..Default::default() }];
+        m
+    }
+
+    #[test]
+    fn a_line_says_who_of_the_people_it_is_and_whether_that_is_a_name() {
+        let m = with_people();
+        let all = lines(&m, Reader::Page);
+        let told: Vec<_> = all.iter().map(|l| (l.label.as_str(), l.is_name, l.speaker, l.seg, l.last_seg)).collect();
+        assert_eq!(told, [("Ayşe?", true, Some(0), Some(0), Some(1)), ("Speaker 2", false, Some(1), Some(2), Some(2)), ("Them", false, None, Some(3), Some(3)), ("You", false, None, Some(4), Some(4))]);
+        assert_eq!(view(&m)["lines"][0]["isName"], true);
+        // A question cites a line by the number that the page has for it.
+        let for_a_model = lines(&m, Reader::Model);
+        assert_eq!((for_a_model[0].label.as_str(), for_a_model.len()), ("Ayşe", all.len()));
+        assert!(for_a_model.iter().zip(&all).all(|(a, b)| (a.n, a.seg, &a.text) == (b.n, b.seg, &b.text)));
+        // The number of an engine that hears both sides as one is none of the people.
+        let deepgram = meeting("b", 0.0, vec![Segment { text: "hi".into(), speaker: Some(1), ..Default::default() }]);
+        assert_eq!((lines(&deepgram, Reader::Page)[0].label.as_str(), lines(&deepgram, Reader::Page)[0].speaker), ("Speaker 2", None));
+    }
+
+    #[test]
+    fn an_opened_meeting_has_its_people_with_what_to_hear_of_them() {
+        let v = view(&with_people());
+        let clip = |from: f64| json!({ "from": from, "to": from + 4000.0 });
+        assert_eq!(v["people"], json!([
+            { "speaker": 0, "name": "Ayşe", "confirmed": false, "clips": [clip(0.0), clip(5000.0)] },
+            { "speaker": 1, "name": null, "confirmed": false, "clips": [clip(10_000.0)] },
+        ]));
+        assert_eq!(view(&meeting("b", 0.0, vec![]))["people"], json!([]));
+    }
+
+    #[test]
+    fn the_page_hears_which_names_of_a_report_are_open_and_when_it_is_behind() {
+        let mut m = with_people();
+        let told = |m: &Meeting| (view(m)["namesOpen"].clone(), view(m)["reportOutdated"].clone());
+        let (yes, no) = (json!(true), json!(false));
+        assert_eq!(told(&m), (no.clone(), no.clone()), "without a report");
+        m.summary = Some(json!({ "overview": "Ayşe'nin planı" }));
+        assert_eq!(told(&m), (no.clone(), no.clone()), "one from before this was kept");
+        m.reported = Some(crate::meetings::Reported { names: vec!["Ayşe".into()], print: print_of(m.text(Reader::Model).as_bytes()) });
+        assert_eq!(told(&m), (yes.clone(), no.clone()));
+        // Confirming changes nothing in what the report says.
+        m.people[0].confirmed = true;
+        assert_eq!(told(&m), (no.clone(), no.clone()));
+        m.people[1].name = Some("Mehmet".into());
+        assert_eq!(told(&m), (no.clone(), yes), "the report does not know this one");
+        m.summary = None;
+        assert_eq!(told(&m), (no.clone(), no));
+    }
+
+    #[test]
+    fn a_label_is_not_searched_and_neither_is_a_name() {
+        assert_eq!(find(&[with_people()], "them").len() + find(&[with_people()], "ayse").len(), 0);
+        assert_eq!(find(&[with_people()], "everybody")[0]["line"], 0);
+    }
+
     #[test]
     fn a_meeting_without_segments_is_read_from_its_text() {
         let old = imported("Them: hi\nYou: hello");
-        assert_eq!(lines(&old).len(), 2);
+        assert_eq!(lines(&old, Reader::Page).len(), 2);
         assert_eq!(labels_and_texts(&old), pairs(&[("Them", "hi"), ("You", "hello")]));
-        assert_eq!(lines(&old)[1].at, 7.0);
+        assert_eq!(lines(&old, Reader::Page)[1].at, 7.0);
         let other = imported("Speaker 12: hey\r\n\r\nNote: not a speaker\nUnknowable: no\nUnknown: hm\n");
         assert_eq!(labels_and_texts(&other), pairs(&[("Speaker 12", "hey"), ("", "Note: not a speaker"), ("", "Unknowable: no"), ("Unknown", "hm")]));
         assert_eq!(labels_and_texts(&imported("just some words")), pairs(&[("", "just some words")]));
-        assert!(lines(&imported("")).is_empty());
+        assert!(lines(&imported(""), Reader::Page).is_empty());
     }
 
     fn all() -> Vec<Meeting> {
@@ -541,7 +628,7 @@ mod tests {
         assert_eq!(item(&old), json!({ "id": "x", "title": "", "startTime": 0.0, "duration": 0.0, "status": "", "hasReport": false, "localOnly": false, "kind": null }));
         let v = view(&old);
         assert_eq!((v["summary"].clone(), v["reportError"].clone()), (Value::Null, Value::Null));
-        assert_eq!(v["lines"], json!([{ "n": 0, "seg": null, "lastSeg": null, "label": "Them", "text": "hi", "at": 0.0, "from": null }]));
+        assert_eq!(v["lines"], json!([{ "n": 0, "seg": null, "lastSeg": null, "label": "Them", "isName": false, "speaker": null, "text": "hi", "at": 0.0, "from": null }]));
         assert_eq!(find(&[old], "hi")[0]["line"], 0);
     }
 
@@ -636,7 +723,7 @@ mod tests {
             let hits = find(&meetings, query).len();
             println!("SEARCH_SPEED {query:?}: {hits} hits in {:?}", started.elapsed());
         }
-        let lines: Vec<Line> = meetings.iter().flat_map(lines).collect();
+        let lines: Vec<Line> = meetings.iter().flat_map(|m| lines(m, Reader::Page)).collect();
         let texts: Vec<(&str, bool)> = lines.iter().map(|l| (l.text.as_str(), true)).collect();
         let started = std::time::Instant::now();
         let found = crate::search::rank("Geçen hafta müşteriyle yaptığımız toplantıda ürünlerin fiyatı ve teklif için ne karar verdik?", &texts).len();

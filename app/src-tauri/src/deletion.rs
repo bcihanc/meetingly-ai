@@ -3,7 +3,7 @@
 //! deleted once more, and never something that nobody can reach.
 //!
 //! With the record goes what the memory still has of the meeting: the questions about it, and its words for new requests.
-//! A report that is being written has them too, so the meeting waits for that.
+//! A report that is being written has them too, and so has whoever finds out who spoke, so the meeting waits for them.
 
 use crate::app::session_started;
 use crate::chat::ChatService;
@@ -11,6 +11,7 @@ use crate::disk;
 use crate::i18n::{t, tv};
 use crate::meeting_questions::MeetingQuestions;
 use crate::meetings::{Meeting, MeetingStore};
+use crate::people::{still_finding, People};
 use crate::practice::PracticeService;
 use crate::recordings::{Recordings, What};
 use crate::reports::ReportGenerator;
@@ -26,6 +27,7 @@ pub struct Deletion<'a> {
     pub recordings: &'a Recordings,
     pub unfinished: &'a Unfinished,
     pub reports: &'a ReportGenerator,
+    pub people: &'a People,
     pub practice: &'a PracticeService,
     pub questions: &'a MeetingQuestions,
     pub session: &'a RecordingSession,
@@ -41,7 +43,8 @@ impl Deletion<'_> {
         if self.session.draft().or_else(|| self.practice.draft()).is_some_and(|m| m.id == id) {
             return Err(t("This meeting is still going on. It can be deleted when it is over."));
         }
-        // Held to the end, so that no report begins meanwhile.
+        // Held to the end, so that nobody looks for its people and no report begins meanwhile.
+        let Some(_people) = self.people.claim(id) else { return Err(still_finding()) };
         let nobody_writes = (self.reports.claim(id), self.practice.claim(id));
         let (Some(_report), Some(_feedback)) = nobody_writes else {
             return Err(t("Meetingly is still writing the report or the feedback. Delete it when that is done."));
@@ -86,13 +89,14 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     impl World {
-        fn deletion(&self) -> Deletion<'_> {
+        pub(crate) fn deletion(&self) -> Deletion<'_> {
             Deletion {
                 meetings: &self.meetings,
                 autosave: &self.autosave,
                 recordings: &self.recordings,
                 unfinished: &self.unfinished,
                 reports: &self.reports,
+                people: &self.people,
                 practice: &self.practice,
                 questions: &self.questions,
                 session: &self.session,
@@ -102,7 +106,7 @@ mod tests {
             }
         }
 
-        async fn delete(&self, id: &str) -> Result<Option<String>, String> {
+        pub(crate) async fn delete(&self, id: &str) -> Result<Option<String>, String> {
             self.deletion().delete(id).await
         }
 
@@ -256,7 +260,7 @@ mod tests {
         let deletion = w.deletion();
         let mut deleting = Box::pin(deletion.delete(&m.id));
         let _ = futures_util::poll!(deleting.as_mut());
-        w.reports.make(&m.id).unwrap();
+        w.reports.make(&m.id, false).unwrap();
         assert_eq!(deleting.await, Ok(None));
         until("the end of the report", || !w.reports.is_running(&m.id)).await;
         assert_eq!((w.meetings.list().len(), answers.requests().len()), (0, 0));

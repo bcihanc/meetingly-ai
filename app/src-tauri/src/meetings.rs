@@ -15,6 +15,8 @@ pub struct Segment {
     pub timestamp: f64,
     #[serde(default)]
     pub confidence: f64,
+    /// Of the other side the person in `Meeting::people`. From an engine that hears both sides as one (Deepgram) its own
+    /// number, and then there is no channel.
     #[serde(default)]
     pub speaker: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +27,35 @@ pub struct Segment {
     pub from: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>,
+    /// Nobody but its speaker is heard in it, so it can be played to say who that is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_voice: bool,
+}
+
+/// Somebody on the other side of a meeting (who_spoke.rs).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Person {
+    /// The number that their segments have in `speaker`. It stays when others come or go.
+    pub speaker: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The user has said that the name is right. Until then it is a guess.
+    #[serde(default)]
+    pub confirmed: bool,
+    /// The saved person whose voice it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
+}
+
+/// What the report was written from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Reported {
+    /// The names that went along with the request.
+    pub names: Vec<String>,
+    /// The SHA-256 of the transcript as the model has read it. When it has another one, somebody was named since, or lines
+    /// went to somebody else.
+    pub print: String,
 }
 
 /// The text file of a meeting (transcript_files.rs), so that it can be found again.
@@ -86,6 +117,12 @@ pub struct Meeting {
     /// None when it has none, when it could not be written, and in meetings from before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_file: Option<TextFile>,
+    /// Who speaks on the other side. Empty until they are told apart, and when that could not be done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<Person>,
+    /// None in meetings from before this field, and without a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]

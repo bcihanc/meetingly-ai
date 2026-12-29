@@ -1,13 +1,14 @@
 //! End-to-end self-check of the running app (the Electron app's smoke.ts, smaller): IGPT_SMOKE=1 starts the app on
 //! the given profile, waits for both windows, plays a speech file through on-device transcription as the other side
 //! of a call (no microphone), asks the AI once, takes a screenshot, prints SMOKE_REPORT {json} and quits.
-//!   IGPT_SMOKE=1 IGPT_SMOKE_WAV=<16 kHz mono 16-bit wav> MEETINGLY_USER_DATA=<temp dir> meetingly.exe
+//!   IGPT_SMOKE=1 IGPT_SMOKE_WAV=<16 kHz 16-bit wav> MEETINGLY_USER_DATA=<temp dir> meetingly.exe
+//! In a stereo file the left side is the user, as in the capture. A mono file is the other side alone.
 //! IGPT_SMOKE_LEAVE=menu, system or wait ends the run in the middle of the meeting (macOS; see `leave`), to look at what
 //! the archive has at the next start.
 //! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
-//! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`) and where
-//! its `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
-//! on this computer.
+//! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`), how
+//! long it took from there until its people were found (`peopleMs`), and where its `sound` is. There is no screenshot
+//! then. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
 //! IGPT_SMOKE=play instead opens each stored meeting that has a sound, and prints SMOKE_PLAY {json} with what the page can do
 //! with it (see `play`). Nothing is heard.
 
@@ -59,10 +60,13 @@ fn end_by(way: &str) {
     }
 }
 
-fn read_wav(path: &str) -> Option<Vec<i16>> {
+/// The samples of a file, each with the user's side and the other one.
+fn read_wav(path: &str) -> Option<Vec<[i16; 2]>> {
     let bytes = std::fs::read(path).ok()?;
-    let data = bytes.windows(4).position(|w| w == b"data")?;
-    Some(bytes[data + 8..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+    let chunk = |name: &[u8]| bytes.windows(4).position(|w| w == name);
+    let stereo = bytes.get(chunk(b"fmt ")? + 10) == Some(&2);
+    let sound = bytes[chunk(b"data")? + 8..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]));
+    if stereo { Some(sound.collect::<Vec<_>>().chunks_exact(2).map(|both| [both[0], both[1]]).collect()) } else { Some(sound.map(|other| [0, other]).collect()) }
 }
 
 /// IGPT_SMOKE=shots: the panel on each tab, the toolbar and panel area saved as PNGs in IGPT_SMOKE_SHOTS (needs
@@ -167,6 +171,10 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
     let saved = app.session.finish().await;
     report["finishMs"] = json!(t0.elapsed().as_millis() as u64);
     let Some(saved) = saved else { return Value::Null };
+    while app.people.is_finding(&saved.id) && t0.elapsed() < Duration::from_secs(300) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    report["peopleMs"] = json!(t0.elapsed().as_millis() as u64);
     // The app packs it by itself. When it does not, the report names the unpacked one.
     let sound = || app.recordings.files(&saved.id).sound;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -202,7 +210,7 @@ pub fn start(app: Arc<App>) {
         tokio::time::sleep(Duration::from_secs(4)).await;
         report["windows"] = json!({ "main": app.windows.is_visible("main"), "chat": app.windows.is_visible("chat") });
 
-        // Transcription: a speech file as "them", fed through the real session and speech worker.
+        // Transcription: a speech file, fed through the real session and speech worker.
         let heard = Arc::new(Mutex::new(vec![]));
         let h = heard.clone();
         app.session.events.on("utterance", move |u| h.lock().unwrap().push(u["text"].as_str().unwrap_or("").to_string()));
@@ -215,16 +223,12 @@ pub fn start(app: Arc<App>) {
                         let finish = std::env::var("IGPT_SMOKE_FINISH").as_deref() == Ok("1");
                         let mut samples = speech;
                         if !finish {
-                            samples.extend(std::iter::repeat(0).take(16_000 * 2));
+                            samples.extend(std::iter::repeat([0, 0]).take(16_000 * 2));
                         }
                         // A chunk is 100 ms long. Faster, the engine would still be behind when the session is finished.
                         let pace = Duration::from_millis(if finish { 100 } else { 20 });
                         for chunk in samples.chunks(1600) {
-                            let mut stereo = Vec::with_capacity(chunk.len() * 4);
-                            for &s in chunk {
-                                stereo.extend_from_slice(&0i16.to_le_bytes());
-                                stereo.extend_from_slice(&s.to_le_bytes());
-                            }
+                            let stereo: Vec<u8> = chunk.iter().flatten().flat_map(|side| side.to_le_bytes()).collect();
                             app.session.send_audio(&stereo);
                             tokio::time::sleep(pace).await;
                         }
@@ -264,12 +268,15 @@ pub fn start(app: Arc<App>) {
         report["plan"] = app.plan.state();
         report["cloud"] = app.cloud.state();
 
-        let t0 = Instant::now();
-        report["screenshot"] = match tokio::task::spawn_blocking(crate::screen_capture::capture_screen).await {
-            Ok(Ok(c)) => json!({ "ms": t0.elapsed().as_millis() as u64, "size": format!("{}x{}", c.width, c.height), "jpegBytes": c.base64.len() * 3 / 4 }),
-            Ok(Err(e)) => json!({ "error": e }),
-            Err(e) => json!({ "error": e.to_string() }),
-        };
+        // A run that is about the stored meeting does not look at the screen, which a Mac would ask about.
+        if report["meeting"].is_null() {
+            let t0 = Instant::now();
+            report["screenshot"] = match tokio::task::spawn_blocking(crate::screen_capture::capture_screen).await {
+                Ok(Ok(c)) => json!({ "ms": t0.elapsed().as_millis() as u64, "size": format!("{}x{}", c.width, c.height), "jpegBytes": c.base64.len() * 3 / 4 }),
+                Ok(Err(e)) => json!({ "error": e }),
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+        }
         report["settingsVersion"] = app.settings.view()["version"].clone();
         report["totalMs"] = json!(started.elapsed().as_millis() as u64);
         let ok = report["windows"]["main"] == true && report["windows"]["chat"] == true && report["chat"]["kind"].is_string();

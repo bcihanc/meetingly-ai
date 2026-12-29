@@ -471,7 +471,10 @@ export interface TranscriptSegment {
   text: string
   timestamp: number
   confidence: number
-  /** Diarized speaker index (0-based) when known. */
+  /**
+   * Who of `Meeting.people` says it, when it is the other side's. Without a channel the number (from 0) that the engine
+   * gave.
+   */
   speaker: number | null
   channel?: Channel | null
   /**
@@ -480,6 +483,8 @@ export interface TranscriptSegment {
    */
   from?: number
   to?: number
+  /** Nobody but the speaker is heard in it. Rust app only. */
+  oneVoice?: boolean
 }
 
 export interface TranscriptEvent {
@@ -607,6 +612,10 @@ export interface Meeting {
   practice?: { who: string; topic: string; useDocuments: boolean }
   /** Its text file, and the SHA-256 of what was written there. Rust app only. */
   textFile?: { path: string; print: string }
+  /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
+  people?: { speaker: number; name?: string; confirmed: boolean; personId?: string }[]
+  /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
+  reported?: { names: string[]; print: string }
   createdAt: number
   updatedAt: number
 }
@@ -638,7 +647,26 @@ export interface MeetingView extends MeetingItem {
   unfinished: boolean
   /** The files of its recording; `bytes` is the size of both. Null when there is none. */
   recording: { sound: boolean; video: boolean; bytes: number } | null
+  /** Who speaks on the other side, also when it is only one. Empty when nobody was told apart. */
+  people: MeetingPerson[]
+  /** The people are being told apart right now, and the report waits for that. */
+  findingPeople: boolean
+  /** The report has a name in it that nobody has confirmed. */
+  namesOpen: boolean
+  /** Somebody was named, or lines went to somebody else, since the report was written. */
+  reportOutdated: boolean
   lines: MeetingLine[]
+}
+
+/** Somebody on the other side of a meeting. */
+export interface MeetingPerson {
+  /** Their number, which stays when others come or go. "Speaker 1" has 0. */
+  speaker: number
+  name: string | null
+  /** False while the name is a guess, which the page shows with a question mark. */
+  confirmed: boolean
+  /** Up to two sentences in which nobody else speaks, as places in the recording in ms. */
+  clips: { from: number; to: number }[]
 }
 
 /** What deleting a meeting does to its text file. */
@@ -655,8 +683,12 @@ export interface MeetingLine {
   /** The places of its first and its last segment in the stored transcript, which never change. Null in old meetings. */
   seg: number | null
   lastSeg: number | null
-  /** "You", "Them", "Speaker 2" or empty. */
+  /** "You", "Them", "Speaker 2", empty, or somebody's name. */
   label: string
+  /** The label is a name, so it is shown as it is and not translated. */
+  isName: boolean
+  /** Whose line it is in `MeetingView.people`. Null for the user, and as long as the label is "Them". */
+  speaker: number | null
   text: string
   at: number
   /** Where it begins in the recording, in ms. Null when nobody knows. */

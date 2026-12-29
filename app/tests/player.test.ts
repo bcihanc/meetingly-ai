@@ -5,7 +5,7 @@ import { clock, lineOf, playable, playedLine, recordingAddress } from "../src/li
 
 /** Lines that begin at these places in the recording, in ms. */
 const beginning = (...from: (number | null)[]): MeetingLine[] =>
-  from.map((from, n) => ({ n, seg: n, lastSeg: n, label: "Them", text: `t${n}`, at: 0, from }))
+  from.map((from, n) => ({ n, seg: n, lastSeg: n, label: "Them", isName: false, speaker: null, text: `t${n}`, at: 0, from }))
 
 describe("playedLine", () => {
   it("is the last line that has begun", () => {
@@ -67,7 +67,7 @@ describe("clock", () => {
 
 const meeting = (more: Partial<MeetingView> = {}): MeetingView => ({
   id: "m", title: "Weekly", startTime: 0, duration: 0, status: "completed", hasReport: false, localOnly: false, kind: null,
-  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, lines: [], ...more
+  summary: null, feedback: null, reportError: null, unfinished: false, recording: null, people: [], findingPeople: false, namesOpen: false, reportOutdated: false, lines: [], ...more
 })
 const both = { sound: true, video: true, bytes: 1_200_000_000 }
 const choices = (more: Partial<MeetingView>, answers = false) => deletions(meeting(more), answers, null).map(({ what, label }) => [what, label])

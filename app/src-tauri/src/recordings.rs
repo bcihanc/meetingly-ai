@@ -41,6 +41,9 @@ const UNPACKED: &str = "sound.wav.tmp";
 const VIDEO: &str = "meeting.mp4";
 /// The archive does not have this session on the disk yet.
 const NOT_STORED: &str = "session.open";
+/// The people of this meeting are told apart once their model has come. No stage waits for that, so the sound of an old
+/// meeting stays when the user keeps no more recordings from now on.
+const PEOPLE_LATER: &str = "people-later.open";
 /// A folder that is being deleted has its name and this.
 const GOING: &str = ".going";
 /// So the name of every meeting's folder begins. Anything else in there is the user's.
@@ -115,6 +118,7 @@ enum Job {
     /// The archive has it on the disk.
     Stored(String),
     Ended(String, Stage),
+    PeopleLater(String),
     Delete(String, What, oneshot::Sender<Result<(), String>>),
     /// The answer is whether one stays, because its meeting is going on.
     DeleteAll(oneshot::Sender<Result<bool, String>>),
@@ -287,6 +291,21 @@ impl Recordings {
         if self.folder(id).is_ok() {
             let _ = self.jobs.send(Job::Ended(id.into(), stage));
         }
+    }
+
+    /// The people of this meeting cannot be told apart now. When recordings are kept, `for_later` has it from now on.
+    /// Otherwise that stage has ended: a sound that the user does not want waits for nothing.
+    pub fn people_later(&self, id: &str) {
+        if self.folder(id).is_ok() {
+            let _ = self.jobs.send(Job::PeopleLater(id.into()));
+        }
+    }
+
+    /// The meetings, also of this run, whose people are still to be told apart.
+    pub fn for_later(&self) -> Vec<String> {
+        let mut ids = folders(&self.dir);
+        ids.retain(|id| self.folder(id).is_ok_and(|folder| folder.join(PEOPLE_LATER).exists()));
+        ids
     }
 
     /// Asked for at once. The answer comes when it is done, with an error in words for the user. The meeting that is going
@@ -570,6 +589,11 @@ impl Writer {
                         crate::warn!("recordings", "a sound that nobody needs any more could not be deleted: {e}");
                     }
                 }
+                Job::PeopleLater(id) => {
+                    if let Err(e) = self.people_later(&id) {
+                        crate::warn!("recordings", "the people of a meeting stay untold: {e}");
+                    }
+                }
                 Job::Delete(id, _, done) if self.is_open(&id) => {
                     let _ = done.send(Err(t("This meeting is still going on. Its recording can be deleted when it is over.")));
                 }
@@ -669,8 +693,23 @@ impl Writer {
         }
     }
 
+    fn people_later(&self, id: &str) -> std::io::Result<()> {
+        let folder = self.dir.join(id);
+        let (open, later) = (folder.join(Stage::People.mark()), folder.join(PEOPLE_LATER));
+        if later.exists() {
+            return Ok(()); // put off before, when it was kept
+        }
+        if !self.settings.get().keep_recordings {
+            return self.ended(id, Stage::People);
+        }
+        fs::rename(open, later).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    }
+
     fn ended(&self, id: &str, stage: Stage) -> std::io::Result<()> {
         let folder = self.dir.join(id);
+        if stage == Stage::People {
+            remove(&folder.join(PEOPLE_LATER))?;
+        }
         let is_open = |stage: Stage| folder.join(stage.mark()).exists();
         if !is_open(stage) {
             return Ok(());
@@ -1174,6 +1213,38 @@ mod tests {
         assert_eq!(d.recordings.waiting_for(Stage::People), [""; 0]);
         d.begin().await;
         assert!(d.has_sound(&id));
+    }
+
+    #[tokio::test]
+    async fn people_can_be_told_apart_later_and_only_a_sound_that_is_kept_waits_for_it() {
+        for keeps in [true, false] {
+            let dir = test_dir("recordings-people-later");
+            let d = run(&dir);
+            d.set(json!({ "keepRecordings": keeps }));
+            let id = d.meeting().await;
+            d.recordings.people_later(&id);
+            d.recordings.written().await;
+            assert_eq!((d.has_sound(&id), d.recordings.for_later()), (keeps, if keeps { vec![id.clone()] } else { vec![] }));
+            if !keeps {
+                assert_eq!(d.folders(), [""; 0]);
+                continue;
+            }
+            // From now on the user keeps none. This one was kept already, whenever the model comes.
+            d.set(json!({ "keepRecordings": false }));
+            let d = run(&after_a_kill(&dir));
+            d.begin().await;
+            assert_eq!((d.recordings.waiting_for(Stage::People), d.recordings.for_later()), (vec![], vec![id.clone()]));
+            d.recordings.people_later(&id);
+            d.recordings.written().await;
+            assert_eq!(d.recordings.for_later(), [&id[..]]);
+            d.recordings.ended(&id, Stage::People);
+            d.recordings.written().await;
+            assert!(d.has_sound(&id) && d.recordings.for_later().is_empty());
+            assert_eq!(names(&d.recordings.dir.join(&id)).len(), 1, "no mark is left");
+            d.recordings.people_later("meeting_2_gone");
+            d.recordings.written().await;
+            assert_eq!(d.folders(), [id]);
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 import { getLocale, t } from "@shared/i18n"
-import type { ChatMessage, MeetingItem, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, SettingsView } from "@shared/types"
+import type { ChatMessage, MeetingItem, MeetingLine, MeetingSummary, MeetingView, PracticeFeedback, PracticeState, SettingsView } from "@shared/types"
 import { formatDuration } from "./format"
 
 /** Whether a divider goes above this message: it is the first on screen of a later recording session. */
@@ -14,6 +14,11 @@ export function speakerText(label: string): string {
   if (numbered) return t("Speaker {n}", { n: numbered[1] })
   if (label === "Unknown") return t("Unknown")
   return label && t(label)
+}
+
+/** Who says a line of a stored meeting, as it is shown. */
+export function lineSpeaker({ label, isName }: Pick<MeetingLine, "label" | "isName">): string {
+  return isName ? label : speakerText(label)
 }
 
 /** "Today", "Yesterday", then "Fri, Dec 25", with the year when it is not this one. */
@@ -88,7 +93,7 @@ function feedbackSections({ worked, improve, answers }: PracticeFeedback): strin
 }
 
 export function transcriptText(view: MeetingView): string {
-  return view.lines.map((line) => (line.label ? `${speakerText(line.label)}: ${line.text}` : line.text)).join("\n")
+  return view.lines.map((line) => (line.label ? `${lineSpeaker(line)}: ${line.text}` : line.text)).join("\n")
 }
 
 /** The file kinds that documents are read from, as the file input takes them. */
