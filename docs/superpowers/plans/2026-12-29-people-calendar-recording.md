@@ -1,7 +1,7 @@
 ---
 title: People, calendar and recordings, implementation plan
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # People, calendar and recordings: Implementation Plan
@@ -371,6 +371,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - macOS can ask about Documents again after a new build. Until the user answers, no text file is written there, and a deletion waits. After a "no", a line about it stands in the toolbar from every start on as long as a text file is waiting.
 - Every change of a meeting writes the whole archive. With a made-up one of 1000 hours (142 MB) Finish takes 0.6 s and a name 0.2 s, and 1.3 GB are written for each meeting.
 - The report gives a meeting its title after its text file is written, so the heading of the file has the title from Finish until somebody gets a name.
+- When macOS holds the text file until the report is there, the file is named after the report and not after the first words.
 - An edit of the text file that is undone while the question about deleting is open lets the file go without a word.
 - Rare errors of the disk reach the user in English, as the system words them (`disk::why`).
 

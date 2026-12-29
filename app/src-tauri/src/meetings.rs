@@ -104,7 +104,7 @@ impl TextFile {
             Some(Renaming::To { path, .. }) => Some(path.as_str()),
             _ => None,
         };
-        [self.path.as_str()].into_iter().chain(next)
+        [self.path.as_str()].into_iter().chain(next).filter(|place| !place.is_empty())
     }
 }
 
@@ -116,7 +116,7 @@ pub enum Renaming {
     /// The file is to have the title that the meeting has now in its name, and to be in the folder where such a meeting's belongs.
     Wanted,
     /// The file can be here already, with its old content or with that of this print. When the place is the old one, only the
-    /// content is another.
+    /// content is another. An empty place is as `Wanted`, and the file can have that content already where it is.
     To { path: String, print: String },
 }
 

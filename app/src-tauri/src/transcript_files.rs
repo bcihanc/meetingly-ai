@@ -216,9 +216,11 @@ impl<'a> Next<'a> {
 /// `write_again` gives it the right name and folder, or the next start when this run does not get there.
 pub fn rename_after_title(m: &mut Meeting) {
     let Some(file) = &mut m.text_file else { return };
-    let only_words = matches!(&file.renaming, Some(Renaming::To { path, .. }) if *path == file.path);
-    if file.renaming.is_none() || only_words {
-        file.renaming = Some(Renaming::Wanted);
+    match &mut file.renaming {
+        None => file.renaming = Some(Renaming::Wanted),
+        // Only its words were to change, and they can be in it already.
+        Some(Renaming::To { path, .. }) if *path == file.path => path.clear(),
+        _ => {}
     }
 }
 
@@ -486,11 +488,13 @@ impl TranscriptAutosave {
                 return;
             }
             meetings.update(&m.id, true, |now| {
-                // The user can have chosen another event meanwhile.
-                let is_wanted = now.title != m.title && now.text_file.as_ref().is_some_and(|file| file.renaming.is_some());
-                now.text_file = Some(TextFile { renaming: file.renaming.or(is_wanted.then_some(Renaming::Wanted)), ..file });
-                // Or named somebody. `write_again` was told of that, and the mark is for the next start.
-                if transcript_text(now) != transcript_text(m) {
+                now.text_file = Some(file);
+                // The user can have chosen another event meanwhile, or named somebody. `write_again` was told of that, and the
+                // marks are for the next start. A report that has come gives the meeting a title too, and no file its name.
+                if now.title != m.title && now.event != m.event {
+                    rename_after_title(now);
+                }
+                if transcript_text(&Meeting { title: m.title.clone(), ..now.clone() }) != transcript_text(m) {
                     text_changes(now);
                 }
             });
@@ -868,7 +872,7 @@ impl TranscriptAutosave {
         let mut possible = vec![(&now.path, &now.print)];
         if let Some(Renaming::To { path, print }) = &now.renaming {
             // It moves before it gets its new words.
-            possible.splice(0..0, [(path, print), (path, &now.print)]);
+            possible.splice(0..0, [(path, print), (path, &now.print), (&now.path, print)]);
         }
         let mut found: Vec<(PathBuf, String)> = vec![];
         for (path, print) in possible {
@@ -950,6 +954,7 @@ impl TranscriptAutosave {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meetings::MeetingEvent;
     use crate::session::format_transcript;
     use std::sync::atomic::AtomicUsize;
 
@@ -1084,7 +1089,7 @@ mod tests {
     /// The meeting was for something else, as `WhichEvent::choose` has it. Where its file is still.
     fn call(meetings: &MeetingStore, title: &str) -> PathBuf {
         let change = |m: &mut Meeting| {
-            m.title = title.into();
+            crate::meeting_event::put(m, Some(MeetingEvent { title: title.into(), ..Default::default() }));
             rename_after_title(m);
         };
         meetings.update("m", true, change).unwrap().text_file.unwrap().path.into()
@@ -1421,13 +1426,96 @@ mod tests {
 
     /// Lets this happen in the moment in which the archive has both places of the file, and the file has not moved yet.
     fn meanwhile(meetings: &Arc<MeetingStore>, happens: impl Fn(&TextFile) + Send + Sync + 'static) {
-        let (now, once) = (Arc::downgrade(meetings), std::sync::Once::new());
+        let (now, has_happened) = (Arc::downgrade(meetings), AtomicBool::new(false));
         meetings.on_changed(move |_| {
             let file = now.upgrade().and_then(|meetings| known(&meetings, "m"));
             if let Some(file) = file.filter(|file| matches!(file.renaming, Some(Renaming::To { .. }))) {
-                once.call_once(|| happens(&file));
+                // It can change the archive itself.
+                if !has_happened.swap(true, Ordering::SeqCst) {
+                    happens(&file);
+                }
             }
         });
+    }
+
+    /// Finishes a session of a minute, and lets this happen in the archive while its text file is being written.
+    fn finishes_while(name: &str, happens: impl Fn(&MeetingStore) + Send + Sync + 'static) -> (PathBuf, Arc<TranscriptAutosave>, impl FnOnce()) {
+        let (root, autosave, meeting, _) = minutes(name, 1);
+        say(&meeting, "And it starts in May.");
+        let meetings = Arc::new(MeetingStore::new(root.join("meetings.json")));
+        autosave.follow(&meetings);
+        let now = Arc::downgrade(&meetings);
+        meanwhile(&meetings, move |_| happens(&now.upgrade().unwrap()));
+        let files = autosave.clone();
+        let work = move || {
+            let m = meeting.lock().unwrap().clone();
+            meetings.save(files.before_storing(m.clone()), false);
+            files.finish(&m);
+        };
+        (root, autosave, work)
+    }
+
+    #[test]
+    fn a_kill_after_another_event_was_chosen_during_a_write_leaves_a_file_with_its_title() {
+        let times = killed_at_every_step(2, false, || {
+            let (root, autosave, work) = finishes_while("chosen-meanwhile", |meetings| drop(call(meetings, "Bütçe")));
+            let work = move || {
+                work();
+                autosave.write_again("m");
+            };
+            (root, Box::new(work))
+        });
+        assert!(times > 4 * 2, "with the event");
+    }
+
+    #[test]
+    fn an_event_that_is_chosen_after_a_kill_finds_the_file_also_with_its_new_words() {
+        for changes in 0.. {
+            let (root, autosave, meetings, _) = stored("chosen-after", None);
+            let was_killed = disk::is_killed_after(changes, || {
+                name(&meetings, "Zeynep");
+                autosave.write_again("m");
+            });
+            // The next start, in which macOS asks about Documents, and the user is faster with the event.
+            let (autosave, meetings) = next_start(&root, false);
+            call(&meetings, "Bütçe");
+            autosave.resume();
+            let m = meetings.get("m").unwrap();
+            assert_eq!(whole(&root.join("documents")), ["Bütçe.txt"], "killed after {changes} changes");
+            assert_eq!((texts(&root.join("documents")), m.text_file.as_ref().unwrap().renaming.clone()), (vec![transcript_text(&m)], None));
+            let _ = std::fs::remove_dir_all(root);
+            if !was_killed {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_that_is_chosen_right_before_the_archive_hears_of_a_write_is_not_forgotten() {
+        let (root, autosave, meetings, _) = stored("chosen-before", None);
+        name(&meetings, "Zeynep");
+        // The thread of the text files has read the meeting, and then the user chooses. The app ends before the write.
+        let read = meetings.get("m").unwrap();
+        call(&meetings, "Bütçe");
+        autosave.tell(&read, read.text_file.clone());
+        let (autosave, meetings) = next_start(&root, false);
+        autosave.resume();
+        assert_eq!(whole(&root.join("documents")), ["Bütçe.txt"]);
+        assert_eq!(texts(&root.join("documents")), [transcript_text(&meetings.get("m").unwrap())]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_report_that_comes_during_a_write_gives_no_file_its_title() {
+        let (root, _, work) = finishes_while("report-meanwhile", |meetings| {
+            meetings.update("m", true, |m| m.title = "What the report calls it".into());
+        });
+        work();
+        let (autosave, meetings) = next_start(&root, false);
+        assert_eq!(meetings.get("m").unwrap().text_file.unwrap().renaming, None, "there is nothing left to do");
+        autosave.resume();
+        assert_eq!((whole(&root.join("documents")), meetings.get("m").unwrap().title.as_str()), (vec!["Weekly sync.txt".to_string()], "What the report calls it"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
