@@ -724,11 +724,15 @@ struct Mixer {
     echo: Option<EchoRemover>,
     /// The side that will get silence when this goes on.
     lack: Option<Lack>,
+    /// For the log: by how many frames the microphone was behind the other side, least and most, and how many of silence
+    /// each side got.
+    behind: Option<(i64, i64)>,
+    silence: [usize; 2],
 }
 
 impl Mixer {
     fn new(tracks: [Option<Track>; 2]) -> Mixer {
-        Mixer { tracks, waiting: Default::default(), fed: Instant::now(), echo: None, lack: None }
+        Mixer { tracks, waiting: Default::default(), fed: Instant::now(), echo: None, lack: None, behind: None, silence: [0; 2] }
     }
 
     fn collect(&mut self) {
@@ -741,6 +745,9 @@ impl Mixer {
             track.resampler.process(&raw, waiting);
         }
         if self.echo.is_some() {
+            let behind = self.waiting[0].len() as i64 - self.waiting[1].len() as i64;
+            let (least, most) = self.behind.unwrap_or((behind, behind));
+            self.behind = Some((least.min(behind), most.max(behind)));
             self.keep_in_step(before);
         }
         // Time goes on when no device delivers anything: the sentence before ends then, and the next one comes later.
@@ -753,6 +760,7 @@ impl Mixer {
             let passed = (still.as_secs_f64() * RATE as f64) as usize;
             let mic = &mut self.waiting[Side::Microphone as usize];
             mic.resize(mic.len() + passed, 0.0);
+            self.silence[Side::Microphone as usize] += passed;
         }
     }
 
@@ -764,6 +772,9 @@ impl Mixer {
     /// Sound that is only late looks the same at first, and would get silence again and again. So it has to be missing
     /// for a second on end, and the least that was missing counts. Two clocks that drift apart need some silence too, every
     /// few minutes. That waits for a moment in which the side is quiet, while it is at most 100 ms from its place.
+    ///
+    /// When both sides bring large pieces by turns, of about 80 ms or more, no look finds sound of both, and nothing is
+    /// corrected.
     fn keep_in_step(&mut self, before: [usize; 2]) {
         let [mic, sys] = [0, 1].map(|side| self.waiting[side].len());
         if mic == before[0] || sys == before[1] {
@@ -781,9 +792,19 @@ impl Mixer {
         let quiet = || waiting[new..].iter().all(|sample| sample.abs() < QUIET);
         if lack.brought >= OUT_OF_PLACE_FRAMES && (lack.frames > APART_FRAMES || quiet()) {
             waiting.splice(new..new, std::iter::repeat_n(0.0, lack.frames));
+            self.silence[side as usize] += lack.frames;
         } else if lack.brought < 2 * OUT_OF_PLACE_FRAMES {
             self.lack = Some(lack);
         } // or it starts again, because meanwhile the side can lack more
+    }
+
+    /// How the sides stood since this was asked last. None when nothing holds them in step.
+    fn how_in_step(&mut self) -> Option<String> {
+        let (behind, silence) = (self.behind.take(), std::mem::take(&mut self.silence));
+        let (least, most) = behind?;
+        let ms = |frames: i64| (frames as f64 * 1000.0 / RATE as f64).round() as i64;
+        let [mic, sys] = silence.map(|frames| ms(frames as i64));
+        Some(format!("microphone {} to {} ms behind system, silence put in: microphone {mic} ms, system {sys} ms", ms(least), ms(most)))
     }
 
     /// Before all that waits goes out. What the remover still holds of the microphone comes out behind it.
@@ -823,13 +844,14 @@ impl Mixer {
         if self.waiting.iter().all(Vec::is_empty) {
             return None;
         }
-        let take = |q: &mut Vec<f32>| -> Vec<f32> {
+        let mut take = |side: Side| -> Vec<f32> {
+            let q = &mut self.waiting[side as usize];
             let mut part: Vec<f32> = q.drain(..q.len().min(CHUNK_FRAMES)).collect();
+            self.silence[side as usize] += CHUNK_FRAMES - part.len();
             part.resize(CHUNK_FRAMES, 0.0);
             part
         };
-        let [mic, sys] = &mut self.waiting;
-        let (mut mic, sys) = (take(mic), take(sys));
+        let (mut mic, sys) = (take(Side::Microphone), take(Side::System));
         if let Some(echo) = &mut self.echo {
             echo.clean(&mut mic, &sys);
         }
@@ -1061,6 +1083,10 @@ fn mix(mut mixer: Mixer, stop: &AtomicBool, hand_on: &mpsc::Receiver<oneshot::Se
             last_report = Instant::now();
             crate::debug!("audio", "peak levels: microphone {:.3}, system {:.3}", peak.0, peak.1);
             peak = (0.0, 0.0);
+            // Always written, unlike the levels: how evenly devices deliver shows only on the user's computer.
+            if let Some(how) = mixer.how_in_step() {
+                crate::info!("audio", "{how}");
+            }
         }
     }
     hand_on_rest(&mut mixer);
@@ -2257,6 +2283,43 @@ pub(crate) mod tests {
                 assert!(*hour.behind.start() > -400 && *hour.behind.end() < 3600, "{clock:?}: {:?} samples behind", hour.behind);
             }
         }
+    }
+
+    #[test]
+    fn the_log_says_how_the_sides_stood_and_where_silence_went_in() {
+        let mut m = Mixer::new([Some(track()), Some(track())]);
+        // So many looks of 40 ms, at which these sides bring their sound.
+        let go_on = |m: &mut Mixer, looks: usize, sides: &[Side]| {
+            for _ in 0..looks {
+                for side in sides {
+                    m.tracks[*side as usize].as_ref().unwrap().inbox.lock().unwrap().samples.extend([0.1; 640]);
+                }
+                m.collect();
+                while m.next_chunk().is_some() {}
+            }
+        };
+        let both = [Side::Microphone, Side::System];
+        go_on(&mut m, 5, &both);
+        assert_eq!(m.how_in_step(), None, "nothing is held in step without a remover");
+
+        m.echo = Some(EchoRemover::that_gave_up());
+        m.waiting[0].extend([0.1; APART_FRAMES]);
+        go_on(&mut m, 50, &both);
+        assert_eq!(m.how_in_step().unwrap(), "microphone 100 to 100 ms behind system, silence put in: microphone 0 ms, system 0 ms");
+        // System audio loses 280 ms. The silence for it is put in once, and not told again the next time.
+        go_on(&mut m, 7, &[Side::Microphone]);
+        go_on(&mut m, 50, &both);
+        assert_eq!(m.how_in_step().unwrap(), "microphone 100 to 380 ms behind system, silence put in: microphone 0 ms, system 280 ms");
+        go_on(&mut m, 50, &both);
+        assert_eq!(m.how_in_step().unwrap(), "microphone 100 to 100 ms behind system, silence put in: microphone 0 ms, system 0 ms");
+        // The microphone loses 1.2 s. Most of that is filled because the other side waits 400 ms and no longer.
+        go_on(&mut m, 30, &[Side::System]);
+        go_on(&mut m, 60, &both);
+        assert_eq!(m.how_in_step().unwrap(), "microphone -440 to 100 ms behind system, silence put in: microphone 1200 ms, system 0 ms");
+        // Neither side brings anything for 2 s, and time goes on without them.
+        m.fed = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        go_on(&mut m, 1, &[]);
+        assert!(m.silence[0] >= 2 * RATE && m.silence[1] > RATE, "{:?} samples of silence", m.silence);
     }
 
     #[test]
