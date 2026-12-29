@@ -43,6 +43,7 @@ pub mod session;
 pub mod settings;
 pub mod shared;
 pub mod smoke;
+pub mod sound_file;
 pub mod speech_out;
 pub mod suggestions;
 #[cfg(target_os = "macos")]
