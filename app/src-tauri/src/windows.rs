@@ -1,5 +1,8 @@
 //! The toolbar ("main") and the panel attached right under it ("chat") (port of electron/windows/WindowManager.ts).
 //! Works in logical pixels like the Electron code. Events: "state" (WindowsState).
+//!
+//! The question (asks.rs) has a window of its own, "ask". It is there only while there is one, and no part of what the
+//! user shows, hides and brings back.
 
 use crate::events::Events;
 use serde_json::{json, Value};
@@ -7,10 +10,13 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 const KINDS: [&str; 2] = ["main", "chat"];
+const ASK: &str = "ask";
 pub const SUGGESTIONS_WIDTH: f64 = 200.0;
 const PANEL_OVERLAP: f64 = 4.0;
 const MAIN_TOP_MARGIN: f64 = 40.0;
 const MOVE_STEP: f64 = 48.0;
+/// Between the question and the edges of its screen.
+const ASK_MARGIN: f64 = 8.0;
 
 struct Spec {
     width: f64,
@@ -26,6 +32,9 @@ struct Spec {
 fn spec(kind: &str) -> Spec {
     if kind == "main" {
         Spec { width: 360.0, height: 44.0, min_w: 200.0, min_h: 32.0, max_w: 900.0, max_h: 120.0, resizable: false, focusable: true }
+    } else if kind == ASK {
+        // As high as its text, see `fit`. It never gets the keyboard, which belongs to the call.
+        Spec { width: 380.0, height: 120.0, min_w: 380.0, min_h: 60.0, max_w: 380.0, max_h: 320.0, resizable: false, focusable: false }
     } else {
         Spec { width: 528.0, height: 380.0, min_w: 380.0, min_h: 220.0, max_w: 900.0, max_h: 800.0, resizable: true, focusable: true }
     }
@@ -42,6 +51,17 @@ pub fn is_app_url(url: &tauri::Url) -> bool {
 
 fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     v.max(lo).min(hi.max(lo))
+}
+
+/// The work area of a display, in logical pixels.
+fn area_of(m: &tauri::Monitor) -> Rect {
+    let (scale, a) = (m.scale_factor(), m.work_area());
+    (a.position.x as f64 / scale, a.position.y as f64 / scale, a.size.width as f64 / scale, a.size.height as f64 / scale)
+}
+
+/// Where the question goes: under the menu bar, at the right.
+fn ask_place(area: Rect, width: f64) -> (f64, f64) {
+    ((area.0 + area.2 - width - ASK_MARGIN).round(), area.1 + ASK_MARGIN)
 }
 
 /// The toolbar's place: where the user had it, and where `fit` has put it since.
@@ -72,6 +92,8 @@ struct State {
     panel_tab: String,
     panel_extra: f64,
     drag_origin: Option<(f64, f64)>,
+    /// The screen of the question. It stays there when the pointer goes elsewhere.
+    ask_area: Rect,
     place: Option<Place>,
     quitting: bool,
     /// Windows whose page hasn't loaded yet, and whether a reveal waits for it (Electron's ready-to-show).
@@ -98,7 +120,7 @@ impl WindowManager {
     }
 
     pub fn kind_of(label: &str) -> Option<&'static str> {
-        KINDS.iter().copied().find(|k| *k == label)
+        KINDS.into_iter().chain([ASK]).find(|k| *k == label)
     }
 
     pub fn is_visible(&self, kind: &str) -> bool {
@@ -119,7 +141,7 @@ impl WindowManager {
 
     pub fn set_stealth(&self, enabled: bool) {
         self.state.lock().unwrap().stealth = enabled;
-        for k in KINDS {
+        for k in KINDS.into_iter().chain([ASK]) {
             if let Some(w) = self.get(k) {
                 let _ = w.set_content_protected(enabled);
                 #[cfg(target_os = "macos")]
@@ -138,13 +160,47 @@ impl WindowManager {
     /// The work area (logical) of the display the toolbar is on, else the primary display.
     fn work_area(&self) -> Rect {
         let monitor = self.get("main").and_then(|w| w.current_monitor().ok().flatten()).or_else(|| self.app.primary_monitor().ok().flatten());
-        match monitor {
-            Some(m) => {
-                let scale = m.scale_factor();
-                let a = m.work_area();
-                (a.position.x as f64 / scale, a.position.y as f64 / scale, a.size.width as f64 / scale, a.size.height as f64 / scale)
+        monitor.map_or((0.0, 0.0, 1920.0, 1080.0), |m| area_of(&m))
+    }
+
+    /// The work area (logical) of the display with the pointer: that is where the user is.
+    fn pointer_area(&self) -> Rect {
+        let find = || {
+            // The pointer comes in the pixels of the primary display, and each display in its own.
+            let at: LogicalPosition<f64> = self.app.cursor_position().ok()?.to_logical(self.app.primary_monitor().ok()??.scale_factor());
+            self.app.available_monitors().ok()?.into_iter().find_map(|m| {
+                let (p, s) = (m.position().to_logical::<f64>(m.scale_factor()), m.size().to_logical::<f64>(m.scale_factor()));
+                let is_here = (p.x..p.x + s.width).contains(&at.x) && (p.y..p.y + s.height).contains(&at.y);
+                is_here.then(|| area_of(&m))
+            })
+        };
+        find().unwrap_or_else(|| self.work_area())
+    }
+
+    /// Shows the question, or takes it away. Its window is made for the first one, so that a computer on which nobody is
+    /// asked has no page for it, and goes with `close_ask`.
+    pub fn show_ask(&self, shown: bool) {
+        if !shown {
+            // It may still wait for its page.
+            self.state.lock().unwrap().loading.entry(ASK.into()).and_modify(|waiting| *waiting = false);
+            if let Some(w) = self.get(ASK) {
+                let _ = w.hide();
             }
-            None => (0.0, 0.0, 1920.0, 1080.0),
+            return;
+        }
+        let area = self.pointer_area();
+        self.state.lock().unwrap().ask_area = area;
+        if self.get(ASK).is_none() {
+            if let Err(e) = self.create(ASK, ask_place(area, spec(ASK).width)) {
+                return crate::error!("windows", "creating the question failed: {e}");
+            }
+        }
+        self.reveal(ASK);
+    }
+
+    pub fn close_ask(&self) {
+        if let Some(w) = self.get(ASK) {
+            let _ = w.destroy();
         }
     }
 
@@ -347,6 +403,10 @@ impl WindowManager {
         }
         let area = self.work_area();
         let _ = w.set_size(LogicalSize::new(nw, nh));
+        if kind == ASK {
+            // macOS keeps the lower edge of a window that gets another height.
+            self.place_ask(&w);
+        }
         if kind == "main" {
             let place = {
                 let mut s = self.state.lock().unwrap();
@@ -357,6 +417,11 @@ impl WindowManager {
             let _ = w.set_position(LogicalPosition::new(place.set.0, place.set.1));
             self.layout_children();
         }
+    }
+
+    fn place_ask(&self, w: &WebviewWindow) {
+        let (x, y) = ask_place(self.state.lock().unwrap().ask_area, spec(ASK).width);
+        let _ = w.set_position(LogicalPosition::new(x, y));
     }
 
     /// Hides every window for a screen capture when they are not protected; returns how to bring them back.
@@ -417,6 +482,8 @@ impl WindowManager {
             .content_protected(stealth)
             .focused(false)
             .focusable(sp.focusable)
+            // A window that never gets the keyboard would else keep every click to itself.
+            .accept_first_mouse(!sp.focusable)
             .visible(false)
             .initialization_script(init)
             // Electron's backgroundThrottling: false. The overlay never becomes the key window, and macOS' web view
@@ -478,6 +545,11 @@ impl WindowManager {
             }
         }
         let Some(w) = self.get(kind) else { return };
+        if kind == ASK {
+            self.place_ask(&w);
+            let _ = w.show();
+            return;
+        }
         if kind != "main" {
             let (x, y) = self.position_for(kind);
             let _ = w.set_position(LogicalPosition::new(x, y));
@@ -587,6 +659,20 @@ mod tests {
         let mut bar = Bar((-300.0, 40.0, 283.0, 44.0), None, (-1920.0, 0.0, 1920.0, 1080.0));
         assert_eq!(bar.fits(424.0, 44.0).0, -424.0);
         assert_eq!(bar.fits(283.0, 44.0).0, -300.0);
+    }
+
+    #[test]
+    fn the_question_is_under_the_menu_bar_at_the_right_of_its_screen() {
+        assert_eq!(ask_place(SCREEN, 340.0), (1440.0 - 340.0 - 8.0, 25.0 + 8.0));
+        // A screen left of the first one, a little lower.
+        assert_eq!(ask_place((-1920.0, 120.0, 1920.0, 1055.0), 340.0), (-348.0, 128.0));
+    }
+
+    #[test]
+    fn only_the_question_never_takes_the_keyboard() {
+        assert_eq!(["main", "chat", ASK].map(|kind| spec(kind).focusable), [true, true, false]);
+        // It loads and sizes its page like the others, and the shortcut that hides and shows them leaves it alone.
+        assert_eq!((WindowManager::kind_of("ask"), KINDS.contains(&ASK)), (Some(ASK), false));
     }
 
     #[test]

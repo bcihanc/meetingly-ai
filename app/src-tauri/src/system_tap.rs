@@ -58,7 +58,7 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// # Safety
 /// `T` is the type that this property has. `about`, which says what the question is about where the object alone does not,
 /// is the address and the size of what the property asks for there.
-unsafe fn property<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, about: Option<(*const c_void, usize)>, empty: T) -> Option<T> {
+pub(crate) unsafe fn property<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, about: Option<(*const c_void, usize)>, empty: T) -> Option<T> {
     // The format of a device is that of what it hands out, and here that is its input.
     let scope = if selector == kAudioDevicePropertyStreamFormat { kAudioObjectPropertyScopeInput } else { kAudioObjectPropertyScopeGlobal };
     let address = AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain };

@@ -340,7 +340,7 @@ pub(crate) mod tests {
         }
     }
 
-    const NOW: f64 = 1_798_538_400_000.0;
+    pub const NOW: f64 = 1_798_538_400_000.0;
     const MINUTE: f64 = 60_000.0;
 
     /// An event from `begins` minutes after now for half an hour, with one guest.

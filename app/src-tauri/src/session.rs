@@ -205,6 +205,15 @@ enum Opened {
     Superseded,
 }
 
+/// The session that has begun and is not over yet, for the questions on the screen (asks.rs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoingOn {
+    pub number: u64,
+    pub practice: bool,
+    /// Finish waits for the last sentence. Until that is stored no other session can begin.
+    pub ending: bool,
+}
+
 /// How a start went, when the engine did not fail.
 enum Begun {
     Running,
@@ -376,6 +385,12 @@ impl RecordingSession {
     pub fn newest_is_over(&self) -> (u64, bool) {
         let st = self.state.lock().unwrap();
         (st.session, st.over())
+    }
+
+    /// None when no session is there.
+    pub fn going_on(&self) -> Option<GoingOn> {
+        let st = self.state.lock().unwrap();
+        (st.status != "idle").then_some(GoingOn { number: st.session, practice: st.practice, ending: st.ending })
     }
 
     /// Whether the current session, or the last one until the next start, is a practice.
@@ -1923,6 +1938,27 @@ pub(crate) mod tests {
             session.cancel();
             assert_eq!((session.status().as_str(), session.transcript().as_str()), ("idle", "You: I led the migration"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_goes_on_until_it_is_stored() {
+        let (session, socket, _m) = setup();
+        let is = |number, practice, ending| Some(GoingOn { number, practice, ending });
+        assert_eq!(session.going_on(), None);
+        session.start().await.unwrap();
+        assert_eq!(session.going_on(), is(1, false, false));
+        session.pause();
+        assert_eq!(session.going_on(), is(1, false, false));
+        let engine = socket.lock().unwrap().clone().unwrap();
+        said(&engine, "The launch is in May.", "them", true);
+        let done = engine.has_last_words();
+        let finish = finish_waits(&session).await;
+        assert_eq!(session.going_on(), is(1, false, true));
+        done.send(()).unwrap();
+        assert!(finish.await.unwrap().is_some());
+        assert_eq!(session.going_on(), None);
+        session.start_practice().await.unwrap();
+        assert_eq!(session.going_on(), is(2, true, false));
     }
 
     #[tokio::test]

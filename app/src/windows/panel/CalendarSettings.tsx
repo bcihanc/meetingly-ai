@@ -7,8 +7,8 @@ import { Button } from "@/components/ui/button"
 import { Toggle } from "@/components/ui/fields"
 import { SettingRow } from "./SettingRow"
 
-/** The Mac's calendar: the permission for it, and which of the calendars hold meetings. */
-export function CalendarSettings() {
+/** The Mac's calendar: the permission for it, which of the calendars hold meetings, and whether they are announced. */
+export function CalendarSettings({ reminds, onReminds }: { reminds: boolean; onReminds: (on: boolean) => void }) {
   const [state, setState] = useState<CalendarState | null>(null)
   const [asking, setAsking] = useState(false)
   const [open, setOpen] = useState(false)
@@ -103,7 +103,12 @@ export function CalendarSettings() {
         </div>
       )}
       {state?.access === "connected" && (
-        <p className="pb-1.5 text-[10.5px] leading-snug text-white/40">{t("If events of a work account such as Microsoft 365 are missing, check whether the Calendar app shows them.")}</p>
+        <>
+          <p className="pb-1.5 text-[10.5px] leading-snug text-white/40">{t("If events of a work account such as Microsoft 365 are missing, check whether the Calendar app shows them.")}</p>
+          <SettingRow label={t("Remind me of meetings")} hint={t("A minute before an event with a video link, Meetingly asks whether to join and record.")}>
+            <Toggle checked={reminds} onChange={onReminds} label={t("Remind me of meetings")} />
+          </SettingRow>
+        </>
       )}
     </div>
   )

@@ -3,6 +3,9 @@
 /** The toolbar and the attached panel (answers, live transcript, meetings, settings). */
 export type WindowKind = "main" | "chat"
 
+/** What index.html shows, by its hash. The question (Ask) is no window that the user opens, hides or brings back. */
+export type PageKind = WindowKind | "ask"
+
 /** Tabs of the attached panel (window kind "chat"). */
 export type PanelTab = "answers" | "transcript" | "meetings" | "settings"
 
@@ -220,6 +223,15 @@ export interface Settings {
   keepRecordings: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */
   calendarsLeftOut: { ids: string[]; title: string; account: string; beside: string[] }[]
+  /**
+   * Look which program uses the microphone, and ask whether to record its call and whether to finish when it has ended.
+   * Off, nobody looks. Rust app only. Not synced.
+   */
+  noticeCalls: boolean
+  /** Ids of CALL_PROGRAMS whose calls the app does not ask about. Rust app only. Not synced. */
+  ignoredPrograms: string[]
+  /** Ask a minute before an event with a video link, once the calendar is connected. Rust app only. Not synced. */
+  remindEvents: boolean
   stealth: boolean
   autoLaunch: boolean
   prompts: Prompt[]
@@ -374,6 +386,9 @@ export const DEFAULT_SETTINGS: Settings = {
   removeEcho: true,
   keepRecordings: true,
   calendarsLeftOut: [],
+  noticeCalls: true,
+  ignoredPrograms: [],
+  remindEvents: true,
   stealth: true,
   autoLaunch: false,
   prompts: [DEFAULT_PROMPT],
@@ -387,6 +402,48 @@ export const DEFAULT_SETTINGS: Settings = {
 
 /** What the app can do only on some computers. The interface shows the controls of those that app:features names. */
 export type Feature = "echo" | "recordings" | "people" | "calendar" | "calls" | "screen"
+
+/** The programs that people have calls with, by the id that the settings and the log have. calls.rs knows their bundle ids. */
+export const CALL_PROGRAMS: Record<string, string> = {
+  zoom: "Zoom",
+  teams: "Teams",
+  facetime: "FaceTime",
+  slack: "Slack",
+  webex: "Webex",
+  discord: "Discord",
+  whatsapp: "WhatsApp",
+  telegram: "Telegram",
+  safari: "Safari",
+  chrome: "Chrome",
+  arc: "Arc",
+  edge: "Edge",
+  brave: "Brave",
+  firefox: "Firefox",
+  opera: "Opera",
+  vivaldi: "Vivaldi"
+}
+
+/**
+ * The one question on the screen (asks.rs): a call has begun, the call that is recorded has ended, or an event with a
+ * video link begins. `program` is an id of CALL_PROGRAMS. `title` is the event's, empty when there is none.
+ */
+export type Ask = { id: number } & ({ kind: "call"; program: string; title: string } | { kind: "over"; program: string } | { kind: "event"; title: string })
+
+/** Which question is answered, so that a late answer is none to the next one. "never" is for the program of a call. */
+export interface AskAnswer {
+  id: number
+  say: "yes" | "no" | "never"
+}
+
+const RECORDING_NOTICES: Partial<Record<LanguageCode, string>> = {
+  en: "I am recording this meeting to take notes. Please say so if you object.",
+  tr: "Bu toplantıyı not almak için kaydediyorum. İstemiyorsanız lütfen söyleyin."
+}
+
+/** For the chat of the call: the others read it, so it is in the language of the meeting and no text of the interface. */
+export function recordingNotice(meetingLanguage: LanguageCode): string {
+  return RECORDING_NOTICES[meetingLanguage] ?? RECORDING_NOTICES.en!
+}
 
 /** "refused" also when the app may only add events, "restricted" when the administrator of the Mac decides. */
 export type CalendarAccess = "not-asked" | "connected" | "refused" | "restricted" | "absent"

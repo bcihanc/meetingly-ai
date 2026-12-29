@@ -14,7 +14,7 @@ pub enum Cause {
     TextFile,
     /// A file could not be read and was set aside. Until the user has seen it.
     Damaged,
-    /// Why a shortcut did nothing. For a moment only.
+    /// Why a shortcut, or the answer to a question, did nothing. For a moment only.
     Shortcut,
     /// A side of the conversation is not heard.
     Sound,

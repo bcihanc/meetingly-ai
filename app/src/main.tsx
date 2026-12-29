@@ -2,19 +2,21 @@ import React from "react"
 import ReactDOM from "react-dom/client"
 import "@fontsource-variable/inter/opsz.css"
 import "./index.css"
-import type { WindowKind } from "@shared/types"
+import type { PageKind } from "@shared/types"
 import { setLocale } from "@shared/i18n"
 import { useSettings } from "@/lib/hooks"
+import { AskWindow } from "./windows/AskWindow"
 import { MainWindow } from "./windows/MainWindow"
 import { PanelWindow } from "./windows/PanelWindow"
 
-const WINDOWS: Record<WindowKind, React.FC> = {
+const WINDOWS: Record<PageKind, React.FC> = {
   main: MainWindow,
-  chat: PanelWindow
+  chat: PanelWindow,
+  ask: AskWindow
 }
 
-function currentKind(): WindowKind {
-  const kind = window.location.hash.replace(/^#\/?/, "") as WindowKind
+function currentKind(): PageKind {
+  const kind = window.location.hash.replace(/^#\/?/, "") as PageKind
   return kind in WINDOWS ? kind : "main"
 }
 

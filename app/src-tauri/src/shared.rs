@@ -51,6 +51,7 @@ pub struct Shared {
     pub default_prompt: Value,
     pub default_settings: Value,
     pub quick_actions: Vec<QuickAction>,
+    pub call_programs: BTreeMap<String, String>,
     pub cloud_url: String,
     pub cloud_setting_keys: Vec<String>,
     pub invoke_channels: Vec<String>,
