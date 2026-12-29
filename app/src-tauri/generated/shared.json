@@ -314,6 +314,7 @@
     "autoAnswer": "off",
     "answerLength": "auto",
     "answerMemoryMinutes": 15,
+    "userName": "",
     "suggestions": false,
     "keepMeetingsLocal": false,
     "removeEcho": true,

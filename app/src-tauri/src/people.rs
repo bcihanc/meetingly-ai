@@ -373,6 +373,14 @@ pub(crate) mod tests {
         a_voice().iter().enumerate().map(|(i, x)| if i % 2 == 0 { *x } else { -x }).collect()
     }
 
+    /// What was said at each place of the report's key points and tasks, as the page finds it.
+    pub(crate) fn said_at_the_places(m: &Meeting) -> Vec<String> {
+        let evidence = &m.summary.as_ref().unwrap()["evidence"];
+        let proofs = ["keyPoints", "actionItems"].into_iter().flat_map(|list| evidence[list].as_array().unwrap());
+        let places = proofs.flat_map(|proof| proof["places"].as_array().unwrap());
+        places.map(|place| crate::archive::tests::words_at(m, &serde_json::from_value(place.clone()).unwrap())).collect()
+    }
+
     /// Two voices who speak for a second each.
     pub(crate) fn two_people() -> Voices {
         let turn = |voice: usize| Turn { from: voice as f64 * 1000.0, to: voice as f64 * 1000.0 + 1000.0, voice };
@@ -480,7 +488,7 @@ pub(crate) mod tests {
         let id = quick_talk_with_an_answer(&w).await;
         let m = w.reported(&id).await;
         assert_eq!(text(&m), "Speaker 1: I send the offer on Friday.\nYou: Fine with me.\nSpeaker 2: Then we decide in May.");
-        assert!(server.requests()[0].contains("on Friday.\\nYou: Fine with me.\\nSpeaker 2: Then"), "{}", server.requests()[0]);
+        assert!(server.requests()[0].contains("on Friday.\\n[2] You: Fine with me.\\n[3] Speaker 2: Then"), "{}", server.requests()[0]);
         assert!(w.text_file(&id).contains("on Friday.\r\nYou: Fine with me.\r\nSpeaker 2: Then"));
     }
 
@@ -552,6 +560,30 @@ pub(crate) mod tests {
         assert_eq!((text(&m).as_str(), &crate::archive::view(&m)["reportOutdated"]), (TOLD, &json!(true)));
         w.people.name(&id, 1, "Ayşe").unwrap();
         assert!(w.text_file(&id).contains("Ayşe: Then we decide in May."));
+    }
+
+    #[tokio::test]
+    async fn the_places_of_a_report_from_before_the_people_lead_to_the_same_moments_after_them() {
+        let reply = "**TITLE:**\nThe offer\n\n**KEY POINTS:**\n- The offer goes out on Friday [1]\n- Fine [2]\n\n**ACTION ITEMS:**\n- Them: decide in May [1]";
+        let again = "**TITLE:**\nThe offer\n\n**KEY POINTS:**\n- The offer goes out on Friday [1]\n- Fine [3]\n\n**ACTION ITEMS:**\n- Ayşe: decide in May [2]";
+        let server = TestServer::start(vec![Reply::Text(reply), Reply::Text(again)]);
+        let w = world_with(&new_folder(), Duration::from_millis(300));
+        w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+        w.set("ownKey", &server);
+        w.ear.waits();
+        let id = quick_talk(&w).await;
+        w.reported(&id).await;
+        let whole = "I send the offer on Friday. Then we decide in May.";
+        assert_eq!(said_at_the_places(&w.meetings.get(&id).unwrap()), [whole, "Fine with me.", whole]);
+        w.ear.answers_now.add_permits(1);
+        let m = w.found(&id).await;
+        // The sentence is two now, and its place is where it began.
+        assert_eq!(said_at_the_places(&m), ["I send the offer on Friday.", "Fine with me.", "I send the offer on Friday."]);
+        w.people.name(&id, 1, "Ayşe").unwrap();
+        w.reports.make(&id, true).unwrap();
+        let m = w.reported(&id).await;
+        assert_eq!(said_at_the_places(&m), ["I send the offer on Friday.", "Fine with me.", "Then we decide in May."]);
+        assert_eq!(m.summary.unwrap()["owners"], json!(["Ayşe"]));
     }
 
     /// An answer cites the sentence, and then it is cut. The place still leads to its beginning.

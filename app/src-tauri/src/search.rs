@@ -7,7 +7,9 @@
 
 mod endings;
 
-use endings::{is_ending, may_belong, same_word, starts_with_vowel, Word};
+pub use endings::is_ending;
+
+use endings::{may_belong, same_word, starts_with_vowel, Word};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -134,13 +136,17 @@ struct Wanted {
 }
 
 impl Wanted {
+    fn as_word(&self) -> Word<'_> {
+        Word { folded: &self.folded, written: &self.written }
+    }
+
     /// `unfinished`: it may still be being typed.
     fn fit(&self, unfinished: bool, found: Word, turkish: bool) -> Option<Fit> {
         if !turkish {
             let start = beginning(found.written);
             return (start == self.beginning || (unfinished && start.starts_with(&self.beginning))).then_some(Fit::Word);
         }
-        let wanted = Word { folded: &self.folded, written: &self.written };
+        let wanted = self.as_word();
         let good = if same_word(wanted, found) {
             Fit::Word
         } else if unfinished && found.folded.starts_with(wanted.folded) {
@@ -265,6 +271,10 @@ const FILLERS: &str = "
     say says saying tell tells told talked talking mention mentioned speak speaks spoke spoken think thinks thought
     about regarding of in to for from with by and or the a that this he she they her their him them there please summarize";
 
+fn is_filler(word: Word) -> bool {
+    FILLERS.split_whitespace().any(|listed| word.is(listed))
+}
+
 /// What a word of a question is there for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
@@ -278,8 +288,7 @@ pub enum Role {
 /// that goes by the language of the question and not by that of the meeting.
 pub fn roles(query: &str, names: &[&str]) -> (Vec<bool>, Vec<Role>) {
     let mut query = Query::new(query, false);
-    let is_filler = |word: &Wanted| FILLERS.split_whitespace().any(|listed| Word { folded: &word.folded, written: &word.written }.is(listed));
-    let mut roles: Vec<Role> = query.words.iter().map(|word| if is_filler(word) { Role::Filler } else { Role::Topic }).collect();
+    let mut roles: Vec<Role> = query.words.iter().map(|word| if is_filler(word.as_word()) { Role::Filler } else { Role::Topic }).collect();
     let is_named = |name: &&str| {
         let mut found = false;
         each_word(name, |folded, at| {
@@ -294,6 +303,44 @@ pub fn roles(query: &str, names: &[&str]) -> (Vec<bool>, Vec<Role>) {
     };
     let is_named = names.iter().map(is_named).collect();
     (is_named, roles)
+}
+
+/// The words of a text that say something, to be looked for in others. FILLERS and `common` do not, in Turkish with all
+/// forms of these, nor do numbers in digits.
+pub struct Telling {
+    query: Query,
+    counts: Vec<bool>,
+    turkish: bool,
+}
+
+impl Telling {
+    pub fn new(text: &str, common: &str, turkish: bool) -> Telling {
+        let query = Query::new(text, false);
+        let common = Query::new(common, false).words;
+        let is_common = |word: &Wanted| {
+            let word = word.as_word();
+            is_filler(word) || common.iter().any(|listed| if turkish { same_word(listed.as_word(), word) && same_letters(listed.as_word(), word) } else { listed.folded == word.folded })
+        };
+        let counts = query.words.iter().map(|word| !is_common(word) && !word.folded.bytes().all(|c| c.is_ascii_digit())).collect();
+        Telling { query, counts, turkish }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.counts.contains(&true)
+    }
+
+    /// How many of them another text has.
+    pub fn found_in(&mut self, text: &str) -> usize {
+        let mut found = vec![false; self.counts.len()];
+        each_word(text, |folded, at| {
+            for &(i, fit) in self.query.fits(folded, &text[at], self.turkish) {
+                // "on" is not "ön". In longer words another letter is rather a slip.
+                found[i] |= self.counts[i] && (fit != Fit::OtherLetters || folded.len() >= BEGINNING);
+            }
+            true
+        });
+        found.into_iter().filter(|found| *found).count()
+    }
 }
 
 /// A text to rank, and whether it is Turkish.

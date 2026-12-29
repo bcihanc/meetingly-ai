@@ -337,6 +337,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_of_the_running_meeting_gets_into_no_report() {
+        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer\n\n**ACTION ITEMS:**\n- Them: send the offer on Friday [1]")]);
+        let w = world();
+        w.set("ownKey", &server);
+        // Nobody is told apart after the meeting, so nobody has a name any more.
+        w.ear.answers.lock().unwrap().extend([Err("the worker has stopped".into()), Err("no answer".into())]);
+        w.session.start().await.unwrap();
+        w.session.send_audio(&[1; 3 * 64_000]);
+        w.sounds_like(0.0, 1000.0);
+        w.hear_between("I send the offer on Friday.", "them", 0.0, 1000.0);
+        until("the name", || w.recent().contains("Them (Ayşe)")).await;
+        let id = w.session.finish().await.unwrap().id;
+        until("the report", || !w.people.is_finding(&id) && !w.reports.is_running(&id)).await;
+        let m = w.meetings.get(&id).unwrap();
+        let report = m.summary.as_ref().unwrap();
+        assert!(server.requests()[0].contains("[1] Them: I send the offer on Friday."), "{}", server.requests()[0]);
+        assert_eq!((&report["owners"], &report["evidence"]["actionItems"][0]["places"][0]["from"]), (&json!(["Them"]), &json!(0.0)));
+        assert!(!server.requests()[0].contains("Ayşe") && !serde_json::to_string(&m).unwrap().contains("Ayşe"));
+    }
+
+    #[tokio::test]
     async fn a_practice_and_a_discarded_session_have_no_names() {
         let w = world();
         w.session.start_practice().await.unwrap();

@@ -1,5 +1,8 @@
 import { memo, useRef } from "react"
+import { ArrowUp } from "lucide-react"
+import { t } from "@shared/i18n"
 import type { MeetingLine } from "@shared/types"
+import { Button } from "@/components/ui/button"
 import { isYou, lineSpeaker } from "@/lib/meetings"
 import { playable } from "@/lib/player"
 import { cn } from "@/lib/utils"
@@ -15,13 +18,16 @@ const selecting = () => getSelection()?.isCollapsed === false
  * then the lines are only text. Memoized: the place in the sound changes several times a second.
  */
 export const Transcript = memo(
-  function Transcript({ lines, opened, heard, length, onPlay }: {
+  function Transcript({ lines, opened, heard, length, onPlay, source, onBack }: {
     lines: MeetingLine[]
     /** The line that the meeting was opened at, and the one that is heard now, by their `n`. */
     opened: number | null
     heard: number | null
     length: number | null | undefined
     onPlay: (line: MeetingLine) => void
+    /** The time in the report that led to the opened line, which then has the way back to it. */
+    source: string | null
+    onBack: (source: string) => void
   }) {
     const waiting = useRef(0)
     const plays = (line: MeetingLine) => length !== undefined && playable(line, length)
@@ -42,7 +48,7 @@ export const Transcript = memo(
       e.currentTarget.parentElement?.querySelector<HTMLElement>(`[data-line="${next?.n}"]`)?.focus()
     }
 
-    return lines.map((line, i) => (
+    return lines.flatMap((line, i) => [
       <div
         key={line.n}
         data-line={line.n}
@@ -60,9 +66,16 @@ export const Transcript = memo(
           <span className={cn("mt-1 block text-[10.5px] font-medium", isYou(line) ? "text-sky-300/70" : "text-white/40")}>{lineSpeaker(line)}</span>
         )}
         <p className="break-words text-white/80">{line.text}</p>
-      </div>
-    ))
+      </div>,
+      // Not inside something of its line: it keeps the focus when that line gets another number.
+      source !== null && line.n === opened && (
+        <Button key="back" data-back variant="outline" size="sm" className="my-1 h-6 select-none px-2 text-[11px]" onClick={() => onBack(source)}>
+          <ArrowUp className="h-3 w-3" />
+          {t("Back to the report")}
+        </Button>
+      )
+    ])
   },
-  // `onPlay` is another one at every render, and does the same.
-  (a, b) => a.lines === b.lines && a.opened === b.opened && a.heard === b.heard && a.length === b.length
+  // `onPlay` and `onBack` are others at every render, and do the same.
+  (a, b) => a.lines === b.lines && a.opened === b.opened && a.heard === b.heard && a.length === b.length && a.source === b.source
 )

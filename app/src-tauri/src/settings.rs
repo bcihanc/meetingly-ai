@@ -81,6 +81,7 @@ pub struct Settings {
     pub auto_answer: String,
     pub answer_length: String,
     pub answer_memory_minutes: u32,
+    pub user_name: String,
     pub suggestions: bool,
     pub keep_meetings_local: bool,
     pub remove_echo: bool,
@@ -202,7 +203,7 @@ pub fn normalize(s: &Value) -> Settings {
     let known = [
         "deviceId", "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength",
         "answerMemoryMinutes",
-        "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
+        "userName", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts", "cloud", "ownKey", "privateModel", "__v",
         "calendarsLeftOut", "noticeCalls", "ignoredPrograms", "remindEvents", "recordScreen",
     ];
     let extra = s.as_object().map(|o| o.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
@@ -222,6 +223,7 @@ pub fn normalize(s: &Value) -> Settings {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| SHARED.answer_memory_minutes.contains(n))
             .unwrap_or_else(|| defaults["answerMemoryMinutes"].as_u64().unwrap_or(15) as u32),
+        user_name: s.get("userName").and_then(Value::as_str).and_then(crate::speakers::clean_name).unwrap_or_default(),
         suggestions: !matches!(s.get("suggestions"), Some(Value::Bool(false))),
         keep_meetings_local: matches!(s.get("keepMeetingsLocal"), Some(Value::Bool(true))),
         remove_echo: !matches!(s.get("removeEcho"), Some(Value::Bool(false))),
@@ -708,6 +710,20 @@ mod tests {
         for ours in ["removeEcho", "keepRecordings"] {
             assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == ours), "{ours} is about this computer, so it is not synced");
         }
+    }
+
+    #[test]
+    fn the_users_name_is_empty_until_it_is_given_and_follows_the_rules_of_names() {
+        let file = tmp("user-name");
+        std::fs::write(&file, r#"{"__v":4,"answerLength":"short"}"#).unwrap();
+        let store = SettingsStore::new(file.clone(), meta());
+        assert_eq!(store.get().user_name, "");
+        for (typed, kept) in [("  Ayşe\n Yılmaz: ", "Ayşe Yılmaz".to_string()), (&"a".repeat(70), "a".repeat(60)), (" : ", String::new())] {
+            store.update(&json!({ "userName": typed }), Origin::Local);
+            assert_eq!(SettingsStore::new(file.clone(), meta()).get().user_name, kept);
+        }
+        assert_eq!(normalize(&json!({ "userName": 7 })).user_name, "");
+        assert!(!SHARED.cloud_setting_keys.iter().any(|key| key == "userName"), "it is for the model that writes the report and for nobody else");
     }
 
     #[test]

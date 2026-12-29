@@ -218,8 +218,9 @@ fn other_side(m: &Meeting) -> String {
     if labels == ["Them"] { String::new() } else { shorten_to_fit(&labels.join(", "), PEOPLE_TOKENS) }
 }
 
-/// The sentence of a line that a source leads to: the one that fits the question best, or the first.
-fn best_place(line: &Line, query: &str, turkish: bool) -> archive::Place {
+/// The sentence of a line that a source leads to: the one that fits the question, or the point of a report, best, or the
+/// first.
+pub(crate) fn best_place(line: &Line, query: &str, turkish: bool) -> archive::Place {
     let texts: Vec<_> = line.texts().map(|words| (words, turkish)).collect();
     let best = if texts.len() > 1 { rank(query, &texts).first().map(|(i, _)| line.parts[*i].start) } else { None };
     line.place(best.unwrap_or(0))

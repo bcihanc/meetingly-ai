@@ -162,11 +162,20 @@ fn is_data_word(name: &str) -> bool {
     ["you", "them", "unknown"].contains(&&*name) || (!digits(&name).is_empty() && name == format!("speaker{}", digits(&name)))
 }
 
-/// Whether a name looks like one of the transcript's own labels, in its data words or as the user reads them.
+/// The transcript's own label that a name looks like, in its data words or as the user reads them: "Speaker 2" for
+/// "speaker2" and for "Konuşmacı 2".
+pub fn data_word(name: &str) -> Option<String> {
+    let n = digits(name);
+    let mut labels: Vec<(String, String)> = ["You", "Them", "Unknown"].map(|word| (word.into(), t(word))).into();
+    if !n.is_empty() {
+        labels.push((format!("Speaker {n}"), tv("Speaker {n}", &[("n", n)])));
+    }
+    labels.into_iter().find(|(word, as_read)| [word, as_read].iter().any(|label| letters(label) == letters(name))).map(|(word, _)| word)
+}
+
+/// Whether a name looks like one of them.
 pub fn is_label(name: &str) -> bool {
-    let as_read = |label: String| letters(&label) == letters(name);
-    let numbered = || !digits(name).is_empty() && as_read(tv("Speaker {n}", &[("n", digits(name))]));
-    is_data_word(name) || [t("You"), t("Them"), t("Unknown")].into_iter().any(as_read) || numbered()
+    data_word(name).is_some()
 }
 
 #[cfg(test)]

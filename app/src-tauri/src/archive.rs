@@ -1,7 +1,9 @@
 //! What the Meetings tab shows of the stored meetings: the list, one meeting in numbered lines, and search.
 //! No state and no I/O. The full transcript leaves only through `view`, one meeting at a time.
 
+use crate::evidence;
 use crate::meetings::{Meeting, Person, Segment};
+use crate::owners::as_read;
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
 use crate::speakers::{has_speakers, label, who, Reader, Who};
@@ -9,6 +11,7 @@ use crate::transcript_files::print_of;
 use crate::who_spoke::clips;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Longest transcript line, in characters.
@@ -55,7 +58,7 @@ pub struct Part {
 /// the line that has it now (`lineOf` in src/lib/player.ts). What was heard at a moment stays the same when lines are put
 /// together in another way and when a sentence is cut, so `from` decides, on the side that it is on. Meetings without such
 /// moments keep their segments, and those without segments their lines.
-#[derive(serde::Serialize, Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Place {
     pub n: usize,
     pub seg: Option<usize>,
@@ -177,6 +180,16 @@ pub(crate) fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The same as the page shows them: "You" before a task is translated there.
+fn report_on_the_page(m: &Meeting) -> impl Iterator<Item = Cow<'_, str>> {
+    let tasks = m.summary.iter().filter_map(|report| Some((report["actionItems"].as_array()?, report["owners"].as_array()?)));
+    let owners: Vec<(&Value, &Value)> = tasks.flat_map(|(tasks, owners)| tasks.iter().zip(owners)).collect();
+    report_texts(m).map(move |text| match owners.iter().find(|(task, _)| *task == text) {
+        Some((_, owner)) => as_read(text, owner.as_str()),
+        None => text.into(),
+    })
+}
+
 /// What the model said in a practice's feedback: what worked, what to improve, and the stronger answers.
 pub(crate) fn feedback_texts(feedback: &Value) -> impl Iterator<Item = &str> {
     let points = ["worked", "improve"].into_iter().filter_map(|key| feedback[key].as_array()).flatten();
@@ -222,6 +235,9 @@ fn report(m: &Meeting) -> Value {
     }
     out.insert("generatedAt".into(), json!(stored["generatedAt"].as_f64().unwrap_or(0.0)));
     out.insert("language".into(), json!(stored["language"].as_str().unwrap_or(&m.language)));
+    let (evidence, owners) = evidence::stored(stored);
+    out.insert("evidence".into(), evidence);
+    out.insert("owners".into(), owners);
     Value::Object(out)
 }
 
@@ -329,10 +345,10 @@ fn hit(m: &Meeting, query: &mut Query) -> Option<(Fit, Value)> {
     // Where the report or the title matched best: shown when no transcript line does as well. The report comes first,
     // because the list shows the title anyway.
     let mut outside: Option<(Fit, String)> = None;
-    for text in report_texts(m).chain([m.title.as_str()]) {
-        if let Some((fit, at)) = matches.scan(text, reported_in_turkish) {
+    for text in report_on_the_page(m).chain([m.title.as_str().into()]) {
+        if let Some((fit, at)) = matches.scan(&text, reported_in_turkish) {
             if outside.as_ref().is_none_or(|(before, _)| fit > *before) {
-                outside = Some((fit, snippet(text, at)));
+                outside = Some((fit, snippet(&text, at)));
             }
         }
     }
@@ -383,7 +399,7 @@ pub fn find(meetings: &[Meeting], query: &str) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -508,6 +524,49 @@ mod tests {
             { "speaker": 1, "name": null, "confirmed": false, "remembered": false, "offered": [], "clips": [clip(10_000.0)] },
         ]));
         assert_eq!(view(&meeting("b", 0.0, vec![]))["people"], json!([]));
+    }
+
+    /// What was said at a place, found as the page does it (`lineOf` in src/lib/player.ts).
+    pub(crate) fn words_at(m: &Meeting, place: &Place) -> String {
+        let all = lines(m, Reader::Page);
+        let has = |part: &&Part| part.from.zip(part.to).is_some_and(|(from, to)| Some(from) == place.from || (Some(from) < place.from && place.from < Some(to)));
+        let parts = all.iter().filter(|line| (line.label == "You") == place.you).flat_map(|line| &line.parts).filter(has);
+        parts.max_by(|a, b| a.from.unwrap().total_cmp(&b.from.unwrap())).map_or(String::new(), |part| m.transcript[part.seg].text.clone())
+    }
+
+    #[test]
+    fn the_evidence_of_a_report_reaches_the_page_only_when_it_fits_its_texts() {
+        let place = json!({ "n": 0, "seg": 0, "from": 0.0, "you": false });
+        let proof = json!({ "places": [place], "unsure": true });
+        let summary = json!({
+            "overview": "Plan", "decisions": ["Taşınıyoruz", "Kapanıyor"], "actionItems": ["You: ara"], "owners": ["You"],
+            "evidence": { "keyPoints": [], "decisions": [proof, null], "actionItems": [null], "nextSteps": [], "followUpQuestions": [], "topics": [] }
+        });
+        let told = |summary: &Value| {
+            let report = view(&Meeting { summary: Some(summary.clone()), ..with_people() })["summary"].take();
+            (report["evidence"].clone(), report["owners"].clone())
+        };
+        assert_eq!(told(&summary), (summary["evidence"].clone(), json!(["You"])));
+        // From before it, or with texts that somebody else has changed since: then nothing is said about sources.
+        for (path, value) in [("/evidence", Value::Null), ("/decisions", json!(["Taşınıyoruz"])), ("/evidence/decisions/0", json!({ "places": "x" })), ("/evidence/topics", Value::Null)] {
+            let mut other = summary.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert_eq!(told(&other).0, Value::Null, "{path}");
+        }
+        let mut other = summary.clone();
+        other["actionItems"] = json!(["You: ara", "Ayşe: yaz"]);
+        assert_eq!(told(&other), (Value::Null, Value::Null));
+    }
+
+    #[test]
+    fn a_task_of_the_user_is_found_as_the_page_shows_it() {
+        let m = Meeting { summary: Some(json!({ "actionItems": ["Ayşe: teklifi yaz", "You: sözleşmeyi imzala"], "owners": ["Ayşe", "You"], "language": "tr" })), ..with_people() };
+        let snippet = |m: &Meeting| crate::i18n::in_language("tr", || find(std::slice::from_ref(m), "sözleşme")[0]["snippet"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap()).collect::<String>());
+        assert_eq!(snippet(&m), "Siz: sözleşmeyi imzala");
+        // One from before the owners stays as it was written.
+        let mut old = m.clone();
+        old.summary.as_mut().unwrap().as_object_mut().unwrap().remove("owners");
+        assert_eq!(snippet(&old), "You: sözleşmeyi imzala");
     }
 
     #[test]
@@ -753,7 +812,7 @@ mod tests {
         m.local_only = Some(true);
         let v = view(&m);
         assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["feedback"].clone()), (json!(true), json!(true), Value::Null));
-        assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr" }));
+        assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr", "evidence": null, "owners": null }));
         // Otherwise it is the language the report was written in, not the one that was spoken.
         m.summary = Some(json!({ "decisions": ["Ship it"], "language": "de" }));
         assert_eq!(view(&m)["summary"]["language"], "de");

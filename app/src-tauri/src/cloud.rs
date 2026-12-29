@@ -8,6 +8,7 @@
 //! account: its recording was never there, and goes too.
 
 use crate::events::Events;
+use crate::evidence::{same_texts, texts_only};
 use crate::i18n::{t, tv};
 use crate::meetings::{now_ms, Meeting, MeetingStore, Segment};
 use crate::settings::{CloudAccount, Origin, SettingsStore};
@@ -688,11 +689,12 @@ impl CloudSync {
             // server's newer time hid it and the meeting stayed on "processing".
             let mut m = listed;
             for _attempt in 0..3 {
-                // Without `people`: the names of others go nowhere before somebody has decided that they may.
+                // Without `people`: the names of others go nowhere before somebody has decided that they may. And of the report
+                // only the texts.
                 let body = json!({
                     "deviceId": self.settings.device_id(), "title": m.title, "startTime": m.start_time, "endTime": m.end_time,
                     "duration": m.duration, "language": m.language, "status": m.status, "transcript": m.transcript,
-                    "fullTranscriptText": m.full_transcript_text, "summary": m.summary
+                    "fullTranscriptText": m.full_transcript_text, "summary": m.summary.as_ref().map(texts_only)
                 });
                 let saved = match self.api("PUT", &format!("/api/app/meetings/{}", urlencode(&m.id)), Some(body)).await {
                     Ok(s) => s,
@@ -753,6 +755,8 @@ impl CloudSync {
         // sentences that say which of them it was.
         let told_apart = existing.as_ref().filter(|e| !e.people.is_empty());
         let transcript: Vec<Segment> = told_apart.map_or_else(|| serde_json::from_value(r["transcript"].clone()).unwrap_or_default(), |e| e.transcript.clone());
+        // Nor does it know where the points of the report were said.
+        let reported = existing.as_ref().and_then(|e| e.summary.as_ref()).filter(|ours| !ours["evidence"].is_null() && same_texts(ours, &r["summary"]));
         let meeting = Meeting {
             id: local_id.into(),
             remote_id: r["id"].as_str().map(String::from),
@@ -764,7 +768,7 @@ impl CloudSync {
             full_transcript_text: r["fullTranscriptText"].as_str().unwrap_or("").into(),
             language: r["language"].as_str().filter(|l| !l.is_empty()).unwrap_or("en").into(),
             status: r["status"].as_str().unwrap_or("completed").into(),
-            summary: r.get("summary").filter(|s| !s.is_null()).cloned(),
+            summary: reported.cloned().or_else(|| r.get("summary").filter(|s| !s.is_null()).map(texts_only)),
             report_error: None,
             local_only: None,
             kind: existing.as_ref().and_then(|e| e.kind.clone()),
@@ -945,6 +949,43 @@ mod tests {
         cloud.import_meeting(&copy);
         let after = meetings.get("m").unwrap();
         assert_eq!((after.title.as_str(), &after.people, &after.reported, &after.transcript), ("Renamed", &before.people, &before.reported, &before.transcript));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_account_gets_the_texts_of_a_report_and_its_copy_leaves_the_evidence_alone() {
+        let dir = crate::test_dir::test_dir("cloud-evidence");
+        let settings = Arc::new(SettingsStore::new(dir.join("settings.json"), Meta { version: "1".into(), platform: "darwin".into(), locale: "en".into() }));
+        let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
+        let texts = json!({ "title": "Plan", "overview": "o", "decisions": ["Ship it"], "actionItems": ["You: call"], "generatedAt": 1.0, "language": "en" });
+        let mut summary = texts.clone();
+        summary["evidence"] = json!({ "decisions": [{ "places": [{ "n": 0, "seg": 0, "from": 1.0, "you": true }], "unsure": false }], "actionItems": [null] });
+        summary["owners"] = json!(["You"]);
+        meetings.save(Meeting { id: "m".into(), title: "Plan".into(), status: "completed".into(), full_transcript_text: "x".into(), summary: Some(summary.clone()), ..Default::default() }, false);
+        let sent = Arc::new(Mutex::new(vec![]));
+        let log = sent.clone();
+        let (url, _) = server(move |_, body| log.lock().unwrap().push(body["summary"].clone())).await;
+        settings.update(&json!({ "cloud": { "url": url, "token": "t", "userId": "u", "email": "a@b", "linkedAt": 1 } }), Origin::Cloud);
+        let cloud = CloudSync::new(settings, meetings.clone(), "1".into(), Arc::new(|_| {}));
+        cloud.push_meetings().await;
+        assert_eq!(*sent.lock().unwrap(), [texts.clone()], "once, and with the fields that it always had");
+
+        // The server is written in JavaScript, where 1.0 is 1.
+        let mut copy = json!({ "id": "r1", "localId": "m", "title": "Renamed", "status": "completed", "transcript": [], "fullTranscriptText": "x", "updated": (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc3339() });
+        copy["summary"] = texts.clone();
+        copy["summary"]["generatedAt"] = json!(1);
+        cloud.import_meeting(&copy);
+        let after = meetings.get("m").unwrap();
+        assert_eq!((after.title.as_str(), after.summary.unwrap()), ("Renamed", summary));
+        // Written again on another computer: the evidence is not of these texts.
+        copy["summary"]["decisions"] = json!(["Do not ship it"]);
+        copy["updated"] = json!((chrono::Utc::now() + chrono::Duration::seconds(20)).to_rfc3339());
+        let theirs = copy["summary"].clone();
+        // No app sends evidence, and nobody could tell what recording such places are in.
+        copy["summary"]["evidence"] = json!({ "decisions": [null], "actionItems": [null] });
+        copy["summary"]["owners"] = json!(["You"]);
+        cloud.import_meeting(&copy);
+        assert_eq!(meetings.get("m").unwrap().summary.unwrap(), theirs);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,3 +1,4 @@
+import { getLocale } from "@shared/i18n"
 import type { MeetingLine, MeetingView, TranscriptPlace } from "@shared/types"
 import { isYou } from "./meetings"
 
@@ -37,8 +38,14 @@ export function lineOf(lines: MeetingLine[], { n, seg, from, you }: TranscriptPl
   return found && found.n
 }
 
+/** One text for one place, also when the lines have got other numbers since: its moment, where that is known. */
+export function placeKey({ n, seg, from, you }: TranscriptPlace): string {
+  if (from !== null) return `${from}${you ? "you" : "them"}`
+  return seg !== null ? `sentence${seg}` : `line${n}`
+}
+
 /** Whether a line has its place in a sound of this length. A full disk can have ended the sound before the meeting. */
-export function playable({ from }: MeetingLine, length: number | null): boolean {
+export function playable({ from }: Pick<MeetingLine, "from">, length: number | null): boolean {
   return from !== null && (length === null || from / 1000 < length)
 }
 
@@ -48,6 +55,13 @@ export function clock(seconds: number): string {
   const two = (n: number) => String(n).padStart(2, "0")
   const [h, m, s] = [Math.floor(total / 3600), Math.floor((total % 3600) / 60), total % 60]
   return h ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`
+}
+
+/** When a place was heard: in the recording, or by the clock on the wall in a meeting without such places. Null when nobody knows. */
+export function placeTime(lines: MeetingLine[], place: TranscriptPlace): string | null {
+  if (place.from !== null) return clock(place.from / 1000)
+  const line = place.seg === null ? undefined : lines.find((line) => line.n === lineOf(lines, place))
+  return line ? new Date(line.at).toLocaleTimeString(getLocale(), { hour: "2-digit", minute: "2-digit" }) : null
 }
 
 /**

@@ -283,7 +283,7 @@ impl People {
 pub(crate) mod tests {
     use super::*;
     use crate::meetings::Meeting;
-    use crate::people::tests::{a_voice, another_voice};
+    use crate::people::tests::{a_voice, another_voice, said_at_the_places};
     use crate::people_worker::{Turn, Voices};
     use crate::privacy_tests::{new_folder, world_in, World};
     use crate::recordings::What;
@@ -355,6 +355,34 @@ pub(crate) mod tests {
         w
     }
 
+    #[tokio::test]
+    async fn the_places_of_a_report_stay_whatever_the_user_does_with_the_people() {
+        let points: String = (1..=5).map(|n| format!("- Point {n} [{n}]\n")).collect();
+        let server = TestServer::start(vec![Reply::Text(Box::leak(format!("**TITLE:**\nThe offer\n\n**KEY POINTS:**\n{points}\n**ACTION ITEMS:**\n- Speaker 2: decide in May [2]").into_boxed_str()))]);
+        let w = world();
+        w.set("ownKey", &server);
+        let id = w.long_talk(a_voice(), another_voice()).await.id;
+        let said = ["I send the offer on Friday.", "Then we decide in May.", "Fine with me.", "And the price stays.", "As it was, yes.", "Then we decide in May."];
+        let stays = |after: &str| {
+            let m = w.meetings.get(&id).unwrap();
+            assert_eq!(said_at_the_places(&m), said, "{after}");
+            (m.people.len(), crate::archive::lines(&m, crate::speakers::Reader::Page).len())
+        };
+        assert_eq!(stays("the report"), (2, 5));
+        w.people.name(&id, 0, "Ayşe").unwrap();
+        stays("a name");
+        w.people.remember(&id, 0, false).await.unwrap();
+        stays("a voice that is remembered");
+        w.people.assign(&id, 1, 1, To::Person(0)).unwrap();
+        assert_eq!(stays("a sentence that is given to somebody else"), (2, 4));
+        w.people.name(&id, 1, "ayşe").unwrap();
+        assert_eq!(stays("two who are one person now"), (1, 3));
+        w.people.forget(None).unwrap();
+        stays("a voice that is forgotten");
+        let m = w.meetings.get(&id).unwrap();
+        assert_eq!((&m.summary.as_ref().unwrap()["owners"], crate::archive::view(&m)["reportOutdated"] == true), (&json!(["Speaker 2"]), true));
+    }
+
     fn ayse(meetings: usize) -> Vec<(String, usize)> {
         vec![("Ayşe".into(), meetings)]
     }
@@ -413,7 +441,7 @@ pub(crate) mod tests {
         // She speaks second this time, and the first one is a stranger.
         let m = w.long_talk(another_voice(), a_voice()).await;
         assert_eq!(m.people, [Person::default(), Person { speaker: 1, name: Some("Ayşe".into()), person_id: Some(w.saved.all()[0].id.clone()), ..Default::default() }]);
-        assert!(server.requests().last().unwrap().contains("Speaker 1: I send the offer on Friday.\\nAyşe: Then we decide in May."));
+        assert!(server.requests().last().unwrap().contains("[1] Speaker 1: I send the offer on Friday.\\n[2] Ayşe: Then we decide in May."));
         let text = std::fs::read_to_string(m.text_file.unwrap().path).unwrap();
         assert!(text.contains("Ayşe?: Then we decide in May.\r\n"), "{text}");
         assert_eq!((w.everybody(), file(&w)), (ayse(1), before), "a guess teaches nothing");
