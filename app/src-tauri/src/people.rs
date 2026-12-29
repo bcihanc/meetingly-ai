@@ -468,6 +468,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_sound_that_is_gone_is_looked_for_only_once() {
+        let dir = new_folder();
+        let w = world_in(&dir);
+        w.ear.ready.store(false, Ordering::SeqCst);
+        let id = w.finished_talk().await.id;
+        w.reported(&id).await;
+        w.recordings.written().await;
+        assert_eq!(w.recordings.for_later(), [&id[..]]);
+        // "Show in Finder" leads to it.
+        std::fs::remove_file(w.recordings.files(&id).sound.unwrap()).unwrap();
+        let w = world_in(&dir);
+        w.begin().await;
+        until("the end of it", || w.recordings.for_later().is_empty()).await;
+        assert!(w.meetings.get(&id).unwrap().people.is_empty() && !w.recordings.folder(&id).unwrap().exists());
+    }
+
+    #[tokio::test]
     async fn a_sound_that_is_not_kept_never_waits_for_the_model() {
         let w = world_in(&new_folder());
         w.settings.update(&json!({ "keepRecordings": false }), Origin::Local);
@@ -574,10 +591,13 @@ pub(crate) mod tests {
         let sound = w.recordings.files(&id).sound.unwrap();
         let aside = sound.with_extension("aside.open");
         std::fs::rename(&sound, &aside).unwrap();
+        // It is there, and nobody can read it.
+        std::fs::create_dir(&sound).unwrap();
         w.ear.ready.store(true, Ordering::SeqCst);
         w.people.model_has_come();
         until("the first try", || crate::logger::lines().iter().any(|line| line.contains("cannot be heard"))).await;
         assert!(w.found(&id).await.people.is_empty() && w.ear.times_asked() == 0);
+        std::fs::remove_dir(&sound).unwrap();
         std::fs::rename(&aside, &sound).unwrap();
         let next = world_in(&dir);
         next.begin().await;

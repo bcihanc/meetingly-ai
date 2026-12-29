@@ -49,7 +49,7 @@ const VIDEO: &str = "meeting.mp4";
 /// The archive does not have this session on the disk yet.
 const NOT_STORED: &str = "session.open";
 /// The people of this meeting are told apart once their model has come. No stage waits for that, so the sound of an old
-/// meeting stays when the user keeps no more recordings from now on.
+/// meeting stays when the user keeps no more recordings from now on. The mark goes with the sound.
 const PEOPLE_LATER: &str = "people-later.open";
 /// A folder that is being deleted has its name and this.
 const GOING: &str = ".going";
@@ -1084,6 +1084,37 @@ pub(crate) mod tests {
             d.recordings.written().await;
             assert_eq!(d.folders(), [id]);
         }
+    }
+
+    /// Otherwise every start would look for people in a sound that is gone.
+    #[tokio::test]
+    async fn the_mark_for_people_goes_with_the_sound() {
+        let dir = test_dir("recordings-people-no-sound");
+        let settings = settings_in(&dir);
+        let r = Recordings::new(dir.join("recordings"), settings.clone());
+        let folder = dir.join("recordings").join(ID);
+        hand_on(&r, ID, &sound(1));
+        r.close(ID);
+        r.people_later(ID);
+        r.written().await;
+        assert_eq!((r.for_later(), names(&folder)), (vec![ID.to_string()], [PEOPLE_LATER, "report.open", "session.open", WAV].map(String::from).to_vec()));
+        // The user wants no recordings any more, and then the report ends.
+        settings.update(&json!({ "keepRecordings": false }), Origin::Local);
+        r.ended(ID, Stage::Report);
+        r.written().await;
+        assert_eq!((r.for_later(), names(&folder)), (vec![], vec!["session.open".to_string()]));
+
+        // Somebody has deleted a sound that was kept, and whoever looks for its people finds none. The film stays.
+        for film in [None, Some(VIDEO)] {
+            fs::write(folder.join(PEOPLE_LATER), "").unwrap();
+            let _ = fs::remove_file(folder.join("session.open"));
+            film.iter().for_each(|film| fs::write(folder.join(film), "a film").unwrap());
+            r.people_later(ID);
+            r.written().await;
+            assert_eq!((r.for_later(), names(&dir.join("recordings")).len()), (vec![], film.iter().len()));
+            fs::create_dir_all(&folder).unwrap();
+        }
+        assert_eq!(names(&folder), [VIDEO]);
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@
  "A meeting begins in a minute",
  "A meeting that was cut short could not be read. The old file is kept in the app's own folder: {file}",
  "A minute before an event with a video link, Meetingly asks whether to join and record.",
- "A picture of the window that has the call, until the call ends. When it is not certain which one that is, as in Teams, macOS lets you choose. An hour takes up to 700 MB, and it stays also when recordings are not kept. macOS asks for the permission, and again every month.",
+ "A picture of the call’s window, until the call ends. For a call that begins more than 5 minutes after Listen, press the button on the toolbar. When the window is not certain, as in Teams, macOS lets you choose. An hour takes up to 700 MB, and stays also when recordings are not kept. macOS asks for the permission, and again every month.",
  "A recording can be at most 18 hours long.",
  "A text file that may be its own stays, because it was changed or could be another meeting's: {file}",
  "API address",

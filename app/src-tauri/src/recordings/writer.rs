@@ -224,6 +224,9 @@ impl Writer {
     fn people_later(&self, id: &str) -> std::io::Result<()> {
         let folder = self.dir.join(id);
         let (open, later) = (folder.join(Stage::People.mark()), folder.join(PEOPLE_LATER));
+        if ![WAV, PACKED].iter().any(|sound| folder.join(sound).exists()) {
+            return self.ended(id, Stage::People); // nobody can ever be heard in it
+        }
         if later.exists() {
             return Ok(()); // put off before, when it was kept
         }
@@ -236,7 +239,7 @@ impl Writer {
     fn ended(&self, id: &str, stage: Stage) -> std::io::Result<()> {
         let folder = self.dir.join(id);
         if stage == Stage::People {
-            remove(&folder.join(PEOPLE_LATER))?;
+            self.take_off(id, PEOPLE_LATER)?;
         }
         let is_open = |stage: Stage| folder.join(stage.mark()).exists();
         if !is_open(stage) {
@@ -246,7 +249,7 @@ impl Writer {
         if last && !self.settings.get().keep_recordings {
             {
                 let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
-                for name in [WAV, HALF_PACKED, UNPACKED, PACKED] {
+                for name in [WAV, HALF_PACKED, UNPACKED, PACKED, PEOPLE_LATER] {
                     remove(&folder.join(name))?;
                 }
             }

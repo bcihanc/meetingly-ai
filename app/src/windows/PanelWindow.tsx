@@ -701,7 +701,7 @@ function SettingsTab({ settings, update, onAbout, shortcutsOpen, onShortcuts }: 
         {features.includes("screen") && (
           <SettingRow
             label={t("Record the call’s window in every meeting")}
-            hint={t("A picture of the window that has the call, until the call ends. When it is not certain which one that is, as in Teams, macOS lets you choose. An hour takes up to 700 MB, and it stays also when recordings are not kept. macOS asks for the permission, and again every month.")}
+            hint={t("A picture of the call’s window, until the call ends. For a call that begins more than 5 minutes after Listen, press the button on the toolbar. When the window is not certain, as in Teams, macOS lets you choose. An hour takes up to 700 MB, and stays also when recordings are not kept. macOS asks for the permission, and again every month.")}
           >
             <Toggle checked={settings.recordScreen} onChange={(on) => void update({ recordScreen: on })} label={t("Record the call’s window in every meeting")} />
           </SettingRow>
