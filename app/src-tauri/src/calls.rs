@@ -123,11 +123,6 @@ impl Calls {
         self.held.iter().any(|held| !held.is_call)
     }
 
-    /// When this call took the microphone. None when it is over.
-    pub fn took(&self, program: Program) -> Option<Instant> {
-        self.held.iter().find(|held| held.is_call && held.program == program).map(|held| held.since)
-    }
-
     /// The calls that had the microphone at the last look, each with the moment when it took it. The first one first.
     pub fn going_on(&self) -> impl Iterator<Item = (Program, Instant)> + '_ {
         self.held.iter().filter(|held| held.is_call && Some(held.last) == self.looked).map(|held| (held.program, held.since))

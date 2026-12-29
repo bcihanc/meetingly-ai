@@ -670,7 +670,6 @@ async fn from_one_call_to_the_next_in_the_same_program_the_end_is_asked_about() 
 
 #[tokio::test]
 async fn an_older_call_is_the_sessions_only_when_no_new_one_comes_in_five_minutes() {
-    const WHATSAPP: &str = "net.whatsapp.WhatsApp";
     // It ends before that.
     let w = joined_out_of(WHATSAPP).await;
     w.quiet(602..880, &[WHATSAPP]);
@@ -754,17 +753,28 @@ fn a_page_that_lets_go_of_the_microphone_before_the_program_takes_it_hands_the_s
     w.quiet(40..400, &[ZOOM, DISCORD]);
     assert_eq!(w.pass(400..412, &[DISCORD]), "over zoom");
     assert_eq!(w.asks.call().map(|program| program.id), Some("discord"), "nobody is in Zoom any more");
-    // Later than that, or after a long call, it is another meeting.
-    for (gone, free) in [(310, 40), (900, 2), (900, 12)] {
+    // After a long call it is another meeting.
+    for free in [2, 12] {
         let w = world();
         w.begins(0);
         w.quiet(0..290, &[]);
-        w.quiet(290..gone, &[CHROME]);
-        w.pass(gone..gone + free, &[]);
-        assert_eq!(w.pass(gone + free..gone + free + 14, &[ZOOM]), if free == 40 { "" } else { "over chrome" }, "gone at {gone}, free for {free}");
-        w.ends(gone + free + 14);
-        assert_eq!(w.question(), "call zoom", "gone at {gone}, free for {free}");
+        w.quiet(290..900, &[CHROME]);
+        w.pass(900..900 + free, &[]);
+        assert_eq!(w.pass(900 + free..914 + free, &[ZOOM]), "over chrome", "free for {free}");
+        w.ends(914 + free);
+        assert_eq!(w.question(), "call zoom", "free for {free}");
     }
+    // Later than that too, when the user has said "Go on" and the first five minutes are over.
+    let w = world();
+    w.begins(0);
+    w.quiet(0..290, &[]);
+    w.quiet(290..310, &[CHROME]);
+    assert_eq!(w.pass(310..322, &[]), "over chrome");
+    w.say(Say::No);
+    w.quiet(322..350, &[]);
+    w.quiet(350..400, &[ZOOM]);
+    w.ends(400);
+    assert_eq!(w.question(), "call zoom");
     // Nobody sees a question while another program has just taken the microphone, and might have the call now.
     let w = world();
     w.begins(0);
@@ -791,6 +801,62 @@ fn a_call_that_comes_soon_after_an_end_that_nobody_answered_is_the_sessions() {
     w.quiet(62..120, &[]);
     w.quiet(120..1000, &[ZOOM]);
     assert_eq!(w.pass(1000..1012, &[]), "over zoom");
+}
+
+#[test]
+fn after_an_end_that_nobody_answered_the_next_call_is_the_sessions_whenever_it_begins() {
+    // Nobody is at the computer when the call ends, and the recording goes on into the next meeting.
+    for (begins, next) in [(1100, CHROME), (1100, ZOOM), (1016, CHROME), (5000, CHROME)] {
+        let recorded = || {
+            let w = world();
+            w.pass(0..8, &[ZOOM]);
+            w.say(Say::Yes);
+            w.begins(9);
+            w.quiet(10..1000, &[ZOOM]);
+            assert_eq!(w.pass(1000..1012, &[]), "over zoom");
+            w.pass(1012..begins, &[]);
+            w.pass(begins..begins + 40, &[next]);
+            w.quiet(begins + 40..begins + 2000, &[next]);
+            w
+        };
+        let w = recorded();
+        assert!(w.pass(begins + 2000..begins + 2012, &[]).starts_with("over"), "{next} at {begins}");
+        // It is in the recording, so nobody asks about it when the user finishes by hand.
+        let w = recorded();
+        w.ends(begins + 2000);
+        w.quiet(begins + 2000..begins + 2100, &[next]);
+    }
+}
+
+#[tokio::test]
+async fn a_moment_of_another_program_does_not_take_the_place_of_the_call_that_goes_on() {
+    for answers in [false, true] {
+        // From Teams to Teams, and a voice message in between.
+        let w = joined_out_of(TEAMS).await;
+        w.quiet(602..660, &[TEAMS]);
+        w.quiet(660..680, &[TEAMS, WHATSAPP]);
+        assert_eq!(w.pass(680..692, &[TEAMS]), "over whatsapp");
+        if answers {
+            w.say(Say::No);
+        }
+        w.pass(692..720, &[TEAMS]);
+        w.quiet(720..1400, &[TEAMS]);
+        assert_eq!(w.pass(1400..1412, &[]), "over teams", "answers: {answers}");
+        // The same when the user presses Listen in a call that they had refused at first.
+        let w = world();
+        w.pass(0..8, &[ZOOM]);
+        w.say(Say::No);
+        w.pass(8..16, &[ZOOM, WHATSAPP]);
+        w.say(Say::No);
+        w.begins(16);
+        assert_eq!(w.pass(16..34, &[ZOOM]), "over whatsapp");
+        if answers {
+            w.say(Say::No);
+        }
+        w.pass(34..70, &[ZOOM]);
+        w.quiet(70..1000, &[ZOOM]);
+        assert_eq!(w.pass(1000..1012, &[]), "over zoom", "answers: {answers}");
+    }
 }
 
 #[test]
@@ -857,7 +923,9 @@ fn the_question_about_the_end_goes_when_the_user_finishes_elsewhere() {
     w.begins(68);
     w.look(70, &[ZOOM]);
     w.is_ending(79);
+    let told = w.told.load(SeqCst);
     assert_eq!(w.look(80, &[]), "");
+    assert_eq!(w.told.load(SeqCst), told, "not even for a moment");
 }
 
 #[tokio::test]
@@ -1006,4 +1074,244 @@ fn while_the_switch_is_off_nobody_looks() {
     w.begins(78);
     w.settings.update(&json!({ "noticeCalls": false }), Origin::Local);
     w.quiet(80..100, &[]);
+    // The call has ended meanwhile, and the user is in the next one when somebody looks again.
+    w.settings.update(&json!({ "noticeCalls": true }), Origin::Local);
+    w.quiet(100..200, &[CHROME]);
+    assert_eq!(w.pass(200..212, &[]), "over chrome");
+}
+
+/// Numbers that look random and are the same in every run.
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Dice {
+        Dice((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+
+    /// From `from` up to `to`, that one left out.
+    fn number(&mut self, from: u64, to: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        from + (self.0 >> 20) % (to - from)
+    }
+
+    fn once_in(&mut self, times: u64) -> bool {
+        self.number(0, times) == 0
+    }
+}
+
+const SLACK: &str = "com.tinyspeck.slackmacgap";
+const WEBEX: &str = "com.webex.meetingmanager";
+const WHATSAPP: &str = "net.whatsapp.WhatsApp";
+
+/// Which program has the microphone from when to when.
+#[derive(Default, Debug)]
+struct Uses(Vec<(&'static str, u64, u64)>);
+
+impl Uses {
+    fn at(&self, second: u64) -> Vec<&'static str> {
+        self.0.iter().filter(|(_, from, to)| (*from..*to).contains(&second)).map(|(program, ..)| *program).collect()
+    }
+
+    /// A call from `from` to `to`, in which the program lets go of the microphone now and then, too briefly for an end.
+    fn call(&mut self, dice: &mut Dice, program: &'static str, mut from: u64, to: u64) {
+        while from < to {
+            let until = (from + dice.number(20, 900)).min(to);
+            self.0.push((program, from, until));
+            from = until + dice.number(2, 7);
+        }
+    }
+}
+
+/// However the user gets into a meeting, and whatever else uses the microphone meanwhile: its end is asked about. The
+/// story knows what the user means. The app only sees the microphones.
+#[tokio::test]
+async fn the_end_of_the_meeting_is_asked_about_in_every_story() {
+    let programs = [ZOOM, TEAMS, CHROME, DISCORD];
+    for seed in 0..600 {
+        let mut dice = Dice::new(seed);
+        let mut uses = Uses::default();
+        let meeting = programs[dice.number(0, 4) as usize];
+        let older = programs[dice.number(0, 4) as usize];
+        // How the session begins: by the answer to the question about the call, by hand in it, by hand before it, or by the
+        // reminder.
+        let how = ["yes", "in it", "before it", "join"][dice.number(0, 4) as usize];
+        let begins = dice.number(300, 900);
+        let mut from = match how {
+            "yes" | "in it" => begins,
+            _ => begins + 2 + dice.number(0, 296),
+        };
+        // An older call that the user does not want recorded. By hand in a room there is none, or that one is meant. With the
+        // yes or by hand in the meeting the two are in different programs.
+        let has_older = how != "before it" && (how == "join" || older != meeting) && !dice.once_in(3);
+        let same = has_older && older == meeting;
+        // In the same program the user leaves it for the meeting, perhaps without a gap.
+        let left = from;
+        // The link of the meeting opens a page first.
+        let has_page = matches!(how, "before it" | "join") && meeting != CHROME && !(has_older && older == CHROME) && dice.once_in(2);
+        if has_page {
+            let gone = from + dice.number(10, 100);
+            uses.0.push((CHROME, from, gone));
+            from = gone + dice.number(0, 27);
+        } else if same {
+            from = (from + dice.number(0, 40)).min(begins + 298);
+        }
+        // Somebody sends a voice message, but not just before the reminder, which would then come too late.
+        let earliest = if how == "join" { begins + 2 } else { begins - 20 };
+        let latest = begins + 30 * dice.number(1, 50);
+        let voice_message = dice.once_in(2).then(|| dice.number(earliest, latest));
+        // The known limit: a call from before counts only after five minutes, so a meeting that looks like one must last longer.
+        let looks_older = same || voice_message.is_some_and(|at| at < begins + 390);
+        let until = if looks_older { from.max(begins + 390) } else { from + 40 } + dice.number(0, 2000);
+        uses.call(&mut dice, meeting, from, until);
+        if has_older {
+            // The other program ends it at any time, but not after a short meeting: then it would be the session's in the end.
+            let is_over = dice.number(100, begins + 1500);
+            let is_over = if same { left } else if until - from < 320 { is_over.min(until) } else { is_over };
+            uses.call(&mut dice, older, 0, is_over);
+        }
+        let mut last = until;
+        if let Some(at) = voice_message {
+            let gone = at + dice.number(10, 25);
+            uses.0.push((WHATSAPP, at, gone));
+            last = last.max(gone);
+        }
+        // Nobody answers at the end, and later there is another meeting.
+        if dice.once_in(2) {
+            let program = programs[dice.number(0, 4) as usize];
+            if !has_older || program != older {
+                // It can begin before the user has left this one.
+                let next = until + dice.number(0, 900) - if program == meeting { 0 } else { 10 };
+                let over = next + dice.number(20, 900);
+                uses.call(&mut dice, program, next, over);
+                last = last.max(over);
+            }
+        }
+        // An ignored program comes and goes all the time, and another one takes the microphone only for a moment.
+        let mut at = 0;
+        while at < last {
+            let gone = at + dice.number(2, 200);
+            uses.0.push((SLACK, at, gone));
+            uses.0.push((WEBEX, gone + 40, gone + 44));
+            at = gone + dice.number(80, 400);
+        }
+
+        let start = begins as f64 / 60.0 + 1.0;
+        let w = with_events(if how == "join" { vec![with_link(event("weekly", start))] } else { vec![] }).await;
+        w.settings.update(&json!({ "ignoredPrograms": ["slack"] }), Origin::Local);
+        let story = format!("story {seed}, {how} at {begins}: {meeting} from {from} to {until}, {uses:?}");
+        let is_older = |question: &str| has_older && question.starts_with("call") && w.asks.state()["program"] == json!(crate::calls::program(older).unwrap().id);
+        let (mut has_begun, mut released, mut was_asked) = (false, 0, true);
+        for second in (0..last + 40).step_by(2) {
+            if second % 100 == 0 {
+                w.read(second).await;
+            }
+            let holders = uses.at(second);
+            let question = w.look(second, &holders);
+            if !has_begun {
+                let begins_now = match how {
+                    "yes" => question.starts_with("call") && w.asks.state()["program"] == json!(crate::calls::program(meeting).unwrap().id),
+                    "in it" => second >= begins + 20 && holders.contains(&meeting),
+                    "before it" => second >= begins,
+                    _ => question.starts_with("event"),
+                };
+                if begins_now {
+                    if matches!(how, "yes" | "join") {
+                        w.say(Say::Yes);
+                    }
+                    w.begins(second);
+                    has_begun = true;
+                } else if is_older(&question) {
+                    w.say(Say::No);
+                }
+                continue;
+            }
+            assert!(question.is_empty() || question.starts_with("over"), "{question} at {second} in {story}");
+            if holders.iter().any(|program| ![SLACK, WEBEX].contains(program) && (*program != older || !has_older || same)) {
+                (released, was_asked) = (second, false);
+            }
+            was_asked |= !question.is_empty();
+            assert!(was_asked || second < released + 30 || second < from, "nobody asked after {released}, seen at {second}, in {story}");
+            // The question comes too early, and the user is still in the meeting or on the way to it.
+            if !question.is_empty() && second < begins + 290 && second < until && dice.once_in(4) {
+                w.say(Say::No);
+            }
+        }
+        assert!(has_begun, "{story}");
+        assert!(was_asked, "{story}");
+    }
+}
+
+/// Whatever comes in whatever order: a session never loses its call without a question, and never keeps one that is over.
+#[tokio::test]
+async fn no_order_of_events_ends_the_call_of_a_session_in_silence() {
+    let programs = [ZOOM, CHROME, DISCORD, SLACK];
+    for seed in 0..150 {
+        let mut dice = Dice::new(seed);
+        let w = with_events([5.0, 15.0, 25.0, 40.0].map(|minute| with_link(event(&minute.to_string(), minute))).into()).await;
+        let mut uses = Uses::default();
+        for program in programs {
+            let mut at = dice.number(0, 200);
+            while at < 3000 {
+                let gone = at + if dice.once_in(3) { dice.number(2, 20) } else { dice.number(20, 700) };
+                uses.0.push((program, at, gone));
+                at = gone + if dice.once_in(2) { dice.number(2, 40) } else { dice.number(40, 600) };
+            }
+        }
+        let call = || w.asks.state.lock().unwrap().session.as_ref().and_then(Session::call).map(|program| program.id);
+        let (mut runs, mut before, mut used, mut unanswered) = (false, None, 0, None);
+        for second in (0..3000).step_by(2) {
+            if second % 100 == 0 {
+                w.read(second).await;
+            }
+            let holders = uses.at(second);
+            let question = w.look(second, &holders);
+            let now = call();
+            let place = format!("seed {seed} at {second}: {before:?}, then {now:?} and {question:?}");
+            if runs {
+                assert!(question.is_empty() || question.starts_with("over"), "{place}");
+            }
+            if let Some(over) = before.filter(|_| now.is_none()) {
+                assert_eq!(question, format!("over {over}"), "{place}");
+                unanswered = Some(w.start + Duration::from_secs(used));
+            }
+            if now.is_some() {
+                unanswered = None;
+                if now != before || holders.iter().any(|holder| crate::calls::program(holder).map(|program| program.id) == now) {
+                    used = second;
+                }
+                assert!(second - used <= 30, "nobody has the microphone since {used}, {place}");
+            }
+            if let Some(until) = unanswered.filter(|_| question.is_empty()) {
+                let ignored = w.settings.get().ignored_programs;
+                let next = w.asks.state.lock().unwrap().calls.going_on().find(|(program, took)| *took > until && !is_ignored(&ignored, *program));
+                assert_eq!(next, None, "the session does not take it, {place}");
+            }
+            // The user, at any moment.
+            if !question.is_empty() && dice.once_in(6) {
+                match w.say([Say::Yes, Say::No, Say::Never][dice.number(0, 3) as usize]) {
+                    Some(Order::Listen { .. }) => {
+                        w.begins(second);
+                        runs = true;
+                    }
+                    Some(Order::Finish) => {
+                        w.ends(second);
+                        runs = false;
+                    }
+                    None => {}
+                }
+            } else if dice.once_in(if runs { 400 } else { 100 }) {
+                if runs { w.ends(second) } else { w.begins(second) }
+                runs = !runs;
+            }
+            before = call();
+            if before != now {
+                used = second;
+            }
+            if !runs || question != w.question() {
+                unanswered = None;
+            }
+        }
+    }
 }

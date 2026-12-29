@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 mod recorded_call;
-use recorded_call::{Over, Recorded, Session, Wanted, SHORT, TAKES_WITHIN};
+use recorded_call::{Session, Wanted};
 
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 const GONE_AFTER: Duration = Duration::from_secs(30);
@@ -121,10 +121,6 @@ impl State {
         self.reading.as_ref().filter(|reading| reading.is_fresh(wall)).map_or(&[], |reading| &reading.events)
     }
 
-    fn asks_about_the_end(&self) -> bool {
-        matches!(self.question, Some(Question { ask: Ask::Over { .. }, .. }))
-    }
-
     /// The session as it is now, however many have begun and ended since the last look.
     fn follow(&mut self, going_on: Option<GoingOn>, ignored: &[String], now: Instant, wall: f64) {
         match going_on {
@@ -133,18 +129,11 @@ impl State {
                     Some(Ask::Call { program, .. }) => Some(program),
                     _ => None,
                 };
-                let wanted = self.wanted.take();
-                let joined = matches!(wanted, Some(Wanted::Join(_)));
-                let (call, after) = match wanted {
-                    _ if session.practice => (Recorded::Practice, None),
-                    Some(Wanted::Join(pressed)) => (Recorded::NoneYet, Some(pressed)),
-                    Some(Wanted::Call(program)) => (Recorded::Call(program), None),
-                    None => (asked.or_else(|| self.newest_call(ignored)).map_or(Recorded::NoneYet, Recorded::Call), None),
-                };
-                self.session = Some(Session { number: session.number, began: now, ending: session.ending, call, after, joined, over: None });
+                let wanted = self.wanted.take().or(asked.map(Wanted::Call));
+                self.session = Some(Session::new(session, wanted, self.newest_call(ignored), now));
                 // A question that has to go without an answer comes again, unless this is its call.
                 self.waiting.extend(asked);
-                self.record(call);
+                self.leave_the_recorded_call();
             }
             Some(session) => {
                 if let Some(known) = self.session.as_mut().filter(|_| session.ending) {
@@ -167,12 +156,12 @@ impl State {
         self.calls.going_on().map(|(program, _)| program).filter(|program| !is_ignored(ignored, *program)).last()
     }
 
-    /// This is the session's call from now on, and nobody has to be asked about it.
-    fn record(&mut self, call: Recorded) {
-        if let Some(session) = &mut self.session {
-            (session.call, session.over) = (call, None);
+    /// Nobody has to be asked about the call that the session has, neither now nor afterwards.
+    fn leave_the_recorded_call(&mut self) {
+        if let Some(recorded) = self.session.as_ref().and_then(Session::call) {
+            self.waiting.retain(|program| *program != recorded);
+            self.question = None;
         }
-        self.waiting.retain(|program| Recorded::Call(*program) != call);
     }
 
     fn notice(&mut self, holders: &[String], ignored: &[String], now: Instant, wall: f64) {
@@ -180,77 +169,40 @@ impl State {
             Some(CallEvent::Began(program)) => {
                 crate::info!("calls", "a call began: {}", program.id);
                 if !is_ignored(ignored, program) {
-                    self.has_begun(program);
+                    self.waiting.push(program);
                 }
             }
             Some(CallEvent::Ended(program, since, until)) => {
                 crate::info!("calls", "a call ended: {}", program.id);
-                let over = Over { until, was_short: until - since < SHORT };
-                self.has_ended(program, over, !is_ignored(ignored, program), now, wall);
+                self.has_ended(program, since, until, now, wall);
             }
             None => {}
         }
-        // Not only when one begins: a call that was there before the session can have been without the microphone then.
-        let first = self.session.as_ref().filter(|session| session.call == Recorded::NoneYet && !session.ending).and_then(|session| {
-            let calls = || self.calls.going_on().filter(|(program, _)| !is_ignored(ignored, *program));
-            // When no new call has come in time, an older one that goes on must be the one that the user has joined.
-            let is_late = session.joined && now > session.began + TAKES_WITHIN && !self.calls.is_unclear();
-            calls().find(|(_, took)| session.takes(*took)).or_else(|| calls().filter(|(_, took)| is_late && Some(*took) <= session.after).last())
-        });
-        if let Some((program, _)) = first {
-            self.record(Recorded::Call(program));
+        if let Some(session) = &mut self.session {
+            session.look(&self.calls, ignored, now);
         }
+        self.leave_the_recorded_call();
         self.ask_about_the_next_call(now, wall);
     }
 
-    fn has_begun(&mut self, program: Program) {
-        if !self.is_the_sessions(program) {
-            return self.waiting.push(program);
-        }
-        if self.asks_about_the_end() {
-            self.question = None;
-        }
-        self.record(Recorded::Call(program));
-    }
-
-    /// Whether this call, which has just begun, is the one that the session records.
-    fn is_the_sessions(&self, program: Program) -> bool {
-        let Some(session) = self.session.as_ref().filter(|session| !session.ending) else { return false };
-        let is_known = session.call == Recorded::Call(program);
-        let (Some(over), Some(took)) = (session.over, self.calls.took(program)) else { return is_known };
-        // The question about the end stands until it is answered, unless the same call goes on in this program. Without an
-        // answer the session goes on: its call can come back, for example after a long mute, or another one can come soon.
-        over.hands_on_to(took) || !self.asks_about_the_end() && (is_known || session.takes(took))
-    }
-
-    fn has_ended(&mut self, program: Program, over: Over, asks: bool, now: Instant, wall: f64) {
+    fn has_ended(&mut self, program: Program, since: Instant, until: Instant, now: Instant, wall: f64) {
         self.waiting.retain(|waiting| *waiting != program);
         self.wanted = self.wanted.filter(|wanted| *wanted != Wanted::Call(program));
         if matches!(&self.question, Some(Question { ask: Ask::Call { program: asked, .. }, .. }) if *asked == program) {
             self.question = None;
         }
-        let Some(session) = self.session.as_mut().filter(|session| session.call == Recorded::Call(program) && !session.ending) else { return };
-        session.over = Some(over);
-        if over.was_short && self.goes_on_into_the_next_call() {
-            return;
-        }
-        if asks {
+        let next = self.waiting.last().copied();
+        if self.session.as_mut().is_some_and(|session| session.has_ended(program, since, until, next)) {
             self.ask(Ask::Over { program }, now, wall);
         }
-    }
-
-    /// The call that waits becomes the session's. False when none does.
-    fn goes_on_into_the_next_call(&mut self) -> bool {
-        let next = self.waiting.last().copied();
-        if let Some(program) = next {
-            self.record(Recorded::Call(program));
-        }
-        next.is_some()
     }
 
     /// Nobody looks any more. A call that is going on then has no end.
     fn forget_calls(&mut self) {
         (self.calls, self.waiting, self.wanted) = (Calls::default(), vec![], None);
+        if let Some(session) = &mut self.session {
+            session.forget();
+        }
         if matches!(&self.question, Some(Question { ask: Ask::Call { .. } | Ask::Over { .. }, .. })) {
             self.question = None;
         }
@@ -259,7 +211,10 @@ impl State {
     fn expire(&mut self, now: Instant, wall: f64) {
         let is_gone = |question: &mut Question| now - question.since >= GONE_AFTER || wall - question.wall >= GONE_AFTER.as_millis() as f64;
         if let Some(Question { ask: Ask::Over { .. }, .. }) = self.question.take_if(is_gone) {
-            self.goes_on_into_the_next_call();
+            if let Some(session) = &mut self.session {
+                session.go_on_unanswered(self.waiting.last().copied());
+            }
+            self.leave_the_recorded_call();
         }
     }
 
@@ -298,14 +253,10 @@ impl State {
             }
             (Some(Ask::Over { .. }), Say::Yes) => (Some(Order::Finish), None),
             (Some(Ask::Over { .. }), _) => {
-                if !self.goes_on_into_the_next_call() {
-                    // Perhaps the call that has ended was not the one that the session is for. So that one can still come.
-                    if let Some(session) = &mut self.session {
-                        session.call = Recorded::NoneYet;
-                        session.after = session.over.map(|over| over.until);
-                        session.joined = false;
-                    }
+                if let Some(session) = &mut self.session {
+                    session.go_on(self.waiting.last().copied());
                 }
+                self.leave_the_recorded_call();
                 (None, None)
             }
             _ => (None, None),
@@ -376,10 +327,7 @@ impl Asks {
     /// calls are not noticed.
     pub fn call(&self) -> Option<Program> {
         let state = self.state.lock().unwrap();
-        match state.session {
-            Some(Session { call: Recorded::Call(program), over: None, .. }) => Some(program),
-            _ => state.newest_call(&[]),
-        }
+        state.session.as_ref().and_then(Session::call).or_else(|| state.newest_call(&[]))
     }
 
     /// Changes the state, and tells when the question is another one.
