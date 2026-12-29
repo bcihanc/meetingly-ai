@@ -293,6 +293,8 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - The echo with a real loudspeaker and microphone. Only made-up rooms were measured (`docs/echo.md`).
 - Which program macOS names for a call, for every program in `CALL_PROGRAMS`, and whether one lets go of the microphone when the user mutes it.
 - That a click on the question leaves the call active. The method of AppKit for it is not public.
+- Stealth mode while the whole screen is shared. macOS 15 and later are reported to show the windows all the same (`set_stealth` in `windows.rs`).
+- The question of macOS about Documents, which comes with the press on Listen. In the tests a folder that waits stands for it.
 
 **Systems**
 
@@ -325,6 +327,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - The first person saved during a meeting is recognised from the next start of the engine.
 - The first meetings have no people while the model for it is on its way. With recordings kept they get them once it is there, and with recordings off never.
 - A murmur in the background can count as one more person.
+- Without the people model, or when nobody could be told apart, an answer can stand before the question that it interrupted.
 - With headphones, while both speak, about 1 of the user's words in 100 more is wrong, because the other side is taken out of the microphone all the same (`docs/echo.md`).
 - When `people.json` cannot be written, a press changes the name and still answers with an error.
 - A model file that is damaged later but keeps its size is not noticed. The same holds for the speech models.
@@ -339,6 +342,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - The user must choose the window in Teams, Webex, Slack, WhatsApp and others, in most Google Meet calls from a calendar, and in Zoom when it changes the title of its meeting window.
 - A window that is minimized at the start gives no picture, and the button must be pressed again.
 - A line about the picture stands below all others in the toolbar, so a line about the sound hides it.
+- Speech takes 2.5 GB of memory during a call, and about 4.5 GB when a second call begins while the people of the first are being found. That was measured on a Mac with 24 GB.
 
 **Calendar**
 
@@ -360,6 +364,12 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 - Meetings can be deleted only on a Mac with an Apple chip.
 - A meeting that was killed before its first copy (up to a minute) loses its sound too.
+- Going back to an older version loses the place of every sentence for good: no line plays, the times of a report open nothing, and no voice can be remembered from these meetings.
+- A recording whose meeting is no longer in the archive stays, and only "Delete all recordings" removes it.
+- A meeting from before this version has no known text file, so names given in it do not reach that file.
+- macOS can ask about Documents again after a new build. Until the user answers, no text file is written there, and a deletion waits. After a "no", a line about it stands in the toolbar from every start on as long as a text file is waiting.
+- Every change of a meeting writes the whole archive. With a made-up one of 1000 hours (142 MB) Finish takes 0.6 s and a name 0.2 s, and 1.3 GB are written for each meeting.
+- The report gives a meeting its title after its text file is written, so the heading of the file has the title from Finish until somebody gets a name.
 - An edit of the text file that is undone while the question about deleting is open lets the file go without a word.
 - Rare errors of the disk reach the user in English, as the system words them (`disk::why`).
 

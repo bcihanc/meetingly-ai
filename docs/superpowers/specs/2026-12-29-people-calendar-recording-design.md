@@ -137,7 +137,7 @@ Without headphones the microphone hears the other side, and their words are writ
 ## Part 4. Noticing a call
 
 - Every 2 s the app asks Core Audio which programs use the microphone. That needs no permission and gives no sound. A known one (Zoom, Teams, FaceTime, Slack, Webex, Discord, WhatsApp, Telegram and the browsers, with their helper processes) that has it for 5 s is a call. Others, such as dictation, are not.
-- A small window asks: "Zoom call. Record / Not now / Never for Zoom", with the calendar's title when there is one. It takes no keyboard focus, goes away after 30 s, and is hidden from screen sharing like the other windows.
+- A small window asks: "Zoom call. Record / Not now / Never for Zoom", with the calendar's title when there is one. It takes no keyboard focus, goes away after 30 s, and is hidden from screen sharing in stealth mode like the other windows. That is no promise: newer versions of macOS can show them all the same, and nobody has tried it yet.
 - After 10 s without the microphone, while the app listens: "The call has ended. Finish and save / Go on". It never finishes by itself.
 - On from the start, with a switch and the list of ignored programs in Settings.
 - It never records without a press. Recording people without their consent can be a crime in Turkey.

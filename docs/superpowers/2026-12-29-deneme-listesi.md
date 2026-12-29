@@ -11,7 +11,7 @@ Yeni eklenen özellikler gerçek bir görüşmede henüz hiç çalışmadı. Bu 
 | Bölüm | Kiminle | Süre |
 |---|---|---|
 | 1. İzinler | tek başınıza | 11 dakika |
-| 2. Görüşme | önce tek başınıza, son 12 dakika arkadaşınızla | 25 dakika |
+| 2. Görüşme | önce tek başınıza, son 13 dakika arkadaşınızla | 26 dakika |
 | 3. Toplantı ve rapor | tek başınıza | 20 dakika |
 | 4. Aynı arkadaş, başka bir gün | arkadaşınızla | 5 dakika |
 
@@ -44,7 +44,7 @@ Ayarlar’daki Takvim satırında “Bağla”ya basın. macOS sorunca tam eriş
 
 ### 2. Kısa bir video dinletin (4 dakika)
 
-“Dinle”ye basın ve macOS’in sorduğu izinleri verin. Sonra hiç konuşmadan bir dakika Türkçe bir video oynatın.
+“Dinle”ye basın ve macOS’in sorduğu izinleri verin. macOS artık Belgeler klasörünü de sorar, çünkü dökümün metin dosyası oraya yazılır. Sonra hiç konuşmadan bir dakika Türkçe bir video oynatın.
 
 - **Görmeniz gereken:** Döküm sekmesinde videonun sözleri “Karşı taraf” altında çıkar. İlk birkaç saniyeden sonra “Siz” altında bir şey çıkmaz.
 - **Farklıysa not edin:** “Siz” altında videonun kaç satırı var?
@@ -67,19 +67,19 @@ Dinleme sürsün. Araç çubuğunda, duraklat düğmesinin sağındaki ekran sim
 
 Videonun dökümü Toplantılar sekmesinde kalabilir. Sorun değil. **Burada durabilirsiniz.**
 
-## Bölüm 2: Görüşme (25 dakika, son 12 dakikası arkadaşınızla)
+## Bölüm 2: Görüşme (26 dakika, son 13 dakikası arkadaşınızla)
 
 Yine kulaklık takmayın. Ses hoparlörden gelsin.
 
 ### 5. Arkadaşınızdan izin alın (2 dakika)
 
-Yaklaşık 15 dakika sonra Zoom’da sizinle 12 dakika konuşabilecek bir arkadaş bulun. Başka bir gün 5 dakikası daha gerekecek. Ona iki şey sorun:
+Yaklaşık 15 dakika sonra Zoom’da sizinle 13 dakika konuşabilecek bir arkadaş bulun. Başka bir gün 5 dakikası daha gerekecek. Ona iki şey sorun:
 
 1. Görüşmeyi kaydetmenize izin veriyor mu?
 2. Uygulama onu sonra sesinden tanısın diye ses izini saklamanıza izin veriyor mu?
 
 - **Görmeniz gereken:** İkisine de evet der.
-- **Farklıysa:** Kayda hayır derse başka birine sorun. Yalnızca ses izine hayır derse 15. adımı ve 4. bölümü atlayın.
+- **Farklıysa:** Kayda hayır derse başka birine sorun. Yalnızca ses izine hayır derse 16. adımı ve 4. bölümü atlayın.
 
 ### 6. Onu Kişiler’e ekleyin (1 dakika)
 
@@ -125,7 +125,15 @@ Sırayla konuşun. Siz “Fiyat listesini cuma günü gönderirim” deyin. Arka
 - **Görmeniz gereken:** Döküm sekmesinde sizin sözleriniz “Siz”, onunkiler “Karşı taraf” altında çıkar.
 - **Farklıysa not edin:** Kimin sözü yanlış yere yazıldı?
 
-### 11. Zoom’dan çıkın (2 dakika)
+### 11. Ekranınızı paylaşın (1 dakika)
+
+Ayarlar’da “Gizli mod” açık olsun. Zoom’da “Ekran Paylaş”a basın ve tek bir pencereyi değil, bütün ekranı seçin. Meetingly’nin araç çubuğu ve Döküm sekmesi ekranda dursun. Arkadaşınıza Meetingly’nin hangi pencerelerini gördüğünü sorun. Sonra paylaşımı durdurun.
+
+- **Görmeniz gereken:** Arkadaşınız Meetingly’nin hiçbir penceresini görmez.
+- **Farklıysa not edin:** Hangisini gördü, araç çubuğunu mu, Döküm sekmesini mi? O zaman gizli mod bu Mac’te işe yaramıyordur. Ekranınızı paylaşmadan önce Meetingly’yi gizleyin.
+- **Zoom önce izin isterse:** Zoom’u kapatıp açmanız gerekiyorsa bu adımı atlayın.
+
+### 12. Zoom’dan çıkın (2 dakika)
 
 Görüşmeyi kapatın ve bekleyin. 10 saniye kadar sonra “Görüşme sona erdi.” sorusu çıkar. “Bitir ve kaydet”e basın.
 
@@ -136,55 +144,55 @@ Arkadaşınızın işi bitti. **Burada durabilirsiniz.**
 
 ## Bölüm 3: Toplantı ve rapor (tek başınıza, 20 dakika)
 
-### 12. Toplantıyı açın (3 dakika)
+### 13. Toplantıyı açın (3 dakika)
 
 “Deneme görüşmesi” zaten açıksa bir şeye basmayın. Değilse Toplantılar sekmesinde ona basın. Rapor yazılana kadar bekleyin.
 
 - **Görmeniz gereken:** Raporun üstünde “Karşı tarafta 1 kişi” yazar. Altında arkadaşınızın adı soru işaretiyle durur.
 - **Farklıysa not edin:** Kaç kişi yazıyor, toplantının başlığı ne?
 
-### 13. Bir satırı dinleyin (3 dakika)
+### 14. Bir satırı dinleyin (3 dakika)
 
 Üstte görüntünün hazırlandığı yazıyorsa önce biraz bekleyin. Sonra aynı sayfada raporun altına inin. DÖKÜM başlığının altındaki bir satıra tıklayın. Üstteki Döküm sekmesine geçmeyin, orası şimdi boştur.
 
 - **Görmeniz gereken:** Ses o sözden başlar. Görüntü de sesle birlikte gider.
 - **Farklıysa not edin:** Görüntü hiç mi yok, sesten önde mi, geride mi?
 
-### 14. Arkadaşınızın adını onaylayın (1 dakika)
+### 15. Arkadaşınızın adını onaylayın (1 dakika)
 
 Sayfanın üstüne dönün. Arkadaşınızın adıyla birlikte duran “Evet”e basın. Adı yoksa kendiniz yazın ve Enter’a basın.
 
 - **Görmeniz gereken:** Adı, soru işareti olmadan yazar.
 
-### 15. Sesini kaydedin (1 dakika)
+### 16. Sesini kaydedin (1 dakika)
 
 Aynı yerde çıkan “Bu sesi hatırla” kutusunu işaretleyin.
 
 - **Görmeniz gereken:** Birkaç saniye sonra kutu işaretli kalır. Adı, Ayarlar’daki “Tanıdığım kişiler” listesine girer.
 - **Farklıysa not edin:** macOS anahtar zinciri için bir şey sordu mu, ekranda ne yazdı?
 
-### 16. Raporu okuyun (4 dakika)
+### 17. Raporu okuyun (4 dakika)
 
 Raporun üstünde “Raporu yeniden oluştur” varsa önce ona basın ve bekleyin. Eski rapor, yazdığınız adı bilmez.
 
 - **Görmeniz gereken:** YAPILACAKLAR başlığının altında sizin göreviniz “Siz:” ile, arkadaşınızınki onun adıyla başlar.
 - **Farklıysa not edin:** Hangi görev kime yazıldı, yanlış veya eksik olan ne?
 
-### 17. Raporun kaynağına bakın (3 dakika)
+### 18. Raporun kaynağına bakın (3 dakika)
 
 Bir maddenin yanındaki zamana tıklayın. Dönmek için satırın altındaki “Rapora dön”e basın. Bunu üç maddeyle yapın.
 
 - **Görmeniz gereken:** O sözün geçtiği satır açılır ve çalar.
 - **Farklıysa not edin:** Kaç madde yanlış yere gitti, doğru olduğu hâlde soru işareti alan var mı?
 
-### 18. Görevinizi Anımsatıcılar’a ekleyin (2 dakika)
+### 19. Görevinizi Anımsatıcılar’a ekleyin (2 dakika)
 
 Raporun altındaki “Anımsatıcılar”a basın. Göreviniz işaretli olsun. “Anımsatıcılar’a ekle”ye basın ve macOS sorunca izin verin.
 
 - **Görmeniz gereken:** Göreviniz, Anımsatıcılar uygulamasındaki “Meetingly” listesindedir.
 - **Farklıysa not edin:** macOS sordu mu, ekranda ne yazdı?
 
-### 19. E-posta taslağını açın (3 dakika)
+### 20. E-posta taslağını açın (3 dakika)
 
 Raporun altındaki “E-posta taslağı”na basın ve metni bekleyin. Sonra “E-posta uygulamasında aç”a basın. E-postayı göndermeyin.
 
@@ -195,14 +203,14 @@ Raporun altındaki “E-posta taslağı”na basın ve metni bekleyin. Sonra “
 
 ## Bölüm 4: Aynı arkadaş, başka bir gün (5 dakika)
 
-### 20. Zoom’da yeniden buluşun (2 dakika)
+### 21. Zoom’da yeniden buluşun (2 dakika)
 
 Takvime bir şey yazmadan arkadaşınızla bir Zoom görüşmesi açın. Kaydettiğinizi ona yine söyleyin. Sağ üstteki soruda “Kaydı başlat”a basın.
 
 - **Görmeniz gereken:** Soru, görüşme başladıktan 5 saniye kadar sonra çıkar.
 - **Farklıysa not edin:** Soru hiç mi çıkmadı, geç mi çıktı? “Dinle”ye basıp devam edin.
 
-### 21. İki dakika konuşun (3 dakika)
+### 22. İki dakika konuşun (3 dakika)
 
 Sırayla konuşun ve Döküm sekmesine bakın. Bitince Zoom’dan çıkın ve “Bitir ve kaydet”e basın.
 
