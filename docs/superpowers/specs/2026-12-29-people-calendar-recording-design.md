@@ -143,8 +143,13 @@ Without headphones the microphone hears the other side, and their words are writ
 
 - A button on the toolbar while listening, and the setting "Record the call's window in every meeting", off.
 - **What is recorded:** the window of the program that has the microphone, when its title names a call or it has only one window. If that is not clear, the choice of windows that macOS itself has. Never the whole screen, unless it is chosen there.
-- ScreenCaptureKit writes HEVC, 10 pictures a second, at most 1920 wide, without sound, into parts with their beginning on the clock. A pause ends a part. So does a window that closes; a notice says so and offers to choose again.
-- After Finish the parts and the sound become one `meeting.mp4` in the background, without encoding the picture again. `sound.m4a` stays beside it, so that the large picture can be deleted alone. It plays in the opened meeting in place of the sound, and "Show in Finder" gives a file that plays anywhere. If joining fails, the parts stay and the next start tries again.
+- ScreenCaptureKit gives the pictures, 10 a second and at most 1920 pixels on the long side, and `AVAssetWriter` writes them as HEVC without sound into parts. `SCRecordingOutput` is not used: a kill would leave a file that nothing can read. The writer puts a piece on the disk every 2 seconds, and a kill loses no more than that.
+- Every picture is placed where the clock of the meeting is when it comes. The clock counts the sound that was heard, so nothing has to be stretched afterwards. A part begins where the one before has ended and is black until its first picture, so the film has no gaps. All parts of a meeting have the size of the first one.
+- An hour takes up to about 700 MB (1.5 Mbit/s, at 1920x1200 with a slide and four moving faces; more shows no better letters).
+- A pause ends a part. So does a window that closes; a notice says so, and the button on the toolbar chooses again.
+- The picture ends when less than 1 GB is free on the disk. The sound goes on until 200 MB.
+- In every meeting: the app looks for the window as soon as a program of a call has the microphone, and shows the choice of macOS once when the window is still not clear after 10 seconds.
+- After Finish, when the people and the report no longer need the sound, the parts and the sound become one `meeting.mp4` in the background, without encoding the picture again. When recordings are not kept, the picture stays without the sound. `sound.m4a` stays beside it, so that the large picture can be deleted alone. It plays in the opened meeting in place of the sound, and "Show in Finder" gives a file that plays anywhere. If joining fails, the parts stay and the next start tries again, three times in all.
 - A red mark on the toolbar while the picture is recorded.
 - The picture never goes to a model. The screen analysis stays what it is.
 - macOS asks for the permission for screen recording, and again every month.
