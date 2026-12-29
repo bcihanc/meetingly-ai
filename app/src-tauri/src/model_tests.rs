@@ -14,7 +14,7 @@ use crate::meeting_event::{self, tests::{for_event, guest}};
 use crate::meeting_questions::{Ask, MeetingQuestions};
 use crate::meetings::{Meeting, MeetingStore, Person, PracticeAbout, Segment};
 use crate::practice_text::{clean_question, feedback_request, parse_feedback, question_request, summary_of, Material};
-use crate::private_model::{without_thinking, PrivateModelService};
+use crate::private_model::PrivateModelService;
 use crate::reports::ReportGenerator;
 use crate::settings::{Meta, Origin, SettingsStore};
 use crate::shared::language;
@@ -292,7 +292,7 @@ async fn practice() {
             let about = PracticeAbout { who: "Bir teknoloji şirketinde yazılım müdürü".into(), topic: "Ekip lideri pozisyonu için iş görüşmesi".into(), use_documents: false };
             let ask = |request, task| {
                 let llm = llm.clone();
-                async move { llm.chat(request, None, task, None).await.map(|reply| without_thinking(reply).text).unwrap_or_else(|e| format!("ERROR {e}")) }
+                async move { llm.chat(request, None, task, None).await.map(|reply| reply.text).unwrap_or_else(|e| format!("ERROR {e}")) }
             };
             let (mut turns, mut replies): (Vec<(String, String)>, Vec<Value>) = (vec![], vec![]);
             for (i, answer) in ANSWERS.iter().enumerate() {

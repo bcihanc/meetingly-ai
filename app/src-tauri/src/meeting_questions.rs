@@ -1357,7 +1357,7 @@ mod tests {
             if let Some(f) = self.before_answer.lock().unwrap().as_ref() {
                 f();
             }
-            Ok(LlmResult { text: "Late.".into(), tokens: 0 })
+            Ok(LlmResult { text: "Late.".into(), tokens: 0, ..Default::default() })
         }
         async fn vision(&self, _: &str, _: &str, _: Option<&str>) -> Result<LlmResult, LlmError> {
             unreachable!()

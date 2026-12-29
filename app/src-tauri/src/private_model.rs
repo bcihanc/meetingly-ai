@@ -146,28 +146,14 @@ impl PinnedModel {
     }
 }
 
-/// Local models may write their thinking into the reply, in front of the answer, and some servers leave out its
-/// opening tag. A reply that ends before the thinking does holds no answer.
-pub(crate) fn without_thinking(mut result: LlmResult) -> LlmResult {
-    let text = result.text.trim_start();
-    let opened = text.strip_prefix("<think>");
-    let answer = match opened.unwrap_or(text).split_once("</think>") {
-        Some((thinking, answer)) if opened.is_some() || !thinking.contains("<think>") => answer.trim_start(),
-        None if opened.is_some() => "",
-        _ => return result,
-    };
-    result.text = answer.to_string();
-    result
-}
-
 #[async_trait::async_trait]
 impl Chat for PinnedModel {
     async fn chat(&self, messages: Vec<Message>, on_chunk: Option<OnChunk>, _task: Task, cancel: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
-        chat_over(&self.http, &self.route, policy(Task::Report), messages, on_chunk, cancel).await.map(without_thinking)
+        chat_over(&self.http, &self.route, policy(Task::Report), messages, on_chunk, cancel).await
     }
 
     async fn vision(&self, base64_jpeg: &str, prompt: &str, system: Option<&str>) -> Result<LlmResult, LlmError> {
-        vision_over(&self.http, &self.route, policy(Task::Report), base64_jpeg, prompt, system).await.map(without_thinking)
+        vision_over(&self.http, &self.route, policy(Task::Report), base64_jpeg, prompt, system).await
     }
 
     fn language_instruction(&self, code: Option<&str>) -> String {

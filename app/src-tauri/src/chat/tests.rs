@@ -35,7 +35,7 @@ impl Chat for Fake {
     }
     async fn vision(&self, _b: &str, _p: &str, s: Option<&str>) -> Result<LlmResult, LlmError> {
         *self.vision_system.lock().unwrap() = s.unwrap_or_default().to_string();
-        Ok(LlmResult { text: self.vision_text.lock().unwrap().clone(), tokens: 10 })
+        Ok(LlmResult { text: self.vision_text.lock().unwrap().clone(), tokens: 10, ..Default::default() })
     }
     fn language_instruction(&self, _code: Option<&str>) -> String {
         "Respond in English.".into()
@@ -154,16 +154,20 @@ impl H {
         self.llm.calls.lock().unwrap()[i].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n")
     }
     fn finish(&self, i: usize, reply: &str) {
+        self.finish_as(i, reply, reply);
+    }
+    /// The stream has shown `streamed`, and the whole reply is `reply`: the first of a model that begins inside its thinking.
+    fn finish_as(&self, i: usize, streamed: &str, reply: &str) {
         let (tx, chunk) = {
             let mut calls = self.llm.calls.lock().unwrap();
             let Some(c) = calls.get_mut(i) else { return };
             (c.tx.take(), c.on_chunk.take())
         };
         if let Some(mut f) = chunk {
-            f(reply);
+            f(streamed);
         }
         if let Some(tx) = tx {
-            let _ = tx.send(Ok(LlmResult { text: reply.into(), tokens: 1 }));
+            let _ = tx.send(Ok(LlmResult { text: reply.into(), tokens: 1, ..Default::default() }));
         }
     }
     fn finish_last(&self, reply: &str) {
@@ -205,6 +209,17 @@ fn down() -> LlmError {
 
 fn aborted() -> LlmError {
     LlmError { aborted: true, message: "Request was aborted.".into(), ..Default::default() }
+}
+
+#[tokio::test]
+async fn the_mark_for_no_answer_is_never_shown_also_when_thinking_came_before_it() {
+    let h = setup("questions");
+    h.hear("The weather was nice.");
+    tick().await;
+    h.finish_as(0, "The user hears small talk", "[no-answer]");
+    tick().await;
+    assert_eq!(h.answers().iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["(empty reply)"]);
+    assert!(!h.chat.is_busy());
 }
 
 #[tokio::test]

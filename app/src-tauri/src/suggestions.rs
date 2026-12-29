@@ -413,7 +413,7 @@ mod tests {
     impl Chat for Fake {
         async fn chat(&self, messages: Vec<Message>, _c: Option<OnChunk>, _t: Task, _x: Option<CancellationToken>) -> Result<LlmResult, LlmError> {
             self.sent.lock().unwrap().push(messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n"));
-            self.next.lock().unwrap().take().unwrap_or_else(|| Ok(LlmResult { text: "{\"questions\":[]}".into(), tokens: 1 }))
+            self.next.lock().unwrap().take().unwrap_or_else(|| Ok(LlmResult { text: "{\"questions\":[]}".into(), tokens: 1, ..Default::default() }))
         }
         async fn vision(&self, _b: &str, _p: &str, _s: Option<&str>) -> Result<LlmResult, LlmError> {
             Ok(LlmResult::default())
@@ -473,12 +473,12 @@ mod tests {
             *fake.next.lock().unwrap() = Some(next);
             suggestions.clone().refresh()
         };
-        let good = || Ok(LlmResult { text: "{\"questions\":[\"Why?\"]}".into(), tokens: 1 });
+        let good = || Ok(LlmResult { text: "{\"questions\":[\"Why?\"]}".into(), tokens: 1, ..Default::default() });
         run(Err(LlmError { own_key: true, ..LlmError::message("localhost:11434 is not answering. Is the server running?") })).await;
         assert_eq!(suggestions.state(), json!({ "topic": "", "items": [], "updating": false, "error": "localhost:11434 is not answering. Is the server running?" }));
         run(good()).await;
         assert_eq!((suggestions.state().get("error"), suggestions.state()["items"].as_array().unwrap().len()), (None, 1));
-        run(Ok(LlmResult { text: "I would ask about the price.".into(), tokens: 1 })).await;
+        run(Ok(LlmResult { text: "I would ask about the price.".into(), tokens: 1, ..Default::default() })).await;
         assert_eq!(suggestions.state()["error"], "The model wrote no usable questions. Try again, or use another model.");
         assert_eq!(suggestions.state()["items"].as_array().unwrap().len(), 1, "the ones from before stay");
         suggestions.reset();

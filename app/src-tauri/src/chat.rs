@@ -664,7 +664,9 @@ impl ChatService {
                     if probe.is_some() {
                         self.state.lock().unwrap().probe_failures = 0;
                     }
-                    let text = if res.text.is_empty() { t("(empty reply)") } else { res.text };
+                    // A model can decline behind thinking that the stream has taken for an answer (thinking.rs).
+                    let is_empty = res.text.is_empty() || gate_decision(&res.text) == Gate::Skip;
+                    let text = if is_empty { t("(empty reply)") } else { res.text };
                     Some(self.push(Some(session), Some(id.clone()), "assistant", kind, text))
                 }
             }

@@ -77,6 +77,7 @@ pub mod system_tap;
 mod test_dir;
 #[cfg(test)]
 pub mod test_server;
+pub(crate) mod thinking;
 pub mod title;
 pub mod transcript_files;
 pub mod transcription;

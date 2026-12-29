@@ -6,6 +6,7 @@ use crate::i18n::{t, tv};
 use crate::own_key::{describe_connection_error, describe_own_key_error, failure_detail, log_refusal, no_answer, reasoning_for, same_server, Why};
 use crate::secret_box::Slot;
 use crate::settings::{OwnKey, Settings, SettingsStore};
+use crate::thinking;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -95,6 +96,8 @@ pub fn policy(task: Task) -> Policy {
 pub struct LlmResult {
     pub text: String,
     pub tokens: u64,
+    /// The model had no more room and stopped in the middle.
+    pub cut: bool,
 }
 
 /// The relay's structured refusal: { error: { code, message, plan, limit, hours } }.
@@ -284,6 +287,11 @@ impl Route {
             own: Some(endpoint),
         }
     }
+
+    /// Which model this is, among all that the app asks.
+    fn name(&self) -> String {
+        format!("{} {}", self.url, self.model)
+    }
 }
 
 pub struct Llm {
@@ -408,6 +416,14 @@ fn own_error(route: &Route, err: LlmError) -> LlmError {
     }
 }
 
+/// The answer in a reply that has come as a whole.
+fn whole(route: &Route, reply: &Value) -> LlmResult {
+    let choice = &reply["choices"][0];
+    let cut = choice["finish_reason"] == "length";
+    let text = choice["message"]["content"].as_str().unwrap_or("").to_string();
+    LlmResult { text: thinking::answer(&route.name(), text, cut), tokens: reply["usage"]["total_tokens"].as_u64().unwrap_or(0), cut }
+}
+
 pub(crate) async fn chat_over(
     http: &reqwest::Client,
     route: &Route,
@@ -428,15 +444,12 @@ pub(crate) async fn chat_over(
     }
     let res = send(http, route, &body, policy, cancel.as_ref()).await.map_err(|e| own_error(route, e))?;
     let Some(on_chunk) = on_chunk.as_mut() else {
-        let v: Value = res.json().await.map_err(|e| own_error(route, broken(&e)))?;
-        return Ok(LlmResult {
-            text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(),
-            tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0),
-        });
+        return res.json().await.map(|reply| whole(route, &reply)).map_err(|e| own_error(route, broken(&e)));
     };
     let mut stream = res.bytes_stream();
     let mut lines = StreamLines::default();
     let mut out = LlmResult::default();
+    let mut live = thinking::Live::new(&route.name());
     loop {
         let next = match &cancel {
             Some(c) => tokio::select! {
@@ -457,13 +470,18 @@ pub(crate) async fn chat_over(
             let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("").to_string();
             if !delta.is_empty() {
                 out.text.push_str(&delta);
-                on_chunk(&delta);
+                let shown = live.add(&delta);
+                if !shown.is_empty() {
+                    on_chunk(&shown);
+                }
             }
+            out.cut |= v["choices"][0]["finish_reason"] == "length";
             if let Some(total) = v["usage"]["total_tokens"].as_u64() {
                 out.tokens = total;
             }
         }
     }
+    out.text = thinking::answer(&route.name(), out.text, out.cut);
     Ok(out)
 }
 
@@ -490,8 +508,7 @@ pub(crate) async fn vision_over(
         }
     }
     let res = send(http, route, &body, policy, None).await.map_err(|e| own_error(route, e))?;
-    let v: Value = res.json().await.map_err(|e| own_error(route, broken(&e)))?;
-    Ok(LlmResult { text: v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(), tokens: v["usage"]["total_tokens"].as_u64().unwrap_or(0) })
+    res.json().await.map(|reply| whole(route, &reply)).map_err(|e| own_error(route, broken(&e)))
 }
 
 /// The sentence that tells the model which language to answer in: the answer language set now. For what is read.
@@ -679,6 +696,62 @@ mod tests {
             let err = send(&reqwest::Client::new(), &route, &json!({}), quick, None).await.unwrap_err();
             assert!(err.network);
             assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), connections);
+        }
+    }
+
+    /// What a stream has shown, and the answer that is kept.
+    async fn streamed(llm: &Llm) -> (String, LlmResult) {
+        let shown = Arc::new(std::sync::Mutex::new(String::new()));
+        let onto = shown.clone();
+        let on_chunk: OnChunk = Box::new(move |piece: &str| onto.lock().unwrap().push_str(piece));
+        let result = llm.chat(vec![Message::new("user", "hi")], Some(on_chunk), Task::Answer, None).await.unwrap();
+        let shown = shown.lock().unwrap().clone();
+        (shown, result)
+    }
+
+    #[tokio::test]
+    async fn the_thinking_of_a_model_is_neither_shown_nor_kept() {
+        for (n, (pieces, answer)) in [
+            (&["\n<thi", "nk>The user ", "wants < </thi", "nk>", "\n\n", "Bu hafta", " bitiyor."][..], "Bu hafta bitiyor."),
+            (&["<think></think>Evet"], "Evet"),
+            (&["<think>It was cut off while şöyle", " düşünürken"], ""),
+            (&["<", "b>Evet</b>, <think> is", " a tag"], "<b>Evet</b>, <think> is a tag"),
+            (&[" Evet", ""], " Evet"),
+        ].into_iter().enumerate() {
+            let server = TestServer::start(vec![Reply::Pieces(pieces)]);
+            let llm = own_llm(&server, &format!("thinking-{n}"));
+            let (shown, result) = streamed(&llm).await;
+            assert_eq!((shown.as_str(), result.text.as_str()), (answer, answer));
+            assert_eq!(llm.chat(vec![Message::new("user", "hi")], None, Task::Report, None).await.unwrap().text, answer);
+            assert_eq!(llm.vision("aGk=", "what is this", None).await.unwrap().text, answer);
+        }
+    }
+
+    /// The template of some models has written the opening mark already, so nothing at the beginning tells the thinking from
+    /// an answer.
+    #[tokio::test]
+    async fn a_model_that_begins_inside_its_thinking_is_known_from_its_second_reply_on() {
+        let thinks = &["The user ", "wants…</think>", "\n\nEvet."];
+        let server = TestServer::start(vec![Reply::Pieces(thinks), Reply::Pieces(thinks), Reply::Cut("The user wants"), Reply::Text("Hayır."), Reply::Text("Olur.")]);
+        let llm = own_llm(&server, "begins-inside");
+        assert_eq!(streamed(&llm).await.1.text, "Evet.", "the first one is mended when it is whole");
+        let (shown, result) = streamed(&llm).await;
+        assert_eq!((shown.as_str(), result.text.as_str()), ("Evet.", "Evet."));
+        assert_eq!(streamed(&llm).await.1.text, "", "it never came to the answer");
+        // Somebody has turned the thinking off. The reply is shown when it is whole, and the next one as it comes.
+        assert_eq!(streamed(&llm).await.1.text, "Hayır.");
+        let (shown, result) = streamed(&llm).await;
+        assert_eq!((shown.as_str(), result.text.as_str()), ("Olur.", "Olur."));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_ran_out_of_room_says_so() {
+        for (n, reply, cut) in [(0, Reply::Cut("Bu hafta"), true), (1, Reply::Text("Bu hafta"), false)] {
+            let server = TestServer::start(vec![reply]);
+            let llm = own_llm(&server, &format!("cut-{n}"));
+            let whole = llm.chat(vec![Message::new("user", "hi")], None, Task::Report, None).await.unwrap();
+            let picture = llm.vision("aGk=", "what is this", None).await.unwrap();
+            assert_eq!([whole.cut, streamed(&llm).await.1.cut, picture.cut], [cut; 3]);
         }
     }
 

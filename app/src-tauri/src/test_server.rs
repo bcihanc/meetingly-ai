@@ -7,6 +7,10 @@ use std::sync::{Arc, Mutex};
 pub enum Reply {
     /// The assistant's answer: JSON, or server-sent events when the request asks to stream.
     Text(&'static str),
+    /// The same, when the model had no more room and stopped in the middle.
+    Cut(&'static str),
+    /// The same, in these pieces when the request asks to stream.
+    Pieces(&'static [&'static str]),
     Status(u16),
     /// This answer as it is, with this status.
     Body(u16, &'static str),
@@ -90,15 +94,20 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, keys: &Mutex<Vec<String>>
         keys.lock().unwrap().push(authorization);
         (seen.len() - 1).min(replies.len() - 1)
     };
+    let written = |pieces: &[&str], why: &str| {
+        if body.contains(r#""stream":true"#) {
+            let events = pieces.iter().map(|text| serde_json::json!({ "choices": [{ "delta": { "content": text }, "finish_reason": null }] }));
+            let events = events.chain([serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": why }] })]);
+            let events: String = events.map(|event| format!("data: {event}\n\n")).collect();
+            return (200, "Content-Type: text/event-stream\r\n".to_string(), format!("{events}data: [DONE]\n\n"));
+        }
+        let answer = serde_json::json!({ "choices": [{ "message": { "content": pieces.concat() }, "finish_reason": why }], "usage": { "total_tokens": 1 } });
+        (200, "Content-Type: application/json\r\n".to_string(), answer.to_string())
+    };
     let (status, headers, payload) = match &replies[index] {
-        Reply::Text(text) if body.contains(r#""stream":true"#) => {
-            let event = serde_json::json!({ "choices": [{ "delta": { "content": text } }] });
-            (200, "Content-Type: text/event-stream\r\n".to_string(), format!("data: {event}\n\ndata: [DONE]\n\n"))
-        }
-        Reply::Text(text) => {
-            let answer = serde_json::json!({ "choices": [{ "message": { "content": text } }], "usage": { "total_tokens": 1 } });
-            (200, "Content-Type: application/json\r\n".to_string(), answer.to_string())
-        }
+        Reply::Text(text) => written(&[text], "stop"),
+        Reply::Cut(text) => written(&[text], "length"),
+        Reply::Pieces(pieces) => written(pieces, "stop"),
         Reply::Status(code) => (*code, "Content-Type: application/json\r\n".to_string(), r#"{"error":{"message":"test status"}}"#.to_string()),
         Reply::Body(status, text) => (*status, "Content-Type: application/json\r\n".to_string(), text.to_string()),
         Reply::Echo(status, code) => (*status, "Content-Type: application/json\r\n".to_string(), serde_json::json!({ "error": { "code": code, "message": asked(&body) } }).to_string()),

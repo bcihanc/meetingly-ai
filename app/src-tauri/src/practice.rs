@@ -12,7 +12,7 @@ use crate::llm::{ai_ready, describe_relay_error, describe_without_quotes, no_end
 use crate::meeting_questions::cancelled;
 use crate::meetings::{new_meeting_id, now_ms, Meeting, MeetingStore, PracticeAbout, Segment};
 use crate::practice_text::{clean_question, feedback_request, parse_feedback, question_request, stored_meeting, summary_of, turns_of, Material, Turn, MAX_ABOUT_CHARS};
-use crate::private_model::{without_thinking, PinnedModel, PrivateModelService};
+use crate::private_model::{PinnedModel, PrivateModelService};
 use crate::reports::{Claim, Running};
 use crate::session::RecordingSession;
 use crate::settings::SettingsStore;
@@ -186,7 +186,7 @@ impl Model {
 
     /// The reply without the model's thinking. The main endpoint can be a local model too.
     async fn ask(&self, request: Vec<Message>, task: Task) -> Result<String, LlmError> {
-        self.chat.chat(request, None, task, None).await.map(|reply| without_thinking(reply).text)
+        self.chat.chat(request, None, task, None).await.map(|reply| reply.text)
     }
 }
 
