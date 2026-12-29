@@ -4,3 +4,4 @@ NSAudioCaptureUsageDescription = "Meetingly, görüşmelerde karşı tarafın se
 NSScreenCaptureUsageDescription = "Meetingly, siz istediğinizde ekranınızdakileri analiz eder ve görüşme penceresini kaydeder.";
 NSCalendarsFullAccessUsageDescription = "Meetingly, toplantıların başlığını ve davetlilerini takviminizden alır. Takviminizde hiçbir şeyi değiştirmez.";
 NSRemindersFullAccessUsageDescription = "Meetingly, toplantıdan çıkan görevleri siz istediğinizde anımsatıcılarınıza ekler.";
+NSDocumentsFolderUsageDescription = "Meetingly, her toplantının dökümünü Belgeler/Meetingly klasörüne metin dosyası olarak kaydeder.";
