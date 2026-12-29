@@ -9,7 +9,7 @@ updated: 2026-12-29
 Three questions, measured on 2026-12-29 on a MacBook with an M4 Pro, with the app's own worker (`people_worker.rs`) and its own way of cutting sentences:
 
 1. Does the model find the people on the other side of a call, and who of them speaks when?
-2. What becomes of it when each sentence of the transcript gets one person?
+2. What becomes of it when each sentence of the transcript gets one person, and when a sentence is cut where the person changes?
 3. Is one sentence enough to recognise somebody whose voice was saved?
 
 On the other side of the call are
@@ -19,16 +19,18 @@ On the other side of the call are
 | Recordings with the right number of people | 6 of 6 | 5 of 6 | 11 of 12 | 3 of 3 |
 | Time in which one person speaks, given to the right one | 95.1% | 95.2% | 95.5% | 93.3% |
 | The worst recording | 92.5% | **91.3%** | **88.6%** | **91.3%** |
-| The same time, when each sentence gets one person | 86.2% | 87.1% | 99.0% | 50.5% |
-| The same time, when a sentence is cut where both speak at least 1 s | 97.2% | 97.3% | 99.0% | 94.9% |
+| The same time, when each sentence gets one person | 86.3% | 87.1% | 99.5% | 49.7% |
+| **The same time, when sentences are cut (the app)** | **97.3%** | **97.3%** | 99.4% | **95.2%** |
 | **Sentences with two people of at least 1 s each** | **45.8%** | **38.6%** | 0 | **62.1%** |
+| Words that are wrong or under a wrong name, when each sentence gets one person | 41.6% | 42.7% | 22.3% | 72.2% |
+| **The same, when sentences are cut (the app)** | **30.7%** | **33.4%** | 22.4% | **40.0%** |
 
-All of it is sound after Opus at 16 kbit/s, as in a call. How the recordings are made is under [Method and limits](#method-and-limits).
+All of it is sound after Opus at 16 kbit/s, as in a call. How the recordings are made is under [Method and limits](#method-and-limits). The rows about one person for each sentence and about cutting are scored from the lines that the app's own code wrote.
 
 ## What follows
 
 - **A quiet noise has to lie under the sound.** The other side's channel is exactly zero while nobody speaks there, and from such a sound the model hears people who do not exist. The worker adds the noise itself, see [Digital silence](#digital-silence).
-- **Sentences have to be cut where the person changes.** Almost half of them hold two people of at least 1 s each. The limit in the plan was 5 percent.
+- **Sentences have to be cut where the person changes.** Almost half of them hold two people of at least 1 s each. The limit in the plan was 5 percent. The app cuts them after the meeting and keeps their words as they are, see [The words of a cut sentence](#the-words-of-a-cut-sentence).
 - **Three of 27 recordings are below the 92 percent that were asked for**, and a fourth one passes only with some noises, see [People and time](#people-and-time).
 - **Somebody who speaks very quietly is often heard as nobody**, with or without the noise: of speech at -60 dBFS 43 percent is right, see [Somebody who speaks quietly](#somebody-who-speaks-quietly).
 - The limits for saved people, 0.55 and 0.1 ahead of the next one, are right for a sentence of one person: of 287 none got a wrong name. A sentence of two can get the name of the second.
@@ -156,9 +158,9 @@ So the name on a line is almost never wrong for most of the line. But the line a
 
 ### When sentences are cut
 
-The rule: a sentence is cut where the person changes, when the stretch before and the one after both have at least 1 s of speech. A shorter one stays with the piece before it. Each piece then gets its person by the 60 percent. The accuracy and the pieces are of this same rule.
+The rule: a sentence is cut where the person changes, when the stretch before and the one after both have at least 1 s of speech. A shorter one stays with the piece before it. Each piece then gets its person by the 60 percent. The accuracy and the pieces are of this same rule. This table is made without any text: the script has a copy of the rule and takes what the model heard.
 
-| | One person for each sentence: right | wrong | none | Cut: right | wrong | none | Cut sentences | Pieces to write again |
+| | One person for each sentence: right | wrong | none | Cut: right | wrong | none | Cut sentences | Pieces |
 |---|---|---|---|---|---|---|---|---|
 | Two people | 86.2% | 7.6% | 6.2% | 97.2% | 2.5% | 0.3% | 192 = 33.6% | 475, or 245 in an hour |
 | Two people, with pauses | 87.1% | 6.1% | 6.8% | 97.3% | 2.5% | 0.1% | 175 = 24.7% | 412, or 146 in an hour |
@@ -167,7 +169,35 @@ The rule: a sentence is cut where the person changes, when the stretch before an
 | Two people, without the call | 86.1% | 7.4% | 6.5% | 97.0% | 2.6% | 0.3% | 188 = 32.4% | 467, or 241 in an hour |
 
 - A cut at every change, in the sentences where both have 1 s altogether, gives 97.8 percent right and 2.1 wrong for two people. But it makes 555 pieces an hour, and 410 of the 1077 are shorter than 1 s.
-- Whisper needs 0.6 s for a sentence ([Time and memory](turkish-speech.md#time-and-memory)). By that the pieces of an hour take about 2.5 minutes for two people, and 4.2 for four in turn. That is a calculation, it was not run.
+- The model never hears two people at once, but they do speak at once. In 40 of the 475 pieces of two people (8 percent) both speak for more than half of the time.
+- The app gives the model the recording as it is, or the packed one (AAC, 48 kbit/s) when packing came first. With the six calls packed like that it is the same: 95.1 percent of the time is right, and 97.1 when sentences are cut. But a single short answer can be cut from the one and not from the other.
+
+### The words of a cut sentence
+
+Which words belong to which piece? Five ways, on the same sentences. A word under a wrong name counts twice, as missing for the one who said it and as too much for the other. "Two people, noisy" are the same six calls with a hiss or a murmur 10 dB under the voices. In brackets is the 95% interval.
+
+| | Two people: words wrong or under a wrong name | Words wrong | Two people, noisy | Four people in turn | The second model works after the meeting |
+|---|---|---|---|---|---|
+| One person for each sentence | 41.4% (38.9 to 44.0) | 25.8% | 56.0% | 72.0% | no |
+| Each piece is written again by the second model | 29.6% (27.9 to 31.3) | 26.4% | | | 245 times for an hour |
+| The second model gives the times of its phrases in the meeting | 29.2% (27.7 to 30.8) | 25.4% | | | no |
+| It is asked for the times after the meeting, and the text stays | 29.6% (28.0 to 31.2) | 25.8% | 49.4% | 38.3% | 99 times for an hour |
+| **By how long each one speaks (the app)** | **30.2% (28.6 to 31.8)** | **25.8%** | **50.9%** | **39.1%** | **no** |
+
+The app takes the last way (`cut_sentences.rs`). The text is spread over the time in which the model hears somebody, a longer word takes longer, and it is cut where the time of the first person ends. When a written sentence ends within 1 s of that place, it is cut there, else between the nearest two words within 1 s.
+
+- It wins 11 of the 12 points that any way wins, and no word changes. So the words wrong are the same before and after, and nothing can be made up.
+- **Written again, 25 of the 192 cut sentences would have to stay whole**, because a piece came back without words or was refused as invented ("İzlediğiniz için teşekkür ederim").
+- **Asked for times in the meeting, the second model writes worse text on a bad line**: 4.9 points more words wrong on the conversation clips as a call, see [Times for its phrases](turkish-speech.md#times-for-its-phrases). In these six calls it did not.
+- Asked for them after the meeting it is a little better than the app's way: by 0.6 points for two people (0.1 to 1.0), 1.5 when it is noisy (0.8 to 2.2) and 0.9 for four (-0.6 to +2.2). For that the graphics chip works about 2 minutes for an hour of talk (1.2 s for a sentence, with two such runs at the same time), maybe while the next meeting is already on.
+- With the limit of 1 s, 92 of the 283 cuts go through the middle of a written sentence. Always at the nearest word it is 206. Then 30.7 percent are wrong, and 41.0 instead of 39.1 for four people. A limit of 1.5 or 2.5 s for the end of a sentence changes this by less than 0.2 points. The limit was chosen on these same recordings.
+- A sentence stays whole when its text has no place within 1 s of the change. That happened to 4 of the 204 sentences to cut in the noisy calls, and to none of the other two kinds. A Chinese or Japanese text has few spaces or none, so it mostly stays whole.
+- The cutting itself needs no model. The people of an hour take about 20 s, see [Time, memory and a crash](#time-memory-and-a-crash).
+- After the cutting the sentences stand in the order in which they begin. The app stores a sentence when it ends, so a short answer of the user inside a long question would stand before the question. No recording here has a user who answers in between, so that is only tested, not measured.
+
+The table comes from a trial outside of the app, with the app's filter for invented text and with 0.25 s more at both ends of a sentence. The app's own lines give nearly the same: from 41.6 to 30.7 percent for two people, -10.9 points (-12.9 to -8.9), -9.3 (-11.2 to -7.5) with pauses, and -32.2 for four people (-36.3 to -27.8). The noisy calls go from 56.3 to 50.8 percent, -5.5 (-7.1 to -3.9). The time under the right person goes from 81.2 to 94.7 percent there.
+
+**The three ways that the app does not take have no code in the repository.** Their rows, and the comparison of the limits, cannot be repeated from it. The app's own lines can, see [Measure again](#measure-again).
 
 ## The same voice in another call
 
@@ -246,6 +276,7 @@ The recordings come from six video calls with two people each:
 | Two people, with pauses | the same, with 3 to 12 s of exact zero put in where nobody speaks, as if the user spoke. The pieces in between are 1 to 55 s long, half of them under 17 s |
 | One person | one side alone, as the data set has it |
 | One of two is quiet | both sides mixed into one, the second one turned down until its speech is at -40, -50 or -60 dBFS |
+| Two people, noisy | both sides mixed into one, with noise 10 dB below the voices before Opus: a hiss in rec01, rec03 and rec05, and a murmur of six readers of FLEURS in rec02, rec04 and rec06 |
 | Four people in turn | pieces of two calls in turn, 4 to 47 s long, half of them under 11 s, from the first 8 minutes of each |
 
 - **All of them come from the same six calls with six people.** The sentences of all kinds are largely the same speech, so they do not confirm each other as new recordings would.
@@ -267,4 +298,4 @@ target/release/meetingly --people-bench /tmp/turkish/people/call/rec0?.wav > two
 uv run --with numpy python ../scripts/turkish-speech/speakers.py /tmp/turkish two.jsonl
 ```
 
-The other kinds are `*-pauses.wav`, `*-p0?.wav`, `*-quiet*.wav` and `*+*.wav`. With `PEOPLE_BENCH_ALONE=1` in front of the second command each sentence is also compared by itself with the voices of the other recordings. No voice print is written, only how alike two of them are.
+The other kinds are `*-pauses.wav`, `*-p0?.wav`, `*-quiet*.wav`, `*+*.wav` and `*-noisy.wav`. The noisy ones are only made when `prepare.py` has made its clips in the same folder before. With `PEOPLE_BENCH_TEXT=tr` in front of the third command the app's second model (620 MB, it has to be in the same folder) also writes the sentences, and the words are scored whole and cut. With `PEOPLE_BENCH_ALONE=1` each sentence is also compared by itself with the voices of the other recordings. No voice print is written, only how alike two of them are.

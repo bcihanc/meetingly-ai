@@ -33,7 +33,7 @@ pub enum To {
     New,
 }
 
-fn is_other_side(s: &Segment) -> bool {
+pub(crate) fn is_other_side(s: &Segment) -> bool {
     s.channel.as_deref() == Some("them") && !s.text.trim().is_empty()
 }
 

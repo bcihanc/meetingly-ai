@@ -11,14 +11,18 @@ The recordings come from the six video calls of Real-TurnTurk, which have one ch
   rec01-p06         one side alone, as if there were one person on the other side
   rec01+rec04       pieces of two calls in turn, mostly of 4 to 20 s, so that four people take turns
   rec01-quiet50     both mixed into one, but the second one speaks at -50 dBFS (also 40 and 60; as recorded it is about -20)
+  rec01-noisy       both mixed into one, with noise 10 dB below them: a hiss (rec01, 03, 05), or a murmur of six readers of
+                    FLEURS (rec02, 04, 06). They need the clips that prepare.py makes in the same folder
 They go to <folder>/people/clean as recorded (only the first and the last kind) and to <folder>/people/call after Opus at
 16 kbit/s.
-Who speaks when is known from the data set's own track (speech_activity.csv), one value in 62.5 ms for each side.
+Who speaks when is known from the data set's own track (speech_activity.csv), one value in 62.5 ms for each side. When the
+results have `lines` (PEOPLE_BENCH_TEXT=tr), their words are compared with the data set's transcripts too.
 Needs numpy and ffmpeg.
 """
 
 import csv
 import functools
+import glob
 import itertools
 import json
 import os
@@ -27,9 +31,12 @@ import sys
 
 import numpy as np
 
-from prepare import CALLS, RATE, SIDES, decode, download, save, through_opus
+from prepare import CALLS, RATE, SIDES, decode, delay, dotted, download, like_a_call, pink, save, seconds, through_opus
 
-KINDS = ("two people", "two people with pauses", "one person", "four people", "one of two is quiet")
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from asr_wer import errors, interval, words
+
+KINDS = ("two people", "two people with pauses", "one person", "four people", "one of two is quiet", "two people, noisy")
 QUIET = (40, 50, 60)  # dB below full scale
 IN_TURN = ("rec01+rec04", "rec02+rec03", "rec05+rec04")
 IN_TURN_MINUTES = 8  # of each call
@@ -44,7 +51,7 @@ TWO_PEOPLE = 1000  # ms of speech that each of two people has in a sentence of t
 
 
 def kind(name: str) -> str:
-    return KINDS[3 if "+" in name else 1 if name.endswith("-pauses") else 4 if "-quiet" in name else 2 if "-" in name else 0]
+    return KINDS[3 if "+" in name else 1 if name.endswith("-pauses") else 4 if "-quiet" in name else 5 if name.endswith("-noisy") else 2 if "-" in name else 0]
 
 
 @functools.cache
@@ -99,6 +106,30 @@ def truth(root: str, name: str) -> dict[str, np.ndarray]:
     return out
 
 
+@functools.cache
+def transcript(root: str, call: str) -> list[tuple[float, float, str, str]]:
+    """What was said in a call, in ms of its sound: (from, to, person, text)."""
+    with open(download(f"{CALLS}{call}/{call}__text.csv", f"{root}/turnturk/{call}__text.csv"), encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    out = []
+    for side in SIDES[call]:
+        mine = [r for r in rows if r["speaker"] == side[-3:]]
+        behind = delay(decode(download(f"{CALLS}{call}/{call}__{side}.webm", f"{root}/turnturk/{call}__{side}.webm")), mine)
+        out += [(1000 * (seconds(r["start_time"]) - behind), 1000 * (seconds(r["end_time"]) - behind), side[-3:], dotted(r["text"].strip())) for r in mine]
+    return sorted(out)
+
+
+def said_in(root: str, name: str) -> list[tuple[float, float, str, str]]:
+    """The same for a recording. A row belongs to the piece in which its middle is."""
+    out, at = [], 0.0
+    for call, start, end in put_together(root, name):
+        for a, b, person, text in transcript(root, call) if call else ():
+            if start * STEP <= (a + b) / 2 < end * STEP and (kind(name) != "one person" or name.endswith(person)):
+                out.append((a - start * STEP + at, b - start * STEP + at, person, text))
+        at += (end - start) * STEP
+    return sorted(out)
+
+
 def make(root: str) -> None:
     def write(condition: str, name: str, sounds: dict[str, np.ndarray]) -> None:
         pieces = [np.zeros((end - start) * SAMPLES, np.float32) if call is None else sounds[call][start * SAMPLES : end * SAMPLES] for call, start, end in put_together(root, name)]
@@ -125,6 +156,26 @@ def make(root: str) -> None:
     for name in (*SIDES, *IN_TURN):
         write("clean", name, clean)
         write("call", name, call_like)
+    make_noisy(root)
+
+
+def make_noisy(root: str) -> None:
+    readers = [decode(path) for path in sorted(glob.glob(f"{root}/clips/clean/fleurs*.wav"))[:60]]
+    if not readers:
+        return print("no noisy calls: prepare.py has not made its clips in this folder")
+    dice = np.random.default_rng(5)
+
+    def murmur(n: int) -> np.ndarray:
+        sound = np.zeros(n, np.float32)
+        for _ in range(6):
+            voice = np.concatenate([readers[i] for i in dice.permutation(len(readers))])
+            voice = np.resize(np.roll(voice, dice.integers(len(voice))), n)
+            sound += voice / voice.std()
+        return sound / sound.std()
+
+    for i, call in enumerate(SIDES):
+        sound = decode(f"{root}/people/clean/{call}.wav")
+        save(f"{root}/people/call/{call}-noisy.wav", like_a_call(sound, murmur(len(sound)) if i % 2 else pink(len(sound), dice)))
 
 
 def percent(part: float, whole: float) -> str:
@@ -140,7 +191,7 @@ class Recording:
         self.condition, file = line["file"].split("/")[-2:]
         self.name = file.removesuffix(".wav")
         self.turns = line["turns"]
-        self.minutes, self.seconds, self.sentences = line["audioMs"] / 60000, line["ms"] / 1000, line["sentences"]
+        self.minutes, self.seconds, self.sentences, self.lines = line["audioMs"] / 60000, line["ms"] / 1000, line["sentences"], line.get("lines")
         speaks = truth(root, self.name)
         self.people = sorted(speaks)
         self.speaks = np.stack([speaks[p] for p in self.people])
@@ -254,6 +305,38 @@ def score_sentences(recordings: list[Recording]) -> None:
     print(f"  the same when a sentence is cut where both speak at least 1 s: {parts(cut)}; {sentences_cut} sentences = {percent(sentences_cut, n)} are cut into {pieces} pieces, {pieces / hours:.0f} in an hour")
 
 
+def together(rows: list, lines: list) -> list[tuple[float, float]]:
+    """The stretches of a recording that begin and end where nothing that was said goes over the pause between two lines."""
+    borders = [(a[1] + b[0]) / 2 for a, b in zip(lines, lines[1:]) if not any(r[0] < a[1] - 400 and r[1] > b[0] + 400 for r in rows)]
+    return list(zip([0.0, *borders], [*borders, float("inf")]))
+
+
+def score_words(root: str, recordings: list[Recording]) -> None:
+    """The words of the lines, once with one person for each sentence and once cut. A word under a wrong name is missing at the
+    one who said it, and too many at the other one."""
+    part = [r for r in recordings if r.lines]
+    if not part:
+        return
+    wrong, named = [], {"whole": [], "cut": []}
+    for r in part:
+        rows = said_in(root, r.name)
+        for start, end in together(rows, r.lines["whole"]):
+            here = [row for row in rows if start <= (row[0] + row[1]) / 2 < end]
+            total = len(words(" ".join(row[3] for row in here)))
+            for way, results in named.items():
+                lines = [line for line in r.lines[way] if start <= (line[0] + line[1]) / 2 < end]
+                texts = [" ".join(line[3] for line in lines if line[2] is not None and r.person(line[2]) == p) for p in range(len(r.people))]
+                results.append((sum(errors(words(" ".join(row[3] for row in here if row[2] == person)), words(text)) for person, text in zip(r.people, texts)), total))
+            wrong.append((errors(words(" ".join(row[3] for row in here)), words(" ".join(line[3] for line in lines))), total))
+    text = lambda clips: "{:.1f}% ({:.1f} to {:.1f})".format(*interval(clips))
+    print(f"  words: {sum(n for _, n in wrong)} in {len(wrong)} stretches, wrong {text(wrong)}")
+    print(f"  words that are wrong or under a wrong name: one person for each sentence {text(named['whole'])}, cut {text(named['cut'])}, difference {text([(b[0] - a[0], a[1]) for a, b in zip(named['whole'], named['cut'])])}")
+    print(f"  {sum(len(r.lines['whole']) for r in part)} sentences became {sum(len(r.lines['cut']) for r in part)} lines")
+    for way, title in (("whole", "one person for each sentence"), ("cut", "cut")):
+        time = sum(r.results(start, end, NOBODY if voice is None else r.person(voice)) for r in part for start, end, voice, _ in r.lines[way])
+        print(f"  the time in which one person speaks, in these lines, {title}: {parts(time)}")
+
+
 def score_alike(recordings: list[Recording], pairs: list) -> None:
     same, other = [], []
     for a, v, b, w, alike in pairs:
@@ -309,6 +392,7 @@ def score(root: str, results: str) -> None:
         if part:
             print(f"\nSentences of the app, {condition}, {what}")
             score_sentences(part)
+            score_words(root, part)
     score_alike(recordings, [pair for line in lines for pair in line.get("alike", [])])
     score_alone(recordings)
 

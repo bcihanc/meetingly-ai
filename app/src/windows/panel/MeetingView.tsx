@@ -165,6 +165,7 @@ export function MeetingView({ id, place, notice, asking, onBack, onDeleted }: {
           {/* A reason that the meeting keeps is shown with the report, not twice. */}
           {notice && notice !== meeting.reportError && <p className="break-words text-[11px] text-amber-200">{notice}</p>}
           {meeting.unfinished && <p className="break-words text-[11px] text-amber-200">{t("Meetingly was closed during this conversation, so its last part may be missing.")}</p>}
+          {meeting.findingPeople && <p role="status" className="animate-pulse text-white/45">{t("Finding out who spoke…")}</p>}
           <Report meeting={meeting} />
           {meeting.lines.length > 0 && (
             <section className="border-t border-white/10 pt-2">
