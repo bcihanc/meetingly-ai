@@ -5,8 +5,9 @@
 //! IGPT_SMOKE_LEAVE=menu, system or wait ends the run in the middle of the meeting (macOS; see `leave`), to look at what
 //! the archive has at the next start.
 //! The meeting is discarded, unless IGPT_SMOKE_FINISH=1: then the speech goes in as fast as it was spoken, the session
-//! is finished with its last sample, and the report holds the stored meeting and how long Finish took (`finishMs`). The
-//! meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
+//! is finished with its last sample, and the report holds the stored meeting, how long Finish took (`finishMs`) and where
+//! the packed `sound` is. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings
+//! on this computer.
 
 use crate::app::App;
 use crate::archive;
@@ -102,6 +103,8 @@ async fn finish_meeting(app: &App, report: &mut Value) -> Value {
     let saved = app.session.finish().await;
     report["finishMs"] = json!(t0.elapsed().as_millis() as u64);
     let Some(saved) = saved else { return Value::Null };
+    let _ = app.recordings.pack(&saved.id).await;
+    report["sound"] = json!(app.recordings.files(&saved.id).sound);
     let settings = app.settings.get();
     let gets_report = if saved.is_local_only() { settings.private_model.is_some() } else { ai_ready(&settings) };
     let deadline = Instant::now() + Duration::from_secs(30);

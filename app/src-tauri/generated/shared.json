@@ -317,6 +317,7 @@
     "suggestions": false,
     "keepMeetingsLocal": false,
     "removeEcho": true,
+    "keepRecordings": true,
     "stealth": true,
     "autoLaunch": false,
     "prompts": [

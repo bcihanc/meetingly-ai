@@ -186,6 +186,17 @@ impl MeetingStore {
         self.read(|all| all.iter().find(|m| m.id == id).cloned())
     }
 
+    /// Whether there may be a meeting with this id. A record that cannot be read counts, and so does every id while a
+    /// damaged copy of the archive, or of just this meeting, lies in the folder: the user may still want it back.
+    pub fn may_have(&self, id: &str) -> bool {
+        let known = self.with_all(|archive| {
+            let unreadable = archive.unreadable.iter().any(|record| record["id"] == id);
+            unreadable || archive.file.is_in_the_way() || archive.meetings.iter().any(|m| m.id == id)
+        });
+        let (Some(dir), Some(name)) = (self.file.parent(), self.file.file_name()) else { return known };
+        known || disk::all_damaged(dir).iter().any(|damaged| damaged.starts_with(&*name.to_string_lossy()) || damaged.contains(id))
+    }
+
     /// `quiet` writes without bumping updatedAt and is ignored by sync (used by sync itself to avoid echo loops).
     pub fn save(&self, mut meeting: Meeting, quiet: bool) {
         self.with_all(|archive| {
@@ -365,6 +376,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_meeting_that_cannot_be_read_may_still_be_there() {
+        // Whoever cleans up behind the archive, such as recordings.rs, would else delete what belongs to it.
+        let dir = folder("may-have");
+        let file = dir.join("meetings.json");
+        let asked = || ["meeting_1", "meeting_2", "meeting_3"].map(|id| MeetingStore::new(file.clone()).may_have(id));
+        assert_eq!(asked(), [false; 3]);
+        std::fs::write(&file, r#"[{"id":"meeting_1"},{"id":"meeting_2","duration":null}]"#).unwrap();
+        assert_eq!(asked(), [true, true, false]);
+        std::fs::write(dir.join("unfinished-meeting_3.json.damaged-2026-12-29-101500"), "{").unwrap();
+        assert_eq!(asked(), [true; 3]);
+        std::fs::remove_file(dir.join("unfinished-meeting_3.json.damaged-2026-12-29-101500")).unwrap();
+
+        // The whole archive: at this start, and at every later one while the damaged file is there, seen or not.
+        std::fs::write(&file, "[{").unwrap();
+        assert_eq!(asked(), [true; 3]);
+        disk::damaged_seen(&dir).unwrap();
+        MeetingStore::new(file.clone()).save(Meeting { id: "new".into(), ..Default::default() }, false);
+        assert_eq!(asked(), [true; 3]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_damaged_archive_that_cannot_be_moved_is_not_written_over_either() {
@@ -376,6 +409,7 @@ mod tests {
         rights(0o500);
         let store = MeetingStore::new(file.clone());
         store.save(Meeting { id: "new".into(), ..Default::default() }, false);
+        assert!(store.may_have("one of the file"));
         let (unsaved, still) = (store.unsaved(), std::fs::read(&file).unwrap());
         rights(0o700);
         assert_eq!((unsaved.as_deref(), still.as_slice()), (Some("The system refused access."), &b"[{"[..]));

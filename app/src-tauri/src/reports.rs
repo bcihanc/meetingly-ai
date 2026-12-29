@@ -1,7 +1,10 @@
 //! Turns a finished meeting's transcript into a structured summary (port of electron/services/reports.ts). A meeting
 //! kept on this computer goes to the private model only, in parts when its context is small.
+//! Event: "ended" (the meeting's id), when nothing more is done for its report: it is written, it failed, or there is
+//! none.
 
 use crate::archive::{has_report, labelled};
+use crate::events::Events;
 use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, Message, Task};
@@ -39,6 +42,7 @@ pub struct ReportGenerator {
     meetings: Arc<MeetingStore>,
     settings: Arc<SettingsStore>,
     running: Running,
+    pub events: Events,
 }
 
 /// The model that writes one report. It is picked once, for the meeting whose text it gets.
@@ -177,7 +181,7 @@ fn is_report(reply: &str, summary: &Value) -> bool {
 
 impl ReportGenerator {
     pub fn new(llm: Arc<dyn Chat>, private: Arc<PrivateModelService>, meetings: Arc<MeetingStore>, settings: Arc<SettingsStore>) -> Arc<ReportGenerator> {
-        Arc::new(ReportGenerator { llm, private, meetings, settings, running: Default::default() })
+        Arc::new(ReportGenerator { llm, private, meetings, settings, running: Default::default(), events: Events::default() })
     }
 
     /// Meetings stuck on "processing" from a previous run (crash, quit mid-report): retried once at startup. A private
@@ -190,6 +194,9 @@ impl ReportGenerator {
             if let Some(_claim) = self.running.claim(&m.id) {
                 // The feedback of a practice stays while it is written again.
                 self.meetings.update(&m.id, true, |m| m.status = if m.is_practice() && has_report(m) { "completed" } else { "failed" }.into());
+                if !m.is_practice() {
+                    self.has_ended(&m.id);
+                }
             }
         }
         if stuck.is_empty() {
@@ -237,6 +244,7 @@ impl ReportGenerator {
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             me.write(meeting, writer).await;
+            me.has_ended(&claim.id);
             drop(claim);
         });
         Ok(())
@@ -272,6 +280,11 @@ impl ReportGenerator {
                 }
             }
         }
+        self.has_ended(&claim.id);
+    }
+
+    fn has_ended(&self, id: &str) {
+        self.events.emit("ended", &json!(id));
     }
 
     async fn write(&self, meeting: Meeting, writer: Writer) {
@@ -840,6 +853,43 @@ mod tests {
         reports.after_meeting("m1");
         until(|| meetings.get("m1").unwrap().status == "completed").await;
         assert_eq!(meetings.get("m1").unwrap().title, "Weekly sync");
+    }
+
+    #[tokio::test]
+    async fn whoever_waits_for_the_report_hears_of_its_end_whatever_it_was() {
+        // Private or not, the state before, what the model answers (none: there is no model), and how it began.
+        for (private, status, reply, way) in [
+            (false, "processing", Some(Reply::Text("**TITLE:**\nPlan")), "after"),
+            (false, "processing", Some(Reply::Status(500)), "after"),
+            (false, "processing", None, "after"),
+            (true, "completed", Some(Reply::Text("**TITLE:**\nPlan")), "after"),
+            (true, "completed", None, "after"),
+            (true, "completed", Some(Reply::Text("no report")), "button"),
+            (false, "processing", None, "next start"),
+            (true, "processing", None, "next start"),
+        ] {
+            let (settings, meetings, reports) = services("ended");
+            let has_model = reply.is_some();
+            let server = TestServer::start(vec![reply.unwrap_or(Reply::Status(500))]);
+            if has_model {
+                save_endpoint(&settings, &server);
+                settings.update(&json!({ "privateModel": { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
+            }
+            meetings.update("m1", true, |m| (m.local_only, m.status) = (private.then_some(true), status.into()));
+            let ended = Arc::new(Mutex::new(vec![]));
+            let (log, store) = (ended.clone(), meetings.clone());
+            reports.events.on("ended", move |id| log.lock().unwrap().push((id.clone(), store.get("m1").unwrap().status)));
+            match way {
+                "after" => reports.after_meeting("m1"),
+                "button" => reports.make("m1").unwrap(),
+                _ => reports.resume_unfinished().await,
+            }
+            until(|| !ended.lock().unwrap().is_empty()).await;
+            until(|| !reports.is_running("m1")).await;
+            let ended = ended.lock().unwrap();
+            assert_eq!((ended.len(), &ended[0].0), (1, &json!("m1")), "{private} {way}");
+            assert_ne!(ended[0].1, "processing", "{private} {way}: by then the archive says so too");
+        }
     }
 
     #[test]

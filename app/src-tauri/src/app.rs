@@ -19,6 +19,7 @@ use crate::people_worker::PeopleWorker;
 use crate::private_model::{PrivateModelInput, PrivateModelService};
 use crate::plan::PlanService;
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
+use crate::recordings::{Recordings, Stage};
 use crate::reports::ReportGenerator;
 use crate::session::{RecordingSession, SessionDeps};
 use crate::settings::{Meta, Origin, Settings, SettingsStore};
@@ -61,6 +62,7 @@ pub struct App {
     pub refine: Arc<RefineModels>,
     pub people: Arc<PeopleWorker>,
     pub autosave: Arc<TranscriptAutosave>,
+    pub recordings: Arc<Recordings>,
     unfinished: Arc<Unfinished>,
     /// Why the last copy of it could not be written.
     unfinished_failed: Mutex<Option<String>>,
@@ -82,6 +84,8 @@ pub struct App {
 
 /// The system waits about this long for an app that it ends.
 const EXIT_LIMIT: Duration = Duration::from_secs(4);
+/// What Finish leaves of that for the last sound on its way to the disk.
+const SOUND_LIMIT: Duration = Duration::from_secs(1);
 /// The menu bar's own Quit. The tray's item is "quit", and both handlers hear of every item.
 const MENU_QUIT: &str = "menu-quit";
 
@@ -104,17 +108,19 @@ pub fn user_data_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Meetingly")
 }
 
-const EDITABLE: [&str; 16] = [
+const EDITABLE: [&str; 17] = [
     "outputLanguage", "audioLanguage", "audioSource", "transcriptionEngine", "audioDeviceId", "autoAnswer", "answerLength", "answerMemoryMinutes",
     "suggestions",
-    "keepMeetingsLocal", "removeEcho", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
+    "keepMeetingsLocal", "removeEcho", "keepRecordings", "stealth", "autoLaunch", "prompts", "activePromptId", "shortcuts",
 ];
 
 const CAN_REMOVE_ECHO: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+/// Elsewhere no sound is written at all.
+const CAN_RECORD: bool = CAN_REMOVE_ECHO;
 
 /// What this app can do only on some computers. The interface shows the controls of these (`Feature` in shared/types.ts).
 fn features(people: &PeopleWorker) -> Vec<&'static str> {
-    [("echo", CAN_REMOVE_ECHO), ("people", people.is_ready())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
+    [("echo", CAN_REMOVE_ECHO), ("recordings", CAN_RECORD), ("people", people.is_ready())].into_iter().filter(|(_, can)| *can).map(|(feature, _)| feature).collect()
 }
 
 /// Invokes that reach the hosted account and plan services; refused unless IGPT_RELAY_URL is set.
@@ -129,7 +135,7 @@ fn renderer_settings_patch(input: &Value) -> Result<Value, String> {
         if !EDITABLE.contains(&k.as_str()) {
             continue;
         }
-        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho"].contains(&k.as_str()) && !v.is_boolean() {
+        if ["autoLaunch", "stealth", "suggestions", "keepMeetingsLocal", "removeEcho", "keepRecordings"].contains(&k.as_str()) && !v.is_boolean() {
             return Err(format!("Invalid {k}: expected a boolean"));
         }
         out.insert(k.clone(), v.clone());
@@ -339,6 +345,9 @@ impl App {
         let windows = Arc::new(WindowManager::new(handle.clone(), bridge));
         handle.manage(windows.clone());
 
+        let recordings = Recordings::new(user_data.join("recordings"), settings.clone());
+        recordings.follow(&reports);
+
         let plan = PlanService::new(settings.clone());
         let last_transcript: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let session = {
@@ -347,6 +356,8 @@ impl App {
             let autosave_d = autosave.clone();
             let autosave_s = autosave.clone();
             let last = last_transcript.clone();
+            let (on_sound, on_sound_end) = CAN_RECORD.then(|| recordings.hooks()).unzip();
+            let (sounds, windows) = (recordings.clone(), windows.clone());
             RecordingSession::new(SessionDeps {
                 settings: settings.clone(),
                 meetings: meetings.clone(),
@@ -358,10 +369,18 @@ impl App {
                     if let Some(path) = write_transcript(&autosave_f, m) {
                         *last.lock().unwrap() = Some(path);
                     }
+                    // Nobody tells people apart yet.
+                    sounds.ended(&m.id, Stage::People);
+                    // On the way out there is no time for it, and the next start does it.
+                    if !windows.is_quitting() {
+                        let (sounds, id) = (sounds.clone(), m.id.clone());
+                        tauri::async_runtime::spawn(async move { sounds.pack(&id).await });
+                    }
                 })),
                 on_discarded: Some(Arc::new(move || autosave_d.discard())),
                 on_started: Some(Arc::new(move || autosave_s.forget())),
-                on_sound: None,
+                on_sound,
+                on_sound_end,
                 create_socket: None,
             })
         };
@@ -452,6 +471,7 @@ impl App {
             refine,
             people,
             autosave,
+            recordings,
             unfinished,
             unfinished_failed: Default::default(),
             asked_to_quit: AtomicBool::new(false),
@@ -495,6 +515,14 @@ impl App {
             // Reads the whole archive, so not on the way to the first window.
             me.tell_damaged();
             me.reports.resume_unfinished().await;
+        });
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            // Nobody tells people apart yet, so that is over for the meetings of the last run too.
+            for id in me.recordings.waiting_for(Stage::People) {
+                me.recordings.ended(&id, Stage::People);
+            }
+            me.recordings.tidy(&me.meetings).await;
         });
         if hosted_enabled() {
             // Reconnect to the linked account, if any. Never blocks startup.
@@ -600,9 +628,9 @@ impl App {
         if line.is_none() {
             self.asked_to_quit.store(false, Ordering::SeqCst);
         }
-        for (cause, line) in [(Cause::Storage, line), (Cause::TextFile, self.autosave.problem())] {
-            self.notices.set(cause, line.map(|line| format!("{line} {}", t("Meetingly tries again every minute."))));
-        }
+        let tried_again = |line: String| format!("{line} {}", t("Meetingly tries again every minute."));
+        self.notices.set(Cause::Storage, line.map(tried_again).or_else(|| self.recordings.problem()));
+        self.notices.set(Cause::TextFile, self.autosave.problem().map(tried_again));
     }
 
     /// Damaged files are told at every start until the user has closed the line.
@@ -823,6 +851,12 @@ impl App {
             }
         });
         let me = Arc::downgrade(self);
+        self.recordings.events.on("problem", move |_| {
+            if let Some(a) = me.upgrade() {
+                a.check_storage();
+            }
+        });
+        let me = Arc::downgrade(self);
         self.session.events.on("state", move |state| {
             if let Some(a) = me.upgrade().filter(|_| state["status"] == "idle") {
                 // From here on the archive says whether the meeting is on the disk.
@@ -1003,6 +1037,7 @@ impl App {
         } else {
             self.session.finish().await;
         }
+        let _ = tokio::time::timeout(SOUND_LIMIT, self.recordings.written()).await;
     }
 
     /// The app ends now, whoever wanted that: after `quit` there is nothing left to do, but a log out or a restart of
@@ -1328,21 +1363,23 @@ mod tests {
         let patch = renderer_settings_patch(&json!({ "answerLength": "short", "cloud": { "token": "x" }, "ownKey": {}, "privateModel": {}, "deviceId": "abc" })).unwrap();
         assert_eq!(patch, json!({ "answerLength": "short" }));
         assert!(renderer_settings_patch(&json!({ "stealth": "yes" })).is_err());
-        assert_eq!(renderer_settings_patch(&json!({ "removeEcho": false })).unwrap(), json!({ "removeEcho": false }));
-        assert!(renderer_settings_patch(&json!({ "removeEcho": "no" })).is_err());
+        for ours in ["removeEcho", "keepRecordings"] {
+            assert_eq!(renderer_settings_patch(&json!({ ours: false })).unwrap(), json!({ ours: false }));
+            assert!(renderer_settings_patch(&json!({ ours: "no" })).is_err());
+        }
         assert!(renderer_settings_patch(&json!([1])).is_err());
     }
 
     #[tokio::test]
     async fn the_interface_hears_what_this_computer_can_do_and_again_when_a_model_has_come() {
-        let echo = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec!["echo"] } else { vec![] };
-        let and_people = [echo.clone(), vec!["people"]].concat();
+        let without = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { vec!["echo", "recordings"] } else { vec![] };
+        let and_people = [without.clone(), vec!["people"]].concat();
         // On a computer that cannot run the model it does not count that the files are there.
-        assert_eq!(features(&with_its_model(false)), echo);
+        assert_eq!(features(&with_its_model(false)), without);
         assert_eq!(features(&with_its_model(true)), and_people);
 
         let (people, _) = without_its_model();
-        assert_eq!(features(&people), echo);
+        assert_eq!(features(&people), without);
         let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
         let this = Arc::downgrade(&people);
         people.events.on("ready", move |_| drop(tell.send(features(&this.upgrade().unwrap()))));

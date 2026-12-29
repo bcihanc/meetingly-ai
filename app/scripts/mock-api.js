@@ -234,8 +234,8 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "people"]).
-  "app:features": ["echo"],
+  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people"]).
+  "app:features": ["echo", "recordings"],
   "app:notices": {},
   "app:notice-seen": (cause) => {
     const { [cause]: seen, ...others } = answers["app:notices"]

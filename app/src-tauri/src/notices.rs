@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cause {
-    /// Meetings or settings are not on the disk yet.
+    /// Meetings or settings are not on the disk yet, or the sound of the meeting has stopped (recordings.rs).
     Storage,
     /// Only a meeting's text file is not.
     TextFile,

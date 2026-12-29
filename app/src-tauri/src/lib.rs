@@ -32,6 +32,7 @@ pub mod practice_text;
 #[cfg(test)]
 mod privacy_tests;
 pub mod private_model;
+pub mod recordings;
 pub mod refine_queue;
 pub mod reports;
 pub mod screen_capture;
