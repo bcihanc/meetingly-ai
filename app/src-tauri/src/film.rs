@@ -214,20 +214,16 @@ impl Desk {
 
     fn picture(&self, picture: &CVPixelBuffer) {
         let Some(now) = (self.clock)() else { return };
-        let written = {
-            let mut reel = self.lock();
-            if reel.over {
-                return;
-            }
-            reel.seen = now;
-            // Safety: it is a picture that lives.
-            reel.newest = Some(unsafe { CFRetained::retain(NonNull::from(picture)) });
-            match reel.at {
-                Some(at) if now < at + CLOSEST_MS => Ok(false),
-                _ => reel.show_newest(now),
-            }
-        };
-        self.look_at(written);
+        let mut reel = self.lock();
+        if reel.over {
+            return;
+        }
+        reel.seen = now;
+        // Safety: it is a picture that lives.
+        reel.newest = Some(unsafe { CFRetained::retain(NonNull::from(picture)) });
+        if reel.at.is_none_or(|at| now >= at + CLOSEST_MS) {
+            self.show_newest(reel, now);
+        }
     }
 
     /// The last picture once more, when it is time, or one for which there was no room when it came. False when the film is
@@ -235,24 +231,24 @@ impl Desk {
     fn still(&self) -> bool {
         // Without a clock the end is near.
         let Some(now) = (self.clock)() else { return true };
-        let written = {
-            let mut reel = self.lock();
-            if reel.over {
-                return false;
-            }
-            reel.seen = now;
-            match reel.at {
-                Some(at) if now < at + STILL_MS => return true,
-                _ => reel.show_newest(now),
-            }
-        };
-        self.look_at(written)
+        let mut reel = self.lock();
+        if reel.over {
+            return false;
+        }
+        reel.seen = now;
+        if reel.at.is_some_and(|at| now < at + STILL_MS) {
+            return true;
+        }
+        self.show_newest(reel, now)
     }
 
-    fn look_at(&self, written: Result<bool, String>) -> bool {
-        let Err(e) = written else { return true };
+    /// False when nothing can be written any more.
+    fn show_newest(&self, mut reel: MutexGuard<'_, Reel>, now: u64) -> bool {
+        let Err(e) = reel.show_newest(now) else { return true };
+        // Before anybody else can try: the stream and `still` have different threads, and only the first may tell it.
+        reel.over = true;
+        drop(reel);
         crate::warn!("film", "a part of a picture ends: {e}");
-        self.lock().over = true;
         (self.broken)();
         false
     }
@@ -516,16 +512,27 @@ pub(crate) mod tests {
         (join::length(file), times.iter().map(shade).collect())
     }
 
+    /// A picture comes at this moment, and again as long as the encoder has no room for it.
+    async fn comes(film: &Film, hand: &Hand, now: u64, picture: CFRetained<CVPixelBuffer>) {
+        {
+            // In one step. Otherwise the picture before it could be repeated at this moment, and this one is left out.
+            let mut reel = film.desk.lock();
+            hand.set(now);
+            reel.newest = Some(picture.clone());
+        }
+        until("room for a picture", || {
+            film.desk.picture(&picture);
+            film.desk.lock().at.is_some_and(|at| now < at + CLOSEST_MS)
+        })
+        .await;
+    }
+
     /// A part whose pictures come at these moments, each with its shade, and which ends at `end`.
     pub async fn part(file: &Path, pictures: &[(u64, u8)], end: u64, black: bool) {
         let hand = Hand::default();
         let film = Film::begin(file, SMALL, hand.clock(), || panic!("broken")).unwrap();
-        let show = film.projector();
         for (at, shade) in pictures {
-            hand.set(*at);
-            show(&grey(SMALL, *shade));
-            // The encoder may not have room for a picture at once.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            comes(&film, &hand, *at, grey(SMALL, *shade)).await;
         }
         hand.set(end);
         assert_eq!(film.end(black).await, Some(end));
@@ -588,11 +595,8 @@ pub(crate) mod tests {
         let file = file_in("film-shape");
         let hand = Hand::default();
         let film = Film::begin(&file, SMALL, hand.clock(), || {}).unwrap();
-        let show = film.projector();
         for (at, size) in [(0, SMALL), (1000, Size { width: 200, height: 600 }), (2000, Size { width: 1280, height: 960 })] {
-            hand.set(at);
-            show(&grey(size, 200));
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            comes(&film, &hand, at, grey(size, 200)).await;
         }
         hand.set(3000);
         assert_eq!(film.end(false).await, Some(3000));
@@ -623,23 +627,21 @@ pub(crate) mod tests {
         let file = file_in("film-over");
         let hand = Hand::default();
         let film = Film::begin(&file, SMALL, hand.clock(), || {}).unwrap();
-        let show = film.projector();
-        show(&grey(SMALL, 100));
-        hand.set(2500);
-        show(&grey(SMALL, 150));
+        comes(&film, &hand, 0, grey(SMALL, 100)).await;
+        comes(&film, &hand, 2500, grey(SMALL, 150)).await;
         hand.stop();
-        show(&grey(SMALL, 200));
+        film.projector()(&grey(SMALL, 200));
         assert_eq!(film.end(false).await, Some(2650));
         assert_eq!(shown(&file, &[1000, 2500, 2649]), (2650, vec![100, 150, 150]));
     }
 
     /// The writer gives up over a picture from the past, as over a full disk. The last one was at `now`.
-    fn break_it(film: &Film, now: u64) {
-        let mut reel = film.desk.lock();
+    async fn break_it(film: &Film, now: u64) {
         for place in [now + 50, now - 500] {
-            let _ = reel.write(&grey(SMALL, 100), place);
+            until("room for a picture", || film.desk.lock().write(&grey(SMALL, 100), place) != Ok(false)).await;
         }
-        reel.at = Some(0);
+        // It gives up only when it comes to that one. Until then the clock stands, so nothing more gets into the file.
+        until("the writer to give up", || !film.desk.lock().is_writing()).await;
     }
 
     #[tokio::test]
@@ -648,18 +650,27 @@ pub(crate) mod tests {
         let (hand, told) = (Hand::default(), Arc::new(AtomicUsize::new(0)));
         let tell = told.clone();
         let film = Film::begin(&file, SMALL, hand.clock(), move || { tell.fetch_add(1, SeqCst); }).unwrap();
-        let show = film.projector();
         hand.set(1000);
-        show(&grey(SMALL, 100));
-        break_it(&film, 1000);
-        for n in 1..=50 {
-            hand.set(1000 + n * 100);
-            show(&grey(SMALL, 100));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(told.load(SeqCst), 1);
+        film.projector()(&grey(SMALL, 100));
+        break_it(&film, 1000).await;
+        hand.set(3000);
+        // New pictures and the last one once more come on different threads, also at the same moment.
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let (film, start) = (&film, &start);
+                threads.spawn(move || {
+                    let picture = grey(SMALL, 100);
+                    start.wait();
+                    if n % 2 == 0 { film.desk.picture(&picture) } else { assert!(!film.desk.still()) }
+                });
+            }
+        });
+        // Whoever was first can still be on the way to tell it.
+        until("the word that it is broken", || told.load(SeqCst) > 0).await;
         // Nothing of it was on the disk yet.
         assert_eq!(film.end(false).await, None);
+        assert_eq!(told.load(SeqCst), 1);
         assert!(!file.exists());
     }
 
@@ -675,7 +686,7 @@ pub(crate) mod tests {
             show(&grey(SMALL, 50 + n as u8));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        break_it(&film, 6900);
+        break_it(&film, 6900).await;
         for n in 0..50 {
             hand.set(7000 + n * 100);
             show(&grey(SMALL, 100));
