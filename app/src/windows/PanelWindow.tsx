@@ -581,6 +581,7 @@ function Transcript(props: {
   return (
     <>
       {notice && <div className="mx-2 mt-1.5 rounded-md border border-amber-400/25 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">{notice}</div>}
+      {status !== "idle" && tellsOthers && <CopyNotice language={tellsOthers} className="mx-auto mt-1 flex shrink-0" />}
       {status === "idle" ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
           <p className="text-[11.5px] text-white/50">{t("The live transcript shows here while listening.")}</p>
@@ -590,7 +591,6 @@ function Transcript(props: {
         </div>
       ) : (
         <div ref={ref} className="scroll selectable min-h-0 flex-1 space-y-2 px-2.5 py-2 text-[12.5px] leading-relaxed">
-          {tellsOthers && <CopyNotice language={tellsOthers} className="mx-auto flex" />}
           {turns.map((turn, i) => <TurnView key={i} turn={turn} />)}
           {(["them", "other", "you"] as const).map((side) => {
             const words = interim[side]

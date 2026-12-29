@@ -14,10 +14,15 @@ export function AskWindow() {
   const ref = useFitWindow<HTMLDivElement>()
   const [settings] = useSettings()
   const [ask, setAsk] = useState<Ask | null>(null)
+  // The answer to the first look can come after the news of the next question.
+  const told = useRef(false)
   useEffect(() => {
-    void api.invoke("ask:state").then(setAsk)
+    void api.invoke("ask:state").then((first) => told.current || setAsk(first))
   }, [])
-  useEvent("ask:changed", setAsk)
+  useEvent("ask:changed", (next) => {
+    told.current = true
+    setAsk(next)
+  })
 
   // It appears without being called, perhaps under a pointer that is just clicking. Such a press is no answer.
   const appeared = useRef(0)

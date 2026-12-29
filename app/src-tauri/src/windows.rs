@@ -33,7 +33,7 @@ fn spec(kind: &str) -> Spec {
     if kind == "main" {
         Spec { width: 360.0, height: 44.0, min_w: 200.0, min_h: 32.0, max_w: 900.0, max_h: 120.0, resizable: false, focusable: true }
     } else if kind == ASK {
-        // As high as its text, see `fit`. It never gets the keyboard, which belongs to the call.
+        // As high as its text, see `fit`. It never gets the keyboard, which belongs to the call, see also `stay_inactive`.
         Spec { width: 380.0, height: 120.0, min_w: 380.0, min_h: 60.0, max_w: 380.0, max_h: 320.0, resizable: false, focusable: false }
     } else {
         Spec { width: 528.0, height: 380.0, min_w: 380.0, min_h: 220.0, max_w: 900.0, max_h: 800.0, resizable: true, focusable: true }
@@ -92,12 +92,21 @@ struct State {
     panel_tab: String,
     panel_extra: f64,
     drag_origin: Option<(f64, f64)>,
-    /// The screen of the question. It stays there when the pointer goes elsewhere.
+    /// There is a question to show.
+    asking: bool,
+    /// Its screen. It stays there when the pointer goes elsewhere.
     ask_area: Rect,
     place: Option<Place>,
     quitting: bool,
-    /// Windows whose page hasn't loaded yet, and whether a reveal waits for it (Electron's ready-to-show).
-    loading: std::collections::HashMap<String, bool>,
+    /// Windows whose page hasn't loaded yet, and the reveal that waits for it (Electron's ready-to-show).
+    loading: std::collections::HashMap<String, Option<Keyboard>>,
+}
+
+/// Whether the panel takes the keyboard when it comes.
+#[derive(Clone, Copy, PartialEq)]
+enum Keyboard {
+    Takes,
+    Leaves,
 }
 
 pub struct WindowManager {
@@ -180,9 +189,10 @@ impl WindowManager {
     /// Shows the question, or takes it away. Its window is made for the first one, so that a computer on which nobody is
     /// asked has no page for it, and goes with `close_ask`.
     pub fn show_ask(&self, shown: bool) {
+        self.state.lock().unwrap().asking = shown;
         if !shown {
             // It may still wait for its page.
-            self.state.lock().unwrap().loading.entry(ASK.into()).and_modify(|waiting| *waiting = false);
+            self.state.lock().unwrap().loading.entry(ASK.into()).and_modify(|waiting| *waiting = None);
             if let Some(w) = self.get(ASK) {
                 let _ = w.hide();
             }
@@ -195,19 +205,35 @@ impl WindowManager {
                 return crate::error!("windows", "creating the question failed: {e}");
             }
         }
-        self.reveal(ASK);
+        self.reveal(ASK, Keyboard::Leaves);
     }
 
+    /// Not on the thread of the windows, because this waits for it.
     pub fn close_ask(&self) {
-        if let Some(w) = self.get(ASK) {
-            let _ = w.destroy();
+        let Some(w) = self.get(ASK) else { return };
+        let _ = w.destroy();
+        // It goes with a later turn of the event loop. The next question must not find it: it would show nothing.
+        for _ in 0..100 {
+            if self.get(ASK).is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
     pub fn show_panel(&self, tab: &str, background: bool) {
+        self.show_tab(tab, background, Keyboard::Takes);
+    }
+
+    /// After an answer to a question: the user is in a call, and goes on typing there.
+    pub fn show_panel_quietly(&self, tab: &str) {
+        self.show_tab(tab, false, Keyboard::Leaves);
+    }
+
+    fn show_tab(&self, tab: &str, background: bool, keyboard: Keyboard) {
         self.state.lock().unwrap().panel_tab = tab.into();
         self.send("chat", "panel:tab", json!(tab));
-        self.show("chat", background);
+        self.bring("chat", background, keyboard);
         self.emit_state();
     }
 
@@ -268,7 +294,7 @@ impl WindowManager {
         let sp = spec("main");
         let a = self.work_area();
         match self.create("main", ((a.0 + (a.2 - sp.width) / 2.0).round(), a.1 + MAIN_TOP_MARGIN)) {
-            Ok(_) => self.reveal("main"),
+            Ok(_) => self.reveal("main", Keyboard::Leaves),
             Err(e) => crate::error!("windows", "creating the toolbar failed: {e}"),
         }
     }
@@ -276,6 +302,10 @@ impl WindowManager {
     /// While everything is hidden, a background request (an auto-answer) never pops a lone window back: it is
     /// queued for when the user unhides. An explicit request brings the whole set back first.
     pub fn show(&self, kind: &str, background: bool) {
+        self.bring(kind, background, Keyboard::Takes);
+    }
+
+    fn bring(&self, kind: &str, background: bool, keyboard: Keyboard) {
         if kind != "main" {
             let restoring = {
                 let mut s = self.state.lock().unwrap();
@@ -291,7 +321,7 @@ impl WindowManager {
                 }
             };
             if restoring {
-                self.show_all();
+                self.show_all(keyboard);
             }
         }
         if self.get(kind).is_none() {
@@ -300,7 +330,7 @@ impl WindowManager {
                 crate::error!("windows", "creating {kind} failed: {e}");
             }
         }
-        self.reveal(kind);
+        self.reveal(kind, keyboard);
     }
 
     pub fn hide(&self, kind: &str) {
@@ -327,7 +357,7 @@ impl WindowManager {
         if self.is_visible("main") {
             self.hide_all()
         } else {
-            self.show_all()
+            self.show_all(Keyboard::Takes)
         }
     }
 
@@ -342,11 +372,11 @@ impl WindowManager {
         self.emit_state();
     }
 
-    pub fn show_all(&self) {
+    fn show_all(&self, keyboard: Keyboard) {
         let restore = self.state.lock().unwrap().restore_set.take().unwrap_or_default();
-        self.show("main", false);
+        self.bring("main", false, keyboard);
         for k in restore {
-            self.show(&k, false);
+            self.bring(&k, false, keyboard);
         }
     }
 
@@ -383,7 +413,7 @@ impl WindowManager {
             let _ = w.set_position(LogicalPosition::new((a.0 + (a.2 - width) / 2.0).round(), a.1 + MAIN_TOP_MARGIN));
         }
         if self.state.lock().unwrap().restore_set.is_some() {
-            self.show_all();
+            self.show_all(Keyboard::Takes);
         } else {
             self.show("main", false);
         }
@@ -429,7 +459,7 @@ impl WindowManager {
         if self.state.lock().unwrap().stealth {
             return vec![];
         }
-        let visible: Vec<String> = KINDS.iter().filter(|k| self.is_visible(k)).map(|k| k.to_string()).collect();
+        let visible: Vec<String> = KINDS.into_iter().chain([ASK]).filter(|k| self.is_visible(k)).map(String::from).collect();
         for k in &visible {
             if let Some(w) = self.get(k) {
                 let _ = w.hide();
@@ -440,6 +470,10 @@ impl WindowManager {
 
     pub fn restore_after_capture(&self, visible: Vec<String>) {
         for k in visible {
+            // The question can have been answered or taken back in the meantime.
+            if k == ASK && !self.state.lock().unwrap().asking {
+                continue;
+            }
             if let Some(w) = self.get(&k) {
                 let _ = w.show();
             }
@@ -494,7 +528,10 @@ impl WindowManager {
             .on_navigation(|url| is_app_url(url))
             .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
             .build()?;
-        self.state.lock().unwrap().loading.insert(kind.to_string(), false);
+        self.state.lock().unwrap().loading.insert(kind.to_string(), None);
+        if kind == ASK {
+            stay_inactive(&w);
+        }
         if kind == "main" {
             let app = self.app.clone();
             w.on_window_event(move |e| match e {
@@ -518,20 +555,19 @@ impl WindowManager {
 
     /// The window's page asked for something: it has loaded. A reveal that waited for it happens now.
     pub fn page_loaded(&self, kind: &str) {
-        let waiting = self.state.lock().unwrap().loading.remove(kind);
-        if waiting == Some(true) {
-            self.reveal(kind);
+        let waiting = self.state.lock().unwrap().loading.remove(kind).flatten();
+        if let Some(keyboard) = waiting {
+            self.reveal(kind, keyboard);
         }
     }
 
-    fn reveal(&self, kind: &str) {
+    fn reveal(&self, kind: &str, keyboard: Keyboard) {
         // Shown once its page has loaded (as Electron's ready-to-show): shown earlier, a new window could end up
         // hidden again by its own creation finishing after the show. At most 3 s of waiting.
         {
             let mut st = self.state.lock().unwrap();
             if let Some(waiting) = st.loading.get_mut(kind) {
-                if !*waiting {
-                    *waiting = true;
+                if waiting.replace(keyboard).is_none() {
                     let app = self.app.clone();
                     let k = kind.to_string();
                     std::thread::spawn(move || {
@@ -555,8 +591,8 @@ impl WindowManager {
             let _ = w.set_position(LogicalPosition::new(x, y));
         }
         let _ = w.show();
-        // The panel takes focus; the toolbar never does (it must not take the keyboard from the meeting app).
-        if kind != "main" {
+        // The toolbar never takes the keyboard: it must not take it from the meeting app.
+        if kind != "main" && keyboard == Keyboard::Takes {
             let _ = w.set_focus();
         }
         if kind != "main" {
@@ -604,6 +640,33 @@ impl WindowManager {
         self.events.emit("state", &self.state());
     }
 }
+
+/// A click on this window leaves the program active that is active, so the call keeps the keyboard and its shortcuts.
+///
+/// AppKit has this only for an NSPanel that was made with `NSWindowStyleMaskNonactivatingPanel`, and tao makes an
+/// NSWindow. What counts is one mark that the window server has for the window. The style mask sets it when the panel is
+/// made and never later, so to change the class of tao's window afterwards is not enough, and WebKit's observers of the
+/// window do not survive it. This method of AppKit sets the mark for a window of any class.
+#[cfg(target_os = "macos")]
+fn stay_inactive(w: &WebviewWindow) {
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, sel};
+    let w2 = w.clone();
+    let _ = w.run_on_main_thread(move || {
+        let Ok(window) = w2.ns_window() else { return };
+        // SAFETY: tauri's NSWindow, which `w2` keeps, on the main thread.
+        let window = unsafe { &*window.cast::<AnyObject>() };
+        // It is not public, so another macOS can be without it.
+        if unsafe { msg_send![window, respondsToSelector: sel!(_setPreventsActivation:)] } {
+            let () = unsafe { msg_send![window, _setPreventsActivation: true] };
+        } else {
+            crate::warn!("windows", "a click on the question makes this app the active one");
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stay_inactive(_: &WebviewWindow) {}
 
 #[cfg(test)]
 mod tests {

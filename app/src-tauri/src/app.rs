@@ -816,8 +816,14 @@ impl App {
     /// question was about. Whoever hears "started" finds it in `begins_with`. Nobody gives a meeting its title and guests
     /// yet.
     async fn listen(&self, event: Option<Event>) -> Result<Value, String> {
-        *self.begins_with.lock().unwrap() = event;
-        self.session.start().await
+        // A start while a session goes on changes nothing.
+        if self.session.going_on().is_none() {
+            *self.begins_with.lock().unwrap() = event;
+        }
+        let started = self.session.start().await;
+        // Neither a practice nor the next meeting has to do with it.
+        *self.begins_with.lock().unwrap() = None;
+        started
     }
 
     async fn finish(&self) -> Option<Meeting> {
@@ -831,7 +837,7 @@ impl App {
     async fn carry_out(&self, order: Order) {
         match order {
             Order::Listen { event, join } => {
-                self.windows.show_panel("transcript", false);
+                self.windows.show_panel_quietly("transcript");
                 if let Some(link) = join {
                     let _ = self.handle.opener().open_url(link, None::<&str>);
                 }
@@ -839,7 +845,10 @@ impl App {
                 let _ = self.listen(event).await;
             }
             Order::Finish => match self.finish().await {
-                Some(meeting) => self.show_meeting(meeting.id),
+                Some(meeting) => {
+                    self.open_meeting(meeting.id);
+                    self.windows.show_panel_quietly("meetings");
+                }
                 None if self.session.state()["heard"] == false => self.tell_for_a_moment(t("Nothing was heard, so no meeting was saved.")),
                 None => {}
             },
@@ -1084,8 +1093,12 @@ impl App {
 
     /// The panel on the Meetings tab with this meeting open.
     fn show_meeting(&self, id: String) {
-        *self.meeting_pending.lock().unwrap() = Some(id.clone());
+        self.open_meeting(id);
         self.windows.show_panel("meetings", false);
+    }
+
+    fn open_meeting(&self, id: String) {
+        *self.meeting_pending.lock().unwrap() = Some(id.clone());
         self.windows.send("chat", "meetings:open", json!(id));
     }
 
