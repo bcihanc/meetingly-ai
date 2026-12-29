@@ -6,6 +6,7 @@ use crate::disk::{self, Access};
 use crate::meetings::{Meeting, MeetingEvent, MeetingStore, TextFile};
 use crate::practice::PracticeService;
 use crate::session::RecordingSession;
+use crate::transcript_files::rename_after_title;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -153,6 +154,7 @@ impl Unfinished {
             m.unfinished = Some(true);
             if private {
                 m.local_only = Some(true);
+                rename_after_title(&mut m); // its text file can be in Documents
             }
             if m.is_local_only() && !m.is_practice() {
                 m.status = "completed".into(); // as Finish does: its report waits for the button

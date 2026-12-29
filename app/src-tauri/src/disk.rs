@@ -81,13 +81,14 @@ pub(crate) fn is_killed_after(changes: usize, work: impl FnOnce()) -> bool {
 
 /// Puts this content in the place of the file, in one step. When that fails, the file is as it was.
 pub fn replace(file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
-    replace_as(file, file, content, access)
+    put(Some(file), file, content, access, || Ok(()))
 }
 
-/// The same for a file that also gets another name or folder. It moves there in a step of its own, after the new content is
+/// The same for a file that was somewhere else until now, or nowhere. It moves in a step of its own, after the new content is
 /// on the disk and before that takes its place, so there is never a second one with the same words. Only where it cannot be
-/// moved, as from one drive to another, it stays beside the new one.
-pub fn replace_as(before: &Path, file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
+/// moved, as from one drive to another, it stays beside the new one. When another file is at the new place, all stays as it
+/// is, and the error is `AlreadyExists`. `look` comes last before anything changes, and can still stop it.
+pub fn put(before: Option<&Path>, file: &Path, content: &[u8], access: Access, look: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         if access == Access::Private { create_private_dir(dir)? } else { std::fs::create_dir_all(dir)? }
     }
@@ -98,16 +99,24 @@ pub fn replace_as(before: &Path, file: &Path, content: &[u8], access: Access) ->
     let _ = std::fs::remove_file(&tmp);
     step();
     let written = write_new(&tmp, content, access).and_then(|_| {
+        look()?;
         // A folder that has the name of the file is not the file.
-        let moves = before != file && std::fs::symlink_metadata(before).is_ok_and(|it| it.is_file());
-        if moves {
+        let moves = before.filter(|before| *before != file && std::fs::symlink_metadata(before).is_ok_and(|it| it.is_file()));
+        let mut is_there = before == Some(file);
+        if let Some(before) = moves {
             step();
+            is_there = match move_to_free(before, file) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+                moved => moved.is_ok(),
+            };
         }
-        let has_moved = moves && std::fs::rename(before, file).is_ok();
         step();
+        if !is_there {
+            return move_to_free(&tmp, file);
+        }
         std::fs::rename(&tmp, file).inspect_err(|_| {
-            if has_moved {
-                let _ = std::fs::rename(file, before);
+            if let Some(before) = moves {
+                let _ = move_to_free(file, before);
             }
         })
     });
@@ -115,6 +124,21 @@ pub fn replace_as(before: &Path, file: &Path, content: &[u8], access: Access) ->
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// Moves a file to where none is. When there is one, the system itself refuses, so that none is lost that came a moment ago.
+/// Only on a drive that cannot do that, as some network drives, a look has to do.
+fn move_to_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    let moved = rustix::fs::renameat_with(rustix::fs::CWD, from, rustix::fs::CWD, to, rustix::fs::RenameFlags::NOREPLACE);
+    #[cfg(windows)]
+    let moved = {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+        // No flag, so also not the one that lets it take the place of another file, which `std::fs::rename` sets.
+        unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVE_FILE_FLAGS(0)) }
+    };
+    moved.or_else(|_| if std::fs::symlink_metadata(to).is_ok() { Err(ErrorKind::AlreadyExists.into()) } else { std::fs::rename(from, to) })
 }
 
 fn write_new(file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
@@ -245,6 +269,7 @@ pub fn why(e: &std::io::Error) -> String {
     match e.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => full(),
         ErrorKind::PermissionDenied => t("The system refused access."),
+        ErrorKind::AlreadyExists => t("Another file has this name."),
         _ => e.to_string(),
     }
 }
@@ -332,6 +357,40 @@ mod tests {
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777
+    }
+
+    #[test]
+    fn a_file_never_moves_onto_one_that_is_there() {
+        let dir = folder("onto");
+        let (ours, theirs) = (dir.join("ours"), dir.join("theirs"));
+        replace(&ours, b"old", Access::Shared).unwrap();
+        replace(&theirs, b"theirs", Access::Shared).unwrap();
+        let read = |file: &Path| String::from_utf8(std::fs::read(file).unwrap()).unwrap();
+        let both_are_there = || {
+            assert_eq!((read(&ours), read(&theirs)), ("old".into(), "theirs".into()));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left beside them");
+        };
+        // One that has a place already, one whose place is empty now, and a new one.
+        for before in [Some(&*ours), Some(&*dir.join("nowhere")), None] {
+            let refused = put(before, &theirs, b"new", Access::Shared, || Ok(())).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+            both_are_there();
+        }
+        assert_eq!(why(&ErrorKind::AlreadyExists.into()), "Another file has this name.");
+        let free = dir.join("free");
+        move_to_free(&ours, &free).unwrap();
+        assert_eq!((read(&free), ours.exists()), ("old".into(), false));
+
+        // The last look comes when the new content is complete, and before anything else has changed.
+        let look = || {
+            assert_eq!((read(&dir.join("ours.tmp")), read(&free), ours.exists()), ("new".into(), "old".into(), false));
+            Err(ErrorKind::NotFound.into())
+        };
+        assert!(put(Some(&free), &ours, b"new", Access::Shared, look).is_err());
+        assert_eq!((read(&free), std::fs::read_dir(&dir).unwrap().count()), ("old".into(), 2));
+        put(Some(&free), &ours, b"new", Access::Shared, || Ok(())).unwrap();
+        assert_eq!((read(&ours), free.exists()), ("new".into(), false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
