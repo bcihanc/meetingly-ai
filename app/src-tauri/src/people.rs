@@ -1,6 +1,7 @@
-//! After a meeting: who spoke on the other side. The model (people_worker.rs) hears the kept sound, who_spoke.rs makes the
-//! meeting's people of that, and the text file follows. The report waits for it, for five minutes at most; people who come
-//! later still go into the meeting. What the user mends goes through here too, so that the text file follows as well.
+//! After a meeting: who spoke on the other side. The model (people_worker.rs) hears the kept sound, cut_sentences.rs cuts
+//! the sentences in which the person changes, who_spoke.rs makes the meeting's people of that, and the text file follows.
+//! The report waits for all of it, for five minutes at most; people who come later still go into the meeting. What the
+//! user mends goes through here too, so that the text file follows as well.
 //!
 //! What an earlier run did not get to is done at the next start: the marks in the folder of a recording say what that is.
 //! While the model is still being downloaded nothing waits, and a sound that is kept is heard once the model has come.
@@ -8,6 +9,7 @@
 //! A meeting is worked on by one at a time, and one that is being deleted by nobody. Event: "changed", when the page has to
 //! ask again whose people are being found.
 
+use crate::cut_sentences;
 use crate::events::Events;
 use crate::i18n::t;
 use crate::meetings::{Meeting, MeetingStore};
@@ -168,14 +170,20 @@ impl People {
                 Err(Deaf::Model) => return self.recordings.ended(id, Stage::People),
             };
             // Onto the stored copy, which is gone when the meeting was deleted. The account is not told who was there.
+            let mut more_lines = 0;
             let stored = self.meetings.update(id, true, |m| {
+                // First, so that each part gets its own person. Both go to the disk at once: after a crash the meeting is as it
+                // was, and the next start does all of it.
+                let whole = m.transcript.len();
+                cut_sentences::cut(m, &voices.turns);
+                more_lines = m.transcript.len() - whole;
                 who_spoke::tell_apart(m, &voices);
                 // The one place for saved people: `tell_apart` gives the number of the person for each of `voices.prints`,
                 // and a name that is set here is in the report. Nobody has the prints after this, and nobody keeps them.
             });
             drop(voices);
             let Some(m) = stored else { return };
-            crate::info!("people", "{} people on the other side, found after {} ms", m.people.len(), began.elapsed().as_millis());
+            crate::info!("people", "{} people on the other side, {more_lines} more lines where they change, found after {} ms", m.people.len(), began.elapsed().as_millis());
         }
         // Also when an earlier run has stored the people and was killed before this.
         self.autosave.write_again(id);
@@ -376,6 +384,113 @@ pub(crate) mod tests {
             assert_eq!(m.full_transcript_text, UNTOLD, "the stored text keeps the data words");
             assert!(w.recordings.waiting_for(Stage::People).is_empty() && !w.people.is_finding(&id));
         }
+    }
+
+    /// Three seconds of sound again, but the two on the other side answer each other in one sentence.
+    async fn quick_talk(w: &World) -> String {
+        w.session.start().await.unwrap();
+        w.session.send_audio(&[1; 3 * 64_000]);
+        w.hear_between("I send the offer on Friday. Then we decide in May.", "them", 0.0, 2000.0);
+        w.hear_between("Fine with me.", "you", 2000.0, 3000.0);
+        w.session.finish().await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn a_sentence_of_two_people_is_cut_before_the_report_and_the_text_file() {
+        for private in [false, true] {
+            let (main, private_model) = (TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer")]), TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer")]));
+            let w = world_in(&new_folder());
+            w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+            w.set("ownKey", &main);
+            w.set("privateModel", &private_model);
+            keep_local(&w.session, private);
+            w.ear.waits();
+            let id = quick_talk(&w).await;
+            until("the model hears it", || w.ear.times_asked() == 1).await;
+            let before = w.meetings.get(&id).unwrap();
+            assert_eq!((before.transcript.len(), text(&before).as_str()), (2, UNTOLD));
+            assert!(w.reports.is_running(&id) && main.requests().len() + private_model.requests().len() == 0, "the report waits");
+
+            w.ear.answers_now.add_permits(1);
+            let m = w.reported(&id).await;
+            assert_eq!(text(&m), TOLD);
+            let places: Vec<_> = m.transcript.iter().map(|s| (s.speaker, s.from.unwrap(), s.to.unwrap(), s.one_voice)).collect();
+            assert_eq!(places, [(Some(0), 0.0, 1000.0, true), (Some(1), 1000.0, 2000.0, true), (None, 2000.0, 3000.0, false)]);
+            assert_eq!(m.transcript[2], before.transcript[1], "nothing of the user's side changes");
+            let (asked, silent) = if private { (private_model.requests(), main.requests()) } else { (main.requests(), private_model.requests()) };
+            assert!(asked.len() == 1 && asked[0].contains("Speaker 2: Then we decide in May.") && silent.is_empty(), "{asked:?}");
+            assert!(w.text_file(&id).contains("Speaker 1: I send the offer on Friday.\r\nSpeaker 2: Then we decide in May.\r\nYou: Fine with me.\r\n"));
+            assert_eq!(m.full_transcript_text, UNTOLD);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_cutting_leaves_the_sentence_whole_and_the_next_start_cuts_it() {
+        let dir = new_folder();
+        let w = world_in(&dir);
+        w.ear.waits();
+        let id = quick_talk(&w).await;
+        until("the model hears it", || w.ear.times_asked() == 1).await;
+        w.recordings.written().await;
+        let before = w.meetings.get(&id).unwrap();
+
+        let next = world_in(&dir);
+        assert_eq!(next.meetings.get(&id).unwrap(), before);
+        next.begin().await;
+        until("the people", || !next.meetings.get(&id).unwrap().people.is_empty()).await;
+        assert_eq!(text(&next.found(&id).await), TOLD);
+        assert!(next.text_file(&id).contains("Speaker 2: Then we decide in May."));
+        // It is done once. After that the numbers of the sentences stay.
+        let after = next.meetings.get(&id).unwrap();
+        next.people.resume();
+        assert_eq!(next.found(&id).await, after);
+    }
+
+    #[tokio::test]
+    async fn a_report_that_did_not_wait_any_longer_can_be_written_again_with_the_parts() {
+        let server = TestServer::start(vec![Reply::Text("**TITLE:**\nThe offer")]);
+        let w = world_with(&new_folder(), Duration::from_millis(300));
+        w.settings.update(&json!({ "autoAnswer": "off" }), Origin::Local);
+        w.set("ownKey", &server);
+        w.ear.waits();
+        let id = quick_talk(&w).await;
+        w.reported(&id).await;
+        assert!(server.requests()[0].contains(UNTOLD.lines().next().unwrap()), "with what was there");
+        // Until the sentence is cut nobody mends the meeting, so nothing is cut that somebody has mended.
+        assert_eq!(w.people.assign(&id, 0, 0, To::New), Err(still_finding()));
+        w.ear.answers_now.add_permits(1);
+        let m = w.found(&id).await;
+        assert_eq!((text(&m).as_str(), &crate::archive::view(&m)["reportOutdated"]), (TOLD, &json!(true)));
+        w.people.name(&id, 1, "Ayşe").unwrap();
+        assert!(w.text_file(&id).contains("Ayşe: Then we decide in May."));
+    }
+
+    /// An answer cites the sentence, and then it is cut. The place still leads to its beginning.
+    #[tokio::test]
+    async fn a_place_from_before_the_cutting_opens_the_first_part() {
+        let w = world_in(&new_folder());
+        w.ear.waits();
+        let id = quick_talk(&w).await;
+        let whole = w.meetings.get(&id).unwrap().transcript[0].clone();
+        w.ear.answers_now.add_permits(1);
+        let m = w.found(&id).await;
+        let first = m.transcript.iter().find(|s| s.channel == whole.channel && s.from == whole.from).unwrap();
+        assert_eq!(first.text, "I send the offer on Friday.");
+    }
+
+    #[tokio::test]
+    async fn what_the_user_has_mended_before_the_model_came_is_not_cut() {
+        let w = world_in(&new_folder());
+        w.ear.ready.store(false, Ordering::SeqCst);
+        let id = quick_talk(&w).await;
+        w.found(&id).await;
+        w.people.assign(&id, 0, 0, To::New).unwrap();
+        w.people.name(&id, 1, "Ayşe").unwrap();
+        let mended = w.meetings.get(&id).unwrap();
+        w.ear.ready.store(true, Ordering::SeqCst);
+        w.people.model_has_come();
+        until("the end of the mark", || w.recordings.for_later().is_empty()).await;
+        assert_eq!((w.found(&id).await, w.ear.times_asked()), (mended, 0));
     }
 
     #[tokio::test]

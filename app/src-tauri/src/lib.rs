@@ -13,6 +13,7 @@ pub mod calls;
 pub mod chat;
 mod chat_sim;
 pub mod cloud;
+pub mod cut_sentences;
 pub mod deepgram;
 pub mod deletion;
 pub mod disk;
