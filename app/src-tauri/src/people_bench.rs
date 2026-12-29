@@ -9,12 +9,20 @@
 //!   { alike: [[file, voice, file, voice, similarity]] }
 //!   PEOPLE_BENCH_ALONE=1 also listens to each sentence of at least 1 s by itself, as in a meeting with saved people, and
 //!   compares it with the voices of the other files: alone: { ms, alike: [[file, voice, similarity]] }
+//!   PEOPLE_BENCH_TEXT=tr also writes the sentences with the app's second model for that language and gives each its person,
+//!   once whole and once cut where the person changes: lines: { whole: [[from, to, voice, text]], cut: [the same] }.
+//!   There is no live text here, so a sentence that the app would leave as the live model wrote it is missing.
 //! It writes no voice print: that is sensitive personal data.
 
+use crate::asr::engine::OfflineModel;
 use crate::asr::speech_gate::{GateEvent, SpeechGate, FRAME};
-use crate::asr_model::{SetModel, PEOPLE_MODEL};
+use crate::asr_model::{refine_model_for, SetModel, PEOPLE_MODEL};
 use crate::asr_spike::read_wav_mono16;
+use crate::cut_sentences;
+use crate::local_asr::uses_refined;
+use crate::meetings::{Meeting, Segment};
 use crate::people_worker::{alike, is_possible, Ear, PeopleWorker, Voices};
+use crate::who_spoke::tell_apart;
 use serde_json::{json, Value};
 use std::ops::Range;
 use std::path::Path;
@@ -23,18 +31,55 @@ use std::time::Instant;
 
 const LONG_ENOUGH: usize = 16_000;
 
-/// The sentences of one side, and whether their speech is clear.
-fn sentences(sound: &[f32]) -> Vec<(Range<usize>, bool)> {
+/// A sentence of one side, in samples.
+struct Sentence {
+    audio: Range<usize>,
+    /// Without the sound around it.
+    spoken: Range<usize>,
+    clear: bool,
+}
+
+fn sentences(sound: &[f32]) -> Vec<Sentence> {
     let (mut gate, mut out) = (SpeechGate::default(), vec![]);
     for frame in sound.chunks(FRAME) {
         if let GateEvent::Ended { audio } = gate.push(frame) {
-            out.push((audio, gate.was_clear()));
+            out.push(Sentence { audio, spoken: gate.spoken(), clear: gate.was_clear() });
         }
     }
     if let GateEvent::Ended { audio } = gate.finish() {
-        out.push((audio, gate.was_clear()));
+        out.push(Sentence { audio, spoken: gate.spoken(), clear: gate.was_clear() });
     }
     out
+}
+
+/// The lines that the app makes of a recording, whole and cut.
+fn written(model: &mut OfflineModel, language: &str, r: &Recording) -> Result<Value, String> {
+    let ms = |samples: usize| samples as f64 / 16.0;
+    let mut transcript = vec![];
+    for s in sentences(&r.sound) {
+        let sound = &r.sound[s.audio.start..s.audio.end.min(r.sound.len())];
+        let text = model.run(sound, language)?;
+        if model.was_guessing() || !uses_refined(language, "", &text, ms(sound.len()) as u32, s.clear) {
+            continue;
+        }
+        transcript.push(Segment { text, channel: Some("them".into()), from: Some(ms(s.spoken.start)), to: Some(ms(s.spoken.end)), ..Default::default() });
+    }
+    let whole = Meeting { transcript, ..Default::default() };
+    let mut cut = whole.clone();
+    cut_sentences::cut(&mut cut, &r.voices.turns);
+    let lines = |mut m: Meeting| {
+        let numbers = tell_apart(&mut m, &r.voices);
+        let voice = |s: &Segment| s.speaker.and_then(|number| numbers.iter().position(|n| *n == Some(number)));
+        m.transcript.iter().map(|s| json!([s.from, s.to, voice(s), s.text])).collect::<Vec<_>>()
+    };
+    Ok(json!({ "whole": lines(whole), "cut": lines(cut) }))
+}
+
+/// The app's second model for this language, on the part of the computer that the app takes.
+fn second_model(models: &Path, language: &str) -> Result<OfflineModel, String> {
+    let refine = refine_model_for(language).ok_or("the app has no second model for this language")?;
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/transcribe").join(crate::app::dev_platform_dir());
+    OfflineModel::load(&lib, &models.join(refine.model.file), 3, refine.backend)
 }
 
 struct Recording {
@@ -69,10 +114,12 @@ async fn measure(models: &Path, paths: &[String]) -> Result<(), String> {
     for path in paths {
         recordings.push(listen(&ear, path).await.map_err(|e| format!("{path}: {e}"))?);
     }
+    let language = std::env::var("PEOPLE_BENCH_TEXT").ok();
+    let mut writer = language.as_deref().map(|language| second_model(models, language)).transpose()?;
     let each_alone = std::env::var("PEOPLE_BENCH_ALONE").as_deref() == Ok("1");
     for (file, r) in recordings.iter().enumerate() {
         let mut lines = vec![];
-        for (audio, clear) in sentences(&r.sound) {
+        for Sentence { audio, clear, .. } in sentences(&r.sound) {
             let (from, to) = (audio.start as f64 / 16.0, audio.end as f64 / 16.0);
             let speaking = r.voices.speaking(from, to);
             let speech: f64 = speaking.iter().map(|(_, ms)| ms).sum();
@@ -84,7 +131,11 @@ async fn measure(models: &Path, paths: &[String]) -> Result<(), String> {
             lines.push(line);
         }
         let turns: Vec<Value> = r.voices.turns.iter().map(|t| json!([t.from.round(), t.to.round(), t.voice])).collect();
-        println!("{}", json!({ "file": r.path, "audioMs": r.sound.len() / 16, "ms": r.ms, "turns": turns, "sentences": lines }));
+        let mut line = json!({ "file": r.path, "audioMs": r.sound.len() / 16, "ms": r.ms, "turns": turns, "sentences": lines });
+        if let (Some(writer), Some(language)) = (writer.as_mut(), &language) {
+            line["lines"] = written(writer, language, r)?;
+        }
+        println!("{line}");
     }
     let mut pairs = vec![];
     for (a, first) in recordings.iter().enumerate() {
