@@ -33,6 +33,9 @@ const REPORT_LIMIT_CODES: [&str; 3] = ["reports_limit", "daily_limit", "account_
 /// How often a long private meeting is turned into notes, and those into shorter ones, before its report fails.
 const NOTE_ROUNDS: usize = 4;
 const NOTE_WORDS: usize = 150;
+/// Of a meeting that needs only a few parts, the notes on one may be longer: together they still fit into one request. In
+/// 150 words on ten minutes of Turkish talk every sixth task is missing (docs/turkish-model.md).
+const MOST_NOTE_WORDS: usize = 300;
 
 pub(crate) const SECTIONS: [(&str, &str); 8] = [
     ("title", "TITLE"),
@@ -47,7 +50,10 @@ pub(crate) const SECTIONS: [(&str, &str); 8] = [
 
 /// The sections with a promise. The page says so when one of them has no source, or one that says something else.
 pub(crate) const PROMISES: [&str; 3] = ["decisions", "actionItems", "nextSteps"];
+/// Of every other list only the first points stay. The request asks for fewer.
 const MAX_POINTS: usize = 12;
+/// A reply that goes round in circles.
+const MAX_PROMISES: usize = 60;
 
 /// Whether somebody still works on the transcript of a meeting, and when they are done.
 type Others = Arc<dyn Fn(&str) -> Option<BoxFuture<'static, ()>> + Send + Sync>;
@@ -132,7 +138,7 @@ pub fn build_report_prompt(meeting: &Meeting, notes: Option<&str>, calendar: &st
     let calendar = calendar_part(calendar);
     let user = name_in_a_request(user).map_or(String::new(), |name| format!(" and whose name is {name}"));
     format!(
-        "{source}{calendar}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies. Keep the headers in English, letter by letter, whatever language the text under them is in: a program reads them.\n\nEnd every bullet with the number of the line it comes from, like [12], or with two or three, like [12][15]. The title and the overview get no numbers. Begin every bullet of ACTION ITEMS with who does it and a colon: \"You:\" for the user, who is \"You\" in the transcript{user}, or else that person as the transcript names them. Leave that out when nobody has taken it on.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
+        "{source}{calendar}\n\nReply using exactly these section headers, each on its own line, in this order. Use \"- \" bullets inside list sections. Leave a section empty if nothing applies. Keep the headers in English, letter by letter, whatever language the text under them is in: a program reads them.\n\nEnd every bullet with the number of the line it comes from, like [12], or with two or three, like [12][15]. The title and the overview get no numbers. Begin every bullet of ACTION ITEMS with who does it and a colon: \"You:\" for the user, who is \"You\" in the transcript{user}, or else that person as the transcript names them. ACTION ITEMS has only what somebody has promised or was asked to do, and what has to be done although nobody has taken it on: that has no name in front. DECISIONS has only what was settled in the meeting. A wish or an idea is neither, and a chat can have none at all. What was left open belongs under FOLLOW-UP QUESTIONS. KEY POINTS and TOPICS have at most ten bullets each, so choose what matters most in the whole meeting.\n\nThe words \"You\", \"Them\" and \"Speaker 2\" stand as they are only in front of a task. In a sentence say who is meant in the language of the text.\n\n**TITLE:**\n(one line, a descriptive title)\n\n**OVERVIEW:**\n(2-3 sentences)\n\n{}",
         headers.join("\n")
     )
 }
@@ -175,8 +181,8 @@ pub(crate) fn without_list_mark(line: &str, in_list: bool) -> &str {
     rest
 }
 
-/// The points of a list, each with the numbers of the lines that it cites.
-fn points(body: &str, lines: usize) -> Vec<(String, Vec<usize>)> {
+/// The points of a list, `most` of them, each with the numbers of the lines that it cites.
+fn points(body: &str, lines: usize, most: usize) -> Vec<(String, Vec<usize>)> {
     static PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(.*\)$").unwrap());
     let mut points: Vec<(String, Vec<usize>)> = vec![];
     for line in body.split('\n') {
@@ -190,7 +196,7 @@ fn points(body: &str, lines: usize) -> Vec<(String, Vec<usize>)> {
             _ => points.push((text, cited)),
         }
     }
-    points.truncate(MAX_POINTS);
+    points.truncate(most);
     points
 }
 
@@ -211,7 +217,7 @@ fn parse_report(text: &str, lines: usize) -> Parsed {
     Parsed {
         title: QUOTES.replace_all(&title, "").trim().to_string(),
         overview: PAREN.replace(&overview, "").trim().to_string(),
-        lists: SECTIONS[2..].iter().map(|(key, name)| (*key, points(&section(text, name), lines))).collect(),
+        lists: SECTIONS[2..].iter().map(|(key, name)| (*key, points(&section(text, name), lines, if PROMISES.contains(key) { MAX_PROMISES } else { MAX_POINTS }))).collect(),
     }
 }
 
@@ -483,6 +489,15 @@ fn names(m: &Meeting) -> Vec<(String, String)> {
     m.people.iter().filter_map(|p| Some((p.name.clone()?, read(p.speaker)?))).collect()
 }
 
+/// What of `room` the transcript or the notes may take in the request for the report. The report itself needs a quarter of
+/// the context: a model that has used it up stops in the middle, and nobody would see that the tasks are missing. And some
+/// models take a fifth more tokens for Turkish than the estimate says (docs/turkish-model.md).
+fn room_of_source(room: usize) -> usize {
+    let own = (room + RESERVED_TOKENS) / 4;
+    // Shorter notes than 400 words are of no use, so a smaller context than 4096 has no room for all that.
+    (room.saturating_sub(own) / 6 * 5).max(room.min(1200))
+}
+
 /// What the report request carries instead of a transcript that is too long for its `room`: notes on its parts, made one
 /// after the other, and shorter notes on those while they are too long as well. None when the transcript fits. It
 /// gives up after a round that saves less than a tenth: another one would only cost more requests. A line is always shorter
@@ -493,11 +508,12 @@ async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &
     let transcript = numbered(lines);
     // At most a quarter of the room, so that every round leaves a third or less. Long words take three tokens.
     let words = NOTE_WORDS.min(room / 4 / 3);
+    let most = room_of_source(room);
     let mut before = usize::MAX;
     for round in 0.. {
         let text = notes.as_deref().unwrap_or(&transcript);
         let size = estimate_tokens(text);
-        if size <= room {
+        if size <= most {
             break;
         }
         if round == NOTE_ROUNDS || size > before / 10 * 9 {
@@ -505,7 +521,10 @@ async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &
         }
         before = size;
         let what = if round == 0 { "a meeting transcript" } else { "the notes on a meeting" };
-        let parts = split_to_fit(text, room);
+        // Two parts at least: notes on a whole meeting at once would be too short.
+        let parts = split_to_fit(text, room.min(size / 5 * 3));
+        // A fifth stays free, because no model counts its words exactly.
+        let words = words.max((most / 5 * 4 / 3 / parts.len()).min(MOST_NOTE_WORDS));
         let mut written = vec![];
         for (i, part) in parts.iter().enumerate() {
             let reply = ask(writer, language, build_notes_prompt(what, part, (i + 1, parts.len()), words)).await?;
@@ -879,6 +898,37 @@ mod tests {
         assert!(last.contains(&all.join("\n\n")) && last.contains("notes on its consecutive parts"));
         assert!(last.contains("**ACTION ITEMS:**") && last.ends_with("**TOPICS:**"));
         assert!(!last.contains("word word") && !last.contains("TRANSCRIPT:"));
+    }
+
+    /// A model has written 14 tasks for one meeting, and the last two were gone without a word.
+    #[test]
+    fn no_promise_is_cut_off_and_a_long_list_of_other_points_is() {
+        let list = |header: &str| format!("**{header}:**\n{}\n", (1..=20).map(|i| format!("- Nokta {i}\n")).collect::<String>());
+        let report = report_of(&["TITLE", "KEY POINTS", "DECISIONS", "ACTION ITEMS", "NEXT STEPS", "TOPICS"].map(list).join("\n"), "tr");
+        let count = |key: &str| (report[key].as_array().unwrap().len(), report["evidence"][key].as_array().unwrap().len());
+        assert_eq!(["decisions", "actionItems", "nextSteps"].map(count), [(20, 20); 3]);
+        assert_eq!(["keyPoints", "topics"].map(count), [(12, 12); 2]);
+    }
+
+    /// A model that has used up its context stops in the middle of the report, and the tasks stand in its second half.
+    /// Turkish takes up to a token for 2.5 characters, and its longest reports 2,900 tokens (docs/turkish-model.md).
+    #[tokio::test]
+    async fn a_report_has_a_quarter_of_the_context_to_itself_also_in_turkish() {
+        let tokens = |text: &str| text.chars().count() * 2 / 5;
+        for (context, rows, parts, words) in [(4096, 90, 0, 0), (4096, 190, 2, 174), (4096, 320, 3, 150), (8192, 240, 0, 0), (8192, 320, 2, 300), (8192, 900, 3, 300)] {
+            // Every note is as long as it may be.
+            let note = leak("alındı ".repeat(words));
+            let p = private("private-quarter", &"Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(rows), context, vec![Reply::Text(note)]);
+            p.reports.generate("m1").await;
+            let asked = p.asked();
+            assert_eq!(asked.len(), parts + 1, "{rows} rows in {context}");
+            assert!(asked[..parts].iter().all(|ask| ask.contains(&format!("at most {words} words"))), "{rows} rows in {context}: {}", asked[0]);
+            // The instructions are English, and what the estimate says of them is right.
+            let instructions = estimate_tokens(&build_report_prompt(&Meeting::default(), Some(""), "", ""));
+            let last = asked.last().unwrap();
+            let quoted = last.split("\"\"\"").nth(1).unwrap();
+            assert!(instructions + tokens(quoted) <= context / 4 * 3, "{rows} rows in {context}: {} + {}", instructions, tokens(quoted));
+        }
     }
 
     #[tokio::test]
@@ -1521,10 +1571,11 @@ mod tests {
         p.meetings.update("m1", true, |m| turkish(m, &p.settings, &CALL));
         let report = p.report().await.summary.unwrap();
         for (section, _) in &SECTIONS[2..] {
-            assert_eq!((report[*section].as_array().unwrap().len(), proven(&report, section).len()), (12, 12), "{section}");
+            let most = if PROMISES.contains(section) { 15 } else { 12 };
+            assert_eq!((report[*section].as_array().unwrap().len(), proven(&report, section).len()), (most, most), "{section}");
             assert_eq!((&report[*section][11], proven(&report, section)[11].as_ref().unwrap().trim_end_matches('?')), (&json!("Nokta 12"), "0"), "{section}");
         }
-        assert_eq!(report["owners"].as_array().unwrap().len(), 12);
+        assert_eq!(report["owners"].as_array().unwrap().len(), 15);
     }
 
     #[tokio::test]
