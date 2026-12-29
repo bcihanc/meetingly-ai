@@ -35,7 +35,7 @@ const DOCUMENTS_INTRO: &str = "The user's own documents, to take facts about the
 /// So that what comes after the documents is not read as part of one.
 const DOCUMENTS_END: &str = "End of the user's documents.";
 /// Invented experience is worse said out loud than admitted.
-const FACTS_RULE: &str = "Facts about the user (experience, employers, projects, numbers) may come only from the background, the documents or what the user said here. If the answer needs one that is missing, give the general answer without claiming it, and add one last catch point that starts with \"Not in your notes:\" translated into the language of the answer, and names it. That catch point is the only place to mention missing information.";
+const FACTS_RULE: &str = "Facts about the user (experience, employers, projects, numbers) may come only from the background, the documents or what the user said here. If the answer needs one that is missing, give the general answer without claiming it, and add one last catch point that names it. It starts by telling the user that this is not in their notes, in the language of the answer, such as \"Notlarınızda yok:\" in Turkish or \"Nicht in Ihren Notizen:\" in German. That catch point is the only place to mention missing information.";
 /// Relay refusals that stop every check until something changes: said at once.
 const PROBE_STOP_CODES: [&str; 6] = ["answers_limit", "week_answers_limit", "daily_limit", "listening_limit", "network_limit", "account_required"];
 const PROBE_FAILURES_BEFORE_NOTICE: u32 = 3;
