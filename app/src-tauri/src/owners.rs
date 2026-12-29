@@ -219,6 +219,14 @@ pub fn without_labels(task: &str, owners: Option<&str>) -> String {
     each_label(task, owners, |_| String::new()).trim_start_matches(|c: char| c == ':' || c.is_whitespace()).into()
 }
 
+/// A text of a report with its voices as the user reads them: "Speaker 2 ile" is "Konuşmacı 2 ile". Nobody is called that,
+/// so it needs no owners. "You" and "Them" in a sentence can be words of its language. The page does the same (withVoices in
+/// src/lib/meetings.ts).
+pub fn with_voices(text: &str) -> Cow<'_, str> {
+    static VOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bSpeaker ([0-9]+)\b").unwrap());
+    VOICE.replace_all(text, |voice: &Captures| tv("Speaker {n}", &[("n", voice[1].into())]))
+}
+
 /// A task as the user reads it, with these words translated. The page does the same (taskText in src/lib/meetings.ts).
 pub fn as_read<'a>(task: &'a str, owners: Option<&str>) -> Cow<'a, str> {
     as_others_read(task, owners, "")
@@ -227,11 +235,15 @@ pub fn as_read<'a>(task: &'a str, owners: Option<&str>) -> Cow<'a, str> {
 /// The same for a text that others read, too: "You" would be the reader there. So `user` stands in its place, unless it is
 /// empty.
 pub fn as_others_read<'a>(task: &'a str, owners: Option<&str>, user: &str) -> Cow<'a, str> {
-    each_label(task, owners, |label| match label.strip_prefix("Speaker ") {
-        Some(n) => tv("Speaker {n}", &[("n", n.into())]),
-        None if label == "You" && !user.is_empty() => user.into(),
-        None => t(label),
-    })
+    let task = each_label(task, owners, |label| match label {
+        "You" if !user.is_empty() => user.into(),
+        label if label.starts_with("Speaker ") => label.into(),
+        label => t(label),
+    });
+    match with_voices(&task) {
+        Cow::Owned(task) => task.into(),
+        Cow::Borrowed(_) => task,
+    }
 }
 
 #[cfg(test)]
@@ -457,6 +469,12 @@ mod tests {
             }
         });
         assert_eq!(as_read("You: teklifi hazırla", None), "You: teklifi hazırla", "an old report stays as it is");
+        // A voice is nobody's name, wherever it stands.
+        in_language("tr", || {
+            assert_eq!(as_read("You: senaryoları Speaker 2’ye gönder", Some("You")), "Siz: senaryoları Konuşmacı 2’ye gönder");
+            assert_eq!(as_read("Speaker 12 ile konuşulacak", None), "Konuşmacı 12 ile konuşulacak");
+            assert_eq!(with_voices("Speaker 2 anlattı, You Jin dinledi."), "Konuşmacı 2 anlattı, You Jin dinledi.");
+        });
         for (task, owner, said) in [
             ("You: teklifi hazırla", "You", "teklifi hazırla"), ("You (satış): ara", "You", "(satış): ara"), ("You ve Ayşe: ara", "You, Ayşe Yılmaz", "ve Ayşe: ara"),
             ("Ayşe: arar", "Ayşe Yılmaz", "Ayşe: arar"),

@@ -108,7 +108,7 @@ describe("reportSections", () => {
     setLocale("tr")
     const tasks = (summary: MeetingSummary) => reportSections(summary).find(({ list }) => list?.some((point) => point.text === "Look"))!.list!.map((task) => task.text)
     expect(tasks(sourced)).toEqual(["Siz: call Ann", "Konuşmacı 2: write", "Ayşe: read", "Look"])
-    expect(tasks({ ...sourced, owners: null })).toEqual(sourced.actionItems)
+    expect(tasks({ ...sourced, owners: null })).toEqual(["You: call Ann", "Konuşmacı 2: write", "Ayşe: read", "Look"])
     // Every one of several people, and nothing after the colon.
     const shared = {
       "You ve Ayşe: You: ara": ["You, Ayşe Yılmaz", "Siz ve Ayşe: You: ara"],
@@ -121,6 +121,13 @@ describe("reportSections", () => {
     }
     const owners = [...Object.values(shared).map(([owner]) => owner), null]
     expect(tasks({ ...sourced, actionItems: [...Object.keys(shared), "Look"], owners })).toEqual([...Object.values(shared).map(([, read]) => read), "Look"])
+    setLocale("en")
+  })
+  it("names a voice in the language of the interface wherever a report has it", () => {
+    setLocale("tr")
+    const told = { ...sourced, overview: "Speaker 2 anlattı.", nextSteps: ["Speaker 12’ye sorulacak"], actionItems: ["You: Speaker 2’ye yaz"], owners: ["You"] }
+    const read = reportSections(told).flatMap(({ text, list }) => text ?? list!.map((point) => point.text))
+    expect(read).toEqual(expect.arrayContaining(["Konuşmacı 2 anlattı.", "Konuşmacı 12’ye sorulacak", "Siz: Konuşmacı 2’ye yaz"]))
     setLocale("en")
   })
   it("leaves times and marks out of a copied report", () => {

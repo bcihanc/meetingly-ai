@@ -48,6 +48,15 @@ fn read(html: &str) -> String {
 }
 
 #[test]
+fn a_voice_is_named_as_the_user_reads_it_wherever_it_stands() {
+    let mut m = meeting();
+    let report = m.summary.as_mut().unwrap();
+    (report["overview"], report["decisions"][0], report["actionItems"][0]) = (json!("Speaker 2 anlattı."), json!("Speaker 2’nin bütçesi onaylandı"), json!("You: Speaker 2’ye teklif gönder"));
+    let text = in_language("tr", || read(&html(&m, "")));
+    assert!(["Konuşmacı 2 anlattı.", "Konuşmacı 2’nin bütçesi", "Siz: Konuşmacı 2’ye teklif"].iter().all(|told| text.contains(told)) && !text.contains("Speaker"), "{text}");
+}
+
+#[test]
 fn the_document_has_the_report_with_its_times_and_no_transcript() {
     let html = in_language("tr", || html(&meeting(), ""));
     let text = read(&html);

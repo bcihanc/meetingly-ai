@@ -4,7 +4,7 @@
 use crate::evidence;
 use crate::meeting_event;
 use crate::meetings::{Meeting, Person, Segment};
-use crate::owners::as_read;
+use crate::owners::{as_read, with_voices};
 use crate::reports::SECTIONS;
 use crate::search::{each_word, Fit, Query};
 use crate::speakers::{folded, has_speakers, label, who, Reader, Who};
@@ -182,13 +182,13 @@ pub(crate) fn report_texts(m: &Meeting) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The same as the page shows them: "You" before a task is translated there.
+/// The same as the page shows them: "You" before a task and "Speaker 2" anywhere are translated there.
 fn report_on_the_page(m: &Meeting) -> impl Iterator<Item = Cow<'_, str>> {
     let tasks = m.summary.iter().filter_map(|report| Some((report["actionItems"].as_array()?, report["owners"].as_array()?)));
     let owners: Vec<(&Value, &Value)> = tasks.flat_map(|(tasks, owners)| tasks.iter().zip(owners)).collect();
     report_texts(m).map(move |text| match owners.iter().find(|(task, _)| *task == text) {
         Some((_, owner)) => as_read(text, owner.as_str()),
-        None => text.into(),
+        None => with_voices(text),
     })
 }
 
@@ -618,6 +618,8 @@ pub(crate) mod tests {
         let mut old = m.clone();
         old.summary.as_mut().unwrap().as_object_mut().unwrap().remove("owners");
         assert_eq!(snippet(&old), "You: sözleşmeyi imzala");
+        let voice = Meeting { summary: Some(json!({ "decisions": ["Speaker 2 sözleşmeyi imzalayacak"], "language": "tr" })), ..with_people() };
+        assert_eq!(snippet(&voice), "Konuşmacı 2 sözleşmeyi imzalayacak");
     }
 
     #[test]

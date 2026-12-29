@@ -11,7 +11,7 @@ use crate::archive::{lines, open_names, Line, Place};
 use crate::evidence::{self, Proof};
 use crate::i18n::{locale, t, tv};
 use crate::meetings::Meeting;
-use crate::owners::{as_others_read, name_of_user};
+use crate::owners::{as_others_read, name_of_user, with_voices};
 use crate::reports::PROMISES;
 use crate::speakers::{label, Reader, Who};
 use crate::transcript_files::{date, speaker, transcript_file_name};
@@ -118,7 +118,7 @@ fn list(heading: &str, key: &str, report: &Value, lines: &[Line], user: &str, ma
     let (evidence, owners) = evidence::stored(report);
     let texts = report[key].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate();
     let point = |(i, text): (usize, &str)| {
-        let text = if key == "actionItems" { as_others_read(text, owners[i].as_str(), user) } else { text.into() };
+        let text = if key == "actionItems" { as_others_read(text, owners[i].as_str(), user) } else { with_voices(text) };
         let proof = Option::<Proof>::deserialize(&evidence[key][i]).unwrap_or_default();
         // Without evidence nobody knows. And a point that promises nothing has no time then, and no more.
         let says_nothing = evidence.is_null() || (proof.is_none() && !PROMISES.contains(&key));
@@ -158,7 +158,7 @@ pub fn html(m: &Meeting, user: &str) -> String {
     let paragraph = |class: &str, text: &str| format!("<p{class} dir=\"auto\">{}</p>\n", escaped(text));
 
     let overview = report["overview"].as_str().unwrap_or("").lines().map(str::trim).filter(|text| !text.is_empty());
-    let overview: String = overview.map(|text| paragraph("", text)).collect();
+    let overview: String = overview.map(|text| paragraph("", &with_voices(text))).collect();
     let mut points = if overview.is_empty() { overview } else { format!("<h2>{}</h2>\n{overview}", escaped(&t("Summary"))) };
     let mut marks = Marks::default();
     // In the order of the page (`reportSections` in src/lib/meetings.ts).

@@ -74,6 +74,11 @@ export interface ReportPoint {
   unsourced: boolean
 }
 
+/** A text of a report with its voices in the language of the interface, wherever they stand. The search does the same (with_voices in owners.rs). */
+function withVoices(text: string): string {
+  return text.replace(/\bSpeaker \d+\b/g, speakerText)
+}
+
 /**
  * A task begins with who does it. The user and the voices without a name are data words there, as in the transcript.
  * `owners` can be several people, with ", " between them. The search does the same (as_read in owners.rs).
@@ -81,7 +86,7 @@ export interface ReportPoint {
 function taskText(task: string, owners: string | null | undefined): string {
   const colon = task.indexOf(":")
   if (!owners || colon < 0) return task
-  const label = /\b(?:You|Them|Unknown|Speaker \d+)\b/g
+  const label = /\b(?:You|Them|Unknown)\b/g
   const names = owners.split(", ").filter((owner) => owner.replace(label, ""))
   const who = task.slice(0, colon).replace(label, (word) => (names.some((name) => name.includes(word)) ? word : speakerText(word)))
   return who + task.slice(colon)
@@ -95,7 +100,7 @@ export function reportPoints(summary: MeetingSummary, section: ReportList): Repo
     // Undefined in a report from before there was evidence: nobody knows then whether it has a source.
     const proof = summary.evidence?.[section][i]
     return {
-      text: section === "actionItems" ? taskText(text, summary.owners?.[i]) : text,
+      text: withVoices(section === "actionItems" ? taskText(text, summary.owners?.[i]) : text),
       places: proof?.places ?? [],
       unsure: proof?.unsure ?? false,
       unsourced: PROMISES.includes(section) && proof === null
@@ -107,7 +112,7 @@ export function reportPoints(summary: MeetingSummary, section: ReportList): Repo
 export function reportSections(summary: MeetingSummary): { title: string; text?: string; list?: ReportPoint[] }[] {
   const points = (section: ReportList) => reportPoints(summary, section)
   return [
-    { title: t("Summary"), text: summary.overview.trim() },
+    { title: t("Summary"), text: withVoices(summary.overview.trim()) },
     { title: t("Decisions"), list: points("decisions") },
     { title: t("Action items"), list: points("actionItems") },
     { title: t("Next steps"), list: points("nextSteps") },
