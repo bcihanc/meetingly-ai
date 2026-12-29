@@ -250,7 +250,7 @@ Task 5 found two people of at least 1 s each in 46 percent of the app's sentence
 
 **Interfaces:**
 - Consumes: `Line.seg`, `label` with `Reader::Model`, the event's names.
-- Produces: `summary.evidence: Record<section, (Proof | null)[]>` in step with the texts, `Proof { segs: number[], unsure: boolean }`; `summary.owners: (string | null)[]` for `actionItems`, `"You"` as the data word for the user; setting `userName: string`, default empty; `evidence::take(text) -> (String, Vec<usize>)` and `evidence::supports(point, lines, turkish) -> bool`.
+- Produces: `summary.evidence: Record<section, (Proof | null)[]>` in step with the texts, `Proof { places: TranscriptPlace[], unsure: boolean }`; `summary.owners: (string | null)[]` for `actionItems`, `"You"` as the data word for the user; setting `userName: string`, default empty; `evidence::take(text) -> (String, Vec<usize>)` and `evidence::supports(point, lines, turkish) -> bool`.
 
 - [ ] **Step 1:** Tests for `take`: `[12]`, `[12][13]`, `[12, 13]`, `[12-14]`, a mark in the middle, a number that no line has, "[Ek 3]" and "[2027]" that are text; the text never keeps a mark.
 - [ ] **Step 2:** Tests for `supports` with Turkish pairs: "Bütçeyi Ayşe gönderecek" and "ben bütçe dosyasını yollarım" hold; "Toplantı ertelendi" and "kahve alalım mı" do not; numbers and names count, the commonest words do not; a neighbouring line counts; with another language than the meeting's nothing is unsure.
