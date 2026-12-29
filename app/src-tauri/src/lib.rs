@@ -19,6 +19,8 @@ pub mod disk;
 pub mod documents;
 pub mod echo;
 pub mod events;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod film;
 pub mod fit;
 pub mod i18n;
 pub mod llm;
@@ -28,6 +30,8 @@ pub mod logger;
 pub mod meeting_questions;
 pub mod meetings;
 pub mod notices;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod objc;
 pub mod own_key;
 pub mod people_worker;
 pub mod plan;
@@ -41,6 +45,7 @@ pub mod recordings;
 pub mod refine_queue;
 pub mod reports;
 pub mod screen_capture;
+pub mod screen_recorder;
 pub mod search;
 pub mod secret_box;
 pub mod session;

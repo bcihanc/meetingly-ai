@@ -1,12 +1,14 @@
 //! The one thread that writes and deletes everything of the recordings, in the order in which it was asked (recordings.rs).
 
-use super::{folders, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, UNPACKED, WAV};
+use super::pictures::{is_waited_for, part_at, parts_in, remove_pictures};
+use super::{folders, new_file, remove, Room, Shared, Stage, What, GOING, HALF_PACKED, KEEPS_FREE, NOT_STORED, OURS, PACKED, UNPACKED, WAV};
 use crate::disk;
 use crate::i18n::t;
 use crate::settings::SettingsStore;
 use crate::sound_file::{complete, header, LONGEST, SECOND_BYTES};
+use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -15,6 +17,9 @@ use tokio::sync::oneshot;
 
 pub(super) enum Job {
     Sound(String, Vec<u8>),
+    /// A place for a part of the picture, which begins at so many ms.
+    Part(String, u64, oneshot::Sender<std::io::Result<PathBuf>>),
+    PartEnded(String),
     Close(String),
     /// It never becomes a meeting.
     Discard(String),
@@ -26,19 +31,6 @@ pub(super) enum Job {
     DeleteAll(oneshot::Sender<Result<bool, String>>),
     /// Everything before it is done. The answer is the meeting that is going on.
     Tell(oneshot::Sender<Option<String>>),
-}
-
-fn new_file(file: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(file)
-}
-
-/// No error when it is not there.
-fn remove(file: &Path) -> std::io::Result<()> {
-    fs::remove_file(file).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 struct Open {
@@ -57,11 +49,13 @@ pub(super) struct Writer {
     open: Option<Open>,
     /// No sound is begun twice: the second beginning would be somewhere in the middle of the session.
     begun: HashSet<String>,
+    /// The meetings of which a part of the picture is being written now.
+    filming: Vec<String>,
 }
 
 impl Writer {
     pub(super) fn new(dir: PathBuf, settings: Arc<SettingsStore>, shared: Arc<Shared>, room: Room) -> Writer {
-        Writer { dir, settings, shared, room, open: None, begun: HashSet::new() }
+        Writer { dir, settings, shared, room, open: None, begun: HashSet::new(), filming: vec![] }
     }
 
     pub(super) fn work(mut self, todo: mpsc::Receiver<Job>) {
@@ -71,11 +65,19 @@ impl Writer {
                     self.sound(&id, &pcm16);
                     self.shared.waiting.fetch_sub(pcm16.len(), Ordering::SeqCst);
                 }
+                Job::Part(id, from, done) => drop(done.send(self.part(&id, from))),
+                Job::PartEnded(id) => {
+                    if let Some(n) = self.filming.iter().position(|other| *other == id) {
+                        self.filming.remove(n);
+                    }
+                    self.settled(&id);
+                }
                 Job::Close(id) => {
                     if self.is_open(&id) {
                         self.close();
                     }
                     self.shared.over(&id);
+                    self.settled(&id);
                 }
                 Job::Discard(id) => {
                     drop(self.open.take_if(|open| open.id == id));
@@ -93,6 +95,7 @@ impl Writer {
                     if let Err(e) = self.ended(&id, stage) {
                         crate::warn!("recordings", "a sound that nobody needs any more could not be deleted: {e}");
                     }
+                    self.settled(&id);
                 }
                 Job::Delete(id, _, done) if self.is_open(&id) => {
                     let _ = done.send(Err(t("This meeting is still going on. Its recording can be deleted when it is over.")));
@@ -193,6 +196,24 @@ impl Writer {
         }
     }
 
+    /// Only beside a sound: without that nobody knows where in the meeting it is.
+    fn part(&mut self, id: &str, from: u64) -> std::io::Result<PathBuf> {
+        let folder = self.dir.join(id);
+        if !self.is_open(id) || !folder.is_dir() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        self.filming.push(id.into());
+        Ok(part_at(&folder, from))
+    }
+
+    /// Tells when the picture of a meeting can be put together: it is over, and nobody writes or needs anything of it.
+    fn settled(&self, id: &str) {
+        let folder = self.dir.join(id);
+        if !self.is_open(id) && !self.filming.iter().any(|other| other == id) && !is_waited_for(&folder) && !parts_in(&folder).is_empty() {
+            self.shared.events.emit("settled", &Value::from(id));
+        }
+    }
+
     fn ended(&self, id: &str, stage: Stage) -> std::io::Result<()> {
         let folder = self.dir.join(id);
         let is_open = |stage: Stage| folder.join(stage.mark()).exists();
@@ -239,9 +260,7 @@ impl Writer {
         let folder = self.dir.join(id);
         let _files = self.shared.files.lock().unwrap_or_else(PoisonError::into_inner);
         if what == What::Picture {
-            let files = fs::read_dir(&folder).into_iter().flatten().flatten();
-            let is_picture = |name: &str| !name.starts_with("sound.") && !name.ends_with(".open");
-            return files.filter(|file| is_picture(&file.file_name().to_string_lossy())).try_for_each(|file| remove(&file.path()));
+            return remove_pictures(&folder, false);
         }
         // Renamed first. So it is gone in one step, and whoever still packs it cannot put anything into it.
         let going = self.dir.join(format!("{id}{GOING}"));

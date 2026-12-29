@@ -13,14 +13,12 @@
 use super::guests::{self, Invited};
 use super::{links, Access, Answer, CalendarInfo, Diary, Event};
 use block2::RcBlock;
-use objc2::exception::{self, Exception};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::Bool;
 use objc2::msg_send;
 use objc2_core_graphics::{kCGColorSpaceSRGB, CGColor, CGColorRenderingIntent, CGColorSpace};
 use objc2_event_kit::{EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStatus, EKEventStore, EKParticipant, EKParticipantStatus, EKParticipantType};
-use objc2_foundation::{NSArray, NSDate, NSError, NSException, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use objc2_foundation::{NSArray, NSDate, NSError, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -39,23 +37,9 @@ pub fn is_possible() -> bool {
     NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 14, minorVersion: 0, patchVersion: 0 })
 }
 
-/// What `read` gives. None when it fails: EventKit throws exceptions of Objective-C, which would end the whole app, and
-/// the bindings panic over a nil that Apple's headers rule out. So it stands around everything that can fail alone.
+/// None when reading it fails, see objc.rs.
 fn careful<A>(what: &str, read: impl FnOnce() -> A) -> Option<A> {
-    match catch_unwind(AssertUnwindSafe(|| exception::catch(AssertUnwindSafe(read)))) {
-        Ok(Ok(answer)) => Some(answer),
-        Ok(Err(exception)) => {
-            crate::warn!("calendar", "{what} failed: {}", kind(exception.as_deref()));
-            None
-        }
-        // A panic writes its own line.
-        Err(_) => None,
-    }
-}
-
-/// The name of an exception. Its reason can quote what is in the calendar, so the log does not get that.
-fn kind(exception: Option<&Exception>) -> String {
-    exception.and_then(|e| e.downcast_ref::<NSException>()).map_or_else(|| "unknown exception".into(), |e| e.name().to_string())
+    crate::objc::careful("calendar", what, read)
 }
 
 type Question<T> = Box<dyn FnOnce(&T) + Send>;
@@ -362,14 +346,6 @@ mod tests {
         let read = |n: u32| careful("a number", || if n == 2 { objective_c_exception() } else { n });
         assert_eq!([1, 2, 3].into_iter().filter_map(read).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(careful("a list", || careful("a part of it", objective_c_exception)), Some(None));
-    }
-
-    #[test]
-    fn an_exception_is_told_by_its_name_alone() {
-        let exception = exception::catch(objective_c_exception).unwrap_err().unwrap();
-        assert!(exception.to_string().contains("index 7"), "its reason is about the content: {exception}");
-        assert_eq!(kind(Some(&exception)), "NSRangeException");
-        assert_eq!(kind(None), "unknown exception");
     }
 
     #[tokio::test]

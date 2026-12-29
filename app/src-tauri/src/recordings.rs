@@ -12,8 +12,10 @@
 //! A folder has the mark `session.open` from its first moment until the archive has the meeting on the disk. Only a
 //! folder with this mark is ever deleted without the user. One without it was a meeting's, and stays also when the
 //! archive is lost or an old copy of it is back.
-//! Events: "problem", when `problem` has changed, and "changed", when a stored meeting has other files than before.
+//! Events: "problem", when `problem` has changed, "changed", when a stored meeting has other files than before, and
+//! "settled" with the id of a meeting whose picture can be put together now (recordings/pictures.rs).
 
+mod pictures;
 mod writer;
 
 use crate::events::Events;
@@ -26,7 +28,7 @@ use crate::sound_file::{complete, convert, half_packed, read_right_side, seconds
 use crate::unfinished::Unfinished;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Instant;
 use tokio::sync::oneshot;
+use pictures::{join_parts, parts_in, Film};
+pub(crate) use pictures::Join;
 use writer::{Job, Writer};
 
 const WAV: &str = "sound.wav";
@@ -55,7 +59,7 @@ const KEEPS_FREE: u64 = 200 * 1024 * 1024;
 const MOST_WAITING: usize = 60 * SECOND_BYTES as usize;
 
 /// How many bytes are free where this folder is. None when nobody knows.
-type Room = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+pub(crate) type Room = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
 #[cfg(target_os = "macos")]
 fn room(dir: &Path) -> Option<u64> {
@@ -99,14 +103,20 @@ pub enum What {
 pub struct Files {
     pub sound: Option<PathBuf>,
     pub video: Option<PathBuf>,
+    /// Of a picture that is not put together, in order.
+    pub parts: Vec<PathBuf>,
 }
 
 /// What the page is told of a recording.
-#[derive(serde::Serialize, Debug, PartialEq)]
+#[derive(serde::Serialize, Default, Debug, PartialEq)]
 pub struct Recording {
     pub sound: bool,
     pub video: bool,
-    /// Of both together.
+    /// The picture is there, but not put together.
+    pub parts: bool,
+    /// What the user should know about such a picture.
+    pub notice: Option<String>,
+    /// Of everything together.
     pub bytes: u64,
 }
 
@@ -119,6 +129,8 @@ struct Status {
     /// The meetings whose sound has ended before they did, and why, in words for the user. None once the user has closed
     /// the line about it. The newest meeting is the last one, because the ids begin with the time.
     stopped: BTreeMap<String, Option<String>>,
+    /// Of the meetings whose picture was, or is being, put together in this run. One that went well is not in here.
+    films: BTreeMap<String, Film>,
 }
 
 /// What the writer shares with everybody else.
@@ -166,8 +178,9 @@ pub struct Recordings {
     jobs: mpsc::Sender<Job>,
     shared: Arc<Shared>,
     room: Room,
-    /// One sound at a time is packed or unpacked.
+    /// One sound at a time is packed or unpacked, and no picture is put together meanwhile.
     converts: tokio::sync::Mutex<()>,
+    join: Join,
     pub events: Arc<Events>,
 }
 
@@ -177,11 +190,22 @@ impl Recordings {
     }
 
     fn with_room(dir: PathBuf, settings: Arc<SettingsStore>, room: Room) -> Arc<Recordings> {
+        Recordings::with(dir, settings, room, join_parts())
+    }
+
+    fn with(dir: PathBuf, settings: Arc<SettingsStore>, room: Room, join: Join) -> Arc<Recordings> {
         let (jobs, todo) = mpsc::channel();
         let shared = Arc::<Shared>::default();
         let writer = Writer::new(dir.clone(), settings, shared.clone(), room.clone());
         std::thread::spawn(move || writer.work(todo));
-        Arc::new(Recordings { dir, jobs, events: shared.events.clone(), shared, room, converts: Default::default() })
+        let me = Arc::new(Recordings { dir, jobs, events: shared.events.clone(), shared, room, converts: Default::default(), join });
+        let weak = Arc::downgrade(&me);
+        me.events.on("settled", move |id| {
+            if let (Some(me), Some(id)) = (weak.upgrade(), id.as_str().map(String::from)) {
+                tauri::async_runtime::spawn(async move { me.join(&id).await });
+            }
+        });
+        me
     }
 
     /// The ids come from the app, and also back from the page.
@@ -258,6 +282,20 @@ impl Recordings {
         let _ = self.jobs.send(Job::Sound(id.into(), pcm16.to_vec()));
     }
 
+    /// A place for a part of the picture that begins at this moment of the meeting that is going on, in ms. An error is for
+    /// the log. Until `part_ended` nothing is made of the parts.
+    pub async fn new_part(&self, id: &str, from: u64) -> Result<PathBuf, String> {
+        let (done, is_done) = oneshot::channel();
+        self.folder(id)?;
+        let _ = self.jobs.send(Job::Part(id.into(), from, done));
+        is_done.await.map_err(|_| "nobody writes any more".to_string())?.map_err(|e| e.to_string())
+    }
+
+    /// Its file is closed, or there is none.
+    pub fn part_ended(&self, id: &str) {
+        let _ = self.jobs.send(Job::PartEnded(id.into()));
+    }
+
     /// Nothing more of this sound comes.
     pub fn close(&self, id: &str) {
         let _ = self.jobs.send(Job::Close(id.into()));
@@ -326,18 +364,19 @@ impl Recordings {
 
     /// Where the files of a meeting are. The sound can still be the unpacked one.
     pub fn files(&self, id: &str) -> Files {
-        // What is behind a link is not in this folder.
-        let kind = |path: &Path| fs::symlink_metadata(path).ok().map(|it| it.file_type());
-        let Some(folder) = self.folder(id).ok().filter(|folder| kind(folder).is_some_and(|it| it.is_dir())) else { return Files::default() };
-        let there = |name| Some(folder.join(name)).filter(|file| kind(file).is_some_and(|it| it.is_file()));
-        Files { sound: there(PACKED).or_else(|| there(WAV)), video: there(VIDEO) }
+        let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|it| it.is_dir());
+        let Some(folder) = self.folder(id).ok().filter(|folder| is_dir(folder)) else { return Files::default() };
+        let there = |name| Some(folder.join(name)).filter(|file| is_there(file));
+        Files { sound: there(PACKED).or_else(|| there(WAV)), video: there(VIDEO), parts: parts_in(&folder).into_iter().map(|(_, part)| part).collect() }
     }
 
     /// What there is of a stored meeting's recording. None without one.
     pub fn of(&self, id: &str) -> Option<Recording> {
-        let Files { sound, video } = self.files(id);
-        let bytes = [&sound, &video].into_iter().flatten().filter_map(|file| fs::metadata(file).ok()).map(|file| file.len()).sum();
-        (sound.is_some() || video.is_some()).then_some(Recording { sound: sound.is_some(), video: video.is_some(), bytes })
+        let Files { sound, video, parts } = self.files(id);
+        let all: Vec<&PathBuf> = [&sound, &video].into_iter().flatten().chain(&parts).collect();
+        let bytes = all.iter().filter_map(|file| fs::metadata(file).ok()).map(|file| file.len()).sum();
+        let notice = self.folder(id).ok().and_then(|folder| self.about_picture(id, &folder));
+        (!all.is_empty()).then_some(Recording { sound: sound.is_some(), video: video.is_some(), parts: !parts.is_empty(), notice, bytes })
     }
 
     /// Deletes every recording but that of the meeting that is going on, also those that no meeting in the archive has.
@@ -411,6 +450,7 @@ impl Recordings {
         self.settle(meetings);
         for id in to_pack {
             let _ = self.pack(&id).await;
+            let _ = self.join(&id).await;
         }
     }
 
@@ -490,6 +530,24 @@ impl Recordings {
     }
 }
 
+/// What is behind a link is not in our folders.
+fn is_there(file: &Path) -> bool {
+    fs::symlink_metadata(file).is_ok_and(|it| it.is_file())
+}
+
+fn new_file(file: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(file)
+}
+
+/// No error when it is not there.
+fn remove(file: &Path) -> std::io::Result<()> {
+    fs::remove_file(file).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
 /// The names of all folders in there, also of those that are no meeting's.
 fn folders(dir: &Path) -> Vec<String> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
@@ -497,7 +555,7 @@ fn folders(dir: &Path) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::llm::Llm;
     use crate::meetings::Meeting;
@@ -511,7 +569,6 @@ mod tests {
     use crate::test_server::{Reply, TestServer};
     use crate::transcription::TranscriptionSocket;
     use serde_json::json;
-    use std::fs::File;
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -520,7 +577,7 @@ mod tests {
     const SECOND: usize = SECOND_BYTES as usize;
 
     /// Sound in which no two samples are alike, and neither are the two sides. For 400 seconds.
-    fn sound(seconds: usize) -> Vec<u8> {
+    pub(crate) fn sound(seconds: usize) -> Vec<u8> {
         let sample = |i: usize| [(i % 20_000) as i16, -((i / 20_000 * 100 + i % 100) as i16)];
         (0..seconds * SECOND / 4).flat_map(sample).flat_map(i16::to_le_bytes).collect()
     }
@@ -543,14 +600,14 @@ mod tests {
     }
 
     /// The names of what is in there, in order.
-    fn names(dir: &Path) -> Vec<String> {
+    pub(crate) fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir).into_iter().flatten().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
         names.sort();
         names
     }
 
     /// The folder as it is now, in a place of its own: what a kill leaves for the next start.
-    fn after_a_kill(dir: &Path) -> PathBuf {
+    pub(crate) fn after_a_kill(dir: &Path) -> PathBuf {
         fn copy(from: &Path, to: &Path) {
             fs::create_dir_all(to).unwrap();
             for entry in fs::read_dir(from).unwrap().flatten() {
@@ -564,13 +621,13 @@ mod tests {
     }
 
     /// One run of the app in this folder, wired as in App.
-    struct Desk {
+    pub(crate) struct Desk {
         settings: Arc<SettingsStore>,
-        meetings: Arc<MeetingStore>,
+        pub meetings: Arc<MeetingStore>,
         reports: Arc<ReportGenerator>,
-        session: Arc<RecordingSession>,
+        pub session: Arc<RecordingSession>,
         socket: LastSocket,
-        recordings: Arc<Recordings>,
+        pub recordings: Arc<Recordings>,
         unfinished: Arc<Unfinished>,
         /// The app is on its way out, so nothing is packed: the tests look at the sound as it was heard.
         leaving: Arc<AtomicBool>,
@@ -582,10 +639,20 @@ mod tests {
     }
 
     fn run_with(dir: &Path, engines: CreateSocket, socket: LastSocket, room: Room) -> Desk {
+        run_on(dir, engines, socket, |dir, settings| Recordings::with_room(dir, settings, room))
+    }
+
+    /// For the tests of the picture, which is put together as they say.
+    pub(crate) fn run_joining(dir: &Path, room: Room, join: Join) -> Desk {
+        let socket = LastSocket::default();
+        run_on(dir, fake_sockets(socket.clone()), socket, |dir, settings| Recordings::with(dir, settings, room, join))
+    }
+
+    fn run_on(dir: &Path, engines: CreateSocket, socket: LastSocket, recordings: impl FnOnce(PathBuf, Arc<SettingsStore>) -> Arc<Recordings>) -> Desk {
         let settings = settings_in(dir);
         let meetings = Arc::new(MeetingStore::new(dir.join("meetings.json")));
         let reports = ReportGenerator::new(Arc::new(Llm::new(settings.clone())), PrivateModelService::new(settings.clone()), meetings.clone(), settings.clone());
-        let recordings = Recordings::with_room(dir.join("recordings"), settings.clone(), room);
+        let recordings = recordings(dir.join("recordings"), settings.clone());
         recordings.follow(&reports, &meetings);
         let (on_sound, on_sound_end) = recordings.hooks();
         let leaving = Arc::new(AtomicBool::new(true));
@@ -610,16 +677,22 @@ mod tests {
     }
 
     impl Desk {
-        fn set(&self, patch: serde_json::Value) {
+        pub fn settings(&self) -> Arc<SettingsStore> {
+            self.settings.clone()
+        }
+        pub fn set(&self, patch: serde_json::Value) {
             self.settings.update(&patch, Origin::Local);
         }
-        fn hear(&self, words: &str) {
+        pub fn hear(&self, words: &str) {
             said(&self.socket.lock().unwrap().clone().unwrap(), words, "them", true);
         }
         /// A meeting of two seconds with one sentence, until its report has ended.
         async fn meeting(&self) -> String {
             self.session.start().await.unwrap();
             self.session.send_audio(&sound(2));
+            self.finish().await
+        }
+        pub async fn finish(&self) -> String {
             self.hear("The launch is in May");
             let id = self.session.finish().await.unwrap().id;
             until("the end of the report", || !self.reports.is_running(&id)).await;
@@ -627,13 +700,13 @@ mod tests {
             id
         }
         /// What App does when it starts.
-        async fn begin(&self) {
+        pub async fn begin(&self) {
             self.unfinished.recover(&self.meetings, false);
             self.recordings.tidy(&self.meetings, &self.unfinished).await;
             self.recordings.written().await;
         }
         /// The session that runs, or the last one.
-        fn newest(&self) -> String {
+        pub fn newest(&self) -> String {
             self.recordings.shared.status.lock().unwrap().begun.iter().max().unwrap().clone()
         }
         fn folders(&self) -> Vec<String> {
@@ -970,13 +1043,14 @@ mod tests {
         };
         record();
         r.written().await;
-        for picture in [VIDEO, "part-1.mp4"] {
+        let part = "picture-000000500.mp4";
+        for picture in [VIDEO, part, "picture.tries", "half.tmp"] {
             fs::write(folder.join(picture), "picture").unwrap();
         }
-        assert_eq!(r.files(ID), Files { sound: Some(folder.join(WAV)), video: Some(folder.join(VIDEO)) });
+        assert_eq!(r.files(ID), Files { sound: Some(folder.join(WAV)), video: Some(folder.join(VIDEO)), parts: vec![folder.join(part)] });
         r.delete(ID, What::Picture).await.unwrap();
-        assert_eq!(r.files(ID), Files { sound: Some(folder.join(WAV)), video: None });
-        assert!(!folder.join("part-1.mp4").exists());
+        assert_eq!(r.files(ID), Files { sound: Some(folder.join(WAV)), ..Files::default() });
+        assert_eq!(names(&folder), ["people.open", "report.open", "session.open", WAV]);
 
         // Recordings are off, and the picture was asked for.
         fs::write(folder.join(VIDEO), "picture").unwrap();
@@ -1191,13 +1265,13 @@ mod tests {
         let changed = || std::mem::take(&mut *changes.lock().unwrap());
         let id = d.meeting().await;
         let sound = 44 + 2 * SECOND as u64;
-        assert_eq!((d.recordings.of(&id), changed()), (Some(Recording { sound: true, video: false, bytes: sound }), 0));
+        assert_eq!((d.recordings.of(&id), changed()), (Some(Recording { sound: true, video: false, bytes: sound, ..Recording::default() }), 0));
         let folder = dir.join("recordings").join(&id);
         fs::write(folder.join(VIDEO), [0; 500]).unwrap();
         fs::write(folder.join(HALF_PACKED), [0; 70]).unwrap(); // the page cannot have this one
-        assert_eq!(d.recordings.of(&id), Some(Recording { sound: true, video: true, bytes: sound + 500 }));
+        assert_eq!(d.recordings.of(&id), Some(Recording { sound: true, video: true, bytes: sound + 500, ..Recording::default() }));
         d.recordings.delete(&id, What::Picture).await.unwrap();
-        assert_eq!((d.recordings.of(&id), changed()), (Some(Recording { sound: true, video: false, bytes: sound }), 1));
+        assert_eq!((d.recordings.of(&id), changed()), (Some(Recording { sound: true, video: false, bytes: sound, ..Recording::default() }), 1));
         if cfg!(target_os = "macos") {
             d.recordings.pack(&id).await.unwrap();
             assert!(d.recordings.of(&id).unwrap().bytes < sound && changed() == 1, "the page plays the new file");
@@ -1238,7 +1312,7 @@ mod tests {
         fs::write(elsewhere.join("meeting_3_c").join(WAV), "ours").unwrap();
         fs::remove_dir_all(&there).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &there).unwrap();
-        assert_eq!(r.of("meeting_3_c"), Some(Recording { sound: true, video: false, bytes: 4 }));
+        assert_eq!(r.of("meeting_3_c"), Some(Recording { sound: true, video: false, bytes: 4, ..Recording::default() }));
     }
 
     #[tokio::test]
