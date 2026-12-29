@@ -110,7 +110,7 @@ impl TextFile {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Renaming {
-    /// The file is to be named after the title that the meeting has now.
+    /// The file is to have the title that the meeting has now in its name, and to be in the folder where such a meeting's belongs.
     Wanted,
     /// The file can be here already, with its old content or with that of this print.
     To { path: String, print: String },
