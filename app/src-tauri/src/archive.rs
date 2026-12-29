@@ -280,6 +280,7 @@ pub fn view(m: &Meeting) -> Value {
     out["people"] = m.people.iter().map(person).collect();
     out["namesOpen"] = json!(names_open(m));
     out["reportOutdated"] = json!(report_outdated(m));
+    out["reminded"] = json!(m.reminded);
     out["lines"] = json!(lines(m, Reader::Page));
     out
 }
@@ -802,7 +803,9 @@ mod tests {
         assert_eq!((item(&m)["hasReport"].clone(), view(&m)["summary"].clone()), (json!(false), Value::Null));
         m.summary = Some(json!({ "decisions": ["Ship it"] }));
         m.local_only = Some(true);
+        m.reminded = vec![0, 2];
         let v = view(&m);
+        assert_eq!(v["reminded"], json!([0, 2]));
         assert_eq!((v["hasReport"].clone(), v["localOnly"].clone(), v["feedback"].clone()), (json!(true), json!(true), Value::Null));
         assert_eq!(v["summary"], json!({ "title": "", "overview": "", "keyPoints": [], "decisions": ["Ship it"], "actionItems": [], "nextSteps": [], "followUpQuestions": [], "topics": [], "generatedAt": 0.0, "language": "tr", "evidence": null, "owners": null }));
         // Otherwise it is the language the report was written in, not the one that was spoken.

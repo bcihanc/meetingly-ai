@@ -2,8 +2,12 @@
 //! reports, questions about the meetings and practice, wired as in App, with one test server as the main endpoint and
 //! one as the private model.
 
+use crate::after_meeting::tests::MadeUpPrinter;
+use crate::after_meeting::AfterMeeting;
 use crate::app::{log_lifecycle, utterance_heard, write_transcript};
+use crate::calendar::Access;
 use crate::chat::{Capture, ChatDeps, ChatService};
+use crate::desktop::tests::MadeUp as MadeUpDesktop;
 use crate::documents::{self, DocumentStore};
 use crate::llm::{Chat, Llm};
 use crate::meeting_questions::{Ask, MeetingQuestions};
@@ -14,6 +18,7 @@ use crate::practice::tests::{FakeVoice, QUICK};
 use crate::practice::{PracticeDeps, PracticeInput, PracticeService};
 use crate::private_model::PrivateModelService;
 use crate::recordings::Recordings;
+use crate::reminders::tests::MadeUp as MadeUpReminders;
 use crate::reports::ReportGenerator;
 use crate::session::tests::{connect, fake_sockets, keep_local, live_from, said, said_between, until, LastSocket};
 use crate::session::{RecordingSession, SessionDeps};
@@ -180,6 +185,46 @@ impl World {
         let s = Arc::downgrade(&socket);
         *socket.at_the_end.lock().unwrap() = Some(Arc::new(move || said(&s.upgrade().unwrap(), "One last thing about SECRET-42", "them", true)));
     }
+}
+
+/// The mail that the user sends after a private meeting is made of its report, so it is written by the private model or not
+/// at all. The others leave this computer only by the user's own press, and nothing of them is sent to a model.
+#[tokio::test]
+async fn the_mail_about_a_private_meeting_reaches_the_private_model_only() {
+    const MAIL: &str = "**SUBJECT:**\nWalrus\n\n**MAIL:**\nHello,\n\nThe tusk budget was agreed.";
+    let main = TestServer::start(vec![Reply::Text("It means ninety thousand a year."), Reply::Text("**Noted.**")]);
+    let private = TestServer::start(vec![Reply::Text(PRIVATE_REPORT), Reply::Text(MAIL), Reply::Status(500), Reply::Status(500), Reply::Text(MAIL)]);
+    let w = world();
+    w.set("privateModel", &private);
+    w.private_meeting_running(&main).await;
+    w.session.finish().await.unwrap();
+    until("the report", || w.private_meeting().summary.is_some()).await;
+    let (before, id) = (main.requests().len(), w.private_meeting().id);
+    let after = AfterMeeting {
+        meetings: w.meetings.clone(),
+        settings: w.settings.clone(),
+        reports: w.reports.clone(),
+        desktop: Arc::new(MadeUpDesktop::default()),
+        printer: Arc::new(MadeUpPrinter::default()),
+        reminders: Arc::new(MadeUpReminders::with(Access::Connected)),
+        adding: Default::default(),
+    };
+
+    assert_eq!(after.write_mail(&id).await.unwrap()["body"], "Hello,\n\nThe tusk budget was agreed.");
+    let asked = private.requests().pop().unwrap();
+    assert!(asked.contains("The tusk budget was agreed.") && !asked.contains("SECRET-42"), "the report, and not what was said: {asked}");
+    // A failure does not send it anywhere else, and neither does the switch when it is off again.
+    assert!(after.write_mail(&id).await.is_err());
+    keep_local(&w.session, false);
+    after.write_mail(&id).await.unwrap();
+    assert_eq!(private.requests().len(), 5);
+    w.settings.update(&json!({ "privateModel": null }), Origin::Local);
+    assert_eq!(after.write_mail(&id).await.unwrap_err(), "Set a private model in Settings first.");
+    after.open_mail(&id, "Walrus", "The tusk budget was agreed.").unwrap();
+    let _ = after.save_pdf(&id).await;
+
+    assert_eq!((main.requests().len(), private.requests().len()), (before, 5));
+    assert_no_secrets(&main.requests()[before..]);
 }
 
 /// What the user's side said last in a request.

@@ -10,6 +10,7 @@ import type {
   ChatMessage,
   DocumentInfo,
   Feature,
+  MailDraft,
   Meeting,
   MeetingAnswer,
   MeetingAsk,
@@ -166,6 +167,23 @@ export interface InvokeMap {
    * and `lastSeg` of the last one. Who has no line left is no longer among the people.
    */
   "meetings:assign": (id: string, fromSeg: number, toSeg: number, to: number | "new") => void
+  /**
+   * Rust app only, each with the feature of its name, and for a meeting with a report. Saves the report as a PDF where the
+   * user wants it. False when they have changed their mind in the dialog of the system.
+   */
+  "after:pdf": (id: string) => boolean
+  /** Has the model that writes the reports write a mail from this one. */
+  "after:mail": (id: string) => MailDraft
+  /**
+   * Opens the mail program with this text and the guests as its recipients. True when the text was too long to go along and
+   * is on the clipboard.
+   */
+  "after:open-mail": (id: string, draft: Pick<MailDraft, "subject" | "body">) => boolean
+  /**
+   * Adds these tasks of the report to the Reminders app, by their places in `actionItems`, and answers how many it has
+   * added. One that is there already is left out. macOS asks the user the first time.
+   */
+  "after:reminders": (id: string, items: number[]) => number
   /**
    * For the question before a meeting is deleted. It looks into Documents, and macOS can ask the user whether the app may,
    * so it is not part of "meetings:get".
@@ -333,6 +351,10 @@ export const INVOKE_CHANNELS: InvokeChannel[] = [
   "meetings:name",
   "meetings:confirm",
   "meetings:assign",
+  "after:pdf",
+  "after:mail",
+  "after:open-mail",
+  "after:reminders",
   "meetings:text-file",
   "meetings:delete",
   "meetings:delete-recording",

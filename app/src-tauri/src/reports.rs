@@ -15,6 +15,7 @@ use crate::meeting_questions::{date, without_marks};
 use crate::meetings::{now_ms, Meeting, MeetingStore, Reported};
 use crate::owners;
 use crate::private_model::PrivateModelService;
+use crate::reminders::follow;
 use crate::settings::SettingsStore;
 use crate::speakers::{label, name_in_a_request, Reader, Who};
 use crate::transcript_files::print_of;
@@ -43,7 +44,7 @@ pub(crate) const SECTIONS: [(&str, &str); 8] = [
 ];
 
 /// The sections with a promise. The page says so when one of them has no source, or one that says something else.
-const PROMISES: [&str; 3] = ["decisions", "actionItems", "nextSteps"];
+pub(crate) const PROMISES: [&str; 3] = ["decisions", "actionItems", "nextSteps"];
 const MAX_POINTS: usize = 12;
 
 /// Whether somebody still works on the transcript of a meeting, and when they are done.
@@ -60,11 +61,11 @@ pub struct ReportGenerator {
     pub events: Events,
 }
 
-/// The model that writes one report. It is picked once, for the meeting whose text it gets.
-struct Writer {
-    model: Arc<dyn Chat>,
+/// The model that writes one report, or a mail about it. It is picked once, for the meeting whose text it gets.
+pub(crate) struct Writer {
+    pub(crate) model: Arc<dyn Chat>,
     /// How many tokens of the meeting fit in one request; None sends it whole.
-    room: Option<usize>,
+    pub(crate) room: Option<usize>,
 }
 
 /// The meetings whose report, or feedback, is being written right now: one writer for each.
@@ -274,12 +275,17 @@ impl ReportGenerator {
         }
     }
 
-    /// The model that may read this meeting, or what is missing. A private meeting never gets the main one.
+    /// The model for the report of this meeting, or what is missing.
     fn writer_for(&self, meeting: &Meeting) -> Result<Writer, String> {
+        if meeting.is_local_only() && self.settings.get().private_model.is_none() {
+            return Err(t("Set a private model in Settings to make this report."));
+        }
+        self.writer(meeting)
+    }
+
+    /// The model that may read this meeting, or what is missing. A private meeting never gets the main one.
+    pub(crate) fn writer(&self, meeting: &Meeting) -> Result<Writer, String> {
         if meeting.is_local_only() {
-            if self.settings.get().private_model.is_none() {
-                return Err(t("Set a private model in Settings to make this report."));
-            }
             let pinned = self.private.pin()?;
             let room = (pinned.context_tokens() as usize).saturating_sub(RESERVED_TOKENS);
             return Ok(Writer { model: pinned, room: Some(room) });
@@ -402,6 +408,7 @@ impl ReportGenerator {
                         m.title = title;
                     }
                     m.status = "completed".into();
+                    m.reminded = follow(m.summary.as_ref(), &m.reminded, &summary);
                     m.summary = Some(summary);
                     m.reported = Some(reported);
                 });

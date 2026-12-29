@@ -1,6 +1,7 @@
 //! Startup wiring and the IPC surface (port of electron/main.ts and electron/ipc/index.ts): the services, the
 //! renderer's invoke channels (shared/ipc.ts), and the events pushed to the windows.
 
+use crate::after_meeting::AfterMeeting;
 use crate::archive;
 use crate::asks::{Answer, Asks, Order};
 use crate::asr_model::{refine_model_for, AsrModel, Download, RefineModels, SetModel, ASR_MODEL, PEOPLE_MODEL};
@@ -63,6 +64,8 @@ pub struct App {
     pub reports: Arc<ReportGenerator>,
     pub meeting_questions: Arc<MeetingQuestions>,
     pub practice: Arc<PracticeService>,
+    /// None where a report cannot leave the app.
+    after_meeting: Option<Arc<AfterMeeting>>,
     documents: Arc<DocumentStore>,
     pub calendar: Arc<Calendar>,
     pub asks: Arc<Asks>,
@@ -476,6 +479,8 @@ impl App {
         let runs = session.clone();
         let asks = Asks::new(calls::of_this_computer(), calendar.clone(), settings.clone(), move || runs.going_on());
 
+        let after_meeting = AfterMeeting::of_this_computer(handle, &meetings, &settings, &reports);
+
         let app = Arc::new(App {
             handle: handle.clone(),
             user_data,
@@ -495,6 +500,7 @@ impl App {
             reports,
             meeting_questions,
             practice,
+            after_meeting,
             documents,
             calendar,
             asks,
@@ -540,6 +546,10 @@ impl App {
         }
         app.background_start();
         Ok(app)
+    }
+
+    fn features(&self) -> Vec<&'static str> {
+        [features(&self.people_worker), self.after_meeting.as_ref().map(|after| after.features()).unwrap_or_default()].concat()
     }
 
     fn background_start(self: &Arc<Self>) {
@@ -1028,7 +1038,7 @@ impl App {
         let me = Arc::downgrade(self);
         self.people_worker.events.on("ready", move |_| {
             let Some(a) = me.upgrade() else { return };
-            a.windows.broadcast("app:features", json!(features(&a.people_worker)));
+            a.windows.broadcast("app:features", json!(a.features()));
             a.people.model_has_come();
         });
         let w14 = w.clone();
@@ -1313,7 +1323,7 @@ impl App {
                 }
                 ok
             }
-            "app:features" => Ok(json!(features(&self.people_worker))),
+            "app:features" => Ok(json!(self.features())),
             "calendar:state" => Ok(self.calendar.state().await),
             "calendar:connect" => self.calendar.connect().await,
             "calendar:set" => self.calendar.choose(&s(0), arg(1) == true),
@@ -1529,6 +1539,18 @@ impl App {
                     self.reports.make(&s(0), arg(1) == true)?;
                 }
                 ok
+            }
+            "after:pdf" | "after:mail" | "after:open-mail" | "after:reminders" => {
+                let after = self.after_meeting.as_ref().ok_or_else(|| format!("{channel} is not possible on this computer"))?;
+                match channel {
+                    "after:pdf" => Ok(json!(after.save_pdf(&s(0)).await?)),
+                    "after:mail" => after.write_mail(&s(0)).await,
+                    "after:open-mail" => Ok(json!(after.open_mail(&s(0), arg(1)["subject"].as_str().unwrap_or(""), arg(1)["body"].as_str().unwrap_or(""))?)),
+                    _ => {
+                        let items: Vec<usize> = serde_json::from_value(arg(1)).map_err(|e| e.to_string())?;
+                        Ok(json!(after.add_reminders(&s(0), &items).await?))
+                    }
+                }
             }
             "meetings:name" => {
                 self.people.name(&s(0), number(&arg(1))?, &s(2))?;

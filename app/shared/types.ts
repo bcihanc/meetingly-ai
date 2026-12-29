@@ -415,7 +415,7 @@ export const DEFAULT_SETTINGS: Settings = {
 }
 
 /** What the app can do only on some computers. The interface shows the controls of those that app:features names. */
-export type Feature = "echo" | "recordings" | "people" | "calendar" | "calls" | "screen"
+export type Feature = "echo" | "recordings" | "people" | "calendar" | "calls" | "screen" | "pdf" | "mail" | "reminders"
 
 /** The programs that people have calls with, by the id that the settings and the log have. calls.rs knows their bundle ids. */
 export const CALL_PROGRAMS: Record<string, string> = {
@@ -717,6 +717,8 @@ export interface Meeting {
   people?: { speaker: number; name?: string; confirmed: boolean; personId?: string }[]
   /** The names that went into the report, and the SHA-256 of the transcript that it was written from. Rust app only. */
   reported?: { names: string[]; print: string }
+  /** Which `summary.actionItems` are in the user's reminders. Rust app only. */
+  reminded?: number[]
   createdAt: number
   updatedAt: number
 }
@@ -759,7 +761,20 @@ export interface MeetingView extends MeetingItem {
   namesOpen: boolean
   /** Somebody was named, or lines went to somebody else, since the report was written. */
   reportOutdated: boolean
+  /** Which `summary.actionItems` are in the user's reminders already. */
+  reminded: number[]
   lines: MeetingLine[]
+}
+
+/** A mail about a meeting. The app does not store it. */
+export interface MailDraft {
+  subject: string
+  /** Plain text. */
+  body: string
+  /** The mail addresses of the guests. */
+  to: string[]
+  /** The names in the report that nobody had confirmed when the draft was written. */
+  guesses: string[]
 }
 
 /** Somebody on the other side of a meeting. */

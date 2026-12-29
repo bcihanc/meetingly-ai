@@ -38,7 +38,7 @@ pub fn transcript_file_name(start_time: f64, title: &str) -> String {
 }
 
 /// "December 28, 2026 at 2:05 PM", "28 Aralık 2026, 14:05"
-fn date(ms: f64, language: &str) -> String {
+pub(crate) fn date(ms: f64, language: &str) -> String {
     let t = |text: &str| translate(language, text);
     let Some(at) = chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
     let months = [
@@ -50,7 +50,7 @@ fn date(ms: f64, language: &str) -> String {
 }
 
 /// "You", "Them", "Speaker 2" and "Unknown" are data words; the page has their translations too (speakerText).
-fn speaker(language: &str, label: &str) -> String {
+pub(crate) fn speaker(language: &str, label: &str) -> String {
     match label.strip_prefix("Speaker ") {
         Some(n) => translate(language, "Speaker {n}").replace("{n}", n),
         None => translate(language, label),

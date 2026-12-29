@@ -87,24 +87,30 @@ function taskText(task: string, owners: string | null | undefined): string {
   return who + task.slice(colon)
 }
 
+const PROMISES: ReportList[] = ["decisions", "actionItems", "nextSteps"]
+
+/** The points of one list of the report. */
+export function reportPoints(summary: MeetingSummary, section: ReportList): ReportPoint[] {
+  return summary[section].map((text, i) => {
+    // Undefined in a report from before there was evidence: nobody knows then whether it has a source.
+    const proof = summary.evidence?.[section][i]
+    return {
+      text: section === "actionItems" ? taskText(text, summary.owners?.[i]) : text,
+      places: proof?.places ?? [],
+      unsure: proof?.unsure ?? false,
+      unsourced: PROMISES.includes(section) && proof === null
+    }
+  })
+}
+
 /** The report's sections that have something in them, in reading order. */
 export function reportSections(summary: MeetingSummary): { title: string; text?: string; list?: ReportPoint[] }[] {
-  const points = (section: ReportList, isPromise = false): ReportPoint[] =>
-    summary[section].map((text, i) => {
-      // Undefined in a report from before there was evidence: nobody knows then whether it has a source.
-      const proof = summary.evidence?.[section][i]
-      return {
-        text: section === "actionItems" ? taskText(text, summary.owners?.[i]) : text,
-        places: proof?.places ?? [],
-        unsure: proof?.unsure ?? false,
-        unsourced: isPromise && proof === null
-      }
-    })
+  const points = (section: ReportList) => reportPoints(summary, section)
   return [
     { title: t("Summary"), text: summary.overview.trim() },
-    { title: t("Decisions"), list: points("decisions", true) },
-    { title: t("Action items"), list: points("actionItems", true) },
-    { title: t("Next steps"), list: points("nextSteps", true) },
+    { title: t("Decisions"), list: points("decisions") },
+    { title: t("Action items"), list: points("actionItems") },
+    { title: t("Next steps"), list: points("nextSteps") },
     { title: t("Key points"), list: points("keyPoints") },
     { title: t("Follow-up questions"), list: points("followUpQuestions") },
     { title: t("Topics"), list: points("topics") }

@@ -11,6 +11,7 @@ use crate::events::Events;
 use crate::evidence::{same_texts, texts_only};
 use crate::i18n::{t, tv};
 use crate::meetings::{now_ms, Meeting, MeetingStore, Segment};
+use crate::reminders::follow;
 use crate::settings::{CloudAccount, Origin, SettingsStore};
 use crate::shared::SHARED;
 use futures_util::StreamExt;
@@ -757,6 +758,8 @@ impl CloudSync {
         let transcript: Vec<Segment> = told_apart.map_or_else(|| serde_json::from_value(r["transcript"].clone()).unwrap_or_default(), |e| e.transcript.clone());
         // Nor does it know where the points of the report were said.
         let reported = existing.as_ref().and_then(|e| e.summary.as_ref()).filter(|ours| !ours["evidence"].is_null() && same_texts(ours, &r["summary"]));
+        let summary = reported.cloned().or_else(|| r.get("summary").filter(|s| !s.is_null()).map(texts_only));
+        let reminded = existing.as_ref().map(|e| follow(e.summary.as_ref(), &e.reminded, summary.as_ref().unwrap_or(&Value::Null)));
         let meeting = Meeting {
             id: local_id.into(),
             remote_id: r["id"].as_str().map(String::from),
@@ -768,7 +771,7 @@ impl CloudSync {
             full_transcript_text: r["fullTranscriptText"].as_str().unwrap_or("").into(),
             language: r["language"].as_str().filter(|l| !l.is_empty()).unwrap_or("en").into(),
             status: r["status"].as_str().unwrap_or("completed").into(),
-            summary: reported.cloned().or_else(|| r.get("summary").filter(|s| !s.is_null()).map(texts_only)),
+            summary,
             report_error: None,
             local_only: None,
             kind: existing.as_ref().and_then(|e| e.kind.clone()),
@@ -777,6 +780,7 @@ impl CloudSync {
             text_file: existing.as_ref().and_then(|e| e.text_file.clone()),
             people: told_apart.map(|e| e.people.clone()).unwrap_or_default(),
             reported: existing.as_ref().and_then(|e| e.reported.clone()),
+            reminded: reminded.unwrap_or_default(),
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(|| parse_time(r["created"].as_str().unwrap_or(""))),
             updated_at: updated,
             extra: Default::default(),
@@ -961,7 +965,7 @@ mod tests {
         let mut summary = texts.clone();
         summary["evidence"] = json!({ "decisions": [{ "places": [{ "n": 0, "seg": 0, "from": 1.0, "you": true }], "unsure": false }], "actionItems": [null] });
         summary["owners"] = json!(["You"]);
-        meetings.save(Meeting { id: "m".into(), title: "Plan".into(), status: "completed".into(), full_transcript_text: "x".into(), summary: Some(summary.clone()), ..Default::default() }, false);
+        meetings.save(Meeting { id: "m".into(), title: "Plan".into(), status: "completed".into(), full_transcript_text: "x".into(), summary: Some(summary.clone()), reminded: vec![0], ..Default::default() }, false);
         let sent = Arc::new(Mutex::new(vec![]));
         let log = sent.clone();
         let (url, _) = server(move |_, body| log.lock().unwrap().push(body["summary"].clone())).await;
@@ -976,16 +980,18 @@ mod tests {
         copy["summary"]["generatedAt"] = json!(1);
         cloud.import_meeting(&copy);
         let after = meetings.get("m").unwrap();
-        assert_eq!((after.title.as_str(), after.summary.unwrap()), ("Renamed", summary));
+        assert_eq!((after.title.as_str(), after.summary.unwrap(), after.reminded), ("Renamed", summary, vec![0]));
         // Written again on another computer: the evidence is not of these texts.
         copy["summary"]["decisions"] = json!(["Do not ship it"]);
+        copy["summary"]["actionItems"] = json!(["Ann: write", "You: call"]);
         copy["updated"] = json!((chrono::Utc::now() + chrono::Duration::seconds(20)).to_rfc3339());
         let theirs = copy["summary"].clone();
         // No app sends evidence, and nobody could tell what recording such places are in.
         copy["summary"]["evidence"] = json!({ "decisions": [null], "actionItems": [null] });
         copy["summary"]["owners"] = json!(["You"]);
         cloud.import_meeting(&copy);
-        assert_eq!(meetings.get("m").unwrap().summary.unwrap(), theirs);
+        let after = meetings.get("m").unwrap();
+        assert_eq!((after.summary.unwrap(), after.reminded), (theirs, vec![1]), "what is in the reminders stays marked");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -6,7 +6,7 @@
 //! Titles, names and addresses never go into the log.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod event_kit;
+pub(crate) mod event_kit;
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 mod guests;
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]

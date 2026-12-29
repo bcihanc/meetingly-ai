@@ -76,8 +76,14 @@ rustix = { version = "1", features = ["fs"] }
 # Who spoke when (people_worker.rs), on Core ML. Without its feature "online" it downloads nothing itself: the app does
 # (PEOPLE_MODEL in asr_model.rs), and that list belongs to exactly this version.
 speakrs = { version = "=0.8.1", default-features = false, features = ["coreml"] }
-# The Mac's calendar (calendar/event_kit.rs).
-objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKSource", "EKTypes", "block2", "objc2-core-graphics"] }
+# The Mac's calendar (calendar/event_kit.rs) and its reminders (reminders/event_kit.rs).
+objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKReminder", "EKSource", "EKTypes", "block2", "objc2-core-graphics"] }
+# The PDF of a report (report_pdf/), and the save dialog and the clipboard (desktop/mac.rs). tauri brings the first two along
+# anyway, and pdf-extract the last.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSPanel", "NSPasteboard", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKNavigation", "WKNavigationDelegate", "WKWebView", "WKWebViewConfiguration", "WKWebpagePreferences", "WKWebsiteDataStore", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
+lopdf = { version = "0.42", default-features = false }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGColorSpace", "CGDisplayStream", "CGWindow"] }
 block2 = "0.6"
 # The picture of a call: the window (screen_recorder/screen_capture_kit.rs) and its file (film.rs).

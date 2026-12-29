@@ -2,6 +2,7 @@
 //! (app/src) the same `window.api` the Electron preload did, over Tauri commands and events. Many of its channels have
 //! no handler in Electron.
 
+pub mod after_meeting;
 pub mod app;
 pub mod archive;
 pub mod asks;
@@ -16,6 +17,7 @@ pub mod cloud;
 pub mod cut_sentences;
 pub mod deepgram;
 pub mod deletion;
+pub mod desktop;
 pub mod disk;
 pub mod documents;
 pub mod echo;
@@ -29,6 +31,7 @@ pub mod llm;
 pub mod local_asr;
 #[macro_use]
 pub mod logger;
+pub mod mail_draft;
 pub mod meeting_questions;
 pub mod meetings;
 pub mod notices;
@@ -47,6 +50,8 @@ pub mod private_model;
 pub mod recording_address;
 pub mod recordings;
 pub mod refine_queue;
+pub mod reminders;
+pub mod report_pdf;
 pub mod reports;
 pub mod screen_capture;
 pub mod screen_recorder;

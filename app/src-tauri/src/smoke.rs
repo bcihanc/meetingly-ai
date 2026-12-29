@@ -11,11 +11,14 @@
 //! then. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
 //! IGPT_SMOKE=play instead opens each stored meeting that has a sound or a picture, and prints SMOKE_PLAY {json} with what the page can do
 //! with it (see `play`). Nothing is heard.
+//! IGPT_SMOKE=pdf saves the report of each stored meeting as a PDF in IGPT_SMOKE_PDF, a new temporary folder without it, and
+//! prints SMOKE_PDF {json}. No dialog appears.
 
 use crate::app::App;
 use crate::archive;
 use crate::llm::ai_ready;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +65,27 @@ fn end_by(way: &str) {
         let (target, action) = (send(quit, sel_registerName(c"target".as_ptr())), send(quit, sel_registerName(c"action".as_ptr())));
         later(target, on_main, action, quit, false);
     }
+}
+
+/// Where the PDFs of a smoke run go. None in a run that is none.
+pub fn pdf_folder() -> Option<PathBuf> {
+    std::env::var("IGPT_SMOKE").ok()?;
+    Some(std::env::var("IGPT_SMOKE_PDF").map_or_else(|_| std::env::temp_dir().join(format!("meetingly-pdf-smoke-{}", std::process::id())), PathBuf::from))
+}
+
+/// The reports of the profile's stored meetings, as the button on the page saves them.
+fn pdfs(app: Arc<App>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for meeting in app.meetings.list().into_iter().filter(archive::has_report) {
+            let t0 = Instant::now();
+            let saved = app.invoke("main", "after:pdf", vec![json!(meeting.id)]).await;
+            let file = pdf_folder().map(|folder| folder.join(crate::report_pdf::file_name(&meeting)));
+            let bytes = file.as_ref().and_then(|file| std::fs::metadata(file).ok()).map(|found| found.len());
+            println!("SMOKE_PDF {}", json!({ "id": meeting.id, "saved": saved, "ms": t0.elapsed().as_millis() as u64, "file": file, "bytes": bytes }));
+        }
+        app.quit();
+    });
 }
 
 /// The samples of a file, each with the user's side and the other one.
@@ -214,6 +238,9 @@ pub fn start(app: Arc<App>) {
     }
     if std::env::var("IGPT_SMOKE").as_deref() == Ok("play") {
         return play(app);
+    }
+    if std::env::var("IGPT_SMOKE").as_deref() == Ok("pdf") {
+        return pdfs(app);
     }
     tauri::async_runtime::spawn(async move {
         let started = Instant::now();

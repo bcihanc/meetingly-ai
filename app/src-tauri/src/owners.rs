@@ -198,8 +198,15 @@ pub fn without_labels(task: &str, owners: Option<&str>) -> String {
 
 /// A task as the user reads it, with these words translated. The page does the same (taskText in src/lib/meetings.ts).
 pub fn as_read<'a>(task: &'a str, owners: Option<&str>) -> Cow<'a, str> {
+    as_others_read(task, owners, "")
+}
+
+/// The same for a text that others read, too: "You" would be the reader there. So the name of the user stands in its place,
+/// once they have entered one.
+pub fn as_others_read<'a>(task: &'a str, owners: Option<&str>, user: &str) -> Cow<'a, str> {
     each_label(task, owners, |label| match label.strip_prefix("Speaker ") {
         Some(n) => tv("Speaker {n}", &[("n", n.into())]),
+        None if label == "You" && !user.is_empty() => user.into(),
         None => t(label),
     })
 }

@@ -1,0 +1,159 @@
+use super::*;
+use crate::i18n::in_language;
+use crate::meetings::{Person, Segment};
+use regex::Regex;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+const START: f64 = 1_798_538_400_000.0;
+
+fn place(from: Option<f64>, seg: usize) -> Value {
+    json!({ "n": 0, "seg": seg, "from": from, "you": false })
+}
+
+fn proof(from: &[f64], unsure: bool) -> Value {
+    json!({ "places": from.iter().map(|from| place(Some(*from), 0)).collect::<Vec<_>>(), "unsure": unsure })
+}
+
+/// 42 minutes with Ayşe, who was only recognised, and somebody without a name.
+fn meeting() -> Meeting {
+    let person = |speaker, name: Option<&str>| Person { speaker, name: name.map(String::from), confirmed: false, person_id: None };
+    let said = |text: &str, speaker, minute: f64| Segment { text: text.into(), channel: Some("them".into()), speaker: Some(speaker), timestamp: START + minute * 60_000.0, ..Default::default() };
+    Meeting {
+        id: "m".into(),
+        title: "Bütçe görüşmesi".into(),
+        language: "tr".into(),
+        start_time: START,
+        duration: 42.0 * 60_000.0,
+        transcript: vec![said("GİZLİ DÖKÜM bütçeyi onaylayalım", 0, 1.0), said("GİZLİ DÖKÜM salonu ayırtırım", 1, 2.0)],
+        people: vec![person(0, Some("Ayşe Yılmaz")), person(1, None)],
+        summary: Some(json!({
+            "title": "Bütçe görüşmesi", "overview": "Yeni yılın bütçesi konuşuldu.\n\nOfis taşınıyor.", "language": "tr",
+            "decisions": ["Bütçe onaylandı", "Ofis taşınacak"], "actionItems": ["You: teklifi gönder", "Speaker 2: salonu ayırtır"], "nextSteps": [],
+            "keyPoints": ["Kur riski var", "Kira arttı"], "followUpQuestions": [], "topics": ["bütçe"], "owners": ["You", "Speaker 2"],
+            "evidence": {
+                "decisions": [proof(&[65_000.0, 3_723_000.0], false), null], "actionItems": [proof(&[750_900.0], true), proof(&[5_000.0], false)], "nextSteps": [],
+                "keyPoints": [null, proof(&[61_000.0], false)], "followUpQuestions": [], "topics": [null]
+            }
+        })),
+        ..Default::default()
+    }
+}
+
+/// What somebody reads in the document, line by line.
+fn read(html: &str) -> String {
+    let body = &html[html.find("<body>").unwrap()..];
+    let text = Regex::new("<[^>]*>").unwrap().replace_all(body, "").replace("&#39;", "'").replace("&quot;", "\"");
+    text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn the_document_has_the_report_with_its_times_and_no_transcript() {
+    let html = in_language("tr", || html(&meeting(), ""));
+    let text = read(&html);
+    assert!(html.starts_with("<!doctype html>\n<html lang=\"tr\">"));
+    let at = |words: &str| text.find(words).unwrap_or_else(|| panic!("{words} is not in it: {text}"));
+    let order = [
+        "Bütçe görüşmesi",
+        " Aralık 2026, ",
+        " · 42 dk",
+        "Kişiler: Ayşe Yılmaz?, Konuşmacı 2",
+        "Özet\nYeni yılın bütçesi konuşuldu.\nOfis taşınıyor.",
+        "Kararlar\nBütçe onaylandı (1:05, 1:02:03)\nOfis taşınacak (Dökümde kaynağı bulunamadı)",
+        "Siz: teklifi gönder (12:30?)\nKonuşmacı 2: salonu ayırtır (0:05)",
+        "Kur riski var\nKira arttı (1:01)",
+        "Konular\nbütçe",
+    ];
+    assert!(order.map(at).is_sorted(), "{text}");
+    assert!(!html.contains("GİZLİ DÖKÜM") && !text.contains("Sonraki adımlar"), "{text}");
+}
+
+#[test]
+fn only_marks_that_are_there_are_explained() {
+    let notes = |m: &Meeting| {
+        let text = read(&html(m, ""));
+        ["Nobody has confirmed", "The time behind a point", "A time with a question mark", "nothing that was said"].map(|note| text.contains(note))
+    };
+    assert_eq!(notes(&meeting()), [true; 4]);
+    let mut m = meeting();
+    m.people[0].confirmed = true;
+    m.summary.as_mut().unwrap()["evidence"]["decisions"][1] = proof(&[1.0], false);
+    m.summary.as_mut().unwrap()["evidence"]["actionItems"][0] = proof(&[1.0], false);
+    assert_eq!(notes(&m), [false, true, false, false]);
+    // An old report says nothing about its sources, and then neither does the document.
+    m.summary.as_mut().unwrap()["evidence"] = Value::Null;
+    assert_eq!(notes(&m), [false; 4]);
+    assert!(!html(&m, "").contains("class=\"notes\"") && !html(&m, "").contains("No source"));
+}
+
+#[test]
+fn every_text_of_the_meeting_is_escaped() {
+    let evil = "<script>alert('a')</script> & \"b\" <img src=x onerror=1>";
+    let mut m = meeting();
+    m.title = evil.into();
+    m.people[0].name = Some("</p><b>Ayşe</b>".into());
+    let report = m.summary.as_mut().unwrap();
+    for key in ["decisions", "keyPoints", "topics"] {
+        report[key][0] = json!(evil);
+    }
+    report["overview"] = json!(evil);
+    report["actionItems"][0] = json!(format!("You: {evil}"));
+    let html = html(&m, "</li><a href=x>Cihan</a>");
+    let tag = Regex::new("<[/!]?([a-z0-9]+)").unwrap();
+    let tags: BTreeSet<&str> = tag.captures_iter(&html).map(|found| found.get(1).unwrap().as_str()).collect();
+    let ours = ["body", "div", "doctype", "h1", "h2", "head", "html", "i", "li", "meta", "p", "span", "style", "title", "ul"];
+    assert!(tags.iter().all(|tag| ours.contains(tag)), "{tags:?}");
+    assert_eq!(html.matches("&lt;script&gt;alert(&#39;a&#39;)&lt;/script&gt; &amp; &quot;b&quot;").count(), 7, "{html}");
+    assert!(html.contains("default-src 'none'"));
+}
+
+#[test]
+fn others_read_the_name_of_the_user_and_not_you() {
+    let text = read(&html(&meeting(), "Cihan Cengiz"));
+    assert!(text.contains("People: Cihan Cengiz, Ayşe Yılmaz?, Speaker 2") && text.contains("Cihan Cengiz: teklifi gönder (12:30?)"), "{text}");
+}
+
+#[test]
+fn people_without_a_name_are_no_list() {
+    let mut m = meeting();
+    m.people[0].name = None;
+    assert!(!read(&html(&m, "")).contains("People"), "only numbers");
+    m.people.truncate(1);
+    assert!(read(&html(&m, "Cihan")).contains("People: Cihan\n"), "\"Them\" alone is nobody");
+    m.people.clear();
+    assert!(!read(&html(&m, "")).contains("People"));
+}
+
+#[test]
+fn a_place_without_a_sound_has_the_time_of_day() {
+    let mut m = meeting();
+    let evidence = |place: Value| json!({ "places": [place], "unsure": true });
+    m.summary.as_mut().unwrap()["evidence"]["decisions"] = json!([evidence(place(None, 1)), evidence(json!({ "n": 0, "seg": null, "from": null, "you": false }))]);
+    let text = read(&html(&m, ""));
+    let minute = chrono::DateTime::from_timestamp_millis(START as i64 + 120_000).unwrap().with_timezone(&chrono::Local).format("%H:%M");
+    assert!(text.contains(&format!("Bütçe onaylandı ({minute}?)\nOfis taşınacak (?)")), "{text}");
+}
+
+#[test]
+fn its_name_is_that_of_the_text_file() {
+    let name = file_name(&meeting());
+    assert!(name.starts_with("2026-12-29 ") && name.ends_with(" Bütçe görüşmesi.pdf"), "{name}");
+    assert!(file_name(&Meeting { title: "a/b: \"c\"".into(), ..meeting() }).ends_with(" a b c.pdf"));
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_stays_as_it_is() {
+    let dir = crate::test_dir::test_dir("pdf");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.pdf");
+    store(&file, b"%PDF one").unwrap();
+    store(&file, b"%PDF").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"%PDF");
+    assert!(store(&dir.join("gone").join("a.pdf"), b"%PDF").is_err());
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o400)).unwrap();
+        assert!(store(&file, b"%PDF two").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"%PDF");
+    }
+}

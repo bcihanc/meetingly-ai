@@ -123,6 +123,10 @@ pub struct Meeting {
     /// None in meetings from before this field, and without a report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported: Option<Reported>,
+    /// Which tasks of the report are in the user's reminders, by their places in it. Whoever changes the report has to let
+    /// them follow (`follow` in reminders.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminded: Vec<usize>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]

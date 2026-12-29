@@ -95,6 +95,7 @@ const meetings = Array.from({ length: 200 }, (_, i) => {
     findingPeople: false,
     namesOpen: false,
     reportOutdated: false,
+    reminded: [],
     lines: lines.map((line) => ({ ...line, isName: false, speaker: null }))
   }
 })
@@ -168,12 +169,12 @@ for (const [i, more] of [
   meetings.splice(i, 0, {
     id: `p${i + 1}`, title: "Practice: a talk about a team lead role", startTime: Date.now() - (i + 1) * 60_000, duration: 4 * 60_000,
     status: "completed", hasReport: false, localOnly: false, kind: "practice", summary: null, feedback: null, reportError: null, recording: null,
-    people: [], findingPeople: false, namesOpen: false, reportOutdated: false,
+    people: [], findingPeople: false, namesOpen: false, reportOutdated: false, reminded: [],
     lines: FEEDBACK.answers.flatMap((a, n) => [{ label: "Them", text: a.question }, { label: "You", text: a.said || "…" }].map((line, i) => ({ n: 2 * n + i, seg: 2 * n + i, lastSeg: 2 * n + i, at: 0, from: null, parts: [{ seg: 2 * n + i, from: null, to: null }], isName: false, speaker: null, ...line }))),
     ...more
   })
 }
-const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, namesOpen, reportOutdated, ...rest }) => rest
+const item = ({ summary, feedback, reportError, lines, recording, people, findingPeople, namesOpen, reportOutdated, reminded, ...rest }) => rest
 // The app's address of a recording does not exist in a browser, so a made-up tone takes its place: another height for every
 // line. It is always muted. window.mock.failSound = true makes the next one fail, and window.mock.film is the address of a film
 // for the meeting that has a picture ("data:video/mp4;base64,AAAA" is one that cannot be played).
@@ -249,8 +250,23 @@ let ask = { id: 1, kind: "call", program: "zoom", title: "Weekly sync" }
 const LOCAL = /^(localhost|127\.0\.0\.1|192\.168\..*)$/
 let cancelAsk = null
 let pending = null
+// What is done with a report. A mail takes 1.5 seconds, and each one says how many there were before. For the other answers:
+// window.mock.set("after:mail", () => { throw new Error("…") }), window.mock.set("after:open-mail", true) for one that is too long,
+// window.mock.set("after:reminders", () => { throw new Error("…") }) for a permission that was refused, and
+// window.mock.set("after:pdf", false) for a dialog that was closed.
+let mailsWritten = 0
+const mailAbout = (m) => ({
+  subject: `${m.title}: what we decided`,
+  body: `Hello,\n\nthank you for your time (draft ${++mailsWritten}). ${m.summary.overview}\n\nWe have decided:\n${m.summary.decisions.map((d) => `- ${d}`).join("\n")}\n\nBest regards`,
+  to: m.id === "m0" ? ["ayse.yilmaz@example.com", "mehmet@example.com"] : [],
+  guesses: m.people.filter((p) => p.name && !p.confirmed).map((p) => p.name)
+})
 const finishReport = (m) => {
-  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: reportOf(m) }) })
+  // The marks follow the same texts.
+  const added = m.reminded.map((i) => m.summary.actionItems[i])
+  const next = m.kind === "practice" ? null : reportOf(m)
+  m.reminded = next ? next.actionItems.flatMap((task, i) => (added.includes(task) ? [i] : [])) : []
+  Object.assign(m, { status: "completed", hasReport: true, reportOutdated: false, ...(m.kind === "practice" ? { feedback: FEEDBACK } : { summary: next }) })
   emit("meetings:changed")
 }
 
@@ -302,6 +318,16 @@ const answers = {
       if (to === "new") m.people.push({ speaker, name: null, confirmed: false, clips: [] })
       spoken[id] = (spoken[id] ?? []).map((who, seg) => (who !== undefined && seg >= fromSeg && seg <= toSeg ? speaker : who))
     }),
+  "after:pdf": () => new Promise((resolve) => setTimeout(() => resolve(true), 1500)),
+  "after:mail": (id) => new Promise((resolve) => setTimeout(() => resolve(mailAbout(stored(id))), 1500)),
+  "after:open-mail": false,
+  "after:reminders": (id, items) => {
+    const m = stored(id)
+    const added = items.filter((i) => !m.reminded.includes(i))
+    m.reminded = [...m.reminded, ...added]
+    emit("meetings:changed")
+    return added.length
+  },
   "meetings:text-file": async (id) => {
     if (id === "m8") throw new Error("The meeting's text file could not be read. The system refused access.")
     const stays = {
@@ -424,8 +450,9 @@ const answers = {
   "windows:fit": null,
   "app:log": null,
   // An empty list is the interface on any other computer than a Mac with an Apple chip. "people" comes when its model has
-  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar", "calls", "screen"]).
-  "app:features": ["echo", "recordings", "calendar", "calls", "screen"],
+  // been downloaded: window.mock.emit("app:features", ["echo", "recordings", "people", "calendar", "calls", "screen",
+  // "pdf", "mail", "reminders"]).
+  "app:features": ["echo", "recordings", "calendar", "calls", "screen", "pdf", "mail", "reminders"],
   "calendar:state": () => calendar,
   "calendar:connect": () => new Promise((resolve) => setTimeout(() => resolve((calendar = { access: "connected", calendars: CALENDARS })), 1500)),
   "calendar:set": (id, used) => (calendar = { ...calendar, calendars: calendar.calendars.map((c) => (c.id === id ? { ...c, leftOut: !used } : c)) }),

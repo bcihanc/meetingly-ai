@@ -12,7 +12,8 @@
 
 use super::guests::{self, Invited};
 use super::{links, Access, Answer, CalendarInfo, Diary, Event};
-use block2::RcBlock;
+use crate::objc;
+use block2::{DynBlock, RcBlock};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::Bool;
 use objc2::msg_send;
@@ -26,7 +27,7 @@ use tokio::time::timeout;
 
 /// A reading takes far less when all is well. But a late answer is no use to the next question, which reads again, so a
 /// slow calendar gets its time. Whoever cannot wait so long puts a limit of their own around the question.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+pub(crate) const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 /// For the user, who may be away while macOS asks.
 const USER_ANSWERS_WITHIN: Duration = Duration::from_secs(300);
 /// So much earlier than asked for. Apple does not say whether an event that began before the time is among those that
@@ -39,24 +40,27 @@ pub fn is_possible() -> bool {
 
 /// None when reading it fails, see objc.rs.
 fn careful<A>(what: &str, read: impl FnOnce() -> A) -> Option<A> {
-    crate::objc::careful("calendar", what, read)
+    objc::careful("calendar", what, read)
 }
 
 type Question<T> = Box<dyn FnOnce(&T) + Send>;
 
-/// Something that belongs to one thread, and that thread. Both begin with the first question.
-struct Desk<T> {
+/// Something that belongs to one thread, and that thread. Both begin with the first question. The reminders have one of
+/// their own (reminders/event_kit.rs).
+pub(crate) struct Desk<T> {
+    /// Of the thread, and of its lines in the log.
+    name: &'static str,
     questions: OnceLock<mpsc::Sender<Question<T>>>,
     make: fn() -> T,
 }
 
 impl<T: 'static> Desk<T> {
-    fn new(make: fn() -> T) -> Desk<T> {
-        Desk { questions: OnceLock::new(), make }
+    pub(crate) fn new(name: &'static str, make: fn() -> T) -> Desk<T> {
+        Desk { name, questions: OnceLock::new(), make }
     }
 
     /// None when the answer does not come in time.
-    async fn ask<A: Send + 'static>(&self, within: Duration, question: impl FnOnce(&T) -> A + Send + 'static) -> Option<A> {
+    pub(crate) async fn ask<A: Send + 'static>(&self, within: Duration, question: impl FnOnce(&T) -> A + Send + 'static) -> Option<A> {
         let (answer, answered) = oneshot::channel();
         let asked: Question<T> = Box::new(move |thing| {
             // After it has hung, the questions that nobody waits for any more are left out.
@@ -69,7 +73,7 @@ impl<T: 'static> Desk<T> {
             // Without an answer the question has failed, and `careful` has said why.
             Ok(answer) => answer.ok(),
             Err(_) => {
-                crate::warn!("calendar", "no answer within {} s", within.as_secs());
+                crate::warn!(self.name, "no answer within {} s", within.as_secs());
                 None
             }
         }
@@ -77,26 +81,51 @@ impl<T: 'static> Desk<T> {
 
     fn begin(&self) -> mpsc::Sender<Question<T>> {
         let (send, questions) = mpsc::channel::<Question<T>>();
-        let make = self.make;
+        let (name, make) = (self.name, self.make);
         let work = move || {
             let mut thing = None;
             for question in questions {
                 // The pool frees what EventKit handed out for this question.
                 autoreleasepool(|_| {
                     if thing.is_none() {
-                        thing = careful("opening it", make);
+                        thing = objc::careful(name, "opening it", make);
                     }
                     if let Some(thing) = &thing {
-                        careful("a question", || question(thing));
+                        objc::careful(name, "a question", || question(thing));
                     }
                 });
             }
         };
-        if let Err(e) = std::thread::Builder::new().name("calendar".into()).spawn(work) {
-            crate::warn!("calendar", "no thread for it: {e}");
+        if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+            crate::warn!(name, "no thread for it: {e}");
         }
         send
     }
+}
+
+/// What EventKit calls with the user's answer.
+pub(crate) type Told = *mut DynBlock<dyn Fn(Bool, *mut NSError)>;
+
+/// Asks the user for a permission, and waits until they have answered. `request` hands the block to EventKit, which makes
+/// its own copy of it. False when no answer comes.
+pub(crate) async fn ask_permission(desk: &Desk<Retained<EKEventStore>>, request: fn(&EKEventStore, Told)) -> bool {
+    let (answer, answered) = oneshot::channel();
+    let name = desk.name;
+    let asked = desk.ask(USER_ANSWERS_WITHIN, move |store| {
+        let answer = Mutex::new(Some(answer));
+        // It may be called on any thread. The store stays.
+        let told = RcBlock::new(move |_granted: Bool, error: *mut NSError| {
+            // Safety: it is an error or nil, and stays until this returns.
+            if let Some(error) = unsafe { error.as_ref() } {
+                crate::warn!(name, "the permission: error {}", error.code());
+            }
+            if let Some(answer) = answer.lock().unwrap().take() {
+                let _ = answer.send(());
+            }
+        });
+        request(store, RcBlock::as_ptr(&told));
+    });
+    asked.await.is_some() && timeout(USER_ANSWERS_WITHIN, answered).await.is_ok_and(|answer| answer.is_ok())
 }
 
 pub struct MacDiary {
@@ -106,7 +135,7 @@ pub struct MacDiary {
 impl Default for MacDiary {
     fn default() -> MacDiary {
         // Safety: making a store has no conditions, and asks nobody.
-        MacDiary { desk: Desk::new(|| unsafe { EKEventStore::new() }) }
+        MacDiary { desk: Desk::new("calendar", || unsafe { EKEventStore::new() }) }
     }
 }
 
@@ -118,23 +147,9 @@ impl Diary for MacDiary {
     }
 
     async fn connect(&self) -> Result<(), String> {
-        let (answer, answered) = oneshot::channel();
-        let asked = self.desk.ask(USER_ANSWERS_WITHIN, move |store| {
-            let answer = Mutex::new(Some(answer));
-            let told = RcBlock::new(move |_granted: Bool, error: *mut NSError| {
-                // Safety: it is an error or nil, and stays until this returns.
-                if let Some(error) = unsafe { error.as_ref() } {
-                    crate::warn!("calendar", "the permission: error {}", error.code());
-                }
-                if let Some(answer) = answer.lock().unwrap().take() {
-                    let _ = answer.send(());
-                }
-            });
-            // Safety: EventKit makes its own copy of the block, which may be called on any thread. The store stays.
-            unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&told)) }
-        });
-        asked.await.ok_or_else(super::no_answer)?;
-        timeout(USER_ANSWERS_WITHIN, answered).await.ok().and_then(Result::ok).ok_or_else(super::no_answer)
+        // Safety: see `ask_permission`.
+        let asked = ask_permission(&self.desk, |store, told| unsafe { store.requestFullAccessToEventsWithCompletion(told) });
+        asked.await.then_some(()).ok_or_else(super::no_answer)
     }
 
     async fn calendars(&self) -> Option<Vec<CalendarInfo>> {
@@ -167,7 +182,7 @@ impl Diary for MacDiary {
     }
 }
 
-fn access(status: EKAuthorizationStatus) -> Access {
+pub(crate) fn access(status: EKAuthorizationStatus) -> Access {
     match status {
         EKAuthorizationStatus::NotDetermined => Access::NotAsked,
         EKAuthorizationStatus::FullAccess => Access::Connected,
@@ -310,7 +325,7 @@ mod tests {
 
     /// `Cell` cannot be shared between threads, like a store.
     fn desk() -> Desk<Cell<u32>> {
-        Desk::new(|| Cell::new(0))
+        Desk::new("a test", || Cell::new(0))
     }
 
     #[tokio::test]
@@ -351,7 +366,7 @@ mod tests {
     #[tokio::test]
     async fn what_could_not_be_opened_is_opened_with_the_next_question() {
         static TRIES: AtomicU32 = AtomicU32::new(0);
-        let desk = Desk::new(|| if TRIES.fetch_add(1, SeqCst) == 0 { objective_c_exception() } else { 5 });
+        let desk = Desk::new("a test", || if TRIES.fetch_add(1, SeqCst) == 0 { objective_c_exception() } else { 5 });
         assert_eq!(desk.ask(LONG, |n| *n).await, None);
         assert_eq!((desk.ask(LONG, |n| *n).await, desk.ask(LONG, |n| *n).await), (Some(5), Some(5)));
         assert_eq!(TRIES.load(SeqCst), 2);
