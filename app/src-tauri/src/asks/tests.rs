@@ -263,6 +263,27 @@ fn after_go_on_the_end_is_not_asked_about_again() {
 }
 
 #[test]
+fn a_long_call_with_a_long_mute_near_its_end_is_not_a_short_one() {
+    // Another call goes on since minute 10. A short call would hand the session on to it without a question.
+    for answers in [false, true] {
+        let w = world();
+        w.pass(0..8, &[ZOOM]);
+        w.say(Say::Yes);
+        w.begins(9);
+        w.quiet(10..600, &[ZOOM]);
+        w.quiet(600..2400, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(2400..2412, &[DISCORD]), "over zoom");
+        w.pass(2412..2420, &[ZOOM, DISCORD]);
+        if answers {
+            w.say(Say::No);
+        }
+        w.pass(2420..2442, &[ZOOM, DISCORD]);
+        w.quiet(2442..2640, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(2640..2652, &[DISCORD]), "over zoom", "answers: {answers}");
+    }
+}
+
+#[test]
 fn go_on_does_not_silence_the_call_that_the_session_takes_in_its_first_five_minutes() {
     // The first one was the wrong one: a page that had the microphone, a short call in the same room, a trial.
     for next in [ZOOM, CHROME] {
@@ -674,6 +695,20 @@ async fn an_older_call_is_the_sessions_only_when_no_new_one_comes_in_five_minute
     let w = joined_out_of(WHATSAPP).await;
     w.quiet(602..880, &[WHATSAPP]);
     w.quiet(880..1000, &[]);
+    // Of two that go on it is the one that began last.
+    let w = with_events(vec![with_link(event("weekly", 3.0))]).await;
+    w.pass(0..8, &[WHATSAPP]);
+    w.say(Say::No);
+    w.pass(8..16, &[WHATSAPP, DISCORD]);
+    w.say(Say::No);
+    w.quiet(16..118, &[WHATSAPP, DISCORD]);
+    w.read(118).await;
+    assert_eq!(w.look(120, &[WHATSAPP, DISCORD]), "event weekly");
+    w.say(Say::Yes);
+    w.begins(120);
+    w.quiet(120..1000, &[WHATSAPP, DISCORD]);
+    w.quiet(1000..1100, &[DISCORD]);
+    assert_eq!(w.pass(1100..1112, &[]), "over discord");
     // It goes on beside the new one, which comes at once or in the last moment.
     for joined in [610, 898, 900, 902] {
         let w = joined_out_of(WHATSAPP).await;

@@ -3,10 +3,12 @@
 //!
 //! - A session holds the call that it was begun in, or else the first known one that begins within 5 minutes after it.
 //! - When it was begun with "Join and record" or by hand, a call from before counts as well, but only if these 5 minutes
-//!   have brought no new one, or none but short ones, and that one still goes on.
-//! - A short call hands the session on to the program that takes the microphone within 30 seconds: the link of a call
-//!   opens a page in the browser, which can have the microphone first.
-//! - "Go on" silences the end of that call, and a call that the session takes later is asked about.
+//!   have brought no new one, or none but short ones, and that one still goes on. Of several it is the one that began last.
+//! - A short call hands the session on to a call that waits already, or else to the program that takes the microphone
+//!   within 30 seconds: the link of a call opens a page in the browser, which can have the microphone first. A call is short
+//!   when it is over within 5 minutes after it began, long mutes included.
+//! - "Go on" silences the end of that call. The session then has the call that waits already, however late it is, or else
+//!   the first one in the rest of its 5 minutes or in the 30 seconds after a short call. The end of that one is asked about.
 //! - When nobody answers, the session takes the next known call, whenever that begins.
 //! - An ignored program is never taken and never in the way.
 //! - A practice records no call.
@@ -30,6 +32,8 @@ pub struct Session {
     /// The calls from before this moment are the last choice. None when the user has named the call, or when the session has
     /// had a call that was not short.
     older: Option<Instant>,
+    /// The call that ended last, and when it began. When its program comes back, that can be the same call.
+    last: Option<(Program, Instant)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,7 +74,7 @@ impl Session {
             Some(Wanted::Join(pressed)) => (looks(Some(pressed)), Some(pressed)),
             None => (newest.map_or(looks(None), Recorded::Has), Some(now)),
         };
-        Session { number: session.number, began: now, ending: session.ending, call, older }
+        Session { number: session.number, began: now, ending: session.ending, call, older, last: None }
     }
 
     pub fn call(&self) -> Option<Program> {
@@ -109,6 +113,8 @@ impl Session {
         if self.ending || self.call != Recorded::Has(program) {
             return false;
         }
+        let since = self.last.filter(|(last, _)| *last == program).map_or(since, |(_, began)| began);
+        self.last = Some((program, since));
         let was_short = until - since < FIRST_MINUTES;
         if !was_short {
             self.older = None;

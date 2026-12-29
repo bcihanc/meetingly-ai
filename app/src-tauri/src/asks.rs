@@ -31,6 +31,7 @@ const REMIND_BEFORE: f64 = 60_000.0;
 const READ_EVERY: Duration = Duration::from_secs(60);
 /// What was read longer ago, in ms, is not believed: the computer has slept, or the calendar does not answer.
 const TOO_OLD: f64 = 3.0 * 60_000.0;
+
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
     /// The event is the one that a meeting would be for that begins now.
@@ -129,6 +130,7 @@ impl State {
                     Some(Ask::Call { program, .. }) => Some(program),
                     _ => None,
                 };
+                // Whoever presses Listen while a call is asked about means that one.
                 let wanted = self.wanted.take().or(asked.map(Wanted::Call));
                 self.session = Some(Session::new(session, wanted, self.newest_call(ignored), now));
                 // A question that has to go without an answer comes again, unless this is its call.
