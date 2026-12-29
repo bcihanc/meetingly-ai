@@ -8,8 +8,8 @@
 //! go away all the same. The calendar is read ahead of time, because it can take seconds, and the question must not wait
 //! for the title. Nothing of an event goes into the log.
 //!
-//! The picture of a meeting belongs to a call too (screen_recorder.rs, `InCall`). So while a meeting goes on the microphones
-//! are looked at also when nobody wants to be asked about calls.
+//! The picture of a meeting follows its call (screen_recorder.rs, `InCall`). So while a meeting goes on its call is known also
+//! when nobody wants to be asked about calls, and then the end of a call is as one that nobody answers.
 //! Event: "changed", when there is another question, or none any more.
 
 use crate::calendar::{self, Access, Calendar, Event, BEGINS_WITHIN};
@@ -18,7 +18,7 @@ use crate::events::Events;
 use crate::meetings::now_ms;
 use crate::screen_recorder::InCall;
 use crate::session::GoingOn;
-use crate::settings::{Origin, SettingsStore};
+use crate::settings::{Origin, Settings, SettingsStore};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -91,8 +91,8 @@ impl Reading {
 #[derive(Default)]
 struct State {
     calls: Calls,
-    /// The same calls for the picture of the meeting, which has one of them also when nobody wants to be asked.
-    pictured: Calls,
+    /// Nobody wants to be asked about calls.
+    is_silent: bool,
     question: Option<Question>,
     /// The id of the newest question.
     asked: u64,
@@ -115,7 +115,7 @@ impl State {
 
     /// One question at a time. A reminder gives way to a call, which is perhaps the one that it is about.
     fn ask_about_the_next_call(&mut self, now: Instant, wall: f64) {
-        if self.session.is_some() || matches!(self.question, Some(Question { ask: Ask::Call { .. }, .. })) {
+        if self.is_silent || self.session.is_some() || matches!(self.question, Some(Question { ask: Ask::Call { .. }, .. })) {
             return;
         }
         if let Some(program) = self.waiting.pop() {
@@ -128,8 +128,13 @@ impl State {
         self.reading.as_ref().filter(|reading| reading.is_fresh(wall)).map_or(&[], |reading| &reading.events)
     }
 
-    /// The session as it is now, however many have begun and ended since the last look.
-    fn follow(&mut self, going_on: Option<GoingOn>, ignored: &[String], now: Instant, wall: f64) {
+    /// The session and the settings as they are now, however many sessions have begun and ended since the last look.
+    fn follow(&mut self, going_on: Option<GoingOn>, settings: &Settings, now: Instant, wall: f64) {
+        self.is_silent = !settings.notice_calls;
+        let is_unwanted = |question: &mut Question| !settings.notice_calls && !matches!(question.ask, Ask::Event(_));
+        if let Some(Question { ask: Ask::Over { .. }, .. }) = self.question.take_if(is_unwanted) {
+            self.nobody_answers(now);
+        }
         match going_on {
             Some(session) if self.session.as_ref().is_none_or(|known| known.number != session.number) => {
                 let asked = match self.question.take().map(|question| question.ask) {
@@ -138,7 +143,7 @@ impl State {
                 };
                 // Whoever presses Listen while a call is asked about means that one.
                 let wanted = self.wanted.take().or(asked.map(Wanted::Call));
-                self.session = Some(Session::new(session, wanted, newest(&self.calls, ignored), now));
+                self.session = Some(Session::new(session, wanted, newest(&self.calls, &settings.ignored_programs), now));
                 // A question that has to go without an answer comes again, unless this is its call.
                 self.waiting.extend(asked);
                 self.leave_the_recorded_call();
@@ -196,16 +201,21 @@ impl State {
         }
         let next = self.waiting.last().copied();
         if self.session.as_mut().is_some_and(|session| session.has_ended(program, since, until, next)) {
-            self.ask(Ask::Over { program }, now, wall);
+            if self.is_silent { self.nobody_answers(now) } else { self.ask(Ask::Over { program }, now, wall) }
         }
     }
 
-    /// Nobody looks any more. A call that is going on then has no end.
+    /// The question about the end of a call has gone, or nobody was asked.
+    fn nobody_answers(&mut self, now: Instant) {
+        if let Some(session) = &mut self.session {
+            session.go_on_unanswered(self.waiting.last().copied(), now);
+        }
+        self.leave_the_recorded_call();
+    }
+
+    /// Nobody wants to be asked, and there is no meeting, so nobody looks any more.
     fn forget_calls(&mut self) {
         (self.calls, self.waiting, self.wanted) = (Calls::default(), vec![], None);
-        if let Some(session) = &mut self.session {
-            session.forget();
-        }
         if matches!(&self.question, Some(Question { ask: Ask::Call { .. } | Ask::Over { .. }, .. })) {
             self.question = None;
         }
@@ -214,10 +224,7 @@ impl State {
     fn expire(&mut self, now: Instant, wall: f64) {
         let is_gone = |question: &mut Question| now - question.since >= GONE_AFTER || wall - question.wall >= GONE_AFTER.as_millis() as f64;
         if let Some(Question { ask: Ask::Over { .. }, .. }) = self.question.take_if(is_gone) {
-            if let Some(session) = &mut self.session {
-                session.go_on_unanswered(self.waiting.last().copied());
-            }
-            self.leave_the_recorded_call();
+            self.nobody_answers(now);
         }
     }
 
@@ -350,19 +357,12 @@ impl Asks {
         let settings = self.settings.get();
         let of_a_meeting = || (self.session)().is_some_and(|session| !session.practice);
         if !settings.notice_calls && !of_a_meeting() {
-            return self.change(|state| {
-                state.forget_calls();
-                state.pictured = Calls::default();
-            });
+            return self.change(State::forget_calls);
         }
         // Before the lock, because it can hang.
         let holders = self.microphones.holders();
         self.change(|state| {
-            state.pictured.look(now, &holders);
-            if !settings.notice_calls {
-                return state.forget_calls();
-            }
-            state.follow((self.session)(), &settings.ignored_programs, now, wall);
+            state.follow((self.session)(), &settings, now, wall);
             state.notice(&holders, &settings.ignored_programs, now, wall);
         });
     }
@@ -370,7 +370,7 @@ impl Asks {
     fn look_at_the_clock(&self, now: Instant, wall: f64) {
         let settings = self.settings.get();
         self.change(|state| {
-            state.follow((self.session)(), &settings.ignored_programs, now, wall);
+            state.follow((self.session)(), &settings, now, wall);
             state.expire(now, wall);
             state.ask_about_the_next_call(now, wall);
             if state.reading.take_if(|reading| !reading.is_fresh(wall)).is_some() {
@@ -390,7 +390,7 @@ impl Asks {
 
     fn session_changed_at(&self, now: Instant, wall: f64) {
         let settings = self.settings.get();
-        self.change(|state| state.follow((self.session)(), &settings.ignored_programs, now, wall));
+        self.change(|state| state.follow((self.session)(), &settings, now, wall));
     }
 
     /// Another calendar may be left out now.
@@ -430,23 +430,31 @@ impl Asks {
     }
 }
 
+impl State {
+    fn shown_call(&self) -> Option<Program> {
+        let shown = self.session.as_ref().and_then(Session::shown)?;
+        self.calls.going_on().map(|(program, _)| program).find(|program| *program == shown)
+    }
+}
+
 impl InCall for Asks {
-    /// The call that the session records comes first.
     fn call(&self) -> Option<Program> {
-        let ignored = self.settings.get().ignored_programs;
-        let state = self.state.lock().unwrap();
-        state.session.as_ref().and_then(Session::call).or_else(|| newest(&state.pictured, &ignored))
+        self.state.lock().unwrap().shown_call()
     }
 
     fn call_after_press(&self) -> Option<Program> {
         let mut state = self.state.lock().unwrap();
-        let program = state.session.as_ref().and_then(Session::call).or_else(|| state.pictured.newest_holder())?;
-        state.pictured.is_a_call(program);
+        let of_session = || state.session.as_ref().and_then(Session::call);
+        let program = state.shown_call().or_else(of_session).or_else(|| state.calls.newest_holder())?;
+        state.calls.is_a_call(program);
+        if let Some(session) = &mut state.session {
+            session.show(program);
+        }
         Some(program)
     }
 
     fn goes_on(&self, program: Program) -> bool {
-        self.state.lock().unwrap().pictured.has(program)
+        self.state.lock().unwrap().calls.has(program)
     }
 }
 

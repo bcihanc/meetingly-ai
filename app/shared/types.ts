@@ -222,8 +222,9 @@ export interface Settings {
    */
   keepRecordings: boolean
   /**
-   * Record the window of the call in every meeting, as soon as a program has had the microphone for 5 seconds. Off, only
-   * in a meeting in which the user has pressed the toolbar's button. Rust app only. Not synced.
+   * Record the window of the call in every meeting, as soon as that has had the microphone for 5 seconds. The call is the
+   * one that the meeting was begun in or that begins in its first minutes (asks/recorded_call.rs). Off, only in a meeting
+   * in which the user has pressed the toolbar's button. Rust app only. Not synced.
    */
   recordScreen: boolean
   /** The calendars whose events are no meetings, as calendar.rs finds them again; calendar:set changes them. Not synced. */

@@ -12,6 +12,10 @@
 //! - When nobody answers, the session takes the next known call, whenever that begins.
 //! - An ignored program is never taken and never in the way.
 //! - A practice records no call.
+//!
+//! The picture of the meeting follows this call too (`shown`), with two differences. It still means the call after its end,
+//! because a long mute looks like one. And it leaves out a call that the session has only because nobody has answered: long
+//! after the meeting that can be a private one.
 
 use super::is_ignored;
 use crate::calls::{Calls, Program};
@@ -34,6 +38,9 @@ pub struct Session {
     older: Option<Instant>,
     /// The call that ended last, and when it began. When its program comes back, that can be the same call.
     last: Option<(Program, Instant)>,
+    shown: Option<Program>,
+    /// A call that begins later is no part of the meeting. None until a call has ended.
+    belongs_until: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,7 +81,9 @@ impl Session {
             Some(Wanted::Join(pressed)) => (looks(Some(pressed)), Some(pressed)),
             None => (newest.map_or(looks(None), Recorded::Has), Some(now)),
         };
-        Session { number: session.number, began: now, ending: session.ending, call, older, last: None }
+        let mut session = Session { number: session.number, began: now, ending: session.ending, call, older, last: None, shown: None, belongs_until: None };
+        session.shown = session.call();
+        session
     }
 
     pub fn call(&self) -> Option<Program> {
@@ -82,6 +91,16 @@ impl Session {
             Recorded::Has(program) => Some(program),
             _ => None,
         }
+    }
+
+    /// The call that a picture of this meeting is of, also when that has ended.
+    pub fn shown(&self) -> Option<Program> {
+        self.shown
+    }
+
+    /// The user wants a picture of this one.
+    pub fn show(&mut self, program: Program) {
+        self.shown = Some(program);
     }
 
     /// Takes one of the calls that go on, if the rules allow it.
@@ -95,14 +114,17 @@ impl Session {
             Recorded::Asks { until, was_short: true } => Some(Time(Some(until), Some(until + HANDS_ON_WITHIN))),
             _ => None,
         };
-        if let Some((program, _)) = time.and_then(|time| known().find(|(_, took)| time.has(*took))) {
+        if let Some((program, took)) = time.and_then(|time| known().find(|(_, took)| time.has(*took))) {
             self.call = Recorded::Has(program);
+            if self.belongs_until.is_none_or(|last| took <= last) {
+                self.shown = Some(program);
+            }
         }
         // A program that has just taken the microphone can still be the new call.
         if matches!(self.call, Recorded::Looks(_)) && now > self.began + FIRST_MINUTES && !calls.is_unclear() {
             let older = known().filter(|(_, took)| self.older.is_some_and(|older| *took <= older)).last();
             if let Some((program, _)) = older {
-                self.call = Recorded::Has(program);
+                (self.call, self.shown) = (Recorded::Has(program), Some(program));
             }
         }
     }
@@ -121,29 +143,37 @@ impl Session {
         }
         let next = next.filter(|_| was_short);
         self.call = next.map_or(Recorded::Asks { until, was_short }, Recorded::Has);
+        // What a call hands on is of the meeting when the call was.
+        if self.shown == Some(program) {
+            self.shown = next.or(self.shown);
+            self.belongs_until = Some(self.latest(until, was_short));
+        }
         next.is_none()
+    }
+
+    /// The last moment in which a call can still begin that belongs to the one that has ended.
+    fn latest(&self, until: Instant, was_short: bool) -> Instant {
+        let first = self.began + FIRST_MINUTES;
+        if was_short { first.max(until + HANDS_ON_WITHIN) } else { first }
     }
 
     /// The user goes on after that question.
     pub fn go_on(&mut self, next: Option<Program>) {
         if let Recorded::Asks { until, was_short } = self.call {
-            let first = self.began + FIRST_MINUTES;
-            let last = if was_short { first.max(until + HANDS_ON_WITHIN) } else { first };
+            let last = self.latest(until, was_short);
             self.call = next.map_or(Recorded::Looks(Time(Some(until), Some(last))), Recorded::Has);
+            (self.shown, self.belongs_until) = (next.or(self.shown), Some(last));
         }
     }
 
-    /// The question has gone without an answer: nobody is at the computer, or the user was busy.
-    pub fn go_on_unanswered(&mut self, next: Option<Program>) {
+    /// The question has gone without an answer: nobody is at the computer, or the user was busy. Or nobody was asked.
+    pub fn go_on_unanswered(&mut self, next: Option<Program>, now: Instant) {
         if let Recorded::Asks { until, .. } = self.call {
             self.call = next.map_or(Recorded::Looks(Time(Some(until), None)), Recorded::Has);
-        }
-    }
-
-    /// Nobody looks at the calls any more. When somebody does again, the one that goes on is as good as new.
-    pub fn forget(&mut self) {
-        if matches!(self.call, Recorded::Has(_) | Recorded::Asks { .. }) {
-            self.call = Recorded::Looks(Time(None, None));
+            // It has begun before now.
+            if self.belongs_until.is_some_and(|last| now <= last) {
+                self.shown = next.or(self.shown);
+            }
         }
     }
 }

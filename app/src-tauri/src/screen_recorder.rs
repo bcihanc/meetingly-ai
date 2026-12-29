@@ -6,9 +6,11 @@
 //! only way to a whole screen, and this app is left out of its picture.
 //!
 //! A press wants the picture of this meeting, as the setting wants that of every one, until the user presses again or the
-//! meeting is over (`Wish`). So a picture that stops with its call, or because the call's window was closed, comes back when
-//! a call goes on, also in another program. It comes back only with a certain window, and never with the choice of macOS.
-//! What the user has chosen belongs to no call. It stays until Finish, and when it closes nothing takes its place.
+//! meeting is over (`Wish`). It follows only the call that the session records (asks/recorded_call.rs), so a private call
+//! after the meeting has no picture. A picture that stops with that call, or because its window was closed, comes back when
+//! the call goes on, also in the program to which the page of a link hands it on. It comes back only with a certain window,
+//! and never with the choice of macOS. When no window is certain for a while, a line leads to the button, and the wish of a
+//! press ends. What the user has chosen belongs to no call. It stays until Finish, and when it closes nothing takes its place.
 //!
 //! The picture is written in parts, each with its place on the clock of the meeting (film.rs). A pause ends a part, and
 //! Resume begins one with the same window. What becomes of the parts is in recordings/pictures.rs. The picture never goes to
@@ -149,13 +151,13 @@ pub trait Part: Send + Sync {
 
 /// Who is in a call, as far as the picture is concerned (asks.rs).
 pub trait InCall: Send + Sync {
-    /// The program with the call that is recorded without a press. One that has the microphone only for a moment is in no
-    /// call, and one that the user has told the app to ignore does not count.
+    /// The program with the call that the session records, while it has the microphone. One that has it only for a moment is
+    /// in no call, and one that the user has told the app to ignore does not count.
     fn call(&self) -> Option<Program>;
-    /// After a press also those two count: the user knows better. From now on this one is in a call.
+    /// After a press also those two count, and a call that the session does not record: the user knows better. From now on
+    /// this one is the call.
     fn call_after_press(&self) -> Option<Program>;
-    /// Whether the call of this program goes on. It does until the moment when the app asks whether to finish. One that is
-    /// ignored counts too.
+    /// Whether the call of this program goes on. It does until the moment when the app asks whether to finish.
     fn goes_on(&self, program: Program) -> bool;
 }
 
@@ -170,7 +172,7 @@ pub fn of_this_computer() -> Option<Arc<dyn Screen>> {
 /// Whether a meeting is to have a picture.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Wish {
-    /// Nobody has pressed the button, so it is as the setting says.
+    /// It is as the setting says: nobody has pressed the button, or the user was told that it needs another press.
     #[default]
     AsSet,
     Yes,
@@ -187,8 +189,8 @@ struct State {
     source: Option<Source>,
     /// The call whose window that is. None when the user has chosen.
     call: Option<Program>,
-    /// The call that had the picture until it stopped. The picture comes back when this one goes on, or another.
-    back_with: Option<Program>,
+    /// The picture has stopped, and comes back when the call goes on.
+    comes_back: bool,
     /// The window that was closed. A program can put it away and keep it, and then macOS still lists it.
     lost: Option<u32>,
     wish: Wish,
@@ -207,6 +209,8 @@ struct State {
     waited: u32,
     /// Counts the parts, so that a late word from an old one ends no new one.
     number: u64,
+    /// The newest part is still wanted. What it says later is about its end.
+    is_heard: bool,
     /// There was a picture of this source.
     begun: bool,
     /// The page sees that there is one: at the last look, or until the pause.
@@ -222,11 +226,6 @@ struct State {
 impl State {
     fn wants_picture(&self, by_setting: bool) -> bool {
         !self.meeting.is_empty() && (self.wish == Wish::Yes || (self.wish == Wish::AsSet && by_setting))
-    }
-
-    /// The user has not been told yet that they must choose a window for that.
-    fn comes_back(&self) -> bool {
-        self.back_with.is_some() && self.unclear < TELLS
     }
 
     /// From now on this is recorded, and it is the window of this call. None when the user has chosen it.
@@ -257,7 +256,7 @@ impl State {
 
     /// What was recorded, or would come back, is not wanted any more.
     fn leave(&mut self) -> Option<Source> {
-        (self.call, self.back_with, self.unclear) = (None, None, 0);
+        (self.call, self.comes_back, self.unclear) = (None, false, 0);
         self.source.take()
     }
 }
@@ -318,7 +317,7 @@ impl ScreenRecorder {
         match (&state.source, state.has_picture()) {
             (Some(_), true) => "on",
             (Some(_), false) => "starting",
-            (None, _) if state.looking || state.comes_back() => "starting",
+            (None, _) if state.looking || state.comes_back => "starting",
             (None, _) => "off",
         }
     }
@@ -362,6 +361,8 @@ impl ScreenRecorder {
             }
             state.leave();
             (state.looking, state.tried, state.problem) = (true, true, None);
+            // Not even the user's end of an old part in macOS counts after this press.
+            state.number += 1;
             state.wish = if by_itself.is_some() { state.wish } else { Wish::Yes };
             state.turn += 1;
             state.turn
@@ -427,12 +428,20 @@ impl ScreenRecorder {
         self.follow().await;
     }
 
-    /// The picture has ended by itself, for good or until a call goes on. What the user has ended needs no words.
+    /// The picture has ended by itself, for good or until the call goes on. What the user has ended needs no words, and does
+    /// not come back. Any other word after the first one changes nothing.
     fn ends(&self, why: Why) {
         self.change(|state| {
+            if why == Why::ByUser {
+                state.look_at_picture();
+                state.leave();
+                (state.wish, state.problem) = (Wish::No, None);
+                return;
+            }
+            let Some(source) = state.source.take() else { return };
             state.look_at_picture();
             let call = state.call;
-            let Some(source) = state.leave() else { return };
+            state.leave();
             // macOS says the same of a window that was closed and of a display that sleeps.
             let is_gone = why == Why::Failed && state.part.as_ref().is_some_and(|part| !part.is_there());
             let why = if is_gone { Why::Closed } else { why };
@@ -440,8 +449,8 @@ impl ScreenRecorder {
                 Source::Window(id) if why == Why::Closed => Some(id),
                 _ => None,
             };
-            state.back_with = call.filter(|call| why == Why::CallOver || (why == Why::Closed && is_known_by_title(*call)));
-            if state.back_with.is_some() {
+            state.comes_back = call.is_some_and(|call| why == Why::CallOver || (why == Why::Closed && is_known_by_title(call)));
+            if state.comes_back {
                 state.problem = Some(t("The picture has stopped, and comes back by itself with the call. The sound goes on."));
             } else {
                 (state.wish, state.problem) = (Wish::No, line(why, state.begun));
@@ -467,7 +476,7 @@ impl ScreenRecorder {
                 _ if state.waited >= FIRST_WITHIN => Some(Why::Failed),
                 _ => None,
             };
-            let is_there = state.source.is_some() || state.back_with.is_some();
+            let is_there = state.source.is_some() || state.comes_back;
             (state.source.is_some(), is_there && !state.wants_picture(by_setting), ends, is_news)
         };
         if is_switched_off {
@@ -493,15 +502,14 @@ impl ScreenRecorder {
     /// window that is, the user chooses, but only the first time in a meeting. Later that would come in the middle of a
     /// call, so a line leads to the button.
     async fn look_for_window(&self, by_setting: bool) {
+        // A part that ends, or that begins too late, must not pass for one of the next window.
+        self.follow().await;
         let runs = (self.heard)().is_some_and(|heard| heard.runs);
-        let (is_wanted, pressed_for, turn) = {
+        let (is_wanted, turn) = {
             let state = self.state.lock().unwrap();
-            let is_wanted = runs && state.wants_picture(by_setting) && state.source.is_none() && !state.looking;
-            (is_wanted, state.back_with.filter(|_| state.wish == Wish::Yes), state.turn)
+            (runs && state.wants_picture(by_setting) && state.source.is_none() && !state.looking, state.turn)
         };
-        // Whoever has pressed for a program that is ignored wants its picture back too.
-        let call = || self.calls.call().or_else(|| pressed_for.filter(|call| self.calls.goes_on(*call)));
-        let Some(call) = Some(()).filter(|_| is_wanted).and_then(|_| call()) else {
+        let Some(call) = Some(()).filter(|_| is_wanted).and_then(|_| self.calls.call()) else {
             let mut state = self.state.lock().unwrap();
             // What the user was told holds until there is a window.
             state.unclear = if state.unclear < TELLS { 0 } else { TELLS };
@@ -535,6 +543,8 @@ impl ScreenRecorder {
                 _ if !state.tried && unclear >= PATIENCE => true,
                 _ if state.tried && unclear == TELLS => {
                     crate::info!("screen", "the picture does not come back: no window is certain");
+                    // The setting still gets a certain window. After a press the button is off, and that is what it says.
+                    (state.wish, state.comes_back) = (Wish::AsSet, false);
                     state.problem = Some(t("It is not certain which window has the call, so there is no picture. The sound goes on. To choose the window, press “Record the call’s window” on the toolbar."));
                     false
                 }
@@ -562,8 +572,7 @@ impl ScreenRecorder {
             let is_there = heard.as_ref().is_some_and(|heard| heard.meeting == state.meeting);
             let runs = is_there && state.source.is_some() && heard.as_ref().is_some_and(|heard| heard.runs);
             let part = if runs { None } else { state.take_part() };
-            // What it still says is about its end.
-            state.number += u64::from(part.is_some());
+            state.is_heard &= part.is_none();
             (runs, is_there && state.source.is_none(), part, state.ended)
         };
         if let Some(part) = part {
@@ -585,7 +594,7 @@ impl ScreenRecorder {
             let mut state = self.state.lock().unwrap();
             let is_new = state.meeting != meeting;
             if is_new {
-                *state = State { meeting: meeting.into(), turn: state.turn + 1, number: state.number, ..Default::default() };
+                *state = State { meeting: meeting.into(), turn: state.turn + 1, number: state.number + 1, ..Default::default() };
             }
             is_new
         };
@@ -620,7 +629,7 @@ impl ScreenRecorder {
         let wanted = self.change(|state| {
             state.number += 1;
             // After a pause it has none again until the first one comes.
-            state.shows = false;
+            (state.is_heard, state.shows) = (true, false);
             Some((state.source.clone()?, state.size, state.ended, state.number))
         });
         let Some((source, size, from, number)) = wanted else { return };
@@ -635,7 +644,9 @@ impl ScreenRecorder {
         let clock: Clock = Arc::new(move || session().filter(|heard| heard.meeting == meeting).map(|heard| heard.ms.saturating_sub(from)));
         let me = self.me.clone();
         let stopped: Stopped = Box::new(move |why| {
-            if let Some(me) = me.upgrade().filter(|me| me.state.lock().unwrap().number == number) {
+            // The user can still have ended it when the picture has just stopped, but not in a pause, when nothing is recorded.
+            let is_heard = |state: &State| state.number == number && (state.is_heard || (why == Why::ByUser && state.source.is_none()));
+            if let Some(me) = me.upgrade().filter(|me| is_heard(&me.state.lock().unwrap())) {
                 crate::info!("screen", "the picture has stopped: {why:?}");
                 me.ends(why);
             }

@@ -788,7 +788,7 @@ fn a_page_that_lets_go_of_the_microphone_before_the_program_takes_it_hands_the_s
     w.quiet(24..40, &[ZOOM]);
     w.quiet(40..400, &[ZOOM, DISCORD]);
     assert_eq!(w.pass(400..412, &[DISCORD]), "over zoom");
-    assert_eq!(w.asks.call().map(|program| program.id), Some("discord"), "nobody is in Zoom any more");
+    assert_eq!(w.asks.call(), None, "nobody has said that the meeting goes on in the other one");
     // After a long call it is another meeting.
     for free in [2, 12] {
         let w = world();
@@ -1166,6 +1166,104 @@ fn a_program_that_is_ignored_has_no_picture_without_a_press() {
     }
 }
 
+/// The session's rules, for the picture. When nobody answers at the end of a call, the session takes the next one whenever
+/// it comes, only to ask about its end. That one can be private, so it has no picture.
+#[test]
+fn a_picture_follows_only_the_call_of_the_meeting() {
+    // How the user is asked, and what they say to it.
+    for (notices, says_go_on) in [(false, false), (true, false), (true, true)] {
+        let about = format!("notices: {notices}, go on: {says_go_on}");
+        let begun = || {
+            let w = world();
+            w.settings.update(&json!({ "noticeCalls": notices }), Origin::Local);
+            w.begins(0);
+            w
+        };
+        let call = |w: &World| w.asks.call().map(|program| program.id);
+        // Nobody holds the microphone in this time. Without an answer the question goes after half a minute.
+        let is_quiet = |w: &World, seconds: std::ops::Range<u64>| {
+            for second in seconds.step_by(2) {
+                if w.look(second, &[]).starts_with("over") && says_go_on {
+                    w.say(Say::No);
+                }
+                assert!(second % 100 < 10 || call(w).is_none(), "{about}, at {second}");
+            }
+        };
+
+        // Fifty minutes after the meeting, and nobody has pressed Finish.
+        let w = begun();
+        w.pass(0..600, &[ZOOM]);
+        assert_eq!(call(&w), Some("zoom"), "{about}");
+        is_quiet(&w, 600..3600);
+        w.pass(3600..3800, &[FACETIME]);
+        assert_eq!(call(&w), None, "{about}");
+        // A short one hands the session on, but not the picture.
+        w.pass(3800..3900, &[WHATSAPP]);
+        assert_eq!(call(&w), None, "{about}");
+        // After the longest mute it is still the call of the meeting, also beside another one.
+        w.pass(3900..3920, &[WHATSAPP, ZOOM]);
+        assert_eq!(call(&w), Some("zoom"), "{about}");
+        // And a press means the call that the user is in now.
+        is_quiet(&w, 3920..4000);
+        w.look(4000, &[FACETIME]);
+        assert_eq!((call(&w), w.asks.call_after_press().map(|program| program.id), call(&w)), (None, Some("facetime"), Some("facetime")), "{about}");
+
+        // Nor is it filmed when it has begun before the meeting was over. Only an answer brings it into the meeting.
+        if !says_go_on {
+            let w = begun();
+            w.pass(0..590, &[ZOOM]);
+            w.pass(590..600, &[ZOOM, FACETIME]);
+            for second in (602..900).step_by(2) {
+                w.look(second, &[FACETIME]);
+                assert_eq!(call(&w), None, "{about}, at {second}");
+            }
+        }
+
+        // A mute comes back at once, also while the question about the end is on the screen.
+        let w = begun();
+        w.pass(0..400, &[ZOOM]);
+        w.pass(400..414, &[]);
+        assert_eq!((w.question().starts_with("over"), call(&w)), (notices, None), "{about}");
+        w.pass(414..424, &[ZOOM]);
+        assert_eq!(call(&w), Some("zoom"), "{about}");
+
+        // The page of a link hands on to its program: at once, and in the first five minutes whenever that comes.
+        for zoom in [28, 36, 200] {
+            let w = begun();
+            w.pass(0..30, &[CHROME]);
+            assert_eq!(call(&w), Some("chrome"), "{about}");
+            if zoom < 30 { drop(w.pass(28..30, &[CHROME, ZOOM])) } else { is_quiet(&w, 30..zoom) }
+            w.pass(zoom.max(30)..zoom + 30, &[ZOOM]);
+            assert_eq!(call(&w), Some("zoom"), "{about}, from {zoom}");
+        }
+
+        // A meeting in a room, and a call twenty minutes later.
+        let w = begun();
+        is_quiet(&w, 0..1200);
+        w.pass(1200..1300, &[FACETIME]);
+        assert_eq!(call(&w), None, "{about}");
+    }
+    // Whoever wants no questions gets none, not even for a moment: neither at an end nor about a call after the meeting.
+    let w = world();
+    w.settings.update(&json!({ "noticeCalls": false }), Origin::Local);
+    w.begins(0);
+    w.pass(0..400, &[ZOOM]);
+    w.pass(400..500, &[TEAMS]);
+    w.pass(500..600, &[ZOOM, TEAMS]);
+    w.ends(600);
+    w.look(602, &[ZOOM, TEAMS]);
+    assert_eq!(w.told.load(SeqCst), 0);
+    // "Go on" while another call waits already: the user knows what is recorded from now on.
+    let w = world();
+    w.begins(0);
+    w.pass(0..590, &[ZOOM]);
+    w.pass(590..600, &[ZOOM, TEAMS]);
+    assert_eq!(w.pass(600..612, &[TEAMS]), "over zoom");
+    assert_eq!(w.asks.call(), None);
+    w.say(Say::No);
+    assert_eq!(w.asks.call().map(|program| program.id), Some("teams"));
+}
+
 /// The question about the end and the end of the picture come at the same look.
 #[test]
 fn a_call_goes_on_for_its_picture_until_it_counts_as_over() {
@@ -1223,6 +1321,7 @@ impl Dice {
 const SLACK: &str = "com.tinyspeck.slackmacgap";
 const WEBEX: &str = "com.webex.meetingmanager";
 const WHATSAPP: &str = "net.whatsapp.WhatsApp";
+const FACETIME: &str = "com.apple.FaceTime";
 
 /// Which program has the microphone from when to when.
 #[derive(Default, Debug)]
@@ -1379,7 +1478,7 @@ async fn no_order_of_events_ends_the_call_of_a_session_in_silence() {
             }
         }
         let call = || w.asks.state.lock().unwrap().session.as_ref().and_then(Session::call).map(|program| program.id);
-        let (mut runs, mut before, mut used, mut unanswered) = (false, None, 0, None);
+        let (mut runs, mut before, mut used, mut unanswered, mut had) = (false, None, 0, None, vec![]);
         for second in (0..3000).step_by(2) {
             if second % 100 == 0 {
                 w.read(second).await;
@@ -1391,6 +1490,10 @@ async fn no_order_of_events_ends_the_call_of_a_session_in_silence() {
             if runs {
                 assert!(question.is_empty() || question.starts_with("over"), "{place}");
             }
+            // A picture is only ever of a call that this session has, or has had.
+            had.extend(now);
+            let picture = w.asks.call().map(|program| program.id);
+            assert!(picture.is_none_or(|picture| runs && had.contains(&picture)), "a picture of {picture:?}, {place}");
             if let Some(over) = before.filter(|_| now.is_none()) {
                 assert_eq!(question, format!("over {over}"), "{place}");
                 unanswered = Some(w.start + Duration::from_secs(used));
@@ -1425,6 +1528,10 @@ async fn no_order_of_events_ends_the_call_of_a_session_in_silence() {
                 runs = !runs;
             }
             before = call();
+            if !runs {
+                had.clear();
+            }
+            had.extend(before);
             if before != now {
                 used = second;
             }

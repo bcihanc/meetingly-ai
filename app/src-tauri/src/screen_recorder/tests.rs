@@ -461,6 +461,94 @@ async fn a_window_that_was_closed_is_not_taken_again_before_it_is_back_on_the_sc
     w.records("window 7");
 }
 
+/// macOS can say twice that a window was closed, in its own words each time, and the second one can come at any moment.
+#[tokio::test]
+async fn a_second_word_about_the_same_end_changes_nothing_unless_the_user_has_ended_it() {
+    for second in [Why::Closed, Why::Failed, Why::ByUser] {
+        for is_late in [false, true] {
+            let w = world();
+            w.session(2).await;
+            w.recorder.start().await;
+            w.has_windows(&[]);
+            w.stops(0, Why::Closed);
+            if is_late {
+                w.recorder.settled().await;
+            }
+            w.stops(0, second);
+            w.recorder.settled().await;
+            if second != Why::ByUser {
+                w.waits();
+            } else {
+                assert_eq!((w.recorder.state(), w.problem()), ("off", String::new()), "late: {is_late}");
+            }
+            w.hear(1).await;
+            w.has_windows(&[window(9, ZOOM, "Zoom Meeting")]);
+            w.look(3).await;
+            assert_eq!(w.parts().len(), if second == Why::ByUser { 1 } else { 2 }, "{second:?}, late: {is_late}");
+            // What the first part says now is about nothing that is wanted now.
+            w.recorder.start().await;
+            w.stops(0, second);
+            w.records("window 9");
+        }
+    }
+    // In a pause there is no stream that the user could end, so that can only be an echo of the app's own end.
+    let w = world();
+    w.session(2).await;
+    w.recorder.start().await;
+    w.d.session.pause();
+    until("the end of the part", || w.ended().len() == 1).await;
+    w.stops(0, Why::ByUser);
+    w.d.session.resume();
+    until("the next part", || w.parts().len() == 2).await;
+    // Nor does it take away what the user chooses after another press.
+    let w = world();
+    w.session(2).await;
+    w.recorder.start().await;
+    w.has_windows(&[]);
+    w.stops(0, Why::Closed);
+    let start = w.pressing();
+    until("the choice", || w.screen.choices.load(SeqCst) == 1).await;
+    w.stops(0, Why::ByUser);
+    w.hear(1).await;
+    w.chooses("window 3");
+    start.await.unwrap();
+    w.look(2).await;
+    w.records("chosen window 3");
+    // Nor does it end the picture of the next meeting.
+    let w = world();
+    w.records_by_itself(true);
+    w.session(2).await;
+    w.recorder.start().await;
+    w.d.finish().await;
+    w.is("off").await;
+    w.session(1).await;
+    w.recorder.settled().await;
+    w.stops(0, Why::ByUser);
+    w.look(1).await;
+    w.records("window 7");
+}
+
+/// The window closes while macOS still begins its stream. The part that comes of it must not pass for one of the next window.
+#[tokio::test]
+async fn a_part_that_begins_too_late_gives_way_to_the_next_window() {
+    let w = world();
+    w.screen.is_slow.store(true, SeqCst);
+    w.session(2).await;
+    let start = w.pressing();
+    until("the window", || w.screen.looks.load(SeqCst) == 1 && w.recorder.state.lock().unwrap().source.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    w.has_windows(&[window(9, ZOOM, "Zoom Meeting")]);
+    w.recorder.ends(Why::Closed);
+    let look = tokio::spawn({ let r = w.recorder.clone(); async move { r.look().await } });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    w.screen.is_slow.store(false, SeqCst);
+    look.await.unwrap();
+    start.await.unwrap();
+    w.recorder.settled().await;
+    w.look(1).await;
+    w.records("window 9");
+}
+
 /// FaceTime's window is known only because there is no other. What is left when it closes has the list of the last calls.
 #[tokio::test]
 async fn a_window_that_was_known_only_as_the_last_one_is_not_replaced() {
@@ -786,22 +874,24 @@ async fn a_picture_that_comes_back_never_brings_up_the_choice() {
         let line = "It is not certain which window has the call, so there is no picture. The sound goes on. To choose the window, press “Record the call’s window” on the toolbar.";
         assert_eq!((w.recorder.state(), w.problem().as_str()), ("off", line), "so that a press on the button chooses");
         w.recorder.problem_seen();
-        // An hour of it: said once, and macOS is not asked every second.
+        // An hour of it: said once, and macOS is not asked every second, or after a press not at all.
         let looks = w.screen.looks.load(SeqCst);
         w.look(3600).await;
         assert_eq!((w.problem(), w.screen.choices.load(SeqCst), w.parts().len()), (String::new(), 0, 1));
         let looks = w.screen.looks.load(SeqCst) - looks;
-        assert!((300..=900).contains(&looks), "{looks}");
-        // A certain window is taken all the same, some seconds later.
+        assert!(if by_itself { (300..=900).contains(&looks) } else { looks == 0 }, "{looks}");
+        // "Off" is off. Only who wants a picture of every meeting still gets one of a certain window, some seconds later.
         w.calls.is(Some(ZOOM));
         w.look(NOW_AND_THEN).await;
-        w.records("window 7");
-
+        if by_itself {
+            w.records("window 7");
+            w.hear(1).await;
+            w.calls.is(Some(WHATSAPP));
+            w.look(TELLS + 1).await;
+        }
+        assert_eq!((w.recorder.state(), w.parts().len()), ("off", if by_itself { 2 } else { 1 }));
         // And the button chooses.
-        w.hear(1).await;
         w.calls.is(Some(WHATSAPP));
-        w.look(TELLS + 1).await;
-        assert_eq!(w.recorder.state(), "off");
         w.chooses("window 1");
         w.recorder.start().await;
         w.records("chosen window 1");
@@ -891,6 +981,33 @@ async fn a_voice_message_during_a_meeting_in_a_room_has_no_picture() {
     talk.look(56, &[]);
     w.look(1).await;
     w.waits();
+}
+
+/// Nobody has pressed Finish after the meeting, and this app has to know that the next call is a private one.
+#[tokio::test]
+async fn a_private_call_after_the_meeting_is_never_filmed() {
+    for by_itself in [false, true] {
+        for notices in [false, true] {
+            let talk = crate::asks::tests::world();
+            talk.settings.update(&json!({ "noticeCalls": notices }), crate::settings::Origin::Local);
+            let w = world_with(talk.asks.clone(), Arc::default());
+            w.has_windows(&[window(7, ZOOM, "Zoom Meeting"), window(1, FACETIME, "Ann")]);
+            w.session(2).await;
+            talk.begins(0);
+            talk.pass(0..600, &[ZOOM]);
+            w.begins(by_itself).await;
+            w.records("window 7");
+            talk.pass(600..3600, &[]);
+            w.look(1).await;
+            talk.pass(3600..3700, &[FACETIME]);
+            w.look(TELLS * 2).await;
+            w.waits();
+            assert_eq!((w.parts().len(), w.screen.choices.load(SeqCst)), (1, 0));
+            talk.pass(3700..3720, &[ZOOM]);
+            w.look(1).await;
+            w.records("window 7");
+        }
+    }
 }
 
 /// The same also with a program that the user has told the app to ignore: whoever presses knows better.
