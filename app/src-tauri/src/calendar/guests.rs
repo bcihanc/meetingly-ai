@@ -74,12 +74,13 @@ fn name(one: &Invited) -> String {
 /// "Yılmaz, Ayşe (Satış)", as a company's directory has it, is "Ayşe Yılmaz (Satış)". Only with one comma and a single word
 /// before it, because "Ayşe Yılmaz, Satış" is no such name. And not when a title or the kind of a company follows.
 fn first_name_first(name: &str) -> String {
-    let Some((last, first)) = name.split_once(',').map(|(last, first)| (last.trim(), first.trim())) else { return name.into() };
+    // The note can have a comma of its own.
+    let (said, note) = name.split_at(name.find(" (").unwrap_or(name.len()));
+    let Some((last, first)) = said.split_once(',').map(|(last, first)| (last.trim(), first.trim())) else { return name.into() };
     let is_title = |word: &str| TITLES.contains(&&*lower(word).replace('.', ""));
-    if last.contains([' ', '(']) || first.contains(',') || first.split(' ').all(is_title) {
+    if last.contains([' ', '(']) || first.is_empty() || first.contains(',') || first.split(' ').all(is_title) {
         return name.into();
     }
-    let (first, note) = first.split_once(" (").map_or((first, String::new()), |(first, note)| (first, format!(" ({note}")));
     format!("{first} {last}{note}")
 }
 
@@ -165,12 +166,18 @@ mod tests {
             ("Yılmaz-Demir, Ayşe", "Ayşe Yılmaz-Demir"),
             ("Yılmaz, Ayşe (Satış)", "Ayşe Yılmaz (Satış)"),
             ("Yılmaz, Ayşe (Satış) (ayse@example.com)", "Ayşe Yılmaz (Satış)"),
+            ("Yılmaz, Ayşe (Satış, Ankara)", "Ayşe Yılmaz (Satış, Ankara)"),
+            ("Yılmaz, Ayşe (Satış, Ankara) (İzmir)", "Ayşe Yılmaz (Satış, Ankara) (İzmir)"),
             ("Yılmaz, Dr. Ayşe", "Dr. Ayşe Yılmaz"),
             // Nobody can tell what stands where, or it is no first name. Two words before the comma can be a whole name.
             ("Ayşe Yılmaz, Satış", "Ayşe Yılmaz, Satış"),
             ("Yılmaz Demir, Ayşe", "Yılmaz Demir, Ayşe"),
             ("Yılmaz (Satış), Ayşe", "Yılmaz (Satış), Ayşe"),
+            ("Yılmaz (Satış, Ankara), Ayşe", "Yılmaz (Satış, Ankara), Ayşe"),
+            ("Yılmaz, (Satış)", "Yılmaz, (Satış)"),
             ("Yılmaz, Ayşe, Dr.", "Yılmaz, Ayşe, Dr."),
+            ("Yılmaz, Ayşe, Dr. (Satış)", "Yılmaz, Ayşe, Dr. (Satış)"),
+            ("Ayşe Yılmaz, PhD (Satış, Ankara)", "Ayşe Yılmaz, PhD (Satış, Ankara)"),
             ("Ayşe Yılmaz, PhD", "Ayşe Yılmaz, PhD"),
             ("Ayşe Yılmaz, Ph.D.", "Ayşe Yılmaz, Ph.D."),
             ("Ayşe Yılmaz, Dr.", "Ayşe Yılmaz, Dr."),

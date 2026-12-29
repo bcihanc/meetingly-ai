@@ -721,8 +721,8 @@ export interface Meeting {
   kind?: "practice"
   /** What the practice was about, for writing its feedback again. */
   practice?: { who: string; topic: string; useDocuments: boolean }
-  /** Its text file, and the SHA-256 of what was written there. Rust app only. */
-  textFile?: { path: string; print: string }
+  /** Its text file, and the SHA-256 of what was written there. `renaming` while it is to get another name. Rust app only. */
+  textFile?: { path: string; print: string; renaming?: "wanted" | { to: { path: string; print: string } } }
   /** Who speaks on the other side, once they are told apart. Rust app only. It is not sent to the account. */
   people?: { speaker: number; name?: string; confirmed: boolean; personId?: string; offered?: string[]; invited?: boolean; refused?: boolean }[]
   /** The names that went into the report, the guests that it knew, and the SHA-256 of its transcript. Rust app only. */

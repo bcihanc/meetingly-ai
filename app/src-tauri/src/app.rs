@@ -469,6 +469,12 @@ impl App {
             let (session, practice, files) = (session.clone(), practice.clone(), autosave.clone());
             Unfinished::new(&user_data, Arc::new(move || session.draft().map(|m| files.with_file(m)).or_else(|| practice.draft())))
         };
+        let copy = Arc::downgrade(&unfinished);
+        autosave.before_a_move(move || {
+            if let Some(Err(e)) = copy.upgrade().map(|copy| copy.save()) {
+                crate::warn!("session", "could not save the unfinished meeting: {e}");
+            }
+        });
         // Before the reports that the last run left are looked for: this meeting can be one of them.
         unfinished.recover(&meetings, settings.get().keep_meetings_local);
         let opener = handle.clone();
@@ -595,6 +601,9 @@ impl App {
             me.people.resume();
             me.reports.resume_unfinished().await;
         });
+        let autosave = self.autosave.clone();
+        // Apart, because it can wait for the user's answer to macOS.
+        tauri::async_runtime::spawn_blocking(move || autosave.resume());
         let me = self.clone();
         tauri::async_runtime::spawn(async move { me.recordings.tidy(&me.meetings, &me.unfinished).await });
         if !smoke && (calls::is_possible() || calendar::is_possible()) {

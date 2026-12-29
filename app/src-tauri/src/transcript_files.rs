@@ -3,14 +3,15 @@
 //! data folder instead, because Documents may be cloud-synced.
 //! Saved every minute while listening; a crash loses at most a minute.
 //! A meeting keeps the place of its file and a print of what was written there. So the file can go with the meeting, and
-//! follow the names that people get, and one that somebody has changed since stays.
+//! follow the names that people get, and one that somebody has changed since stays. Before a file moves, the meeting on the
+//! disk knows the new place too (`Renaming`), so that no crash leaves a file that nobody knows.
 
 use crate::archive::labelled;
 use crate::disk::{self, Access};
 use crate::i18n::{self, locale, t, translate, tv};
-use crate::meetings::{Meeting, MeetingStore, TextFile};
+use crate::meetings::{Meeting, MeetingStore, Renaming, TextFile};
 use crate::session::RecordingSession;
-use crate::speakers::{turns, Label, Reader};
+use crate::speakers::{folded, turns, Label, Reader};
 use chrono::Datelike;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -108,21 +109,32 @@ pub(crate) fn print_of(content: &[u8]) -> String {
     Sha256::digest(content).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// "Name.txt" itself or a numbered copy of it ("Name (2).txt").
+/// "Name.txt" itself or a numbered copy of it ("Name (2).txt"). Capital letters make no other name, as on most disks of a Mac
+/// and of Windows.
 fn is_name_or_copy(file: &Path, name: &str) -> bool {
-    let own = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let own = file.file_name().map(|n| folded(&n.to_string_lossy())).unwrap_or_default();
+    let name = folded(name);
     if own == name {
         return true;
     }
-    let base = name.strip_suffix(".txt").unwrap_or(name);
+    let base = name.strip_suffix(".txt").unwrap_or(&name);
     own.strip_prefix(&format!("{base} (")).and_then(|r| r.strip_suffix(").txt")).map_or(false, |n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
+/// Where the file of a meeting belongs in this folder: `now`, when it has the name already, and otherwise where no file is.
+fn place(dir: &Path, name: &str, now: Option<&Path>) -> PathBuf {
+    if let Some(now) = now.filter(|now| now.parent() == Some(dir) && is_name_or_copy(now, name)) {
+        return now.into();
+    }
+    // The disk can also take two spellings of a letter for one name.
+    let is_the_same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     let base = name.strip_suffix(".txt").unwrap_or(name);
     let mut candidate = dir.join(name);
     let mut i = 2;
     while candidate.exists() {
+        if let Some(now) = now.filter(|now| is_the_same(now, &candidate)) {
+            return now.into();
+        }
         candidate = dir.join(format!("{base} ({i}).txt"));
         i += 1;
     }
@@ -135,18 +147,9 @@ fn remove_half_written(dir: &Path) {
     disk::remove_half_written(dir, |file| NAME.is_match(file));
 }
 
-struct Written {
-    file: PathBuf,
-    print: String,
-    /// The previous one, when it should be gone and could not be deleted.
-    left: Option<PathBuf>,
-}
-
-impl Written {
-    /// What the meeting keeps. None when the path is no text, which a Mac does not have.
-    fn text_file(&self) -> Option<TextFile> {
-        Some(TextFile { path: self.file.to_str()?.into(), print: self.print.clone() })
-    }
+/// What the archive knows of the text file of a meeting.
+fn known(meetings: &MeetingStore, id: &str) -> Option<TextFile> {
+    meetings.read(|all| all.iter().find(|m| m.id == id)?.text_file.clone())
 }
 
 /// Who else on this computer can read the file.
@@ -154,30 +157,67 @@ fn access(m: &Meeting) -> Access {
     if m.is_local_only() { Access::Private } else { Access::Shared }
 }
 
-/// Writes the meeting's file. `previous` (this session's own file) is rewritten or renamed; others are never touched.
-fn write_transcript_file(dir: &Path, m: &Meeting, previous: Option<&Path>) -> std::io::Result<Written> {
-    remove_half_written(dir);
-    let name = transcript_file_name(m.start_time, &m.title);
-    let file = match previous {
-        Some(p) if p.parent() == Some(dir) && is_name_or_copy(p, &name) => p.to_path_buf(),
-        _ => unique_path(dir, &name),
-    };
-    let text = transcript_text(m);
-    disk::replace(&file, text.as_bytes(), access(m))?;
-    // The new file is complete before the old one goes, so a crash in between leaves a copy rather than nothing.
-    let left = previous.filter(|p| *p != file && !delete(p)).map(Path::to_path_buf);
-    Ok(Written { file, print: print_of(text.as_bytes()), left })
+/// The text file of a meeting as it is about to be written.
+struct Next<'a> {
+    meeting: &'a Meeting,
+    /// The meeting's own one, where it is now. No other file is ever touched.
+    before: Option<&'a Path>,
+    file: PathBuf,
+    text: String,
+    print: String,
+}
+
+impl<'a> Next<'a> {
+    /// In this folder, and named after the title.
+    fn new(meeting: &'a Meeting, dir: &Path, before: Option<&'a Path>) -> Next<'a> {
+        Next::at(place(dir, &transcript_file_name(meeting.start_time, &meeting.title), before), meeting, before)
+    }
+
+    fn at(file: PathBuf, meeting: &'a Meeting, before: Option<&'a Path>) -> Next<'a> {
+        let text = transcript_text(meeting);
+        Next { meeting, before, file, print: print_of(text.as_bytes()), text }
+    }
+
+    fn moves(&self) -> bool {
+        self.before.is_some_and(|before| before != self.file)
+    }
+
+    /// What the meeting has to know when this is written. None when the path is no text, which a Mac does not have.
+    fn text_file(&self) -> Option<TextFile> {
+        Some(TextFile { path: self.file.to_str()?.into(), print: self.print.clone(), renaming: None })
+    }
+
+    /// And for as long as there can be a file at the old place, of which it knows `now`.
+    fn with(&self, now: TextFile) -> Option<TextFile> {
+        let TextFile { path, print, .. } = self.text_file()?;
+        Some(TextFile { renaming: Some(Renaming::To { path, print }), ..now })
+    }
+
+    /// Returns the old file when it should be gone and could not be deleted. After an error it is as it was, and where it was.
+    fn write(&self) -> std::io::Result<Option<PathBuf>> {
+        if let Some(dir) = self.file.parent() {
+            remove_half_written(dir);
+        }
+        disk::replace_as(self.before.unwrap_or(&self.file), &self.file, self.text.as_bytes(), access(self.meeting))?;
+        Ok(self.before.filter(|before| *before != self.file && !delete(before)).map(Path::to_path_buf))
+    }
+}
+
+/// The meeting has another title now, because the old one was that of something else. So its text file must not keep that in
+/// its name. `write_again` renames it, or the next start when this run does not get there.
+pub fn rename_after_title(m: &mut Meeting) {
+    if let Some(file) = &mut m.text_file {
+        file.renaming.get_or_insert(Renaming::Wanted);
+    }
 }
 
 /// True when the file is gone.
 fn delete(file: &Path) -> bool {
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            crate::warn!("session", "could not delete an earlier transcript file: {e}");
-            false
-        }
-        _ => true,
+    let gone = disk::gone(file);
+    if let Err(e) = &gone {
+        crate::warn!("session", "could not delete an earlier transcript file: {e}");
     }
+    gone.is_ok()
 }
 
 /// What deleting a meeting does to its text file.
@@ -195,7 +235,8 @@ impl Fate {
 }
 
 type Draft = Arc<dyn Fn() -> Option<Meeting> + Send + Sync>;
-type OnWritten = Arc<dyn Fn(&str, TextFile) + Send + Sync>;
+type OnWritten = Arc<dyn Fn(&Meeting, TextFile) + Send + Sync>;
+type BeforeAMove = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Files {
@@ -207,8 +248,8 @@ struct Files {
     failed: Option<String>,
     /// Finished meetings whose file could not be written: why, and the file of their last minute.
     unwritten: Vec<(Meeting, Option<PathBuf>, String)>,
-    /// Stored meetings whose file could not be written again, why, and whether it gets another name.
-    behind: Vec<(String, String, bool)>,
+    /// Stored meetings whose file could not be written again, and why.
+    behind: Vec<(String, String)>,
     /// Files that should be gone and could not be deleted, and whether their text is private.
     left: Vec<(PathBuf, bool)>,
     /// Meetings whose file `delete_of` has deleted. They can still be there, when something else of them could not be.
@@ -220,11 +261,13 @@ pub struct TranscriptAutosave {
     private_dir: PathBuf,
     draft: Mutex<Option<Draft>>,
     on_written: Mutex<Option<OnWritten>>,
+    before_a_move: Mutex<Option<BeforeAMove>>,
     /// The archive, which has the finished meetings as they are now.
     stored: Mutex<Option<Arc<MeetingStore>>>,
     state: Mutex<Files>,
     /// Held from the look at the file of a finished meeting until the archive has the print of the new one. In between the
-    /// two do not belong together, and the file would pass for one that somebody has edited.
+    /// two do not belong together, and the file would pass for one that somebody has edited. Never taken while `state` is
+    /// locked.
     again: Mutex<()>,
     /// The file of the session that runs, as it was written last. Has a lock of its own, which nobody holds while a disk
     /// is slow: the copy for the next start needs it.
@@ -235,7 +278,7 @@ impl TranscriptAutosave {
     pub fn new(dir: PathBuf, private_dir: PathBuf) -> Arc<TranscriptAutosave> {
         // Not in Documents: macOS would ask for that folder at every first start. There it goes with the next write.
         remove_half_written(&private_dir);
-        Arc::new(TranscriptAutosave { dir, private_dir, draft: Mutex::default(), on_written: Mutex::default(), stored: Mutex::default(), state: Mutex::default(), again: Mutex::default(), present: Mutex::default() })
+        Arc::new(TranscriptAutosave { dir, private_dir, draft: Mutex::default(), on_written: Mutex::default(), before_a_move: Mutex::default(), stored: Mutex::default(), state: Mutex::default(), again: Mutex::default(), present: Mutex::default() })
     }
 
     fn folder(&self, m: &Meeting) -> &Path {
@@ -264,16 +307,31 @@ impl TranscriptAutosave {
         *self.draft.lock().unwrap() = Some(f);
     }
 
-    /// `f` hears where the file of a finished meeting is, also when the disk took it only later.
-    fn on_written(&self, f: impl Fn(&str, TextFile) + Send + Sync + 'static) {
+    /// `f` hears where the file of a finished meeting is, before it moves and after it was written, also when the disk took it
+    /// only later. The meeting is the one that the file is written from.
+    fn on_written(&self, f: impl Fn(&Meeting, TextFile) + Send + Sync + 'static) {
         *self.on_written.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    /// `f` brings what is going on (`with_file`) to the disk, before the file of the session gets another name or folder.
+    pub fn before_a_move(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.before_a_move.lock().unwrap() = Some(Arc::new(f));
     }
 
     /// The archive keeps where the text files of finished meetings are. The account need not know.
     pub fn follow(&self, meetings: &Arc<MeetingStore>) {
         *self.stored.lock().unwrap() = Some(meetings.clone());
         let meetings = meetings.clone();
-        self.on_written(move |id, file| drop(meetings.update(id, true, |m| m.text_file = Some(file))));
+        self.on_written(move |m, file| {
+            if known(&meetings, &m.id).as_ref() == Some(&file) {
+                return;
+            }
+            meetings.update(&m.id, true, |now| {
+                // The user can have chosen another event meanwhile.
+                let is_wanted = now.title != m.title && now.text_file.as_ref().is_some_and(|file| file.renaming.is_some());
+                now.text_file = Some(TextFile { renaming: file.renaming.or(is_wanted.then_some(Renaming::Wanted)), ..file });
+            });
+        });
     }
 
     /// The meeting that is going on, with its text file as it is now.
@@ -285,42 +343,57 @@ impl TranscriptAutosave {
     /// could not be written or deleted before is tried again.
     pub fn save(&self) {
         let _alone = self.again.lock().unwrap();
-        let mut late = vec![];
-        {
-            // Locked before the session is read: a save that waited would write what the session was before it turned
-            // private, or before it ended. The session never calls in here while it holds its own lock.
+        let unwritten = {
             let mut st = self.state.lock().unwrap();
             st.left.retain(|(file, _)| !delete(file));
-            for (m, previous, _) in std::mem::take(&mut st.unwritten) {
-                late.extend(self.write_finished(&mut st, &m, previous).ok().map(|written| (m.id, written)));
-            }
-            self.save_draft(&mut st);
+            st.unwritten.clone()
+        };
+        for (m, before, _) in unwritten {
+            let now = self.stored.lock().unwrap().as_ref().and_then(|meetings| known(meetings, &m.id));
+            let _ = self.write_finished(&m, before.as_deref(), now); // `problem` has the reason
         }
-        late.iter().for_each(|(id, written)| self.tell(id, written.text_file()));
+        self.save_draft();
         let behind = self.state.lock().unwrap().behind.clone();
-        behind.iter().for_each(|(id, _, renames)| self.bring_up_to_date(id, *renames));
+        behind.iter().for_each(|(id, _)| self.bring_up_to_date(id));
     }
 
     /// Never while `state` is locked: whoever hears it changes the archive, and that asks for `problem`.
-    fn tell(&self, id: &str, file: Option<TextFile>) {
+    fn tell(&self, m: &Meeting, file: Option<TextFile>) {
         let on_written = self.on_written.lock().unwrap().clone();
         if let (Some(f), Some(file)) = (on_written, file) {
-            f(id, file);
+            f(m, file);
         }
     }
 
-    fn save_draft(&self, st: &mut Files) {
+    /// What the meeting has to know after `next` was written: still both places when the old file could not be deleted.
+    fn after(st: &Files, next: &Next, both: Option<TextFile>) -> Option<TextFile> {
+        let is_left = |both: &TextFile| st.left.iter().any(|(file, _)| file == Path::new(&both.path));
+        both.filter(is_left).or_else(|| next.text_file())
+    }
+
+    fn save_draft(&self) {
+        // Locked before the session is read: a save that waited would write what the session was before it turned private, or
+        // before it ended. The session never calls in here while it holds its own lock.
+        let st = &mut *self.state.lock().unwrap();
         let draft = self.draft.lock().unwrap().clone();
         let Some(m) = draft.and_then(|d| d()) else { return };
         let folder = self.folder(&m);
         if m.transcript.len() == st.written && st.current.as_deref().map_or(true, |p| p.parent() == Some(folder) && m.title == st.title) {
             return;
         }
-        match write_transcript_file(folder, &m, st.current.as_deref()) {
-            Ok(written) => {
-                *self.present.lock().unwrap() = written.text_file();
-                (st.current, st.written, st.title, st.failed) = (Some(written.file), m.transcript.len(), m.title.clone(), None);
-                st.left.extend(written.left.map(|file| (file, m.is_local_only())));
+        let before = st.current.clone();
+        let next = Next::new(&m, folder, before.as_deref());
+        let both = self.present.lock().unwrap().clone().and_then(|now| next.with(now));
+        if next.moves() {
+            self.present.lock().unwrap().clone_from(&both);
+            let before_a_move = self.before_a_move.lock().unwrap().clone();
+            before_a_move.iter().for_each(|f| f());
+        }
+        match next.write() {
+            Ok(left) => {
+                st.left.extend(left.map(|file| (file, m.is_local_only())));
+                *self.present.lock().unwrap() = Self::after(st, &next, both);
+                (st.current, st.written, st.title, st.failed) = (Some(next.file), m.transcript.len(), m.title.clone(), None);
             }
             Err(e) => {
                 crate::warn!("session", "could not save the transcript so far: {e}");
@@ -329,89 +402,111 @@ impl TranscriptAutosave {
         }
     }
 
-    fn write_finished(&self, st: &mut Files, m: &Meeting, previous: Option<PathBuf>) -> std::io::Result<Written> {
-        match write_transcript_file(self.folder(m), m, previous.as_deref()) {
-            Ok(mut written) => {
-                st.left.extend(written.left.take().map(|file| (file, m.is_local_only())));
-                Ok(written)
+    /// While `again` is held. `before` is the file of the session's last minute, and `now` what the meeting knows of it.
+    fn write_finished(&self, m: &Meeting, before: Option<&Path>, now: Option<TextFile>) -> std::io::Result<PathBuf> {
+        let next = Next::new(m, self.folder(m), before);
+        let both = now.clone().and_then(|now| next.with(now));
+        self.tell(m, if next.moves() { both.clone() } else { now });
+        let written = {
+            let mut st = self.state.lock().unwrap();
+            st.unwritten.retain(|(waiting, ..)| waiting.id != m.id);
+            match next.write() {
+                Ok(left) => {
+                    st.left.extend(left.map(|file| (file, m.is_local_only())));
+                    Self::after(&st, &next, both)
+                }
+                Err(e) => {
+                    st.unwritten.push((m.clone(), before.map(Path::to_path_buf), disk::why(&e)));
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                st.unwritten.push((m.clone(), previous, disk::why(&e)));
-                Err(e)
-            }
-        }
+        };
+        self.tell(m, written);
+        Ok(next.file)
     }
 
     /// The finished session's file, named after its final title. When it cannot be written, `save` tries it again.
     pub fn finish(&self, m: &Meeting) -> std::io::Result<PathBuf> {
-        let (of_last_minute, written) = {
+        let _alone = self.again.lock().unwrap();
+        let (before, now) = {
             let mut st = self.state.lock().unwrap();
-            let previous = st.current.take();
             (st.written, st.failed) = (0, None);
-            let of_last_minute = self.present.lock().unwrap().take();
-            (of_last_minute, self.write_finished(&mut st, m, previous))
+            (st.current.take(), self.present.lock().unwrap().take())
         };
-        self.tell(&m.id, written.as_ref().map_or(of_last_minute, Written::text_file));
-        written.map(|written| written.file)
+        self.write_finished(m, before.as_deref(), now)
     }
 
-    /// Who said what in a stored meeting has changed, so its text file is written again where it is. One that somebody has
-    /// edited, moved or deleted stays as it is. When it cannot be written, `save` tries it again.
+    /// Who said what in a stored meeting has changed, or its title, when its file is to follow that (`rename_after_title`). So
+    /// the file is written again. One that somebody has edited, moved or deleted stays as it is. When it cannot be written,
+    /// `save` tries it again.
     pub fn write_again(&self, id: &str) {
         let _alone = self.again.lock().unwrap();
-        self.bring_up_to_date(id, false);
+        self.bring_up_to_date(id);
     }
 
-    /// The same, and the file is named after the title that the meeting has now. The user has said that the old one was that of
-    /// something else.
-    pub fn write_under_its_title(&self, id: &str) {
-        let _alone = self.again.lock().unwrap();
-        self.bring_up_to_date(id, true);
+    /// At the start of the app: the files that the last run did not get to their new place.
+    pub fn resume(&self) {
+        let Some(meetings) = self.stored.lock().unwrap().clone() else { return };
+        let moves = |m: &&Meeting| m.text_file.as_ref().is_some_and(|file| file.renaming.is_some());
+        let ids: Vec<String> = meetings.read(|all| all.iter().filter(moves).map(|m| m.id.clone()).collect());
+        ids.iter().for_each(|id| self.write_again(id));
     }
 
     /// While `again` is held.
-    fn bring_up_to_date(&self, id: &str, renames: bool) {
+    fn bring_up_to_date(&self, id: &str) {
         let Some(meetings) = self.stored.lock().unwrap().clone() else { return };
-        let written = {
+        let m = meetings.get(id);
+        let was_behind = {
             let mut st = self.state.lock().unwrap();
-            let before = st.behind.iter().position(|(behind, ..)| behind == id).map(|at| st.behind.remove(at));
-            let renames = renames || before.as_ref().is_some_and(|(_, _, renames)| *renames);
-            let Some(m) = meetings.get(id) else { return };
-            if let Some((waiting, ..)) = st.unwritten.iter_mut().find(|(waiting, ..)| waiting.id == id) {
-                *waiting = m; // `save` writes it as soon as the disk takes it
+            let waiting = st.unwritten.iter_mut().find(|(waiting, ..)| waiting.id == id);
+            if let (Some((waiting, ..)), Some(m)) = (waiting, &m) {
+                *waiting = m.clone(); // `save` writes it as soon as the disk takes it
                 return;
             }
-            match self.replace_text(&m, renames) {
-                Ok(mut written) => {
-                    st.left.extend(written.as_mut().and_then(|written| written.left.take()).map(|file| (file, m.is_local_only())));
-                    written.and_then(|written| written.text_file())
-                }
-                Err(e) => {
-                    if before.is_none() {
-                        crate::warn!("session", "the text file of a meeting could not be written again: {e}");
-                    }
-                    st.behind.push((id.into(), disk::why(&e), renames));
-                    return;
-                }
-            }
+            st.behind.iter().any(|(behind, _)| behind == id)
         };
-        self.tell(id, written);
+        let done = m.map_or(Ok(()), |m| self.replace_text(&m, &meetings));
+        let mut st = self.state.lock().unwrap();
+        st.behind.retain(|(behind, _)| behind != id);
+        if let Err(e) = done {
+            if !was_behind {
+                crate::warn!("session", "the text file of a meeting could not be written again: {e}");
+            }
+            st.behind.push((id.into(), disk::why(&e)));
+        }
     }
 
-    /// None when there is no file, it is not as it was written, or it says the same already.
-    fn replace_text(&self, m: &Meeting, renames: bool) -> std::io::Result<Option<Written>> {
-        let Some(TextFile { path, print }) = &m.text_file else { return Ok(None) };
-        let (file, text) = (PathBuf::from(path), transcript_text(m));
-        let new_print = print_of(text.as_bytes());
-        let renames = renames && !is_name_or_copy(&file, &transcript_file_name(m.start_time, &m.title));
-        if (new_print == *print && !renames) || self.is_as_written(&file, print)? != Some(true) {
-            return Ok(None);
+    /// Does nothing when there is no file, it is not as it was written, or all is as it should be.
+    fn replace_text(&self, m: &Meeting, meetings: &MeetingStore) -> std::io::Result<()> {
+        let Some(now) = &m.text_file else { return Ok(()) };
+        let mut files = self.as_written(now)?;
+        while files.len() > 1 {
+            disk::gone(&files.remove(1).0)?; // the new one is complete
         }
-        if let Some(dir) = file.parent().filter(|_| renames) {
-            return write_transcript_file(dir, m, Some(&file)).map(Some);
+        let Some((file, print)) = files.pop() else {
+            if now.renaming.is_some() {
+                let path = now.places().find(|place| Path::new(place).exists()).unwrap_or(&now.path).to_string();
+                self.tell(m, Some(TextFile { path, print: now.print.clone(), renaming: None }));
+            }
+            return Ok(());
+        };
+        let next = if now.renaming.is_some() { Next::new(m, self.folder(m), Some(&file)) } else { Next::at(file.clone(), m, Some(&file)) };
+        let both = next.with(TextFile { path: file.to_string_lossy().into(), print: print.clone(), renaming: None });
+        if next.moves() {
+            self.tell(m, both.clone());
+            if !meetings.is_on_disk(&m.id) {
+                return Err(std::io::Error::other(meetings.unsaved().unwrap_or_default()));
+            }
         }
-        disk::replace(&file, text.as_bytes(), access(m))?;
-        Ok(Some(Written { file, print: new_print, left: None }))
+        let written = {
+            let mut st = self.state.lock().unwrap();
+            if next.moves() || next.print != print {
+                st.left.extend(next.write()?.map(|file| (file, m.is_local_only())));
+            }
+            Self::after(&st, &next, both)
+        };
+        self.tell(m, written);
+        Ok(())
     }
 
     pub fn discard(&self) {
@@ -439,12 +534,13 @@ impl TranscriptAutosave {
         let stays = |line: String| Ok(Fate { going: vec![], stays: Some(line) });
         match &m.text_file {
             _ if m.is_practice() => Ok(Fate::default()), // it has none
-            Some(TextFile { path, print }) => {
-                let file = PathBuf::from(path);
-                let named = [("file", name(&file))];
-                match self.is_as_written(&file, print).map_err(refused)? {
-                    Some(true) => Ok(Fate { going: vec![file], stays: None }),
-                    Some(false) => stays(tv("Its text file stays, because it is not as Meetingly wrote it: {file}", &named)),
+            Some(file) => {
+                let going: Vec<PathBuf> = self.as_written(file).map_err(refused)?.into_iter().map(|(file, _)| file).collect();
+                let there = file.places().map(Path::new).find(|place| std::fs::symlink_metadata(place).is_ok());
+                let named = [("file", name(there.unwrap_or(Path::new(&file.path))))];
+                match there {
+                    _ if !going.is_empty() => Ok(Fate { going, stays: None }),
+                    Some(_) => stays(tv("Its text file stays, because it is not as Meetingly wrote it: {file}", &named)),
                     None if is_deleted => Ok(Fate::default()),
                     None => stays(tv("Its text file is not where Meetingly wrote it. If you have moved or renamed it, it stays there: {file}", &named)),
                 }
@@ -467,21 +563,41 @@ impl TranscriptAutosave {
     /// Deletes the text file of a stored meeting. A line for the user when one stays, and an error, in words for the user
     /// too, when the disk refuses.
     pub fn delete_of(&self, m: &Meeting, meetings: &MeetingStore) -> Result<Option<String>, String> {
+        let _alone = self.again.lock().unwrap();
+        // The file can have moved since the caller looked.
+        let now = meetings.get(&m.id);
+        let m = now.as_ref().unwrap_or(m);
         let mut st = self.state.lock().unwrap();
         let Fate { going, stays } = self.look(m, meetings, st.deleted.contains(&m.id))?;
         for file in going {
-            match std::fs::remove_file(file) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    crate::warn!("session", "the text file of a meeting could not be deleted: {e}");
-                    return Err(format!("{} {}", t("The meeting's text file could not be deleted."), disk::why(&e)));
-                }
-                _ => drop(st.deleted.insert(m.id.clone())),
-            }
+            disk::gone(&file).map_err(|e| {
+                crate::warn!("session", "the text file of a meeting could not be deleted: {e}");
+                format!("{} {}", t("The meeting's text file could not be deleted."), disk::why(&e))
+            })?;
+            st.deleted.insert(m.id.clone());
         }
         // Or the next minute would write it.
         st.unwritten.retain(|(waiting, ..)| waiting.id != m.id);
-        st.behind.retain(|(behind, ..)| *behind != m.id);
+        st.behind.retain(|(behind, _)| *behind != m.id);
         Ok(stays)
+    }
+
+    /// The files of a stored meeting that are as they were written, each with its print. They are two only when the old one
+    /// could not go yet, and the new one is the first of them.
+    fn as_written(&self, now: &TextFile) -> std::io::Result<Vec<(PathBuf, String)>> {
+        let mut possible = vec![(&now.path, &now.print)];
+        if let Some(Renaming::To { path, print }) = &now.renaming {
+            // It moves before it gets its new words.
+            possible.splice(0..0, [(path, print), (path, &now.print)]);
+        }
+        let mut found: Vec<(PathBuf, String)> = vec![];
+        for (path, print) in possible {
+            let file = PathBuf::from(path);
+            if !found.iter().any(|(other, _)| *other == file) && self.is_as_written(&file, print)? == Some(true) {
+                found.push((file, print.clone()));
+            }
+        }
+        Ok(found)
     }
 
     /// Whether a file is still the one that was written, in one of the two folders. None when it is gone. The path comes
@@ -522,9 +638,9 @@ impl TranscriptAutosave {
             // Whether another meeting has it for certain, and whether one could.
             let (is_theirs, could_be) = meetings.read(|all| {
                 let others = || all.iter().filter(|other| other.id != m.id && !other.is_practice());
-                let is_known = others().filter_map(|other| other.text_file.as_ref()).any(|theirs| Path::new(&theirs.path) == path);
+                let is_known = others().filter_map(|other| other.text_file.as_ref()).flat_map(TextFile::places).any(|theirs| Path::new(theirs) == path);
                 // One that has kept a file of this name can have it in the other folder, or its folder was moved.
-                let can_be_its = |other: &Meeting| other.text_file.as_ref().is_none_or(|theirs| Path::new(&theirs.path).file_name() == path.file_name());
+                let can_be_its = |other: &Meeting| other.text_file.as_ref().is_none_or(|theirs| theirs.places().any(|theirs| Path::new(theirs).file_name() == path.file_name()));
                 (is_known, others().any(|other| can_be_its(other) && is_of(other, &name, &text)))
             });
             match (is_of(m, &name, &text), is_theirs, could_be) {
@@ -543,7 +659,7 @@ impl TranscriptAutosave {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
             return Some(tv("The text file of a private or discarded meeting could not be deleted: {file}", &[("file", name)]));
         }
-        let why = st.unwritten.first().map(|(_, _, why)| why).or(st.behind.first().map(|(_, why, _)| why)).or(st.failed.as_ref())?;
+        let why = st.unwritten.first().map(|(_, _, why)| why).or(st.behind.first().map(|(_, why)| why)).or(st.failed.as_ref())?;
         Some(format!("{} {why}", t("The meeting's text file could not be saved.")))
     }
 }
@@ -552,6 +668,12 @@ impl TranscriptAutosave {
 mod tests {
     use super::*;
     use crate::session::format_transcript;
+
+    fn write_transcript_file(dir: &Path, m: &Meeting, before: Option<&Path>) -> PathBuf {
+        let next = Next::new(m, dir, before);
+        assert_eq!(next.write().unwrap(), None);
+        next.file
+    }
 
     #[test]
     fn half_a_file_of_a_killed_run_does_not_stay() {
@@ -675,8 +797,13 @@ mod tests {
         (root, autosave, meetings, names)
     }
 
+    /// The meeting was for something else, as `WhichEvent::choose` has it. Where its file is still.
     fn call(meetings: &MeetingStore, title: &str) -> PathBuf {
-        meetings.update("m", true, |m| m.title = title.into()).unwrap().text_file.unwrap().path.into()
+        let change = |m: &mut Meeting| {
+            m.title = title.into();
+            rename_after_title(m);
+        };
+        meetings.update("m", true, change).unwrap().text_file.unwrap().path.into()
     }
 
     #[test]
@@ -684,26 +811,213 @@ mod tests {
         for private in [None, Some(true)] {
             let (root, autosave, meetings, names) = stored("renamed", private);
             let old = call(&meetings, "Bütçe: 2027");
-            autosave.write_under_its_title("m");
+            autosave.write_again("m");
             let m = meetings.get("m").unwrap();
             let file = PathBuf::from(&m.text_file.as_ref().unwrap().path);
             assert_eq!((names(), old.exists(), file.exists()), (vec!["Bütçe 2027.txt".to_string()], false, true));
             assert!(std::fs::read_to_string(&file).unwrap().starts_with("Bütçe: 2027\r\n"));
             assert!(autosave.fate_of(&m, &meetings).unwrap().goes(), "it still goes with its meeting");
             // Once more: it has this name already.
-            autosave.write_under_its_title("m");
+            call(&meetings, "Bütçe: 2027");
+            autosave.write_again("m");
             assert_eq!(names(), ["Bütçe 2027.txt"]);
 
             // The user has written into it, or it is not there.
             std::fs::write(&file, "My notes").unwrap();
             call(&meetings, "Interview");
-            autosave.write_under_its_title("m");
+            autosave.write_again("m");
             assert_eq!((names(), std::fs::read_to_string(&file).unwrap()), (vec!["Bütçe 2027.txt".to_string()], "My notes".into()));
             std::fs::rename(&file, file.with_file_name("1970-01-01 02-00 Mine.txt")).unwrap();
-            autosave.write_under_its_title("m");
+            autosave.write_again("m");
             assert_eq!(names(), ["Mine.txt"]);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn a_title_that_is_only_spelled_differently_leaves_the_name_alone() {
+        let mut titles = vec![("Weekly Sync", "Weekly sync"), ("TITLE", "Title"), ("Işık", "IŞIK")];
+        if cfg!(target_os = "macos") {
+            titles.push(("Ayşe", "Ays\u{327}e")); // one letter, or two that look like it: one name for this disk too
+        }
+        for (first, second) in titles {
+            let (root, autosave, meetings, names) = stored("spelled", None);
+            for title in [first, second] {
+                call(&meetings, title);
+                autosave.write_again("m");
+            }
+            let m = meetings.get("m").unwrap();
+            assert_eq!(names(), [format!("{first}.txt")]);
+            assert!(std::fs::read_to_string(&m.text_file.as_ref().unwrap().path).unwrap().starts_with(&format!("{second}\r\n")));
+            assert!(autosave.fate_of(&m, &meetings).unwrap().goes());
+
+            // Another meeting has this name already, so there is a number in it. That stays too.
+            let same = Meeting { id: "same".into(), title: first.into(), text_file: None, ..m };
+            meetings.save(same.clone(), true);
+            let file = autosave.finish(&same).unwrap();
+            assert!(file.to_string_lossy().ends_with(" (2).txt"));
+            meetings.update("same", true, |m| {
+                m.title = second.into();
+                rename_after_title(m);
+            });
+            autosave.write_again("same");
+            let known = meetings.get("same").unwrap().text_file.unwrap();
+            assert_eq!((names().len(), Path::new(&known.path), known.renaming), (2, file.as_path(), None));
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// The next start of the app with this folder, up to the work that the last run has left.
+    fn next_start(root: &Path) -> (Arc<TranscriptAutosave>, Arc<MeetingStore>) {
+        let meetings = Arc::new(MeetingStore::new(root.join("meetings.json")));
+        let autosave = TranscriptAutosave::new(root.join("documents"), root.join("private"));
+        autosave.follow(&meetings);
+        crate::unfinished::Unfinished::new(root, Arc::new(|| None)).recover(&meetings, false);
+        (autosave, meetings)
+    }
+
+    /// The names of the whole files in a folder, without their minute.
+    fn whole(dir: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).into_iter().flatten().map(|file| file.unwrap().file_name().to_string_lossy().into_owned());
+        names.filter(|name| name.ends_with(".txt")).map(|name| name[17..].to_string()).collect()
+    }
+
+    /// Lets `work` be killed before each change that it makes to a file, and looks at what the next start finds of the
+    /// meeting "m": when it is deleted at once, and when the app goes on. How often it was killed.
+    fn killed_at_every_step(work: impl Fn() -> (PathBuf, Box<dyn FnOnce()>)) -> usize {
+        for changes in 0.. {
+            for deleted in [true, false] {
+                let (root, work) = work();
+                let was_killed = disk::is_killed_after(changes, work);
+                let (documents, private) = (root.join("documents"), root.join("private"));
+                let (autosave, meetings) = next_start(&root);
+                let m = meetings.get("m").unwrap();
+                let at = format!("killed after {changes} changes: {:?}, {:?}, {:?}", whole(&documents), whole(&private), m.text_file);
+                if deleted {
+                    assert_eq!(autosave.delete_of(&m, &meetings), Ok(None), "{at}");
+                    assert_eq!((whole(&documents), whole(&private)), (vec![], vec![]), "{at}");
+                } else {
+                    autosave.resume();
+                    let m = meetings.get("m").unwrap();
+                    let (its, other) = if m.is_local_only() { (&private, &documents) } else { (&documents, &private) };
+                    match &m.text_file {
+                        Some(file) => {
+                            assert_eq!((whole(its), whole(other)), (vec![format!("{}.txt", m.title)], vec![]), "{at}");
+                            let text = std::fs::read_to_string(&file.path).unwrap();
+                            assert!(text == transcript_text(&m) && print_of(text.as_bytes()) == file.print, "{at}");
+                            assert_eq!(file.renaming, None, "{at}");
+                        }
+                        // Only the archive had the meeting yet, and nothing has moved.
+                        None => assert_eq!(whole(&documents), ["Weekly sync.txt"], "{at}"),
+                    }
+                    let all = [documents, private].iter().flat_map(std::fs::read_dir).flatten().count();
+                    assert_eq!(all, 1, "{at}: and nothing half written");
+                }
+                let _ = std::fs::remove_dir_all(root);
+                if !was_killed && !deleted {
+                    return changes;
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_kill_while_a_stored_meeting_gets_another_name_leaves_no_file_that_it_does_not_know() {
+        for private in [None, Some(true)] {
+            let times = killed_at_every_step(|| {
+                let (root, autosave, meetings, _) = stored("killed", private);
+                let work = move || {
+                    call(&meetings, "Bütçe");
+                    autosave.write_again("m");
+                };
+                (root, Box::new(work))
+            });
+            // Two for each write of the archive, which gets the title, then both names, then the new one. Four for the text:
+            // the new copy, the new name, the new copy in its place, and the look whether the old one is gone.
+            assert_eq!(times, 3 * 2 + 4);
+        }
+    }
+
+    #[test]
+    fn a_kill_while_a_session_turns_private_leaves_no_text_that_the_meeting_does_not_know() {
+        let times = killed_at_every_step(|| {
+            let (root, autosave, meeting) = going_on("killed-private");
+            (meeting.lock().unwrap().id, meeting.lock().unwrap().start_time) = ("m".into(), crate::meetings::now_ms());
+            say(&meeting, "The salary is confidential.");
+            let (files, now) = (autosave.clone(), meeting.clone());
+            let copy = crate::unfinished::Unfinished::new(&root, Arc::new(move || Some(files.with_file(now.lock().unwrap().clone()))));
+            let before = copy.clone();
+            autosave.before_a_move(move || before.save().unwrap());
+            autosave.save();
+            copy.save().unwrap();
+            let work = move || {
+                meeting.lock().unwrap().local_only = Some(true);
+                autosave.save();
+                copy.save().unwrap();
+            };
+            (root, Box::new(work))
+        });
+        assert_eq!(times, 2 * 2 + 4);
+    }
+
+    #[test]
+    fn a_kill_at_the_end_of_a_session_leaves_no_text_that_the_meeting_does_not_know() {
+        for private in [None, Some(true)] {
+            let times = killed_at_every_step(|| {
+                let (root, autosave, meeting) = going_on("killed-finish");
+                (meeting.lock().unwrap().id, meeting.lock().unwrap().start_time) = ("m".into(), crate::meetings::now_ms());
+                say(&meeting, "The price is forty.");
+                autosave.save();
+                let meetings = Arc::new(MeetingStore::new(root.join("meetings.json")));
+                autosave.follow(&meetings);
+                let m = Meeting { title: "Bütçe".into(), local_only: private, ..meeting.lock().unwrap().clone() };
+                meetings.save(m.clone(), false);
+                (root, Box::new(move || drop(autosave.finish(&m))))
+            });
+            assert_eq!(times, 2 * 2 + 4);
+        }
+    }
+
+    #[test]
+    fn a_file_does_not_move_before_the_archive_on_the_disk_knows_where() {
+        let (root, autosave, meetings, names) = stored("renamed-unknown", None);
+        let in_the_way = root.join("meetings.json.tmp/x");
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        call(&meetings, "Bütçe");
+        autosave.write_again("m");
+        assert_eq!((names(), autosave.problem().is_some()), (vec!["Interview.txt".to_string()], true));
+        std::fs::remove_dir_all(in_the_way.parent().unwrap()).unwrap();
+        meetings.retry();
+        autosave.save();
+        assert_eq!((names(), autosave.problem()), (vec!["Bütçe.txt".to_string()], None));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_the_disk_did_not_take_comes_with_a_later_start() {
+        let (root, autosave, meetings, names) = stored("renamed-next-start", None);
+        let rights = |mode| std::fs::set_permissions(root.join("documents"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        rights(0o500);
+        call(&meetings, "Bütçe");
+        autosave.write_again("m");
+        drop((autosave, meetings));
+        let (autosave, meetings) = next_start(&root);
+        autosave.resume();
+        assert!(autosave.problem().is_some() && autosave.fate_of(&meetings.get("m").unwrap(), &meetings).unwrap().goes());
+        rights(0o700);
+        assert_eq!(names(), ["Interview.txt"]);
+        let (autosave, meetings) = next_start(&root);
+        autosave.resume();
+        assert_eq!((names(), autosave.problem()), (vec!["Bütçe.txt".to_string()], None));
+        assert!(autosave.fate_of(&meetings.get("m").unwrap(), &meetings).unwrap().goes());
+        // That was all. A title that the meeting gets from its report later is no reason for another name.
+        meetings.update("m", true, |m| m.title = "The offer".into());
+        autosave.write_again("m");
+        next_start(&root).0.resume();
+        assert_eq!(names(), ["Bütçe.txt"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -712,11 +1026,12 @@ mod tests {
         let old = call(&meetings, "Bütçe");
         let theirs = old.with_file_name(transcript_file_name(meetings.get("m").unwrap().start_time, "Bütçe"));
         std::fs::write(&theirs, "Another meeting").unwrap();
-        autosave.write_under_its_title("m");
+        autosave.write_again("m");
         assert_eq!((names(), std::fs::read_to_string(&theirs).unwrap()), (vec!["Bütçe (2).txt".to_string(), "Bütçe.txt".into()], "Another meeting".into()));
         // The first one is free now, and "(2)" is still a name of this title.
         std::fs::remove_file(&theirs).unwrap();
-        autosave.write_under_its_title("m");
+        call(&meetings, "Bütçe");
+        autosave.write_again("m");
         assert_eq!(names(), ["Bütçe (2).txt"]);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -728,7 +1043,7 @@ mod tests {
         let rights = |mode| std::fs::set_permissions(&autosave.dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         rights(0o500);
         call(&meetings, "Bütçe");
-        autosave.write_under_its_title("m");
+        autosave.write_again("m");
         assert!(autosave.problem().is_some());
         // Somebody gets a name meanwhile, and that alone renames no file.
         meetings.update("m", true, |m| m.people[0].confirmed = true);
@@ -807,7 +1122,7 @@ mod tests {
     fn an_older_meeting_knows_its_text_file_also_after_its_people_were_mended() {
         let (root, autosave, _) = going_on("older-mended");
         let mut m = older("old", 0, "The price is forty.");
-        write_transcript_file(&autosave.private_dir, &m, None).unwrap();
+        write_transcript_file(&autosave.private_dir, &m, None);
         crate::who_spoke::assign(&mut m, 0, 0, crate::who_spoke::To::New).unwrap();
         let speaker = m.people[0].speaker;
         crate::who_spoke::name(&mut m, speaker, "Ayşe", None).unwrap();
@@ -821,7 +1136,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("meetingly-tx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut m = Meeting { title: "Weekly sync".into(), start_time: 0.0, duration: 60_000.0, full_transcript_text: "Them: hi".into(), ..Default::default() };
-        let write = |m: &Meeting, previous: Option<&Path>| write_transcript_file(&dir, m, previous).unwrap().file;
+        let write = |m: &Meeting, previous: Option<&Path>| write_transcript_file(&dir, m, previous);
         let first = write(&m, None);
         let other = write(&m, None);
         assert!(other.to_string_lossy().ends_with("Weekly sync (2).txt"));
@@ -874,7 +1189,7 @@ mod tests {
     fn told(autosave: &TranscriptAutosave) -> Arc<Mutex<Vec<(String, TextFile)>>> {
         let told: Arc<Mutex<Vec<(String, TextFile)>>> = Default::default();
         let log = told.clone();
-        autosave.on_written(move |id, file| log.lock().unwrap().push((id.into(), file)));
+        autosave.on_written(move |m, file| log.lock().unwrap().push((m.id.clone(), file)));
         told
     }
 
@@ -991,7 +1306,7 @@ mod tests {
         // Until 2026-12-27 a private one was in Documents too.
         for (folder, private) in [("documents", None), ("documents", Some(true)), ("private", Some(true))] {
             let (root, autosave, _) = going_on("older");
-            let write = |m: &Meeting, language: &str| i18n::in_language(language, || write_transcript_file(&root.join(folder), m, None)).unwrap().file;
+            let write = |m: &Meeting, language: &str| i18n::in_language(language, || write_transcript_file(&root.join(folder), m, None));
             let [old, other] = [older("old", 0, "The price is forty."), older("other", 0, "Something else.")].map(|m| Meeting { local_only: private, ..m });
             let meetings = archive(&root, &[old.clone(), other.clone()]);
             // Next to that of another meeting of the same minute and name, in the interface language of then, and with a
@@ -1020,7 +1335,7 @@ mod tests {
         for m in [&old, &Meeting { local_only: None, ..old.clone() }] {
             not_found(m);
             // Under a name of the user's own nobody looks into it.
-            let file = write_transcript_file(&autosave.dir, m, None).unwrap().file;
+            let file = write_transcript_file(&autosave.dir, m, None);
             let renamed = file.with_file_name("Prices.txt");
             std::fs::rename(file, &renamed).unwrap();
             not_found(m);
@@ -1029,7 +1344,7 @@ mod tests {
         // The user, or macOS, does not let the app into the folder. That does not keep the meeting.
         #[cfg(unix)]
         {
-            let file = write_transcript_file(&autosave.dir, &old, None).unwrap().file;
+            let file = write_transcript_file(&autosave.dir, &old, None);
             let rights = |mode| std::fs::set_permissions(&autosave.dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
             rights(0o000);
             not_found(&old);
@@ -1052,7 +1367,7 @@ mod tests {
             ("the words", "forty", "fifty"),
             ("a line at the end", "Fine.\r\n", "Fine.\r\nAsk Ann.\r\n"),
         ] {
-            let file = write_transcript_file(&root.join("private"), &old, None).unwrap().file;
+            let file = write_transcript_file(&root.join("private"), &old, None);
             let changed = std::fs::read_to_string(&file).unwrap().replacen(from, to, 1);
             std::fs::write(&file, &changed).unwrap();
             let line = autosave.delete_of(&old, &meetings).unwrap().expect(what);
@@ -1061,7 +1376,7 @@ mod tests {
             std::fs::remove_file(file).unwrap();
         }
         // A note behind a title that is as long as the name of a file has room for.
-        let file = write_transcript_file(&root.join("private"), &long, None).unwrap().file;
+        let file = write_transcript_file(&root.join("private"), &long, None);
         let changed = std::fs::read_to_string(&file).unwrap().replacen("\r\n", " MY NOTE\r\n", 1);
         std::fs::write(&file, &changed).unwrap();
         assert!(asked_and_deleted(&autosave, &long, &meetings).1.is_some());
@@ -1073,11 +1388,11 @@ mod tests {
     fn two_older_meetings_with_the_same_words_do_not_take_each_others_file() {
         for folder in ["private", "documents"] {
             let (root, autosave, _) = going_on("older-twins");
-            let write = |m: &Meeting| write_transcript_file(&root.join(folder), m, None).unwrap();
+            let write = |m: &Meeting| write_transcript_file(&root.join(folder), m, None);
             // Whisper hears the same sentence in every noise.
             let (monday, tuesday) = (older("monday", 0, "Altyazı M.K."), older("tuesday", 24 * 60, "Altyazı M.K."));
             let meetings = archive(&root, &[monday.clone(), tuesday.clone()]);
-            let (first, second) = (write(&monday).file, write(&tuesday).file);
+            let (first, second) = (write(&monday), write(&tuesday));
             assert_eq!(autosave.delete_of(&monday, &meetings), Ok(None), "Tuesday's is nothing that the user has to hear of");
             assert_eq!((first.exists(), second.exists()), (false, true));
 
@@ -1087,15 +1402,15 @@ mod tests {
             assert!(autosave.delete_of(&twin, &meetings).unwrap().unwrap().contains(&*second.file_name().unwrap().to_string_lossy()));
             assert!(second.exists());
             // Also when the other one has kept a file of this name somewhere else.
-            meetings.update("tuesday", true, |m| m.text_file = Some(TextFile { path: format!("/moved/{}", second.file_name().unwrap().to_string_lossy()), print: String::new() }));
+            meetings.update("tuesday", true, |m| m.text_file = Some(TextFile { path: format!("/moved/{}", second.file_name().unwrap().to_string_lossy()), ..Default::default() }));
             assert!(autosave.delete_of(&twin, &meetings).unwrap().is_some() && second.exists());
             meetings.update("tuesday", true, |m| m.text_file = None);
             // Unless one of them has kept the place of its file.
             let known = write(&twin);
-            meetings.update("twin", true, |m| m.text_file = known.text_file());
+            meetings.update("twin", true, |m| m.text_file = Some(TextFile { path: known.to_str().unwrap().into(), print: print_of(&std::fs::read(&known).unwrap()), renaming: None }));
             meetings.update("tuesday", true, |m| m.title = "Noise".into());
             assert!(autosave.delete_of(&tuesday, &meetings).is_ok_and(|line| line.is_none()));
-            assert_eq!((second.exists(), known.file.exists()), (false, true));
+            assert_eq!((second.exists(), known.exists()), (false, true));
             let _ = std::fs::remove_dir_all(root);
         }
     }
@@ -1135,7 +1450,7 @@ mod tests {
     fn a_practice_has_no_text_file_and_hears_of_none() {
         let (root, autosave, _) = going_on("older-practice");
         let meeting = older("old", 0, "The price is forty.");
-        let file = write_transcript_file(&root.join("private"), &meeting, None).unwrap().file;
+        let file = write_transcript_file(&root.join("private"), &meeting, None);
         let practice = Meeting { id: "practice".into(), kind: Some("practice".into()), ..older("x", 0, "Why us?") };
         assert_eq!(asked_and_deleted(&autosave, &practice, &archive(&root, &[])), (false, None));
         assert!(file.exists());
@@ -1367,7 +1682,7 @@ mod tests {
         autosave.set_draft(Arc::new(move || Some(m.lock().unwrap().clone())));
 
         // A file from an earlier meeting with the same name is never touched.
-        let earlier = write_transcript_file(&dir, &meeting.lock().unwrap(), None).unwrap().file;
+        let earlier = write_transcript_file(&dir, &meeting.lock().unwrap(), None);
         autosave.save();
         assert_eq!((count(&dir), count(&private_dir)), (2, 0));
 

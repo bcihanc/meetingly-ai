@@ -5,6 +5,7 @@
 use super::{still_finding, People};
 use crate::asr::history::SAMPLES_PER_MS;
 use crate::i18n::t;
+use crate::meeting_event;
 use crate::meetings::{Meeting, Person};
 use crate::saved_people::{is_same_person, Remembered, Same, SavedPerson};
 use crate::who_spoke::{self, Clip};
@@ -116,17 +117,30 @@ impl People {
         let given: HashMap<String, Vec<String>> = self.meetings.read(|all| all.iter().filter(|m| !m.people.is_empty()).map(|m| (m.id.clone(), given(m))).collect());
         let gone = self.saved.keep_only(|saved, meeting| given.get(meeting).is_none_or(|people| people.iter().any(|id| id == saved)))?;
         let names = self.saved.all().iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        self.change_all(|m| {
+            let lost = gone.iter().filter(|id| who_spoke::forget(m, Some(id))).count();
+            who_spoke::guesses_follow(m, &names) || lost > 0
+        });
+        Ok(())
+    }
+
+    /// Changes the people of the stored meetings. `change` says whether it has done something. That ends with the guess, as
+    /// every change of them does, and a name that is another one now gets into the text file too.
+    fn change_all(&self, mut change: impl FnMut(&mut Meeting) -> bool) {
+        let names = |m: &Meeting| m.people.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         let mut renamed = vec![];
         self.meetings.update_all(true, |m| {
-            let lost = gone.iter().filter(|id| who_spoke::forget(m, Some(id))).count();
-            let follows = who_spoke::guesses_follow(m, &names);
-            if follows {
+            let before = names(m);
+            let has_changed = change(m);
+            if has_changed {
+                meeting_event::guess(m);
+            }
+            if names(m) != before {
                 renamed.push(m.id.clone());
             }
-            lost > 0 || follows
+            has_changed
         });
         renamed.iter().for_each(|id| self.autosave.write_again(id));
-        Ok(())
     }
 
     fn wishes(&self) -> MutexGuard<'_, Vec<Wish>> {
@@ -264,7 +278,7 @@ impl People {
             Some(id) => self.saved.forget(id)?,
             None => self.saved.forget_all()?,
         }
-        self.meetings.update_all(true, |m| who_spoke::forget(m, saved));
+        self.change_all(|m| who_spoke::forget(m, saved));
         Ok(())
     }
 
@@ -531,6 +545,42 @@ pub(crate) mod tests {
         let id = w.long_talk(another_voice(), a_voice()).await.id;
         w.people.forget(Some(&w.saved.all()[0].id)).unwrap();
         assert_eq!(w.view(&id)["people"][1]["offered"], json!(["Elif"]));
+    }
+
+    #[tokio::test]
+    async fn the_only_guest_is_guessed_as_soon_as_no_saved_voice_is_offered_any_more() {
+        type Way = fn(&World, &str);
+        // Ayşe goes last, once because the user forgets her, and once because nothing in her only meeting is hers any more.
+        let ways: [(&str, Way); 3] = [
+            ("everybody is forgotten", |w, _| w.people.forget(None).unwrap()),
+            ("one after the other", |w, _| (0..2).for_each(|_| w.people.forget(Some(&w.saved.all()[0].id)).unwrap())),
+            ("the last one was taken back", |w, hers| {
+                w.people.forget(Some(&w.saved.all().iter().find(|p| p.name == "Elif").unwrap().id)).unwrap();
+                w.people.assign(hers, 0, 4, To::Person(1)).unwrap();
+            }),
+        ];
+        for (what, way) in ways {
+            let w = world();
+            let hers = w.talk_with_ayse().await.id;
+            w.saved.save("Elif", a_similar_voice()).unwrap();
+            let id = w.long_talk(another_voice(), a_voice()).await.id;
+            // Only the one with the two offers is left, and there is an event with one guest.
+            let guest = crate::calendar::Guest { name: "Zeynep Ak".into(), ..Default::default() };
+            let m = w.meetings.update(&id, true, |m| {
+                m.people.remove(0);
+                m.event = Some(crate::meetings::MeetingEvent { guests: vec![guest], ..Default::default() });
+                meeting_event::guess(m);
+            });
+            let m = m.unwrap();
+            assert_eq!((&m.people[0].name, m.people[0].offered.len()), (&None, 2));
+            w.autosave.write_again(&id);
+            way(&w, &hers);
+            assert!(!w.saved.is_anybody(), "{what}");
+            let m = w.meetings.get(&id).unwrap();
+            assert_eq!((m.people[0].name.as_deref(), m.people[0].invited), (Some("Zeynep Ak"), true), "{what}");
+            let text = std::fs::read_to_string(m.text_file.unwrap().path).unwrap();
+            assert!(text.contains("Zeynep Ak?: Then we decide in May."), "{what}: {text}");
+        }
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use crate::meetings::{now_ms, Meeting, MeetingEvent, MeetingStore};
 use crate::notices::{Cause, Notices};
 use crate::session::RecordingSession;
 use crate::settings::SettingsStore;
-use crate::transcript_files::TranscriptAutosave;
+use crate::transcript_files::{rename_after_title, TranscriptAutosave};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -122,14 +122,15 @@ impl WhichEvent {
         crate::info!("calendar", "{}", event.as_ref().map_or("the user has taken the event of a meeting away".into(), |event| format!("the user has chosen an event with {} guests", event.guests.len())));
         // Quietly, because the account gets nothing of it. The saved voices have nothing to follow (`settle` in
         // people/remember.rs): a name that is certain stays.
-        let mut before = String::new();
         let change = |m: &mut Meeting| {
-            before = m.title.clone();
+            let before = m.title.clone();
             meeting_event::put(m, event);
+            if m.title != before {
+                rename_after_title(m); // or its file keeps the title of an event that it was not for
+            }
         };
-        let now = self.meetings.update(id, true, change).ok_or_else(|| t("This meeting could not be found."))?;
-        // Its file must not keep the title of an event that it was not for.
-        if now.title == before { self.autosave.write_again(id) } else { self.autosave.write_under_its_title(id) }
+        self.meetings.update(id, true, change).ok_or_else(|| t("This meeting could not be found."))?;
+        self.autosave.write_again(id);
         Ok(())
     }
 

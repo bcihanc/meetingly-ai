@@ -493,7 +493,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_page_does_not_hear_where_the_text_file_is() {
-        let known = Some(crate::meetings::TextFile { path: "/x/a.txt".into(), print: "0".into() });
+        let known = Some(crate::meetings::TextFile { path: "/x/a.txt".into(), print: "0".into(), renaming: None });
         assert!(!view(&Meeting { text_file: known, ..meeting("a", 1.0, vec![]) }).to_string().contains("/x/a.txt"));
     }
 

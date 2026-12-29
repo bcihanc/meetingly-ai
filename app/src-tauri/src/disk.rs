@@ -51,8 +51,43 @@ pub fn remove_half_written(dir: &Path, is_ours: impl Fn(&str) -> bool) {
     }
 }
 
+#[cfg(test)]
+thread_local!(static CHANGES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) });
+
+/// Comes before each change that this module makes to a file, so that a test can let the app end there.
+fn step() {
+    #[cfg(test)]
+    CHANGES_LEFT.with(|left| match left.get() {
+        Some(0) => std::panic::resume_unwind(Box::new(Killed)),
+        some => left.set(some.map(|n| n - 1)),
+    });
+}
+
+#[cfg(test)]
+struct Killed;
+
+/// Lets this work make so many changes to files on this thread, and ends it then as a kill does. False when it needed no
+/// more of them.
+#[cfg(test)]
+pub(crate) fn is_killed_after(changes: usize, work: impl FnOnce()) -> bool {
+    CHANGES_LEFT.set(Some(changes));
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    CHANGES_LEFT.set(None);
+    match ended {
+        Err(e) if !e.is::<Killed>() => std::panic::resume_unwind(e),
+        result => result.is_err(),
+    }
+}
+
 /// Puts this content in the place of the file, in one step. When that fails, the file is as it was.
 pub fn replace(file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
+    replace_as(file, file, content, access)
+}
+
+/// The same for a file that also gets another name or folder. It moves there in a step of its own, after the new content is
+/// on the disk and before that takes its place, so there is never a second one with the same words. Only where it cannot be
+/// moved, as from one drive to another, it stays beside the new one.
+pub fn replace_as(before: &Path, file: &Path, content: &[u8], access: Access) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         if access == Access::Private { create_private_dir(dir)? } else { std::fs::create_dir_all(dir)? }
     }
@@ -61,7 +96,21 @@ pub fn replace(file: &Path, content: &[u8], access: Access) -> std::io::Result<(
     let tmp = file.with_file_name(name);
     // One that an earlier try left behind keeps its rights.
     let _ = std::fs::remove_file(&tmp);
-    let written = write_new(&tmp, content, access).and_then(|_| std::fs::rename(&tmp, file));
+    step();
+    let written = write_new(&tmp, content, access).and_then(|_| {
+        // A folder that has the name of the file is not the file.
+        let moves = before != file && std::fs::symlink_metadata(before).is_ok_and(|it| it.is_file());
+        if moves {
+            step();
+        }
+        let has_moved = moves && std::fs::rename(before, file).is_ok();
+        step();
+        std::fs::rename(&tmp, file).inspect_err(|_| {
+            if has_moved {
+                let _ = std::fs::rename(file, before);
+            }
+        })
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -181,7 +230,8 @@ impl JsonFile {
 }
 
 /// Deletes a file. One that is not there is no error.
-fn gone(file: &Path) -> std::io::Result<()> {
+pub fn gone(file: &Path) -> std::io::Result<()> {
+    step();
     std::fs::remove_file(file).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 

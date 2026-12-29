@@ -77,7 +77,7 @@ fn meeting(id: &str) -> Meeting {
         start_time: 1_798_538_400_000.0,
         duration: 60_000.0,
         transcript: vec![said("DÖKÜM: bütçeyi onaylayalım mı")],
-        text_file: Some(TextFile { path: "/Users/x/Documents/DÖKÜM.txt".into(), print: String::new() }),
+        text_file: Some(TextFile { path: "/Users/x/Documents/DÖKÜM.txt".into(), print: String::new(), renaming: None }),
         people: vec![Person { speaker: 0, name: Some("Ayşe Yılmaz".into()), confirmed: false, ..Default::default() }],
         reported: Some(Reported { names: vec!["Ayşe Yılmaz".into()], guests: vec![], print: String::new() }),
         summary: Some(report()),

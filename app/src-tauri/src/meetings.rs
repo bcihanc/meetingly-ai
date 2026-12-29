@@ -85,12 +85,35 @@ pub struct Reported {
 }
 
 /// The text file of a meeting (transcript_files.rs), so that it can be found again.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct TextFile {
     /// Its name is made from the title, so it never goes into the log.
     pub path: String,
     /// The SHA-256 of what was written. When the file has another one, somebody has changed it.
     pub print: String,
+    /// Set until the file has the name and the folder that it is to have. What one run does not finish the next start does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renaming: Option<Renaming>,
+}
+
+impl TextFile {
+    /// Where the file can be.
+    pub fn places(&self) -> impl Iterator<Item = &str> {
+        let next = match &self.renaming {
+            Some(Renaming::To { path, .. }) => Some(path.as_str()),
+            _ => None,
+        };
+        [self.path.as_str()].into_iter().chain(next)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Renaming {
+    /// The file is to be named after the title that the meeting has now.
+    Wanted,
+    /// The file can be here already, with its old content or with that of this print.
+    To { path: String, print: String },
 }
 
 /// What a practice was about, in the user's words. Its feedback can be written again from this and the transcript.

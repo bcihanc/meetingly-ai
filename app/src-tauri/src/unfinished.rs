@@ -350,7 +350,7 @@ mod tests {
     fn the_copy_has_the_newest_text_file_of_the_meeting() {
         let dir = folder("text-file");
         let d = run(dir.clone());
-        let with_file = |print: &str| Meeting { text_file: Some(crate::meetings::TextFile { path: "/a.txt".into(), print: print.into() }), ..meeting("m", &["one"]) };
+        let with_file = |print: &str| Meeting { text_file: Some(crate::meetings::TextFile { path: "/a.txt".into(), print: print.into(), renaming: None }), ..meeting("m", &["one"]) };
         // The text file is written after the copy, and that is no new word.
         for m in [meeting("m", &["one"]), with_file("1"), with_file("2")] {
             d.is_going_on(Some(m));
