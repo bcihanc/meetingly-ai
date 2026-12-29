@@ -10,8 +10,10 @@
 //! long it took from there until its people were found (`peopleMs`), and where its `sound` is. There is no screenshot
 //! then. The meeting's text file goes to the real Documents/Meetingly, unless the profile keeps meetings on this computer.
 //! `lines` says when each finished sentence came, and `named` when a saved person was recognised in one, in ms since the
-//! first sound. With IGPT_SMOKE_REMEMBER=<name> the first person on the other side then gets that name and is remembered in
-//! the profile, for the next run to recognise. `remembered` says why that did not work.
+//! first sound. With IGPT_SMOKE_REMEMBER=<name>, only beside IGPT_SMOKE_FINISH=1, the first person on the other side then
+//! gets that name and is remembered in the profile, for the next run to recognise. `remembered` says why that did not work.
+//! Never the user's own profile for that: the app cannot open afterwards what a run has sealed.
+//! IGPT_SMOKE_LOCALE=<tr, en-US, …> takes the place of the system's language, for the interface and for a new profile.
 //! No run reads the user's calendar. IGPT_SMOKE_EVENT={"title": "…", "guests": [{"name": "…", "mail": "…"}]} is one with a
 //! single event, which has begun five minutes before the app.
 //! IGPT_SMOKE=play instead opens each stored meeting that has a sound or a picture, and prints SMOKE_PLAY {json} with what the page can do
@@ -20,6 +22,9 @@
 //! prints SMOKE_PDF {json}. No dialog appears. IGPT_SMOKE_PDF_KILL=<ms> ends the web view's process so long after the
 //! printing has begun, as macOS may do at any time, and with IGPT_SMOKE_PDF_WAIT=<ms> the app waits only so long for the
 //! PDF. Both cost PDFs, and never the app: a last line has `"ended": true`.
+//! IGPT_SMOKE=shots takes a picture of the panel on each of its tabs, for which macOS can ask, puts them as PNGs into the
+//! folder IGPT_SMOKE_SHOTS (`meetingly-shots` in the temporary one without it) and prints SMOKE_SHOTS and the folder. The
+//! profile needs "stealth": false.
 
 use crate::app::App;
 use crate::archive;
