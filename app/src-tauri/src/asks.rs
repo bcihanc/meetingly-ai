@@ -28,10 +28,13 @@ const REMIND_BEFORE: f64 = 60_000.0;
 const READ_EVERY: Duration = Duration::from_secs(60);
 /// What was read longer ago, in ms, is not believed: the computer has slept, or the calendar does not answer.
 const TOO_OLD: f64 = 3.0 * 60_000.0;
-/// A session that was begun without a call takes the first one that has the microphone within this time.
+/// A session without a call takes the first one that has the microphone so soon after the session began.
 const TAKES_WITHIN: Duration = Duration::from_secs(5 * 60);
-/// A call that was shorter, and ends while another one goes on, has only moved to that program.
-const MOVES_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// The link of a call opens a page in the browser, which can have the microphone before the call's own program takes it.
+/// So a call that was shorter than this can go on in another program,
+const SHORT: Duration = Duration::from_secs(5 * 60);
+/// when that takes the microphone within this time.
+const HANDS_ON_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
@@ -80,6 +83,10 @@ struct Session {
     /// It is being saved.
     ending: bool,
     call: Recorded,
+    /// Only a call that took the microphone after this moment can still become the session's.
+    after: Option<Instant>,
+    /// The session's last call is over.
+    over: Option<Over>,
 }
 
 /// The call that a session records. Only the end of this one is asked about.
@@ -87,8 +94,22 @@ struct Session {
 enum Recorded {
     NoneYet,
     Call(Program),
-    /// The user went on after its end, or this is a practice.
-    NoneAnyMore,
+    Practice,
+}
+
+#[derive(Clone, Copy)]
+struct Over {
+    /// It had the microphone until then.
+    until: Instant,
+    was_short: bool,
+}
+
+/// What the user has said yes to.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    Call(Program),
+    /// "Join and record", at this moment. The call only begins now, whatever else goes on.
+    Join(Instant),
 }
 
 /// The calendar as it was read, without the calendars that are left out.
@@ -113,8 +134,8 @@ struct State {
     /// The calls that nobody was asked about, because a session or another question was there. The one that began last is
     /// at the end.
     waiting: Vec<Program>,
-    /// The call that the user wants recorded, until the session for it is there.
-    wanted: Option<Program>,
+    /// Until the session for it is there.
+    wanted: Option<Wanted>,
     reading: Option<Reading>,
     /// The events that the user needs no reminder of any more.
     reminded: Vec<String>,
@@ -153,9 +174,13 @@ impl State {
                     Some(Ask::Call { program, .. }) => Some(program),
                     _ => None,
                 };
-                let wanted = self.wanted.take().or(asked).or_else(|| self.newest_call(ignored));
-                let call = if session.practice { Recorded::NoneAnyMore } else { wanted.map_or(Recorded::NoneYet, Recorded::Call) };
-                self.session = Some(Session { number: session.number, began: now, ending: session.ending, call });
+                let (call, after) = match self.wanted.take() {
+                    _ if session.practice => (Recorded::Practice, None),
+                    Some(Wanted::Join(pressed)) => (Recorded::NoneYet, Some(pressed)),
+                    Some(Wanted::Call(program)) => (Recorded::Call(program), None),
+                    None => (asked.or_else(|| self.newest_call(ignored)).map_or(Recorded::NoneYet, Recorded::Call), None),
+                };
+                self.session = Some(Session { number: session.number, began: now, ending: session.ending, call, after, over: None });
                 // A question that has to go without an answer comes again, unless this is its call.
                 self.waiting.extend(asked);
                 self.record(call);
@@ -184,7 +209,7 @@ impl State {
     /// This is the session's call from now on, and nobody has to be asked about it.
     fn record(&mut self, call: Recorded) {
         if let Some(session) = &mut self.session {
-            session.call = call;
+            (session.call, session.over) = (call, None);
         }
         self.waiting.retain(|program| Recorded::Call(*program) != call);
     }
@@ -197,50 +222,66 @@ impl State {
                     self.has_begun(program);
                 }
             }
-            Some(CallEvent::Ended(program, since)) => {
+            Some(CallEvent::Ended(program, since, until)) => {
                 crate::info!("calls", "a call ended: {}", program.id);
-                self.has_ended(program, since, !is_ignored(ignored, program), now, wall);
+                let over = Over { until, was_short: until - since < SHORT };
+                self.has_ended(program, over, !is_ignored(ignored, program), now, wall);
             }
             None => {}
         }
         // Not only when one begins: a call that was there before the session can have been without the microphone then.
-        if let Some(began) = self.began_with(Recorded::NoneYet) {
-            let first = self.calls.going_on().find(|(program, since)| *since <= began + TAKES_WITHIN && !is_ignored(ignored, *program));
-            if let Some((program, _)) = first {
-                self.record(Recorded::Call(program));
-            }
+        let first = self.session.as_ref().filter(|session| session.call == Recorded::NoneYet && !session.ending).and_then(|session| {
+            self.calls.going_on().find(|(program, took)| session.takes(*took) && !is_ignored(ignored, *program))
+        });
+        if let Some((program, _)) = first {
+            self.record(Recorded::Call(program));
         }
         self.ask_about_the_next_call(now, wall);
     }
 
-    /// When the session began, if this is its call and it is not being saved.
-    fn began_with(&self, call: Recorded) -> Option<Instant> {
-        self.session.as_ref().filter(|session| session.call == call && !session.ending).map(|session| session.began)
-    }
-
     fn has_begun(&mut self, program: Program) {
-        // The session's own call comes back, for example after a long mute. After the question about its end it is the next
-        // one, and a session that is being saved does not hear it.
-        if self.asks_about_the_end() || self.began_with(Recorded::Call(program)).is_none() {
-            self.waiting.push(program);
+        if !self.is_the_sessions(program) {
+            return self.waiting.push(program);
         }
+        if self.asks_about_the_end() {
+            self.question = None;
+        }
+        self.record(Recorded::Call(program));
     }
 
-    fn has_ended(&mut self, program: Program, since: Instant, asks: bool, now: Instant, wall: f64) {
+    /// Whether this call, which has just begun, is the one that the session records.
+    fn is_the_sessions(&self, program: Program) -> bool {
+        let Some(session) = self.session.as_ref().filter(|session| !session.ending) else { return false };
+        let is_known = session.call == Recorded::Call(program);
+        let (Some(over), Some(took)) = (session.over, self.calls.took(program)) else { return is_known };
+        // The question about the end stands until it is answered, unless the same call goes on in this program. Without an
+        // answer the session goes on: its call can come back, for example after a long mute, or another one can come soon.
+        over.hands_on_to(took) || !self.asks_about_the_end() && (is_known || session.takes(took))
+    }
+
+    fn has_ended(&mut self, program: Program, over: Over, asks: bool, now: Instant, wall: f64) {
         self.waiting.retain(|waiting| *waiting != program);
-        self.wanted = self.wanted.filter(|wanted| *wanted != program);
+        self.wanted = self.wanted.filter(|wanted| *wanted != Wanted::Call(program));
         if matches!(&self.question, Some(Question { ask: Ask::Call { program: asked, .. }, .. }) if *asked == program) {
             self.question = None;
         }
-        if self.began_with(Recorded::Call(program)).is_none() {
+        let Some(session) = self.session.as_mut().filter(|session| session.call == Recorded::Call(program) && !session.ending) else { return };
+        session.over = Some(over);
+        if over.was_short && self.goes_on_into_the_next_call() {
             return;
         }
-        // The link of a call opens a page in the browser, which can have the microphone before the call's own program has it.
-        if let Some(next) = self.waiting.last().copied().filter(|_| now - since < MOVES_WITHIN) {
-            self.record(Recorded::Call(next));
-        } else if asks {
+        if asks {
             self.ask(Ask::Over { program }, now, wall);
         }
+    }
+
+    /// The call that waits becomes the session's. False when none does.
+    fn goes_on_into_the_next_call(&mut self) -> bool {
+        let next = self.waiting.last().copied();
+        if let Some(program) = next {
+            self.record(Recorded::Call(program));
+        }
+        next.is_some()
     }
 
     /// Nobody looks any more. A call that is going on then has no end.
@@ -254,10 +295,7 @@ impl State {
     fn expire(&mut self, now: Instant, wall: f64) {
         let is_gone = |question: &mut Question| now - question.since >= GONE_AFTER || wall - question.wall >= GONE_AFTER.as_millis() as f64;
         if let Some(Question { ask: Ask::Over { .. }, .. }) = self.question.take_if(is_gone) {
-            // Without an answer the session goes on, also into the next call.
-            if let Some(next) = self.waiting.pop() {
-                self.record(Recorded::Call(next));
-            }
+            self.goes_on_into_the_next_call();
         }
     }
 
@@ -274,13 +312,13 @@ impl State {
     }
 
     /// What is to be done now, and the program that the user does not want to be asked about again.
-    fn answer(&mut self, Answer { id, say }: Answer, wall: f64) -> (Option<Order>, Option<Program>) {
+    fn answer(&mut self, Answer { id, say }: Answer, now: Instant, wall: f64) -> (Option<Order>, Option<Program>) {
         if self.question.as_ref().is_none_or(|question| question.id != id) {
             return (None, None);
         }
         match (self.question.take().map(|question| question.ask), say) {
             (Some(Ask::Call { program, event }), Say::Yes) => {
-                self.wanted = Some(program);
+                self.wanted = Some(Wanted::Call(program));
                 self.reminded.extend(event.iter().map(|event| event.id.clone()));
                 (Some(Order::Listen { event, join: None }), None)
             }
@@ -290,16 +328,36 @@ impl State {
                 (None, None)
             }
             (Some(Ask::Call { program, .. }), Say::Never) => (None, Some(program)),
-            (Some(Ask::Event(event)), Say::Yes) => (Some(Order::Listen { join: event.link.clone(), event: Some(event) }), None),
+            (Some(Ask::Event(event)), Say::Yes) => {
+                self.wanted = Some(Wanted::Join(now));
+                (Some(Order::Listen { join: event.link.clone(), event: Some(event) }), None)
+            }
             (Some(Ask::Over { .. }), Say::Yes) => (Some(Order::Finish), None),
             (Some(Ask::Over { .. }), _) => {
-                // The user goes on, also into the next call.
-                self.waiting.clear();
-                self.record(Recorded::NoneAnyMore);
+                if !self.goes_on_into_the_next_call() {
+                    // Perhaps the call that has ended was not the one that the session is for. So that one can still come.
+                    if let Some(session) = &mut self.session {
+                        session.call = Recorded::NoneYet;
+                        session.after = session.over.map(|over| over.until);
+                    }
+                }
                 (None, None)
             }
             _ => (None, None),
         }
+    }
+}
+
+impl Session {
+    /// Whether a call that took the microphone at this moment can be the session's, when that has none.
+    fn takes(&self, took: Instant) -> bool {
+        took <= self.began + TAKES_WITHIN && self.after.is_none_or(|after| took > after)
+    }
+}
+
+impl Over {
+    fn hands_on_to(&self, took: Instant) -> bool {
+        self.was_short && took <= self.until + HANDS_ON_WITHIN
     }
 }
 
@@ -367,7 +425,7 @@ impl Asks {
     pub fn call(&self) -> Option<Program> {
         let state = self.state.lock().unwrap();
         match state.session {
-            Some(Session { call: Recorded::Call(program), .. }) => Some(program),
+            Some(Session { call: Recorded::Call(program), over: None, .. }) => Some(program),
             _ => state.newest_call(&[]),
         }
     }
@@ -447,11 +505,11 @@ impl Asks {
 
     /// The user has pressed a button. Nothing when that question has gone: then the press came too late.
     pub fn answer(&self, answer: Answer) -> Option<Order> {
-        self.answer_at(answer, now_ms())
+        self.answer_at(answer, Instant::now(), now_ms())
     }
 
-    fn answer_at(&self, answer: Answer, wall: f64) -> Option<Order> {
-        let (order, never) = self.change(|state| state.answer(answer, wall));
+    fn answer_at(&self, answer: Answer, now: Instant, wall: f64) -> Option<Order> {
+        let (order, never) = self.change(|state| state.answer(answer, now, wall));
         if let Some(program) = never {
             let mut ignored = self.settings.get().ignored_programs;
             if !ignored.iter().any(|id| id == program.id) {
@@ -565,7 +623,8 @@ mod tests {
 
         fn say(&self, say: Say) -> Option<Order> {
             let id = self.asks.state()["id"].as_u64().expect("a question");
-            self.asks.answer_at(Answer { id, say }, self.time(self.second.load(SeqCst)).1)
+            let (now, wall) = self.time(self.second.load(SeqCst));
+            self.asks.answer_at(Answer { id, say }, now, wall)
         }
 
         fn session(&self, second: u64, going_on: Option<GoingOn>) {
@@ -714,17 +773,56 @@ mod tests {
         w.pass(0..8, &[ZOOM]);
         w.say(Say::Yes);
         w.begins(9);
-        w.look(10, &[ZOOM]);
-        assert_eq!(w.look(20, &[]), "over zoom");
+        w.quiet(10..400, &[ZOOM]);
+        assert_eq!(w.pass(400..412, &[]), "over zoom");
         assert_eq!(w.say(Say::No), None);
-        w.pass(22..100, &[ZOOM]);
-        w.quiet(100..200, &[]);
+        w.quiet(412..500, &[ZOOM]);
+        w.quiet(500..600, &[]);
         // The next session is another matter.
-        w.ends(200);
-        w.pass(202..210, &[ZOOM]);
-        w.begins(210);
-        w.look(212, &[ZOOM]);
-        assert_eq!(w.look(222, &[]), "over zoom");
+        w.ends(600);
+        w.pass(602..610, &[ZOOM]);
+        w.begins(610);
+        w.look(612, &[ZOOM]);
+        assert_eq!(w.look(622, &[]), "over zoom");
+    }
+
+    #[test]
+    fn go_on_does_not_silence_the_call_that_the_session_takes_in_its_first_five_minutes() {
+        // The first one was the wrong one: a page that had the microphone, a short call in the same room, a trial.
+        for next in [ZOOM, CHROME] {
+            let w = world();
+            w.begins(0);
+            w.quiet(2..22, &[CHROME]);
+            assert_eq!(w.pass(22..34, &[]), "over chrome");
+            w.say(Say::No);
+            w.quiet(34..120, &[]);
+            w.quiet(120..1000, &[next]);
+            assert_ne!(w.pass(1000..1012, &[]), "", "{next}");
+        }
+        // The call that the user goes on into is there already.
+        let w = world();
+        w.pass(0..8, &[CHROME]);
+        w.begins(9);
+        w.quiet(10..400, &[CHROME]);
+        w.quiet(400..410, &[CHROME, ZOOM]);
+        assert_eq!(w.pass(410..422, &[ZOOM]), "over chrome");
+        w.say(Say::No);
+        w.quiet(422..1000, &[ZOOM]);
+        assert_eq!(w.pass(1000..1012, &[]), "over zoom");
+        w.say(Say::No);
+        w.ends(1012);
+        w.quiet(1012..1100, &[]);
+        // One that was there all the time, and that the user did not want, is not what they go on into.
+        let w = world();
+        assert_eq!(w.pass(0..8, &[DISCORD]), "call discord");
+        w.say(Say::No);
+        assert_eq!(w.pass(8..16, &[DISCORD, CHROME]), "call chrome");
+        w.say(Say::Yes);
+        w.begins(16);
+        assert_eq!(w.pass(16..34, &[DISCORD]), "over chrome");
+        w.say(Say::No);
+        w.quiet(34..100, &[DISCORD]);
+        w.quiet(100..200, &[]);
     }
 
     #[test]
@@ -754,53 +852,48 @@ mod tests {
     #[test]
     fn a_call_that_follows_at_once_is_asked_about_when_the_one_before_is_saved() {
         // The user goes from one meeting into the next, and answers the question about the end only there.
-        let w = world();
-        w.pass(0..8, &[ZOOM]);
-        w.say(Say::Yes);
-        w.begins(9);
-        w.look(10, &[ZOOM]);
-        w.pass(12..22, &[]);
-        assert_eq!(w.pass(22..30, &[ZOOM]), "over zoom", "it stays");
+        let recorded = || {
+            let w = world();
+            w.pass(0..8, &[ZOOM]);
+            w.say(Say::Yes);
+            w.begins(9);
+            w.quiet(10..400, &[ZOOM]);
+            w
+        };
+        let w = recorded();
+        w.pass(400..412, &[]);
+        assert_eq!(w.pass(412..420, &[ZOOM]), "over zoom", "it stays");
         assert_eq!(w.say(Say::Yes), Some(Order::Finish));
-        w.is_ending(30);
-        assert_eq!(w.look(31, &[ZOOM]), "", "a start would not be heard yet");
-        w.session(32, None);
+        w.is_ending(420);
+        assert_eq!(w.look(421, &[ZOOM]), "", "a start would not be heard yet");
+        w.session(422, None);
         assert_eq!(w.question(), "call zoom");
         // It begins while the other one is being saved.
-        let w = world();
-        w.pass(0..8, &[ZOOM]);
-        w.begins(9);
-        w.look(10, &[ZOOM]);
-        w.pass(12..30, &[]);
-        w.pass(30..34, &[ZOOM]);
-        w.is_ending(34);
-        w.quiet(34..38, &[ZOOM]);
-        w.session(38, None);
+        let w = recorded();
+        w.pass(400..420, &[]);
+        w.pass(420..424, &[ZOOM]);
+        w.is_ending(424);
+        w.quiet(424..428, &[ZOOM]);
+        w.session(428, None);
         assert_eq!(w.question(), "call zoom");
         // Not when that call is over as well, and not when the session has gone on into it.
         for (answered, holders) in [(true, &[][..]), (false, &[ZOOM][..])] {
-            let w = world();
-            w.pass(0..8, &[ZOOM]);
-            w.begins(9);
-            w.look(10, &[ZOOM]);
-            w.look(20, &[]);
-            w.pass(22..30, &[ZOOM]);
+            let w = recorded();
+            w.pass(400..412, &[]);
+            assert_eq!(w.pass(412..420, &[ZOOM]), "over zoom");
             if answered {
                 w.say(Say::Yes);
-                w.is_ending(30);
+                w.is_ending(420);
             }
-            w.pass(30..60, holders);
-            w.session(60, None);
+            w.pass(420..450, holders);
+            w.session(450, None);
             assert_eq!(w.question(), "", "answered: {answered}");
         }
-        let w = world();
-        w.pass(0..8, &[ZOOM]);
-        w.begins(9);
-        w.look(10, &[ZOOM]);
-        w.look(20, &[]);
-        assert_eq!(w.pass(22..30, &[ZOOM]), "over zoom");
+        let w = recorded();
+        w.pass(400..412, &[]);
+        assert_eq!(w.pass(412..420, &[ZOOM]), "over zoom");
         w.say(Say::No);
-        w.ends(32);
+        w.ends(422);
         assert_eq!(w.question(), "", "the user went on into it");
     }
 
@@ -928,6 +1021,14 @@ mod tests {
         w.quiet(0..60, &[ZOOM]);
         w.ends(60);
         w.quiet(60..100, &[ZOOM]);
+        // A session that is being saved takes none.
+        let w = world();
+        w.begins(0);
+        w.quiet(0..20, &[]);
+        w.is_ending(20);
+        w.quiet(20..30, &[ZOOM]);
+        w.session(30, None);
+        assert_eq!(w.question(), "call zoom");
         // One that comes later is not part of it.
         let w = world();
         w.begins(0);
@@ -1023,6 +1124,111 @@ mod tests {
         w.quiet(600..620, &[CHROME]);
         w.quiet(620..630, &[CHROME, ZOOM]);
         assert_eq!(w.pass(630..642, &[ZOOM]), "over chrome");
+    }
+
+    #[tokio::test]
+    async fn after_join_and_record_an_older_call_is_not_the_one_of_the_session() {
+        // The user is in a call that they did not want recorded, and goes from there into the meeting of the reminder.
+        for left in [606, 628, 1200] {
+            let w = with_events(vec![with_link(event("weekly", 11.0))]).await;
+            w.pass(0..8, &[CHROME]);
+            w.say(Say::No);
+            w.quiet(8..560, &[CHROME]);
+            w.read(560).await;
+            w.pass(560..602, &[CHROME]);
+            assert_eq!(w.question(), "event weekly");
+            assert!(matches!(w.say(Say::Yes), Some(Order::Listen { join: Some(_), .. })));
+            w.begins(602);
+            w.quiet(602..606, &[CHROME]);
+            for second in (606..2000).step_by(2) {
+                let holders = if second < left { &[CHROME, ZOOM][..] } else { &[ZOOM][..] };
+                assert_eq!(w.look(second, holders), "", "left at {left}, at {second}");
+            }
+            assert_eq!(w.pass(2000..2012, &[]), "over zoom", "left at {left}");
+        }
+        // Only the reminder's session is so. After a refused start the next one belongs to its call again.
+        let w = with_events(vec![with_link(event("weekly", 1.0))]).await;
+        assert_eq!(w.look(0, &[]), "event weekly");
+        w.say(Say::Yes);
+        assert_eq!(w.pass(20..28, &[ZOOM]), "call zoom weekly");
+        w.say(Say::Yes);
+        w.begins(28);
+        w.quiet(28..400, &[ZOOM]);
+        assert_eq!(w.pass(400..412, &[]), "over zoom");
+    }
+
+    #[test]
+    fn a_page_that_lets_go_of_the_microphone_before_the_program_takes_it_hands_the_session_on() {
+        // The last look that sees the page is 2 s before the microphone is free. In the second round the first five minutes
+        // of the session are over when Zoom takes it, and the call goes on all the same.
+        for page in [10, 290] {
+            for free in (2..=28).step_by(2) {
+                let w = world();
+                w.begins(0);
+                w.quiet(0..page, &[]);
+                w.quiet(page..page + 20, &[CHROME]);
+                w.pass(page + 20..page + 20 + free, &[]);
+                assert_eq!(w.pass(page + 20 + free..page + 28 + free, &[ZOOM]), "", "free for {free}, page at {page}");
+                w.quiet(page + 28 + free..1000, &[ZOOM]);
+                assert_eq!(w.pass(1000..1012, &[]), "over zoom", "free for {free}, page at {page}");
+            }
+        }
+        // Also when the user has said "Go on" in between.
+        let w = world();
+        w.begins(0);
+        w.quiet(0..290, &[]);
+        w.quiet(290..310, &[CHROME]);
+        assert_eq!(w.pass(310..322, &[]), "over chrome");
+        w.say(Say::No);
+        w.quiet(322..330, &[]);
+        w.quiet(330..1000, &[ZOOM]);
+        assert_eq!(w.pass(1000..1012, &[]), "over zoom");
+        // The one that has it now keeps it.
+        let w = world();
+        w.begins(0);
+        w.quiet(2..22, &[CHROME]);
+        w.quiet(22..24, &[]);
+        w.quiet(24..40, &[ZOOM]);
+        w.quiet(40..400, &[ZOOM, DISCORD]);
+        assert_eq!(w.pass(400..412, &[DISCORD]), "over zoom");
+        assert_eq!(w.asks.call().map(|program| program.id), Some("discord"), "nobody is in Zoom any more");
+        // Later than that, or after a long call, it is another meeting.
+        for (gone, free) in [(310, 40), (900, 2), (900, 12)] {
+            let w = world();
+            w.begins(0);
+            w.quiet(0..290, &[]);
+            w.quiet(290..gone, &[CHROME]);
+            w.pass(gone..gone + free, &[]);
+            assert_eq!(w.pass(gone + free..gone + free + 14, &[ZOOM]), if free == 40 { "" } else { "over chrome" }, "gone at {gone}, free for {free}");
+            w.ends(gone + free + 14);
+            assert_eq!(w.question(), "call zoom", "gone at {gone}, free for {free}");
+        }
+        // Nobody sees a question while another program has just taken the microphone, and might have the call now.
+        let w = world();
+        w.begins(0);
+        w.quiet(2..22, &[CHROME]);
+        w.quiet(22..28, &[]);
+        w.quiet(28..60, &[ZOOM]);
+        // When that is no call after all, the question comes.
+        let w = world();
+        w.begins(0);
+        w.quiet(2..22, &[CHROME]);
+        w.quiet(22..28, &[]);
+        w.quiet(28..32, &[ZOOM]);
+        assert_eq!(w.look(32, &[]), "over chrome");
+    }
+
+    #[test]
+    fn a_call_that_comes_soon_after_an_end_that_nobody_answered_is_the_sessions() {
+        // The question about the page has gone unanswered, because the user is busy with joining.
+        let w = world();
+        w.begins(0);
+        w.quiet(2..22, &[CHROME]);
+        assert_eq!(w.pass(22..34, &[]), "over chrome");
+        w.pass(34..62, &[]);
+        w.quiet(62..120, &[]);
+        w.quiet(120..1000, &[ZOOM]);
+        assert_eq!(w.pass(1000..1012, &[]), "over zoom");
     }
 
     #[test]

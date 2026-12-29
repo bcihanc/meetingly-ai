@@ -56,8 +56,8 @@ pub struct Program {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CallEvent {
     Began(Program),
-    /// With the moment when it took the microphone.
-    Ended(Program, Instant),
+    /// It had the microphone from the first moment to the second.
+    Ended(Program, Instant, Instant),
 }
 
 /// The program that this bundle id belongs to, or its helper. None for all others: dictation, Siri, a recorder, this app
@@ -104,13 +104,23 @@ impl Calls {
         }
         // What lets go of it before it is a call begins again from nothing.
         self.held.retain(|held| held.is_call || held.last == now);
-        if let Some(over) = self.held.iter().position(|held| held.is_call && now - held.last >= OVER_AFTER) {
-            let over = self.held.remove(over);
-            return Some(CallEvent::Ended(over.program, over.since));
+        if let Some(begun) = self.held.iter_mut().find(|held| !held.is_call && now - held.since >= CALL_AFTER) {
+            begun.is_call = true;
+            return Some(CallEvent::Began(begun.program));
         }
-        let begun = self.held.iter_mut().find(|held| !held.is_call && now - held.since >= CALL_AFTER)?;
-        begun.is_call = true;
-        Some(CallEvent::Began(begun.program))
+        // Whoever has just taken the microphone is perhaps the program in which the same call goes on. So no call is over
+        // before that is clear.
+        if self.held.iter().any(|held| !held.is_call) {
+            return None;
+        }
+        let over = self.held.iter().position(|held| now - held.last >= OVER_AFTER)?;
+        let over = self.held.remove(over);
+        Some(CallEvent::Ended(over.program, over.since, over.last))
+    }
+
+    /// When this call took the microphone. None when it is over.
+    pub fn took(&self, program: Program) -> Option<Instant> {
+        self.held.iter().find(|held| held.is_call && held.program == program).map(|held| held.since)
     }
 
     /// The calls that had the microphone at the last look, each with the moment when it took it. The first one first.
@@ -180,7 +190,7 @@ mod tests {
             let holders: Vec<String> = holders.iter().map(|id| id.to_string()).collect();
             self.calls.look(self.at(second), &holders).map(|event| match event {
                 CallEvent::Began(program) => format!("{} began", program.id),
-                CallEvent::Ended(program, _) => format!("{} ended", program.id),
+                CallEvent::Ended(program, ..) => format!("{} ended", program.id),
             })
         }
 
@@ -257,6 +267,20 @@ mod tests {
     fn a_call_that_was_there_before_the_app_is_told_once() {
         let mut t = Trial::new();
         assert_eq!(t.over((0..600).step_by(2), &[ZOOM]), ["6: zoom began"]);
+    }
+
+    #[test]
+    fn a_call_is_not_over_while_another_program_has_just_taken_the_microphone() {
+        let mut t = Trial::new();
+        t.over([0, 5], &[ZOOM]);
+        assert_eq!(t.over([7, 9], &[]), [""; 0]);
+        assert_eq!(t.over([11, 13, 15], &["com.google.Chrome"]), [""; 0], "ten seconds are over");
+        assert_eq!(t.over([16, 18], &["com.google.Chrome"]), ["16: chrome began", "18: zoom ended"]);
+        // It was no call.
+        let mut t = Trial::new();
+        t.over([0, 5, 7], &[ZOOM]);
+        assert_eq!(t.over([13, 15, 17], &["com.google.Chrome"]), [""; 0]);
+        assert_eq!(t.over([18], &[]), ["18: zoom ended"]);
     }
 
     #[test]
