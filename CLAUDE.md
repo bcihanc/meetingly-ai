@@ -158,9 +158,11 @@ A setting that holds a key, such as `privateModel`, stays out of `EDITABLE`: it 
 
 Speech events arrive on a plain thread, where `tokio::spawn` panics. Work started from an event listener uses `tauri::async_runtime::spawn`.
 
-In the "questions" mode auto-answer lets the model decline with `[no-answer]` (`SKIP_TOKEN`), so a check stays invisible until the first words show it is an answer. In "always" mode every utterance is answered. `--chat-sim` measures this against the real model. `scripts/chat-sim-tr.json` has Turkish scenarios that say for each line whether an answer is expected, and the run names the lines that went wrong: `UPSTREAM_BASE_URL=… UPSTREAM_API_KEY=… SIM_MODEL=… cargo run -- --chat-sim ../scripts/chat-sim-tr.json`.
+In the "questions" mode auto-answer lets the model decline with `[no-answer]` (`SKIP_TOKEN`), so a check stays invisible until the first words show it is an answer. In "always" mode every utterance is answered. `--chat-sim` measures this against the real model, with the requests that an endpoint of the user gets. `scripts/chat-sim-tr.json` has Turkish scenarios that say for each line whether an answer is expected and, with `who`, who says it ("You", "Them (Ayşe)"). The run names the lines that went wrong: `UPSTREAM_BASE_URL=… UPSTREAM_API_KEY=… SIM_MODEL=… cargo run -- --chat-sim ../scripts/chat-sim-tr.json`.
 
 A prompt names the answer language with the `instruction` of `LANGUAGES` (`shared/types.ts`). For Turkish it also says how to write, behind the ": " after the name; `language_in` in `fit.rs` leaves that part out of a request to a small model. Words that somebody says aloud (answers in a call, practice) also get `aloud`, the rule for spoken language, through `said_aloud()` in `shared.rs`; reports and answers about meetings are read and do not. Headers and JSON keys that the app reads stay English, and each of these prompts says so. After a change of `DEFAULT_SYSTEM_PROMPT` the old text goes into `LEGACY_DEFAULT_SYSTEM_PROMPTS`, or saved profiles keep it.
+
+Measure a change of a prompt again with a real model: `model_tests.rs` asks for reports, mails, questions, suggestions and a practice, and `docs/turkish-model.md` has the commands and the numbers. Only made-up meetings go there.
 
 ### Stored meetings, documents and practice
 
@@ -176,7 +178,7 @@ The head of each file has its rules and the reasons. Here is what it is for, and
 | `unfinished.rs` | `unfinished-<id>.json`: the meeting or practice that is going on, written every minute, private ones too. After a crash the next start puts it into the archive (`unfinished: true`) |
 | `transcript_files.rs` | the .txt. The meeting has its path and a print of what was written (`text_file`), so a file that the user has changed is never written over, renamed or deleted. macOS holds whoever opens a file in Documents until the user has answered it, so only the thread of these files goes there, and nobody may wait for it. Before a file changes, the archive (or the copy of `unfinished.rs`) knows what comes (`renaming`), and the next start finishes that. So a change of a stored meeting that its text shows needs `text_changes` in the same `update`, and `write_again` after it |
 | `private_model.rs` | the second endpoint, for meetings kept on this computer. A job takes its address and key once, with `pin()`, and never falls back to the main endpoint |
-| `fit.rs` | estimates tokens, and splits or shortens text for a small context |
+| `fit.rs` | estimates tokens, and splits or shortens text for a small context. A report needs a quarter of it for itself (`room_of_source` in `reports.rs`) |
 | `meeting_questions.rs` | questions about one or all stored meetings, answered with numbered sources |
 | `documents.rs` | the text of PDF, DOCX, TXT and MD files, background for answers. Read in a child process (`--extract-text`), because a damaged PDF can overflow the stack |
 | `request_text.rs` | what a request may quote. A mail address goes into no request at all, also not one inside a title or a name (`without_addresses`) |
@@ -208,6 +210,8 @@ A test waits for the thing itself, with `until` (`session.rs`), and not for so m
 
 `llm.rs` sends the AI requests to the user's own endpoint (`ownKey`); without one it refuses them, or uses the relay when `IGPT_RELAY_URL` is set. Two kinds go another way: the checks when an endpoint is saved, and everything about a finished private meeting or a practice with the privacy switch on, which `private_model.rs` sends with a client of its own. A request may take 90 seconds and is repeated once after a connection or server error; a report may take 10 minutes and is not repeated after a timeout (`policy`). Every request to the private model has the report's limits.
 
+All replies are read in `chat_over` and `vision_over`. `thinking.rs` takes out what a model writes to itself first (`<think>`), also from a stream. `cut` of an `LlmResult` says that the model ran out of room. Whoever keeps such a text says so on the page: a report (`summary.cut`), a mail draft, an answer about meetings. A report that was cut off takes no whole one's place.
+
 The rest of this section is about the relay. The app never picks a hosted model: it sends `X-Meetingly-Task` and the relay chooses (`relay/models.mjs`).
 
 `relay/plans.mjs` holds the budgets and is the source for plan numbers; the table in `relay/README.md` lags behind it. Limits come back as 429 with an error `code`; sign-in and plan refusals use 401, 403 and 503. `llm.rs` words each code for the user, and `chat.rs`, `suggestions.rs` and `reports.rs` also act on some, so installed apps depend on the existing codes. `APP_TOKEN` is in both `shared/relay.ts` and `llm.rs`, and must match the relay's environment.
@@ -218,7 +222,7 @@ The rest of this section is about the relay. The app never picks a hosted model:
 - "Keep meetings on this computer" (`keepMeetingsLocal`) means no upload and no cloud transcription. During the meeting, answers, suggestions and screen analysis still go to the main AI. After it, only the private model may get its text, for the report, questions and the mail draft; without one there is none of these. The .txt goes to `transcripts/` in the app's own folder instead of Documents.
 - A meeting is private if the switch was on at any moment of it. It is stored with `localOnly`, and code that handles stored meetings must check that flag (`is_local_only()`).
 - At start `reports.resume_unfinished` repeats the reports that a quit interrupted, but not for a private meeting or a practice: those wait for the button, because nothing of them is sent without the user.
-- "You", "Them", "Speaker 2" and "Unknown" are data words in stored meetings and in prompts. They are translated only on the way out: on the page (`speakerText`) and in the .txt (`transcript_files.rs`), which the app never reads back.
+- "You", "Them", "Speaker 2" and "Unknown" are data words in stored meetings and in prompts. They are translated only on the way out: on the page (`speakerText`) and in the .txt (`transcript_files.rs`), which the app never reads back. A model writes "Speaker 2" also in the middle of a sentence: `with_voices` (`owners.rs`) and `withVoices` (`src/lib/meetings.ts`) translate it there.
 - `summary.evidence` and `summary.owners` are in step with the lists of the report. Whatever changes those texts must change both or drop them. A report without them is an old one, and the page then says nothing about its sources. The account gets only the texts (`texts_only`).
 - `reminded` of a meeting has the places of the tasks that are in the user's reminders. Whatever writes a report anew passes them through `follow` (`reminders.rs`), or a task can be added twice.
 - The saved API keys and the account token are never sent back to the interface: it only sees `settings.view()`.

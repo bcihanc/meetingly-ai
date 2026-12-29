@@ -303,9 +303,11 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - The words of macOS in Turkish: `Bundle` picks them for a Turkish user, but nobody has seen macOS ask. The one for the Documents folder came after the bundle that was looked into, and the one for the calendar was changed after it.
 - In a signed build: the PDF's process, the dialog in front of the window and hidden in stealth mode, Apple Mail and Outlook with a long draft.
 
-**A real model** (to be replaced by the results in `docs/turkish-model.md`)
+**A real model** (what was measured is in `docs/turkish-model.md`)
 
-- No real model has written a report with line numbers, owners and an event, or a mail. Not known: whether it keeps to the numbers, how many question marks stand on right points, how good the Turkish is, and what a small local model makes of it.
+- Two large open models, with 35 and 95 billion parameters, have written reports, mails and answers from made-up meetings. They found 42 of 42 decisions and 73 of 75 tasks (the smaller one), every place led to the right lines, and no question mark stood on a right point.
+- Not tried: a model that is small itself, such as one with 8 billion parameters in Ollama. Only its small context was, with the model of 35 billion.
+- Not tried: a transcript of real sound, with the mistakes of the speech model and of telling people apart. The meetings had made-up ones.
 
 **Speech and people**
 
@@ -360,6 +362,9 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - "Teklif: …" or "Jira: …" can pass for a person who does a task. "Siz ve bilinmeyen konuşmacı:" becomes "Siz:".
 - In the PDF and the mail "Siz" stands for the user in the labels only. In a sentence of the report it stays, and the reader can take it for themselves.
 - "Mehmet ne dedi?" right after "Ayşe ne dedi?" still gives half the room to Ayşe.
+- "Bugün", "yarın" and "haftaya" stay in a report and a mail as they were said, and "ayın sekizi" can get the wrong month (1 report in 9).
+- There is no setting for the thinking of a model (`reasoning_effort`). For the 35 billion one `low` was as good as its default: a report in 12 s and not 18, suggestions in 2.7 s and not 4.8. `off` takes 5 s and 1.1 s, but leaves 22 of 32 questions in a call unanswered. A slow model and a private one with a small context would gain most.
+- An automatic answer and the feedback on a practice do not say when the model was cut off.
 
 **Files**
 

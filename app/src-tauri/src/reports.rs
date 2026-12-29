@@ -520,8 +520,8 @@ fn names(m: &Meeting) -> Vec<(String, String)> {
 }
 
 /// What of `room` the transcript or the notes may take in the request for the report. The report itself needs a quarter of
-/// the context: a model that has used it up stops in the middle, and nobody would see that the tasks are missing. And some
-/// models take a fifth more tokens for Turkish than the estimate says (docs/turkish-model.md).
+/// the context: a model that has used it up stops in the middle, and the tasks are the first to be missing. And some models
+/// take a fifth more tokens for Turkish than the estimate says (docs/turkish-model.md).
 fn room_of_source(room: usize) -> usize {
     let own = (room + RESERVED_TOKENS) / 4;
     // Shorter notes than 400 words are of no use, so a smaller context than 4096 has no room for all that.

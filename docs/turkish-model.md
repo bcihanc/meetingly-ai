@@ -30,6 +30,8 @@ Measured on 2026-12-29 with an open-weights model with 35 billion parameters, on
 | **Suggestions**: requests with four questions | 48 | 48 | 47 |
 | **Practice**: questions that can be read aloud as they are | 9 | 9 | 9 |
 
+Measured once more on 2026-12-30, after the app had learnt to see where a reply was cut off, which changes no request. Three reports: 14 of 14 decisions, 23 of 25 tasks. Three private ones at 8192: 12 of 14 and 23 of 25. None was cut off. Three at 4096 with thinking: all were cut off, had no tasks, and said that they are not complete.
+
 Every report, mail and practice could be read by the app. No report had a question mark on a point that was right. The one question counted as wrong is a right answer in words that the count does not know, before and after.
 
 ## Time
@@ -68,18 +70,19 @@ The median and the longest request:
 - **A private report has a quarter of the context to itself.** Before, a transcript could take all of it but 1,500 tokens, see [Small contexts](#small-contexts).
 - **Notes on a part may have 300 words** when there are few parts, instead of 150.
 - **The mail asks for about 120 words** and for one short, whole sentence for each point. The second model squeezed its sentences into the limit until they broke.
+- **A reply that was cut off says so**, and what a model writes to itself in front of an answer (`<think>`) is taken out for every endpoint. The server measured here separates it by itself, so the numbers do not show that.
 - **The rule on missing facts gives the words in Turkish and German**, "Notlarınızda yok:". With the English words and "translated into the language of the answer" the model wrote them in English. The note now stands in 40 of 52 answers, before in 33.
 
 A sentence in the request for automatic answers that a question by name to somebody else needs no answer was tried and taken back: this model was right in 35 of 36 runs without it and in 35 of 36 with it.
 
 ## Small contexts
 
-A server cuts the reply off when the context is used up. The app does not look at the reason why a reply has ended, so half a report counts as a whole one. The tasks stand in its second half.
+A server cuts the reply off when the context is used up. The tasks stand in the second half of a report, so they are the first to be missing. The page, the PDF and the mail draft say that such a report is not complete, and it does not take the place of a whole one.
 
 - This model takes one token for 2.6 to 3.0 characters of a request in Turkish, and the app estimates 3. The second model takes one for 3.1 or more.
 - A report takes 1,700 to 3,000 tokens without the thinking, and up to 8,000 with it.
 - So of 8192 tokens a call of 23 minutes left 746 for the report, which then had no task at all.
-- With thinking, 2 of 6 reports still ended early at 8192, in their last lists. At 4096 every report did, before and after. The app cannot mend that: such a model needs 16,000 tokens or no thinking.
+- With thinking, 2 of 6 reports still ended early at 8192, in their last lists. At 4096 every report did, before and after. The app cannot mend that, and the page says it: such a model needs 16,000 tokens or no thinking.
 
 ## What the model does wrong
 
