@@ -536,6 +536,9 @@ export interface Notices {
   /** A side of the conversation is not heard, or the sound comes from another device than the chosen one. After
    * app:notice-seen the next one shows when something else is the matter. */
   sound?: string
+  /** The transcript is far behind the sound, because the computer is busy. What it has not written at Finish is missing. Until
+   * it has caught up. */
+  late?: string
   /** The sound of the meeting is no longer being recorded, and its transcript goes on. Until the meeting is over, or
    * app:notice-seen. */
   recording?: string

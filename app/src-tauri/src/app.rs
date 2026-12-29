@@ -1001,6 +1001,7 @@ impl App {
                 }
             }
             a.forget_old_model();
+            a.notices.set(Cause::Late, a.session.is_late().then(|| t("The computer is busy, so the transcript is late. Finish the meeting when this line is gone, or its last minutes will be missing.")));
             a.tell_session();
         });
         if let Some(screen) = &self.screen {

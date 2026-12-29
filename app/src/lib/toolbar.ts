@@ -43,12 +43,12 @@ export function tooSoon(moved: number, button: string | undefined, now: number):
 }
 
 /**
- * The one line under the toolbar. A meeting that nobody hears is worse than one without its sound, and that is worse than a
- * missing text file or picture. But when the user has just asked for a picture, why there is none comes first: without
+ * The one line under the toolbar. A meeting that nobody hears is worse than one whose transcript is late, that is worse than
+ * one without its sound, and that is worse than a missing text file or picture. But when the user has just asked for a picture, why there is none comes first: without
  * that the button would only go back, and nobody would know why.
  */
 export function toolbarLine(notices: Notices, other: { error?: string | null; session?: string | null; update?: string | null }, asksForPicture: boolean): string | null {
-  const { shortcut, storage, sound, recording, textFile, screen, damaged, calendar } = notices
-  const lines = [asksForPicture ? screen : null, other.error, shortcut, storage, other.session, sound, recording, textFile, screen, damaged, calendar, other.update]
+  const { shortcut, storage, sound, late, recording, textFile, screen, damaged, calendar } = notices
+  const lines = [asksForPicture ? screen : null, other.error, shortcut, storage, other.session, sound, late, recording, textFile, screen, damaged, calendar, other.update]
   return lines.find((line) => line != null) ?? null
 }

@@ -399,6 +399,7 @@
  "The call has ended.",
  "The code expired before the browser confirmed it.",
  "The code expired. Start again.",
+ "The computer is busy, so the transcript is late. Finish the meeting when this line is gone, or its last minutes will be missing.",
  "The connection is not encrypted, so the key is not sent before you save.",
  "The connection is not encrypted.",
  "The connection to {host} is not encrypted. On the way, others can read your key and your conversations. Use it anyway?",

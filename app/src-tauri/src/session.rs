@@ -97,6 +97,8 @@ struct State {
     session: u64,
     /// Bumped for every engine opened: events from an older one are ignored.
     generation: u64,
+    /// The engine, by its generation, whose text is late.
+    late: Option<u64>,
     reconnects: u32,
     reconnect_pending: bool,
     segments: Vec<Segment>,
@@ -815,6 +817,12 @@ impl RecordingSession {
         (st.session, st.practice)
     }
 
+    /// The engine that is there now is far behind the sound. What it has not written when the meeting is finished is missing.
+    pub fn is_late(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.over() && st.late == Some(st.generation) && st.socket.as_ref().is_some_and(|s| s.is_open())
+    }
+
     /// The meeting so far, until the archive has it. The text file and the copy for the next start are written from it
     /// every minute.
     pub fn draft(&self) -> Option<Meeting> {
@@ -1127,6 +1135,10 @@ impl RecordingSession {
             SocketEvent::Error(e) => crate::warn!("asr", "{e}"),
             SocketEvent::Progress(p) => {
                 self.state.lock().unwrap().notice = Some(tv("Downloading the speech model, {percent}%. This happens once.", &[("percent", p.to_string())]));
+                self.emit_state();
+            }
+            SocketEvent::Late(late) => {
+                self.state.lock().unwrap().late = late.then_some(generation);
                 self.emit_state();
             }
             SocketEvent::Close { by_us, .. } => {
@@ -1702,6 +1714,38 @@ pub(crate) mod tests {
     pub(crate) fn keep_local(session: &RecordingSession, on: bool) {
         session.deps.settings.update(&json!({ "keepMeetingsLocal": on }), Origin::Local);
         session.sync_privacy(); // what the settings listener in App::start does
+    }
+
+    #[tokio::test]
+    async fn the_text_is_late_until_that_engine_has_caught_up_or_is_gone() {
+        let (session, socket, _m) = setup();
+        let current = || socket.lock().unwrap().clone().unwrap();
+        let read = Arc::new(Mutex::new(false)); // what the page was told last
+        let (told, s) = (read.clone(), Arc::downgrade(&session));
+        session.events.on("state", move |_| *told.lock().unwrap() = s.upgrade().unwrap().is_late());
+        session.start().await.unwrap();
+        let first = current();
+        (first.sink)(SocketEvent::Late(true));
+        assert!(*read.lock().unwrap());
+        session.pause();
+        assert!(*read.lock().unwrap(), "also in a pause, because Finish would lose the same words");
+        session.resume();
+        (first.sink)(SocketEvent::Late(false));
+        assert!(!*read.lock().unwrap());
+
+        // It is ended because it is too slow, and what the user reads then is that the next one begins.
+        (first.sink)(SocketEvent::Late(true));
+        first.open.store(false, Ordering::SeqCst);
+        (first.sink)(SocketEvent::Close { code: 9, reason: "gone".into(), by_us: false });
+        assert!(!*read.lock().unwrap());
+        until("the next engine", || !Arc::ptr_eq(&current(), &first) && session.status() == "recording").await;
+        (first.sink)(SocketEvent::Late(true));
+        assert!(!*read.lock().unwrap(), "the one before says nothing about the next");
+        (current().sink)(SocketEvent::Late(true));
+        assert!(*read.lock().unwrap());
+        said(&current(), "The launch is in May.", "them", true);
+        session.finish().await.unwrap();
+        assert!(!*read.lock().unwrap());
     }
 
     #[tokio::test]

@@ -422,6 +422,7 @@
  "The call has ended.": "Görüşme sona erdi.",
  "The code expired before the browser confirmed it.": "Kodun süresi, tarayıcıda onaylanmadan doldu.",
  "The code expired. Start again.": "Kodun süresi doldu. Yeniden başlayın.",
+ "The computer is busy, so the transcript is late. Finish the meeting when this line is gone, or its last minutes will be missing.": "Bilgisayar meşgul, döküm gecikmeli geliyor. Toplantıyı bu yazı kaybolunca bitirin, yoksa son dakikalar dökümde olmaz.",
  "The connection is not encrypted, so the key is not sent before you save.": "Bağlantı şifreli değil. Bu yüzden anahtar, siz kaydetmeden gönderilmez.",
  "The connection is not encrypted.": "Bağlantı şifreli değil.",
  "The connection to {host} is not encrypted. On the way, others can read your key and your conversations. Use it anyway?": "Bağlantı şifreli değil ({host}). Anahtarınız ve konuşmalarınız gönderilirken başkaları tarafından okunabilir. Model yine de kullanılsın mı?",

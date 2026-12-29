@@ -18,6 +18,8 @@ pub enum Cause {
     Shortcut,
     /// A side of the conversation is not heard.
     Sound,
+    /// The transcript is far behind the sound, because the computer is busy. Until it has caught up.
+    Late,
     /// The sound of the meeting is no longer being recorded, while its transcript goes on. Until the user has seen it.
     Recording,
     /// The picture of the call is not, or no longer, recorded. Until the user has seen it.
@@ -40,6 +42,7 @@ impl Cause {
             Cause::Damaged => "damaged",
             Cause::Shortcut => "shortcut",
             Cause::Sound => "sound",
+            Cause::Late => "late",
             Cause::Recording => "recording",
             Cause::Screen => "screen",
             Cause::Model => "model",

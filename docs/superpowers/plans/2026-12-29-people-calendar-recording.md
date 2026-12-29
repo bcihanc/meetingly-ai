@@ -342,6 +342,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - The user must choose the window in Teams, Webex, Slack, WhatsApp and others, in most Google Meet calls from a calendar, and in Zoom when it changes the title of its meeting window.
 - A window that is minimized at the start gives no picture, and the button must be pressed again.
 - A line about the picture stands below all others in the toolbar, so a line about the sound hides it.
+- When the computer is so busy that the transcript is late, Finish does not wait for it, and what is not written by then is missing. A line says so. The sound has it, when recordings are kept.
 - Speech takes 2.5 GB of memory during a call, and about 4.5 GB when a second call begins while the people of the first are being found. That was measured on a Mac with 24 GB.
 
 **Calendar**

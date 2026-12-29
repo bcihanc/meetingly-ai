@@ -13,10 +13,10 @@ use crate::transcription::{SocketEvent, SocketSink, TranscriptEvent, Transcripti
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -37,14 +37,39 @@ pub fn native_lib_dir() -> PathBuf {
     LIB_DIR.get().cloned().unwrap_or_else(|| PathBuf::from("vendor/transcribe"))
 }
 
-/// A minute of sound waits for a live worker that hangs. Then it is ended, and another one begins.
-const MOST_WAITING: usize = 60 * SECOND_BYTES as usize;
+/// A live worker that takes nothing for so long hangs. It is ended, and another one begins.
+const HANGS: Duration = Duration::from_secs(60);
+/// One that still takes sound is only slow, and catches up when the computer has time again. The sound waits for it until it
+/// is this much (38 MB). Then the computer is too slow, and it is ended as well.
+const MOST_WAITING: usize = 10 * 60 * SECOND_BYTES as usize;
+/// When so much waits, the user reads that the text is late, until hardly anything does.
+const LATE: usize = 60 * SECOND_BYTES as usize;
+const CAUGHT_UP: usize = 5 * SECOND_BYTES as usize;
+const LATE_CHECK: Duration = Duration::from_millis(500);
+
+/// What a worker has not taken yet.
+struct Waiting {
+    bytes: usize,
+    /// When it took something last, or when the first of these came.
+    since: Instant,
+}
+
+/// Writes the frames to a worker, as fast as it takes them.
+fn feed(frames: mpsc::Receiver<(u8, Vec<u8>)>, mut worker: impl Write, waiting: &Mutex<Waiting>) {
+    for (kind, payload) in frames {
+        if write_frame(&mut worker, kind, &payload).is_err() {
+            break;
+        }
+        let mut waiting = waiting.lock().unwrap();
+        waiting.bytes -= payload.len();
+        waiting.since = Instant::now();
+    }
+}
 
 /// A worker process: frames go to it through a writer thread, so audio capture never waits on the pipe.
 pub(crate) struct Worker {
     tx: mpsc::Sender<(u8, Vec<u8>)>,
-    /// How many bytes the worker has not taken yet.
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Mutex<Waiting>>,
     child: Arc<Mutex<Child>>,
 }
 
@@ -59,21 +84,12 @@ impl Worker {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let mut child = cmd.spawn().map_err(|e| format!("{name}: {e}"))?;
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
-        let child = Arc::new(Mutex::new(child));
-        let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
-        let waiting = Arc::<AtomicUsize>::default();
-        let left = waiting.clone();
-        std::thread::spawn(move || {
-            for (kind, payload) in rx {
-                if write_frame(&mut stdin, kind, &payload).is_err() {
-                    break;
-                }
-                left.fetch_sub(payload.len(), Ordering::SeqCst);
-            }
-        });
-        let waiter = child.clone();
+        let (worker, frames) = Worker::of(child);
+        let waiting = worker.waiting.clone();
+        std::thread::spawn(move || feed(frames, stdin, &waiting));
+        let waiter = worker.child.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -84,12 +100,33 @@ impl Worker {
             let code = waiter.lock().unwrap().wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             on_exit(code);
         });
-        Ok(Worker { tx, waiting, child })
+        Ok(worker)
+    }
+
+    /// With the frames that are sent to it, for `feed`.
+    fn of(child: Child) -> (Worker, mpsc::Receiver<(u8, Vec<u8>)>) {
+        let (tx, frames) = mpsc::channel();
+        (Worker { tx, waiting: Arc::new(Mutex::new(Waiting { bytes: 0, since: Instant::now() })), child: Arc::new(Mutex::new(child)) }, frames)
     }
 
     pub(crate) fn send(&self, kind: u8, payload: Vec<u8>) {
-        self.waiting.fetch_add(payload.len(), Ordering::SeqCst);
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            if waiting.bytes == 0 {
+                waiting.since = Instant::now();
+            }
+            waiting.bytes += payload.len();
+        }
         let _ = self.tx.send((kind, payload));
+    }
+
+    fn bytes_waiting(&self) -> usize {
+        self.waiting.lock().unwrap().bytes
+    }
+
+    fn hangs(&self) -> bool {
+        let waiting = self.waiting.lock().unwrap();
+        waiting.bytes > 0 && waiting.since.elapsed() >= HANGS
     }
 
     pub(crate) fn kill(&self) {
@@ -259,6 +296,8 @@ pub struct LocalAsrSocket {
     finished: AtomicBool,
     /// How much sound the live worker was given, as samples of each side.
     given: AtomicU64,
+    /// The user reads that the text is late.
+    late: AtomicBool,
     /// The words of each side's unfinished sentence, in the order the sentences began, and the ms of sound that the
     /// worker had heard when there were words. It can be far behind the sound that it was given.
     live: Mutex<Vec<(u8, String, u64)>>,
@@ -291,6 +330,7 @@ impl LocalAsrSocket {
             closed_by_us: Arc::new(AtomicBool::new(false)),
             finished: AtomicBool::new(false),
             given: AtomicU64::new(0),
+            late: AtomicBool::new(false),
             live: Mutex::default(),
             sides: Mutex::default(),
             speaking: Mutex::default(),
@@ -477,6 +517,28 @@ impl LocalAsrSocket {
         self.emit_partial(channel);
     }
 
+    /// Tells that the text is late, and then when it no longer is. That can be in a pause, in which no more sound comes. Apart,
+    /// because whoever brings the sound has no time.
+    fn tell_late(self: &Arc<Self>) {
+        crate::warn!("asr", "the live worker is a minute behind");
+        let me = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            let tell = |late| me.upgrade().map(|me| (me.sink)(SocketEvent::Late(late)));
+            tell(true);
+            loop {
+                tokio::time::sleep(LATE_CHECK).await;
+                let Some(me) = me.upgrade() else { return };
+                // None: it was ended, and the session has heard of that.
+                let Some(waiting) = me.child.lock().unwrap().as_ref().map(Worker::bytes_waiting) else { return };
+                if waiting <= CAUGHT_UP {
+                    break me.late.store(false, Ordering::SeqCst);
+                }
+            }
+            crate::info!("asr", "the live worker has caught up");
+            tell(false);
+        });
+    }
+
     fn emit_final(&self, f: FinalText, refined: bool) {
         if refined {
             self.utterances.lock().unwrap().1 += 1;
@@ -569,14 +631,17 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         // Whole stereo frames only (16-bit L/R pairs).
         let even = pcm16.len() - pcm16.len() % 4;
         let mut child = self.child.lock().unwrap();
-        if child.as_ref().is_some_and(|w| w.waiting.load(Ordering::SeqCst) + even > MOST_WAITING) {
-            crate::warn!("asr", "the live worker is a minute behind, so another one begins");
+        let Some(w) = child.as_ref() else { return };
+        let (hangs, waiting) = (w.hangs(), w.bytes_waiting() + even);
+        if hangs || waiting > MOST_WAITING {
+            crate::warn!("asr", "the live worker {}, so another one begins", if hangs { "takes no sound" } else { "is ten minutes behind" });
             // The session hears of its end, tells the user, and opens the next one.
             return child.take().into_iter().for_each(|w| w.kill());
         }
-        if let Some(w) = child.as_ref() {
-            self.given.fetch_add(even as u64 / 4, Ordering::SeqCst);
-            w.send(FRAME_AUDIO, pcm16[..even].to_vec());
+        self.given.fetch_add(even as u64 / 4, Ordering::SeqCst);
+        w.send(FRAME_AUDIO, pcm16[..even].to_vec());
+        if waiting > LATE && !self.late.swap(true, Ordering::SeqCst) {
+            self.tell_late();
         }
     }
 
@@ -805,10 +870,10 @@ mod tests {
 
         /// The live worker takes in sound of this length.
         fn is_given(self: &Arc<Self>, ms: usize) {
-            self.child.lock().unwrap().get_or_insert_with(|| Worker { tx: mpsc::channel().0, waiting: Arc::default(), child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
+            self.child.lock().unwrap().get_or_insert_with(|| Worker::of(Command::new("true").spawn().unwrap()).0);
             self.ready.store(true, Ordering::SeqCst);
             self.send_audio(&vec![0; ms * 16 * 4]);
-            self.child.lock().unwrap().as_ref().unwrap().waiting.store(0, Ordering::SeqCst); // this one takes it at once
+            self.child.lock().unwrap().as_ref().unwrap().waiting.lock().unwrap().bytes = 0; // this one takes it at once
         }
     }
 
@@ -952,7 +1017,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_worker_that_hangs_is_killed_after_its_time() {
-        let hanging = Worker { tx: mpsc::channel().0, waiting: Arc::default(), child: Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap())) };
+        let (hanging, _) = Worker::of(Command::new("sleep").arg("30").spawn().unwrap());
         hanging.kill_after(Duration::from_millis(200));
         assert!(hanging.child.lock().unwrap().try_wait().unwrap().is_none(), "not at once");
         let began = Instant::now();
@@ -962,28 +1027,162 @@ mod tests {
         }
     }
 
-    /// It takes no sound at all. The session does the rest: it tells the user, and opens the next engine.
+    /// A live worker that takes sound only when the test says so. For every second of it, it says the number of that second.
+    #[cfg(unix)]
+    struct MadeUp {
+        asr: Arc<LocalAsrSocket>,
+        takes: mpsc::Sender<()>,
+        child: Arc<Mutex<Child>>,
+        said: Arc<Mutex<Vec<String>>>,
+        /// What the session hears of being late.
+        told: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[cfg(unix)]
+    struct Takes(mpsc::Receiver<()>, std::sync::Weak<LocalAsrSocket>);
+
+    #[cfg(unix)]
+    impl Write for Takes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() == SECOND_BYTES as usize {
+                let (Ok(()), Some(asr)) = (self.0.recv(), self.1.upgrade()) else { return Err(std::io::ErrorKind::BrokenPipe.into()) };
+                asr.writes("final", 1, &i16::from_le_bytes([bytes[0], bytes[1]]).to_string());
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl MadeUp {
+        fn new() -> MadeUp {
+            let (said, told) = (Arc::<Mutex<Vec<String>>>::default(), Arc::<Mutex<Vec<bool>>>::default());
+            let (words, late) = (said.clone(), told.clone());
+            let sink: SocketSink = Arc::new(move |event| match event {
+                SocketEvent::Transcript(e) if e.is_final => words.lock().unwrap().push(e.text),
+                SocketEvent::Late(is_late) => late.lock().unwrap().push(is_late),
+                _ => {}
+            });
+            let asr = LocalAsrSocket::new("en-US".into(), AsrModel::new(std::env::temp_dir(), &ASR_MODEL), None, false, sink);
+            let (worker, frames) = Worker::of(Command::new("sleep").arg("60").spawn().unwrap());
+            let (takes, speed) = mpsc::channel();
+            let (to, waiting, child) = (Takes(speed, Arc::downgrade(&asr)), worker.waiting.clone(), worker.child.clone());
+            std::thread::spawn(move || feed(frames, to, &waiting));
+            *asr.child.lock().unwrap() = Some(worker);
+            asr.ready.store(true, Ordering::SeqCst);
+            MadeUp { asr, takes, child, said, told }
+        }
+
+        /// The second with this number is said.
+        fn hears(&self, second: i16) {
+            self.asr.send_audio(&second.to_le_bytes().repeat(SECOND_BYTES as usize / 2));
+        }
+
+        /// How many seconds wait. None when the worker was ended.
+        fn waiting(&self) -> Option<usize> {
+            self.asr.child.lock().unwrap().as_ref().map(|worker| worker.bytes_waiting() / SECOND_BYTES as usize)
+        }
+
+        /// The computer has time for so many seconds of sound.
+        fn takes(&self, seconds: usize) {
+            let left = self.waiting().unwrap() - seconds;
+            (0..seconds).for_each(|_| self.takes.send(()).unwrap());
+            let began = Instant::now();
+            while self.waiting().unwrap() > left {
+                assert!(began.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+
+        /// It has taken nothing for a minute and a second.
+        fn a_minute_goes_by(&self) {
+            let long_ago = Instant::now().checked_sub(HANGS + Duration::from_secs(1)).unwrap();
+            self.asr.child.lock().unwrap().as_ref().unwrap().waiting.lock().unwrap().since = long_ago;
+        }
+
+        /// The session then tells the user, and opens the next engine.
+        fn was_ended(&self) -> bool {
+            self.waiting().is_none() && self.child.lock().unwrap().wait().unwrap().code().is_none()
+        }
+
+        async fn hears_of(&self, late: &[bool]) {
+            crate::session::tests::until("what the user reads", || *self.told.lock().unwrap() == late).await;
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for MadeUp {
+        fn drop(&mut self) {
+            let mut child = self.child.lock().unwrap();
+            let _ = (child.kill(), child.wait());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_live_worker_that_takes_no_sound_for_a_minute_is_ended() {
-        let (asr, _) = engine(|_| {});
-        let (end, ended) = tokio::sync::oneshot::channel();
-        let hangs = |_: &Path| {
-            let mut command = Command::new("sleep");
-            command.arg("30").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
-            command
-        };
-        *asr.child.lock().unwrap() = Some(Worker::spawn("speech recognition", hangs, |_| {}, |code| end.send(code).unwrap()).unwrap());
-        asr.ready.store(true, Ordering::SeqCst);
-        let second = vec![0; SECOND_BYTES as usize];
-        for _ in 0..60 {
-            asr.send_audio(&second);
+    async fn a_live_worker_that_takes_nothing_for_a_minute_is_ended() {
+        let w = MadeUp::new();
+        // Nothing was there to take, so that says nothing.
+        w.a_minute_goes_by();
+        // All that was said while it started comes at once, and it has not looked at it yet.
+        (1..=61).for_each(|second| w.hears(second));
+        assert_eq!(w.waiting(), Some(61));
+        // It takes something in the last moment.
+        w.a_minute_goes_by();
+        w.takes(1);
+        w.hears(62);
+        assert_eq!(w.waiting(), Some(61));
+        w.a_minute_goes_by();
+        w.hears(63);
+        assert!(w.was_ended());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_worker_that_is_slow_for_two_minutes_catches_up_without_a_lost_word() {
+        let w = MadeUp::new();
+        for second in 1..=130 {
+            w.hears(second);
+            if second % 2 == 0 {
+                w.takes(1);
+            }
+            if second == 110 {
+                assert!(w.told.lock().unwrap().is_empty(), "less than a minute late");
+            }
         }
-        assert!(asr.child.lock().unwrap().is_some(), "a slow computer may need a while");
-        asr.send_audio(&second);
-        asr.send_audio(&second);
-        assert!(asr.child.lock().unwrap().is_none());
-        tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the session hears of the end").unwrap();
+        w.hears_of(&[true]).await;
+        // The computer has time again.
+        for second in 131..=140 {
+            w.hears(second);
+            w.takes(3);
+        }
+        assert_eq!(w.waiting(), Some(45));
+        tokio::time::sleep(LATE_CHECK * 2).await;
+        assert_eq!(*w.told.lock().unwrap(), [true], "it is still late");
+        // Also in a pause, in which no sound comes.
+        w.takes(45);
+        w.hears_of(&[true, false]).await;
+        assert_eq!(*w.said.lock().unwrap(), (1..=140).map(|second| second.to_string()).collect::<Vec<_>>());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_worker_that_is_too_slow_for_ever_is_ended_when_ten_minutes_wait() {
+        let w = MadeUp::new();
+        let mut second = 0;
+        while w.waiting().is_some() {
+            second += 1;
+            assert!(second < 2000);
+            w.hears(second);
+            if second % 2 == 0 && w.waiting().is_some() {
+                w.takes(1);
+            }
+        }
+        assert!(w.was_ended());
+        assert_eq!((second, w.said.lock().unwrap().len()), (1200, 599), "ten minutes of twenty");
+        w.hears_of(&[true]).await;
     }
 
     fn turkish() -> Option<RefineOptions> {
@@ -1035,8 +1234,8 @@ mod tests {
     /// A second pass whose work the test does. Gives the ids of the sentences that it gets.
     #[cfg(unix)]
     fn with_refiner(asr: &Arc<LocalAsrSocket>) -> mpsc::Receiver<(u8, Vec<u8>)> {
-        let (tx, frames) = mpsc::channel();
-        *asr.refiner.lock().unwrap() = Some(Worker { tx, waiting: Arc::default(), child: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())) });
+        let (worker, frames) = Worker::of(Command::new("true").spawn().unwrap());
+        *asr.refiner.lock().unwrap() = Some(worker);
         asr.refiner_ready.store(true, Ordering::SeqCst);
         frames
     }
@@ -1148,8 +1347,9 @@ mod tests {
     #[tokio::test]
     async fn a_second_worker_that_never_gets_ready_is_given_up() {
         let (asr, out) = engine_with(turkish(), |_| {});
-        let hanging = Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap()));
-        *asr.refiner.lock().unwrap() = Some(Worker { tx: mpsc::channel().0, waiting: Arc::default(), child: hanging.clone() });
+        let (worker, _) = Worker::of(Command::new("sleep").arg("30").spawn().unwrap());
+        let hanging = worker.child.clone();
+        *asr.refiner.lock().unwrap() = Some(worker);
         asr.give_up_refiner_after(Duration::from_millis(100));
         cut(&asr, 1, "");
         cut(&asr, 1, "tamam cuma");
