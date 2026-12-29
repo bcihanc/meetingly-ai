@@ -4,9 +4,9 @@ import type { MeetingEvent, MeetingView, NearbyEvent } from "@shared/types"
 import { getLocale, t } from "@shared/i18n"
 import { api } from "@/lib/api"
 import { eventsToChoose, eventTime, guestLabel } from "@/lib/calendar"
-import { tooSoon } from "@/lib/toolbar"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { guard } from "./meant"
 
 /** The user is choosing: `without` is the event that they have just said no to. `near` is undefined while the app looks. */
 interface Choosing {
@@ -28,7 +28,9 @@ export function EventOfMeeting({ meeting }: { meeting: MeetingView }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const box = useRef<HTMLElement>(null)
-  const onlyMeant = useOnlyMeant(box)
+  const shown = Boolean(event || canChooseEvent || choosing || error)
+  // The list comes by itself, and what is below it on the page moves when it goes.
+  useLayoutEffect(() => (shown ? guard(box.current!) : undefined), [shown])
 
   // Only the last look counts, and none that was closed meanwhile.
   const looks = useRef(0)
@@ -78,7 +80,7 @@ export function EventOfMeeting({ meeting }: { meeting: MeetingView }) {
     if (hadFocus.current && document.activeElement === document.body) box.current?.focus({ preventScroll: true })
   })
 
-  if (!event && !canChooseEvent && !choosing && !error) return null
+  if (!shown) return null
   return (
     <section
       ref={box}
@@ -89,7 +91,6 @@ export function EventOfMeeting({ meeting }: { meeting: MeetingView }) {
         // To somewhere else on the page. When it goes with a button that is gone, nothing has got it.
         if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) hadFocus.current = false
       }}
-      {...onlyMeant}
       className={cn("select-none focus:outline-none", (event || choosing) && "rounded-md border border-white/10 bg-white/[0.03] px-1.5 py-1")}
     >
       {choosing ? (
@@ -184,30 +185,4 @@ function Choices({ choosing: { without, near }, meeting, busy, onChoose, onAgain
       )}
     </>
   )
-}
-
-/**
- * For a box in which something else can stand where the user was about to press. A press counts only when it is one of its
- * own, not the second half of a double click and not a held key, and when the box has stood there as it is for a moment.
- */
-function useOnlyMeant(box: React.RefObject<HTMLElement | null>) {
-  const stood = useRef({ as: "", since: 0 })
-  useLayoutEffect(() => {
-    const el = box.current
-    if (!el) return
-    // What the user scrolls has not moved.
-    const as = `${Math.round(el.getBoundingClientRect().top + (el.parentElement?.scrollTop ?? 0))} ${el.textContent}`
-    if (as !== stood.current.as) stood.current = { as, since: performance.now() }
-  })
-  return {
-    onClickCapture: (e: React.MouseEvent) => {
-      if (e.detail > 1 || tooSoon(stood.current.since, undefined, performance.now())) {
-        e.preventDefault()
-        e.stopPropagation()
-      }
-    },
-    onKeyDownCapture: (e: React.KeyboardEvent) => {
-      if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault()
-    }
-  }
 }

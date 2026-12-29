@@ -67,21 +67,20 @@ fn is_same(a: &Guest, b: &Guest) -> bool {
 fn name(one: &Invited) -> String {
     let words: Vec<&str> = one.name.as_deref().unwrap_or_default().split_whitespace().filter(|word| !word.contains('@')).collect();
     let name = words.join(" ");
-    let name = name.trim_matches(['"', '\'', ' ']);
+    let name = name.trim_matches(['"', '\'', ' ', ',']);
     if one.is_group { name.into() } else { first_name_first(name) }
 }
 
-/// "Yılmaz, Ayşe (Satış)", as a company's directory has it, is "Ayşe Yılmaz (Satış)". Only with one comma, and not when a title
-/// or the kind of a company follows it.
+/// "Yılmaz, Ayşe (Satış)", as a company's directory has it, is "Ayşe Yılmaz (Satış)". Only with one comma and a single word
+/// before it, because "Ayşe Yılmaz, Satış" is no such name. And not when a title or the kind of a company follows.
 fn first_name_first(name: &str) -> String {
     let Some((last, first)) = name.split_once(',').map(|(last, first)| (last.trim(), first.trim())) else { return name.into() };
     let is_title = |word: &str| TITLES.contains(&&*lower(word).replace('.', ""));
-    let is_in_a_note = last.matches('(').count() > last.matches(')').count();
-    if first.contains(',') || is_in_a_note || !first.is_empty() && first.split(' ').all(is_title) {
+    if last.contains([' ', '(']) || first.contains(',') || first.split(' ').all(is_title) {
         return name.into();
     }
     let (first, note) = first.split_once(" (").map_or((first, String::new()), |(first, note)| (first, format!(" ({note}")));
-    format!("{first} {last}{note}").trim().into()
+    format!("{first} {last}{note}")
 }
 
 fn mail(one: &Invited) -> Option<String> {
@@ -162,11 +161,15 @@ mod tests {
         let shown = |name: &str, is_group: bool| list(None, vec![Invited { is_group, ..person(name, "mailto:a@example.com") }]).remove(0).0;
         for (said, name) in [
             ("Yılmaz, Ayşe", "Ayşe Yılmaz"),
-            ("Yılmaz Demir, Ayşe Nur", "Ayşe Nur Yılmaz Demir"),
+            ("Yılmaz, Ayşe Nur", "Ayşe Nur Yılmaz"),
+            ("Yılmaz-Demir, Ayşe", "Ayşe Yılmaz-Demir"),
             ("Yılmaz, Ayşe (Satış)", "Ayşe Yılmaz (Satış)"),
             ("Yılmaz, Ayşe (Satış) (ayse@example.com)", "Ayşe Yılmaz (Satış)"),
             ("Yılmaz, Dr. Ayşe", "Dr. Ayşe Yılmaz"),
-            // Nobody can tell what stands where, or it is no first name.
+            // Nobody can tell what stands where, or it is no first name. Two words before the comma can be a whole name.
+            ("Ayşe Yılmaz, Satış", "Ayşe Yılmaz, Satış"),
+            ("Yılmaz Demir, Ayşe", "Yılmaz Demir, Ayşe"),
+            ("Yılmaz (Satış), Ayşe", "Yılmaz (Satış), Ayşe"),
             ("Yılmaz, Ayşe, Dr.", "Yılmaz, Ayşe, Dr."),
             ("Ayşe Yılmaz, PhD", "Ayşe Yılmaz, PhD"),
             ("Ayşe Yılmaz, Ph.D.", "Ayşe Yılmaz, Ph.D."),
