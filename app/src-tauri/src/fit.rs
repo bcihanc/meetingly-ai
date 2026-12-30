@@ -62,9 +62,10 @@ pub fn language_in(instruction: &str, budget: usize) -> std::borrow::Cow<'_, str
     }
 }
 
-/// Up to the end of each sentence, with the white space after it.
+/// Up to the end of each sentence, with the white space after it. Notes can have the number of their line behind the full
+/// stop, "Ann sends it. [12]", and that belongs to the sentence as well.
 fn sentences(text: &str) -> Vec<&str> {
-    static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[.!?…]["'»”’)\]]*\s+|[。！？]["'»”’)\]」』）]*\s*"#).unwrap());
+    static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[.!?…]["'»”’)\]]*(?:(?:\s*\[[0-9][0-9 ,–-]*\])+\s*|\s+)|[。！？]["'»”’)\]」』）]*(?:\s*\[[0-9][0-9 ,–-]*\])*\s*"#).unwrap());
     let mut from = 0;
     let ends: Vec<usize> = END.find_iter(text).map(|m| m.end()).chain([text.len()]).collect();
     ends.into_iter().map(|end| &text[std::mem::replace(&mut from, end)..end]).filter(|s| !s.is_empty()).collect()
@@ -270,6 +271,30 @@ mod tests {
         let kept = fewer_lines(&long, 250);
         assert!(estimate_tokens(&kept) <= 250 && kept.contains("May") && kept.contains("June"), "{kept}");
         assert_eq!(fewer_lines("- a\n- b", 100), "- a\n- b");
+    }
+
+    /// In front of the next sentence it would say that somebody else's words are the source.
+    #[test]
+    fn a_line_number_behind_the_full_stop_stays_with_its_sentence() {
+        for (text, first) in [
+            ("Ann sends it. [12] Ben calls. [15]", "Ann sends it. [12]"),
+            ("Ann sends it. [12][13] Ben calls. [15]", "Ann sends it. [12][13]"),
+            ("Ann sends it. [1, 3-5] Ben calls. [15]", "Ann sends it. [1, 3-5]"),
+            ("Ann sends it.[12]Ben calls.[15]", "Ann sends it.[12]"),
+            ("Ann said \"yes.\" [12] Ben calls. [15]", "Ann said \"yes.\" [12]"),
+            ("Ann sends it [12]. Ben calls [15].", "Ann sends it [12]."),
+            ("安が送る。[12]弁が電話する。[15]", "安が送る。[12]"),
+        ] {
+            assert_eq!(assert_split(text, 10), [first, text[first.len()..].trim()]);
+        }
+        // Only a number is one.
+        assert_eq!(assert_split("Ann sends it. [laughs] Ben calls.", 7), ["Ann sends it.", "[laughs] Ben calls."]);
+
+        // Notes in one paragraph that lose points.
+        let notes: String = (0..200).map(|n| format!("Point {n} is settled now. [{n}] ")).collect();
+        let kept = fewer_lines(&notes, 500);
+        let said: Vec<(&str, &str)> = kept.split("Point ").skip(1).map(|point| point.trim().split_once(" is settled now. ").unwrap()).collect();
+        assert!(kept.starts_with("Point ") && said.len() > 30 && said.iter().all(|(n, mark)| *mark == format!("[{n}]")), "{kept}");
     }
 
     #[test]
