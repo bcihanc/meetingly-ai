@@ -6,7 +6,7 @@ It adds:
 
 - **Conversation memory.** Answers look back 5 to 60 minutes, as you choose in *Settings*.
 - **A Meetings tab.** Past meetings with their reports and transcripts, a word search, and questions about them. An answer names the lines it comes from.
-- **A private model.** A second endpoint, such as Ollama on your computer. After a meeting that you keep on this computer, only this model gets its text, for the report and for your questions. A model that thinks before it answers needs a context of 16,000 tokens for a report, or its thinking turned off. When it runs out of room, the page says that the report is not complete.
+- **A private model.** A second endpoint, such as Ollama on your computer. After a meeting that you keep on this computer, only this model gets its text, for the report and for your questions. A model that thinks before it answers needs a context of 16,000 tokens for a report on 20 minutes and 32,000 for an hour, or its thinking turned off. When it runs out of room, the page says that the report is not complete.
 - **Documents.** Your CV and notes as PDF, DOCX, TXT or MD files, as background for answers.
 - **Practice.** The app asks questions aloud, you answer aloud, and it writes feedback.
 - **Notes of a call that say who spoke.** After a meeting the people on the other side are told apart, you give them names, and voices that you choose to remember get their names in later meetings. The other side's voice is taken out of your microphone, for calls without headphones.

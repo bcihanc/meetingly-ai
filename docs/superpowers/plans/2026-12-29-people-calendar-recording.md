@@ -305,7 +305,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 **A real model** (what was measured is in `docs/turkish-model.md`)
 
-- Two large open models, with 35 and 95 billion parameters, have written reports, mails and answers from made-up meetings. They found 42 of 42 decisions and 73 of 75 tasks (the smaller one), every place led to the right lines, and no question mark stood on a right point.
+- Two large open models, with 35 and 95 billion parameters, have written reports, mails and answers from made-up meetings. The smaller one found 43 of 45 decisions and 85 of 90 tasks, and every place led to the right lines. No question mark stood on any point, also not on the four that were wrong or only a remark. The person who wrote these meetings has also written the lists, the prompts and the count.
 - Not tried: a model that is small itself, such as one with 8 billion parameters in Ollama. Only its small context was, with the model of 35 billion.
 - Not tried: a transcript of real sound, with the mistakes of the speech model and of telling people apart. The meetings had made-up ones.
 
@@ -360,10 +360,12 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - In other languages than Turkish and English there are hardly any question marks, and "und" does not divide two people.
 - When the user is called Mehmet and the page only offers the same name for somebody else, a task "Mehmet: …" becomes the user's.
 - "Teklif: …" or "Jira: …" can pass for a person who does a task. "Siz ve bilinmeyen konuşmacı:" becomes "Siz:".
-- In the PDF and the mail "Siz" stands for the user in the labels only. In a sentence of the report it stays, and the reader can take it for themselves.
+- In the PDF "Siz" stands for the user in the labels only. In a sentence of the report it stays, and the reader can take it for themselves. For a mail the model is told who that is.
+- A mail draft has every decision and task, so after a long meeting it has 300 words and more.
+- A private report on an hour finds two of three tasks at 8192 (without thinking) and 16384 tokens, and less than half at 4096, where one task in six gets the wrong owner. A model that thinks needs 32,000 tokens for an hour (`docs/turkish-model.md`).
 - "Mehmet ne dedi?" right after "Ayşe ne dedi?" still gives half the room to Ayşe.
 - "Bugün", "yarın" and "haftaya" stay in a report and a mail as they were said, and "ayın sekizi" can get the wrong month (1 report in 9).
-- There is no setting for the thinking of a model (`reasoning_effort`). For the 35 billion one `low` was as good as its default: a report in 12 s and not 18, suggestions in 2.7 s and not 4.8. `off` takes 5 s and 1.1 s, but leaves 22 of 32 questions in a call unanswered. A slow model and a private one with a small context would gain most.
+- There is no setting for the thinking of a model (`reasoning_effort`). For the 35 billion one `low` was as good as its default: a report in 12 s and not 18, suggestions in 2.7 s and not 4.8. `off` takes 5 s and 1.1 s, but finds 44 of 60 tasks and leaves questions in a call unanswered (5 of 69 runs). A slow model and a private one with a small context would gain most.
 - An automatic answer and the feedback on a practice do not say when the model was cut off.
 
 **Files**

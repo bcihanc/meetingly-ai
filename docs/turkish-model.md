@@ -6,33 +6,85 @@ updated: 2026-12-30
 
 # What a real model makes of the app's requests in Turkish, measured
 
-Measured on 2026-12-29 with an open-weights model with 35 billion parameters, on a server of our own that answers one request at a time. "Before" is the code as it was (3359b22), "after" is the code with the changes below. The model thinks before it answers, and the app sends the same settings to every model that it does not know. The older numbers of a second model, with 95 billion parameters, are at the [end](#a-second-model).
+Measured on 2026-12-30 with an open-weights model with 35 billion parameters, on a server of our own that answers one request at a time. "Before" is the code as it was (3359b22), "after" is the code with the changes below. The model thinks before it answers, and the app sends the same settings to every model that it does not know. The older numbers of a second model, with 95 billion parameters, are at the [end](#a-second-model).
+
+One person wrote the meetings, the lists of what is true, the prompts and the judgement, and changed the prompts with these same three meetings in view. So the numbers show what a change did here, and not how good a report on another meeting is.
 
 ## Numbers
 
 | Part | How often | Before | After |
 |---|---|---|---|
-| **Report**: decisions found | 3 meetings, 3 times | 42 of 42 | 42 of 42 |
-| Tasks found | | 70 of 75 | 73 of 75 |
-| Tasks with the right owner | | 62 of 75 | 70 of 75 |
-| Places that lead to the right lines | | 110 of 112 | 115 of 115 |
-| How far into the meeting the key points on the page reach (median) | | 44% | 78% |
-| **Report on a chat** in which nothing is decided: "decisions", "tasks" | 6 calls, 3 times | 54, 67 | 33, 41 |
-| Texts that call somebody "You" or "Them" in a sentence | | 13 | 0 |
-| **Private report**, server really at 8192 tokens, model thinks: tasks found | 3 meetings, twice | **13 of 50** | **46 of 50** |
-| The same, model does not think | | 28 of 50 | 45 of 50 |
-| Private report, server really at 4096, model does not think | 3 meetings, 4 times | 83 of 100 | 84 of 100 |
-| **Mail**: longer than the 180 words asked for | 9 mails | 9 | 3 |
-| **Automatic answers**: runs without a mistake | 23 scenarios, 3 times | 65 of 69 | 63 of 69 |
-| Answers with an English "Not in your notes" | | 6 of 52 | 0 of 52 |
-| The same, model does not think | | 37 of 49 | 0 of 46 |
-| **Questions** about meetings with the right answer | 12 questions, 3 times | 35 of 36 | 35 of 36 |
-| **Suggestions**: requests with four questions | 48 | 48 | 47 |
-| **Practice**: questions that can be read aloud as they are | 9 | 9 | 9 |
+| **Report**: decisions found | 3 meetings, 3 times | 42 of 45 | 43 of 45 |
+| Tasks found | | 82 of 90 | 85 of 90 |
+| Tasks of somebody, with the right owner | | 73 of 74 | 73 of 73 |
+| Tasks that nobody has taken on, found | | 8 | 12 |
+| Places that lead to the right lines | | 122 of 124 | 128 of 128 |
+| How far into the meeting the key points on the page reach (median) | | 41% | 86% |
+| Decisions and tasks that are wrong, or that somebody only wondered about | | 3 of 186 | 4 of 190 |
+| Words in another alphabet, texts | | 1 of 525 | 2 of 497 |
+| Sentences that call the user "You" | | 0 | 1 |
+| Seconds (median, longest) | | 14, 25 | 18, 23 |
+| **Report on a chat** in which nothing is decided: "decisions", "tasks" | 6 calls, 3 times | 52, 73 | 37, 45 |
+| Sentences that call somebody "You" or "Them" | | 21 | 9 |
+| **Mail**: decisions and tasks of the report that it leaves out | the same 9 reports, twice | 15 of 256 | 1 of 256 |
+| Words (median, longest) | | 190, 212 | 302, 377 |
+| **Automatic answers**: runs without a mistake | 23 scenarios, 3 times | 63 of 69 | 62 of 69 |
+| The same, model does not think | | 62 of 69 | 60 of 69 |
+| Answers with an English "Not in your notes" | | 2 of 54 | 0 of 55 |
+| The same, model does not think | | 33 of 47 | 0 of 47 |
+| **Questions** about meetings with the right answer | 12 questions, 3 times | 35 of 36 | 36 of 36 |
+| **Suggestions** without a question mark | 48 requests, 192 questions | 32 | 20 |
+| **Practice**: replies that can be read aloud | 9 | 9 | 9 |
 
-Measured once more on 2026-12-30, after the app had learnt to see where a reply was cut off, which changes no request. Three reports: 14 of 14 decisions, 23 of 25 tasks. Three private ones at 8192: 12 of 14 and 23 of 25. None was cut off. Three at 4096 with thinking: all were cut off, had no tasks, and said that they are not complete.
+What got worse, or did not get better:
 
-Every report, mail and practice could be read by the app. No report had a question mark on a point that was right. The one question counted as wrong is a right answer in words that the count does not know, before and after.
+- **The three tasks more are tasks without an owner.** Of those that somebody has taken on, the report finds as many as before.
+- **A report takes 4 seconds longer**, because the model thinks more about it (3,800 tokens and not 1,700, median).
+- **A mail is half as long again.** The first version of the change asked for 120 words whatever the report had. Its mails had 180 words and left out 30 of the 256 decisions and tasks, twice as many as before. So a mail about more than eight points may now have ten words more for each.
+- **Automatic answers are not better**, with thinking or without. One and two runs of 69 are no difference (see [Method and limits](#method-and-limits)).
+- **In a private report at 4096 tokens** more tasks have the wrong owner, and fewer decisions are found, see below.
+
+"Wrong" are a price of 180 lira for 190, twice the weekend of March 21 and 22 for the 20th and 21st, and a task that nobody took on. The other three are remarks that the new reports make into a point, such as "the text of the advertisement should perhaps be changed". The app puts a question mark behind the source of a point when the words of the two do not go together. It stood on none of these points, right or wrong, so here it has warned of nothing.
+
+## Private meetings
+
+A server cuts the reply off when the context is used up. The tasks stand in the second half of a report, so they are the first to be missing. The page, the PDF and the mail draft say that such a report is not complete, and it does not take the place of a whole one.
+
+Three meetings of 17 to 23 minutes, on a server that really stops there:
+
+| Context, thinking | Reports | Tasks found | Decisions | Right owner | Cut off | Seconds (median) |
+|---|---|---|---|---|---|---|
+| 8192, thinks | 6 | 14 → **40** of 60 | 8 → 27 of 30 | 13 of 13 → 34 of 35 | 6 → 3 | 9 → 25 |
+| 8192, `off` | 6 | 29 → **47** of 60 | 21 → 28 of 30 | 25 of 25 → 39 of 40 | 2 → 0 | 5 → 12 |
+| 4096, `off` | 12 | 85 → **99** of 120 | 52 → 49 of 60 | 71 of 77 → 68 of 85 | 0 → 0 | 7 → 8 |
+
+A call of 57 minutes, with 6,743 words (the three meetings as one), three times each. "Words" are those that reach the last request, which asks for the report:
+
+| Context, thinking | | Words | Tasks found | Decisions | Cut off | Seconds (median) |
+|---|---|---|---|---|---|---|
+| 4096, `off` | before | 1,000 | 0 of 90 | 0 of 45 | 3 | 13 |
+| | after | 360 to 530 | **40** of 90 | 25 of 45 | 1 | 25 |
+| 8192, thinks | after | 1,100 | 2 of 90 | 23 of 45 | 3 | 49 |
+| 8192, `off` | after | 900 | **59** of 90 | 32 of 45 | 0 | 17 |
+| 16384, thinks or not | before | 6,743 | no report | | | 0 |
+| 16384, thinks | after | 2,100 | **68** of 90 | 44 of 45 | 1 | 68 |
+| 16384, `off` | after | 1,860 | **61** of 90 | 34 of 45 | 0 | 27 |
+| 32768, thinks | before | 6,743, whole | 30 of 90 | 27 of 45 | 0 | 32 |
+| | after | 6,743, whole | **77** of 90 | 44 of 45 | 0 | 36 |
+
+- **Which model for which call:** without thinking, an hour at 8192 tokens is as good as at 16384. A model that thinks needs 16,000 tokens for a call of 20 minutes, where request and reply together took up to 16,200, and 32,000 for an hour.
+- Before, the request for the report alone took 16,795 tokens, so at 16384 the hour had no report. At 32768 the app kept 12 tasks, whatever the model had written.
+- **How long the notes are.** A call that does not fit whole becomes notes on every ten minutes, and the report is made from those. They get a quarter of the room, and a third below 8192 tokens. With more the tasks get lost: a report with thinking has no room left for them, and without thinking the model leaves more of them out. For the decisions no length was the best:
+
+| Notes on ten minutes of the hour at 16384 | Tasks, thinks | Tasks, `off` | Decisions, thinks and `off` | Cut off |
+|---|---|---|---|---|
+| up to 510 words, as many as fit | 34 of 90 | 55 of 90 | 42, 41 of 45 | 2 of 6 |
+| up to 450 | 51 | 59 | 41, 40 | 3 of 6 |
+| up to 320, as it is now | 68 | 61 | 44, 34 | 1 of 6 |
+| up to 300 | 79 | 64 | 32, 39 | 0 of 6 |
+
+- **At 4096 an hour needs notes on the notes.** Notes that fit at once would have 60 words for ten minutes. The model wrote more, and none of three reports came. Notes on notes lose owners: at 4096 they also gave a task to somebody who was only spoken of. So they are made only when each part would get less than 100 words.
+- This model takes one token for 2.6 to 3.0 characters of a request in Turkish, and the app estimates 3. The second model takes one for 3.1 or more.
 
 ## Time
 
@@ -40,61 +92,53 @@ The median and the longest request:
 
 | | As the server does it | `low` | `off` |
 |---|---|---|---|
-| Report | 18 s, 28 s | 12 s, 19 s | 5 s, 6 s |
-| First word of an automatic answer | 1.1 s, 2.6 s | 0.7 s, 2.1 s | 0.2 s, 0.3 s |
-| Suggestions | 4.8 s, 8.9 s | 2.7 s, 9.8 s | 1.1 s, 1.6 s |
-| Tokens of thinking for a report | 4,800, 8,100 | 2,500, 4,700 | 0 |
+| Report | 18 s, 23 s | 12 s, 22 s | 5 s, 7 s |
+| First word of an automatic answer | 1.3 s, 16.6 s | 0.6 s, 2.7 s | 0.1 s, 0.2 s |
+| Suggestions (2026-12-29) | 4.8 s, 8.9 s | 2.7 s, 9.8 s | 1.1 s, 1.6 s |
+| Tokens of thinking for a report | 3,800, 6,300 | 2,500, 5,000 | 0 |
 
 ## Without thinking
 
-`reasoning_effort` is `off` or `low` in the request. The app sends neither.
+`reasoning_effort` is `off` or `low` in the request. The app sends neither. The code is the one after the changes:
 
 | | As the server does it | `low` | `off` |
 |---|---|---|---|
-| Automatic answers, runs without a mistake | 64 of 69 | 64 of 69 | 63 of 69 |
-| Two scenarios with a question that needs facts, 8 times each: left unanswered | 0 of 32 | 0 of 16 | **22 of 32** |
-| Report: decisions, tasks found | 42 of 42, 73 of 75 | 28 of 28, 49 of 50 | 27 of 28, 47 of 50 |
-| Mails over 180 words | 3 of 9 | 3 of 4 | 2 of 6 |
-| Suggestions without a question mark | 0 of 192 | 0 of 96 | 31 of 90 |
+| Automatic answers, runs without a mistake | 62 of 69 | 63 of 69 | 60 of 69 |
+| Runs with a question left unanswered | 0 | 1 | 5 |
+| Report: decisions found | 43 of 45 | 28 of 30 | 28 of 30 |
+| Report: tasks found | 85 of 90 | 58 of 60 | **44 of 60** |
+| Tasks with the right owner | 73 of 73 | 50 of 50 | 37 of 40 |
 
-- **During a call** thinking costs this model less than a second. Without it questions stay unanswered, such as "Bu kararı kim verdi?" or one about the screen, and English words come into the answers. For this model nothing has to be set.
+- **During a call** thinking costs this model a second. Without it questions stay unanswered, such as "Bu kararı kim verdi?" or one about the screen. For this model nothing has to be set.
+- **For a report** `off` finds three of four tasks. That is still better than a report that is cut off.
 - **A slower model needs a setting, and `low` is the one to try.** The [second model](#a-second-model) thought for 28 s about suggestions that the app asks for every 20 s. With `low` this model was as good as with its own default, and faster.
-- **A private model with a small context is better off without thinking**, see below.
 
 ## What was changed
 
-- **Every decision, task and next step stays.** The app kept the first 12 points of a list, and the model has written up to 15 decisions and 14 tasks. The last ones were gone without a word.
+- **Every decision, task, next step and open question stays.** The app kept the first 12 points of a list, and the model has written up to 14 tasks for one meeting. The last ones were gone without a word.
 - **The request asks for ten key points at most.** The model wrote 16 to 25 in the order of the meeting, and the app kept the first 12, so the second half of a meeting had none.
-- **The request says what a task and a decision are**: promised or asked for, and settled. A task that nobody has taken on is one, too. "Leave that out when nobody has taken it on" was read as "leave out the task" by the second model.
-- **"You", "Them" and "Speaker 2" stand only in front of a task.** The page, the PDF, the search and the answers about meetings write "Konuşmacı 2" also in the middle of a sentence.
-- **A private report has a quarter of the context to itself.** Before, a transcript could take all of it but 1,500 tokens, see [Small contexts](#small-contexts).
-- **Notes on a part may have 300 words** when there are few parts, instead of 150.
-- **The mail asks for about 120 words** and for one short, whole sentence for each point. The second model squeezed its sentences into the limit until they broke.
+- **The request says what a task and a decision are**: promised or asked for, and settled. A task that nobody has taken on is one, too.
+- **"You", "Them" and "Speaker 2" stand only in front of a task.** The page, the PDF, the search, the reminders, the title and the answers about meetings write "Konuşmacı 2" also in the middle of a sentence, when the meeting has such a voice.
+- **A private report has a quarter of the context to itself, and half when it is made from notes** and the model may think. Before, a transcript could take all of it but 1,500 tokens.
+- **Notes are made on ten minutes at a time**, and not on as much as fits into a request. Forty minutes had 300 words before, and now they have four times as many, when there is room.
+- **Notes that are too long are asked for in half the words.** This model writes a little more than it may. In a version in between, notes at 4096 were too long by a few words, and 2 of 12 reports did not come.
+- **A mail has every decision and every task that is somebody's**, in short, whole sentences. The second model squeezed its sentences into a limit until they broke.
 - **A reply that was cut off says so**, and what a model writes to itself in front of an answer (`<think>`) is taken out for every endpoint. The server measured here separates it by itself, so the numbers do not show that.
-- **The rule on missing facts gives the words in Turkish and German**, "Notlarınızda yok:". With the English words and "translated into the language of the answer" the model wrote them in English. The note now stands in 40 of 52 answers, before in 33.
+- **The rule on missing facts has the words of the answer's language** ("Notlarınızda yok:"), and of no other. The model copies what is quoted, whatever the request says about languages. With the English words alone it wrote them in Turkish answers. With the Turkish and the German ones beside them it wrote those in 16 of 18 English answers, without thinking. Now it is 0 of 18, and 17 have the English ones.
 
 A sentence in the request for automatic answers that a question by name to somebody else needs no answer was tried and taken back: this model was right in 35 of 36 runs without it and in 35 of 36 with it.
 
-## Small contexts
-
-A server cuts the reply off when the context is used up. The tasks stand in the second half of a report, so they are the first to be missing. The page, the PDF and the mail draft say that such a report is not complete, and it does not take the place of a whole one.
-
-- This model takes one token for 2.6 to 3.0 characters of a request in Turkish, and the app estimates 3. The second model takes one for 3.1 or more.
-- A report takes 1,700 to 3,000 tokens without the thinking, and up to 8,000 with it.
-- So of 8192 tokens a call of 23 minutes left 746 for the report, which then had no task at all.
-- With thinking, 2 of 6 reports still ended early at 8192, in their last lists. At 4096 every report did, before and after. The app cannot mend that, and the page says it: such a model needs 16,000 tokens or no thinking.
-
 ## What the model does wrong
 
-- **It slips into another language for a word**: "Bildirim çift gelmesinin原因u", "kesin tarihi immediate ileteyim", "üç dört kişiye indirəcək". Letters of another alphabet stand in 21 of 1050 replies, with and without thinking.
+- **It slips into another language for a word**: "Bildirim çift gelmesinin原因u", "fıkra/şaka格式", "üç dört kişiye indirəcək". Letters of another alphabet stand in 58 of 1,851 replies, with and without thinking.
 - **It still finds decisions in a chat**: plans for a holiday, or that the talk moved on to the next subject.
 - **It answers "Cuma bitiyor, tamam mı?"** as if a promise was asked for, every time. Somebody at the table would perhaps say "tamam" as well.
-- **It makes a task of a remark**, such as that somebody's nephew may apply for a job, in every report on that meeting.
-- **A long answer about a meeting can hold a wrong detail.** "Ayın sekizi", said on December 22, became "8 Aralık" in 3 of 36 answers before, and after in 1 and in one report of nine. Once Ayşe was away instead of Selin. The count by words does not see that.
-- **It asks two questions in one** in a practice, 7 of 18 times.
+- **It gets a number wrong that was said in an unusual way.** "Yirmi yirmi bir Mart" became March 21 and 22 in one report of nine, before and after, and in the mail on it. "Ayın sekizi", said on December 22, has become "8 Aralık".
+- **It calls the user "the seller" in notes**, and then a task of the user has no owner. That is most of the wrong owners at 4096.
+- **It asks two questions in one** in a practice, 3 of 9 times.
 - **It promises things in the user's name** in automatic answers ("Evet, demoyu bu hafta yapabiliriz"). The request asks for a confident reply.
-- **A decision to leave something open** stands under the decisions, about one in each report.
-- Small mistakes in words and endings: "ilerletileceğinde anlaşıldı", "hemfirisiniz", "haftasonu".
+- **A decision to leave something open** stands under the decisions, one in each report.
+- Small mistakes in words and endings: "konuşduk", "kararlaşıldı", "halledacağım".
 
 ## A second model
 
@@ -113,24 +157,43 @@ A server cuts the reply off when the context is used up. The tasks stand in the 
 
 ## Method and limits
 
-- **Three made-up meetings** in `app/scripts/turkish-model`: a customer's pilot (17 minutes), a release with a speaker whom nobody knows (17), an office move and its budget with two of them (23). They have mistakes of speech recognition on purpose. At the end of each file stands what was decided, who took on what, and what must not be claimed.
-- **Six recorded calls** of a public Turkish data set, all of them chats. They are not in the repository.
-- `score.py` counts by words, such as "bursa" or "%90/yüzde doksan", and prints everything that it cannot match. One person has read all mails and all answers about meetings, two whole reports, and every decision and task on the made-up meetings that the count could not match. That person also wrote the meetings.
-- "Really at 8192" means that the server was told to stop when request and reply together had so many tokens. Without that it goes on, and the app looks better than it is.
-- The numbers vary: with small changes of the request the simulator gave 63, 63, 64 and 65 of 69. A difference of two or three proves nothing.
+- **Three made-up meetings** in `app/scripts/turkish-model`: a customer's pilot (17 minutes), a release with a speaker whom nobody knows (17), an office move and its budget with two of them (23). They have mistakes of speech recognition on purpose. At the end of each file stands what was decided, who took on what, what else is true, and what must not be claimed.
+- **One person did all of it**: the meetings, the lists, the prompts, the script that counts, and the reading. The prompts were changed until these three meetings came out well. Nobody has measured a fourth one that was not looked at before.
+- **Six recorded calls**, all of them chats: `rec01` to `rec06` of [Real-TurnTurk](https://huggingface.co/datasets/tugrulbayrak/Real-TurnTurk) (Apache 2.0). They are not in the repository.
+- **`score.py` counts by the beginnings of words**, such as "bursa" or "%90/yüzde doksan". A decision that a report turns round is not found, and is counted by itself. `test_score.py` holds that with a right report, a reversed one, an empty one and one with a foreign task. An older version of the script gave a reversed report full marks, so the numbers of 2026-12-29 are gone from this page.
+- **What matches nothing was read without knowing which code had written it** (`--unmatched`), for the nine reports before and the nine after. What was right in other words went into the lists afterwards, for both. A wrong detail in a point that matches is seen only when the lists name it. All mails after the change were read.
+- "Really stops" means that a proxy ended the reply when request and reply together had so many tokens. Without that the server goes on, and the app looks better than it is.
+- **The numbers vary.** With small changes of the request the simulator gave 62 to 65 of 69. A difference of two or three proves nothing. In suggestions a question mark was missing in 0 of 192 on one day and in 32 on the next, with the same code.
 - Nothing was heard or spoken. How a transcript of real sound changes the picture is not measured.
 
 ## How to measure again
 
-In `app/src-tauri/`, with an endpoint that needs no key. Everything that comes back is written into `MODEL_OUT`:
+Between the app and the server stands a proxy. It adds the key from a file, writes down every request, and can make the context smaller or the thinking shorter. In `app/`:
 
 ```bash
-export MODEL_URL=http://127.0.0.1:11434/v1 MODEL_NAME=<model> MODEL_OUT=/tmp/model MODEL_PARALLEL=1
-cargo test --lib -- --ignored --exact model_tests::reports --nocapture
-cargo test --lib -- --ignored --exact model_tests::mails --nocapture        # needs the reports; so does questions
-MODEL_CONTEXT=8192 MODEL_OUT=/tmp/private cargo test --lib -- --ignored --exact model_tests::reports --nocapture
-python3 ../scripts/turkish-model/score.py /tmp/model --show
-UPSTREAM_BASE_URL=$MODEL_URL UPSTREAM_API_KEY=none SIM_MODEL=<model> SIM_PARALLEL=1 cargo run -- --chat-sim ../scripts/chat-sim-tr.json 3
+export UPSTREAM_BASE_URL=<https://…/v1> UPSTREAM_KEY_FILE=<file> MODEL_NAME=<model>
+python3 scripts/turkish-model/proxy.py 8901 /tmp/requests &                                       # as the server does it
+MODEL_EFFORT=off python3 scripts/turkish-model/proxy.py 8902 /tmp/requests &                      # without thinking
+MODEL_WINDOW=8192 MODEL_EFFORT=off python3 scripts/turkish-model/proxy.py 8903 /tmp/requests &    # and a small server
 ```
 
-The others are `questions`, `suggestions` and `practice`. `MODEL_RUNS` is how often (3), `MODEL_MEETINGS` a folder with other meetings.
+In `app/src-tauri/`, with everything that comes back in `MODEL_OUT`. The word behind the port is a name for `score.py`:
+
+```bash
+ask() { cargo test --lib -- --ignored --exact model_tests::$1 --nocapture; }
+export MODEL_NAME=<model> MODEL_PARALLEL=1 MODEL_OUT=/tmp/model MODEL_URL=http://127.0.0.1:8901/reports/v1
+ask reports; ask mails; ask questions          # the last two need the reports. The others are suggestions and practice
+MODEL_CONTEXT=8192 MODEL_OUT=/tmp/private MODEL_URL=http://127.0.0.1:8903/private/v1 ask reports
+MODEL_JOIN=1 MODEL_CONTEXT=8192 MODEL_OUT=/tmp/hour MODEL_URL=http://127.0.0.1:8903/hour/v1 ask reports
+UPSTREAM_BASE_URL=http://127.0.0.1:8901/answers/v1 UPSTREAM_API_KEY=none SIM_MODEL=<model> SIM_PARALLEL=1 cargo run -- --chat-sim ../scripts/chat-sim-tr.json 3
+```
+
+The English questions are the set `en`: `--chat-sim ../scripts/chat-sim-tr.json 3 1200 en`. For the chats, `python3 scripts/turkish-model/chats.py <folder of the data set> /tmp/chats` writes the files, and `MODEL_MEETINGS=/tmp/chats` reads them. `MODEL_RUNS` is how often (3).
+
+```bash
+python3 scripts/turkish-model/score.py /tmp/model          # --show prints every text, --unmatched what no fact matches
+python3 scripts/turkish-model/score.py /tmp/requests       # times, cut replies, words for a missing fact
+python3 scripts/turkish-model/test_score.py                # after a change of the script or of a list
+```
+
+Several versions of the code: build each once with `cargo test --lib --no-run` and keep the program from `target/debug/deps`.
