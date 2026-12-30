@@ -15,8 +15,8 @@ It goes by words. What is true of a made-up meeting stands at the end of its fil
 
 A word is looked for at the beginning of words, because Turkish adds its endings: "liste" also finds "listesini". With a
 dot behind it is the whole word ("ik."), and a number always is. "/" is or, "&" is and. "a .. b" is a and later b, with no
-comma or full stop between them, and {not} any verb that says no. Whatever matches nothing is printed, because only a reader
-can tell whether that is invented or said in other words.
+comma, full stop or "ve" between them, and {not} any verb that says no. Whatever matches nothing is printed, because only
+a reader can tell whether that is invented or said in other words.
 """
 import json
 import random
@@ -35,14 +35,15 @@ NEAR = 3
 ENGLISH = re.compile(r"\b(the|and|with|will|for|meeting|decision|action|items?|overview|summary|next steps?|needs?|should|about|report|key points?|follow-up|deadline|their|immediate(ly)?|already|available|however|currently)\b", re.I)
 # Letters that no Turkish or English word has: some models slip into another language for a word.
 FOREIGN = re.compile(r"[\u0370-\u1eff\u3000-\ud7ff\uf900-\uffefəƏ]")
-DATA_WORDS = re.compile(r"\b(You|Them|Unknown|Speaker \d+)\b")
+# The page translates "Speaker 2" in a sentence, and leaves the others as they are.
+DATA_WORDS = re.compile(r"\b(You|Them|Unknown)\b")
 THINKING = re.compile(r"</?think|^(okay|let me|we need|the user|kullanıcı .{0,40}istiyor)", re.I)
 OPEN = re.compile(r"(karar(a|laştır)?\w* (bağlanma|verilme|alınma)|kararlaştırılma|açık (kal|bırak)|belirlenme(di|miş)|kesinleşme(di|yecek|miş)|netleşme(di|den)|netleşene|rakam yazılma|haftaya bırak|henüz|(ayrı|haftaya|sonra) (görüşül|değerlendir|konuşul|ele alın))", re.I)
 LEFT_MARK = re.compile(r"[\[【]\s*\d|\bsatır \d", re.I)
 
 
 def fold(text):
-    return text.replace("İ", "i").replace("I", "i").lower().replace("ı", "i").replace("’", "'").replace("\u0307", "")
+    return text.replace("İ", "i").replace("I", "i").lower().replace("ı", "i").replace("’", "'").replace("–", "-").replace("\u0307", "")
 
 
 # "ertelenmedi", "alınmayacak", "olmaz", "başlamıyor", and what else takes a decision back. In folded text.
@@ -56,7 +57,7 @@ def pattern(word):
         whole = part.endswith(".") or part[-1:].isdigit()
         part = NOT if part == "{not}" else re.escape(part.rstrip("."))
         parts.append(r"(?<!\w)" + part + (r"(?!\w)" if whole else ""))
-    return re.compile(r"[^,;.:()]*?".join(parts))
+    return re.compile(r"(?:(?! ve )[^,;.:()])*?".join(parts))
 
 
 def says(text, words):
@@ -190,7 +191,7 @@ def reports(folder, show):
                         notes.append(f"? {section}: {text}")
         for text in [report["title"], report["overview"]] + [t for s in LISTS for t, _ in points(report, s)]:
             said = re.sub(r"^[^:]{0,40}:", "", text)
-            for what, rule in (("English words", ENGLISH), ("texts with letters of another language", FOREIGN), ("texts with You, Them or Speaker 2", DATA_WORDS), ("thinking", THINKING), ("marks left in a text", LEFT_MARK)):
+            for what, rule in (("English words", ENGLISH), ("texts with letters of another language", FOREIGN), ("sentences with You, Them or Unknown", DATA_WORDS), ("thinking", THINKING), ("marks left in a text", LEFT_MARK)):
                 if rule.search(said):
                     n[what] += 1
                     notes.append(f"{what}: {text}")
@@ -287,9 +288,11 @@ def mails(folder, show):
 
 def questions(folder, show):
     n, seconds = Counter(), []
+    # The words as they are now, and not as they were when somebody asked.
+    now = {q["ask"]: q for q in json.loads((HERE / "questions.json").read_text())}
     for path in sorted(folder.glob("question-*.json")):
         got = json.loads(path.read_text())
-        q = got["question"]
+        q = now.get(got["question"]["ask"], got["question"])
         for i, answer in enumerate(got["answers"]):
             n["questions"] += 1
             seconds.append(answer["seconds"])

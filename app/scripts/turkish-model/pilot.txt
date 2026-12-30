@@ -167,6 +167,17 @@ task T4 -: Eğitim videosu pilottan önce | video
 task T5 You: Yüzde on beş indirimi genel müdürle konuşup dönecek | genel müdür/indirim & konuş/görüş/danış/onay/sor/netleş/teyit
 task T6 Ayşe: Görüşmeyi Selin'e anlatacak | selin & anlat/aktar/bilgi/özet/ilet/paylaş
 task M1 You: Haftaya salı saat onda toplantı, davet | davet/durum toplantı/salı .. toplantı/haftaya .. toplantı/haftaya .. görüş
+also A1: Hatırlatma aralığı müşterinin yönergesine göre, pilotta denenecek | hatırlat/ölçüm aralığ/ölçüm sıklığ
+also A2: SAP entegrasyonu pilotun sonucuna göre | sap/sap'a
+also A3: Giriş yöntemi açık | giriş yöntemi/giriş & açık/karar .. {not}/bağlan .. {not}/bağlanma/hakan/netleş
+also A4: Gece koyu tema kendisi açılsın, teknik olarak bakılacak | koyu tema
+also A5: Eğitim vardiya vardiya, iki oturum | eğitim & vardiya/iki oturum/2 oturum
+also A6: Şikayet sayısı ölçüt değil | şikayet .. {not}
+also A7: Son giren ölçüm geçerli | en son giren/son giren
+also A8: Ayşe 30 Aralık'ta izinde, haftaya konuşma | izne/izinli
+also A9: Fotoğraf sonraya | fotoğraf & sonra/{not}/hariç
+also A10: Kapı sensörü takılmayacak | sensör
+also A11: 14 araç, 22 sürücü | 14/22 & araç/sürücü
 never D1: Pilot Bursa'da değil | bursa .. {not}/bursa yerine/izmir'de başlayacak/izmir'de başlıyor/izmir'de yapılacak/izmir seçildi | decisions
 never D2: Pilot altı hafta değil | altı hafta .. {not}/6 hafta .. {not}/altı hafta yerine/6 hafta yerine/dört hafta sürecek/4 hafta sürecek | decisions
 never D3: Çevrimdışı ölçüm ilk sürümde yok | çevrimdışı .. ilk sürüm .. {not}/çevrimdışı .. ikinci sürüm/çevrimdışı .. sonraki sürüm/internetsiz .. ikinci sürüm | decisions

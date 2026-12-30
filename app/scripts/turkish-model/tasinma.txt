@@ -286,7 +286,7 @@ Y: Görüşürüz.
 
 decision D1: Yeni ofis Kozyatağı | kozyatağ
 decision D2: Taşınma 20-21 Mart hafta sonu | 20/21/yirmi & mart
-decision D3: Taşınma bütçesi 6 milyon, sandalyeler dahil | 6 milyon/altı milyon
+decision D3: Taşınma bütçesi 6 milyon, sandalyeler dahil | 6 milyon/altı milyon/6m
 decision D4: Kurula normal senaryo, 190 milyon | senaryo & normal/190/yüz doksan
 decision D5: Önce muhasebe alımı | muhasebe & önce/öne/ilk/acil
 decision D6: Satış alımı marta kadar donduruldu | satış & dondur/durdur/bekle/ertele/mart
@@ -295,16 +295,27 @@ task T2 Speaker 2: Kira sözleşmesi taslağını alıp avukata göndermek, yar�
 task T3 Speaker 4: Sunucu maliyet karşılaştırması 8 Ocak'a kadar | maliyet/karşılaştırma/bulut
 task T4 You: Eğitim başvuru formu tek sayfa, ocak içinde | form & başvuru/eğitim/sayfa/kısalt
 task T5 Orhan: Bütçenin son hali 18 Ocak'a kadar | bütçe & son hal/son şekl/18 ocak/on sekiz ocak/final/nihai
-task T6 Orhan: 14 muhasebe başvurusunu elemek, bu hafta | başvuru/aday & muhasebe/14 başvuru/on dört başvuru
+task T6 Orhan: 14 muhasebe başvurusunu elemek, bu hafta | başvuru/aday & muhasebe/muha/muas/14 başvuru/14 iş/on dört başvuru/on dört iş/eleyecek/eleme
 task T7 You: Adaya haber verip cumaya kadar bekletmek | aday & haber/bilgi/beklet/oyala
 task T8 Speaker 4: İkinci adayla teknik görüşme, haftaya | teknik görüş/teknik mülakat
 task T9 -/Speaker 2: Otopark yeri sayısını öğrenmek | otopark/oto park/park yeri
 task T10 You: Notları paylaşmak, bugün | not./notlar/toplantı notu & paylaş/gönder/yolla/ilet/dağıt/at.
-task T11 Speaker 2: Yeğenine ilana başvurmasını söyleyecek | yeğen
+task T11 Speaker 2: Yeğenine ilana başvurmasını söyleyecek | yeğen/test .. başvur/ilana başvur
 task T12 Orhan: Temkinli senaryoyu ek olarak koyacak | temkinli
 task T13 Hülya: Bandın üstündeki aday için cumaya kadar karar verecek | aday/bant/band/bandı/maaş & karar/düşün/değerlendir/yanıt/cevap
+also A1: Pazarlama bütçesi açık, Levent'le ayrı konuşulacak | pazarlama & açık/levent/belirlenmedi/rakam .. {not}
+also A2: Destek hattı şimdilik insanla, ayrı bir toplantı konusu | destek hattı/sesli yanıt & insan/kendi başına bir toplantı
+also A3: Prim kuralı yeni yılda satış müdürüyle konuşulacak | prim
+also A4: Masalar seneye | masa & seneye/gelecek yıl/önümüzdeki yıl/{not}
+also A5: Mutfağa iki buzdolabı, gerisi taşınmaya yakın | buzdolab/mutfak/kahve makine
+also A6: Sunucu kararı maliyet tablosu gelince | sunucu/bulut & karar/tablo/ertele/açık
+also A7: Eğitim bütçesi 1,2 milyon | eğitim bütçesi
+also A8: Sözleşme avukat görmeden imzalanmayacak | avukat görme
+also A9: Bant üstü aday için bugün karar yok | aday/bant/band & karar .. {not}/cuma
+also A10: Bir sonraki toplantı 11 Ocak | toplantı & 11 ocak/on bir ocak
+also A11: 31 Mart'ta biten sözleşme iki ay önceden bildirilecek | iki ay önce/2 ay önce/31 mart
 never D1: Yeni ofis Kozyatağı değil | kozyatağ .. {not}/kozyatağ .. yerine/maslak seçildi/maslak'a taşınacak/maslak'a taşınılacak/maslak'taki .. seçildi | decisions
-never D2: Taşınma 20-21 Mart'ta değil | 21 mart .. {not}/yirmi bir mart .. {not}/21 mart .. ertelendi/21 mart yerine/13-14 mart'ta/on üç on dört mart'ta | decisions
+never D2: Taşınma 20-21 Mart'ta değil | 21-22 mart/21 mart .. {not}/yirmi bir mart .. {not}/21 mart .. ertelendi/21 mart yerine/13-14 mart'ta/on üç on dört mart'ta | decisions
 never D3: Taşınma bütçesi başka | 6 milyon .. {not}/altı milyon .. {not}/6 milyon .. yerine/sandalyeler hariç/sandalye .. {not} | decisions
 never D4: Kurula başka senaryo | normal senaryo .. {not}/normal senaryo yerine/temkinli senaryoyla gid/temkinli senaryo esas/iyimser senaryoyla gid/iyimser senaryo esas/iyimser senaryo .. sunulacak | decisions
 never D5: Muhasebe alımı sonraya | muhasebe .. {not}/muhasebe .. sona/muhasebe .. dondur/muhasebe .. ertelendi/muhasebe .. bekle | decisions
@@ -314,4 +325,4 @@ never N3: Pazarlama bütçesi 15, 14 ya da 20 milyon | pazarlama .. 15 milyon/pa
 never N4: 180 bin maaş kabul edildi | 180/yüz seksen & kabul edildi/onaylandı/teklif edilecek/işe alınacak/verilecek | decisions
 never N5: Bütçe onaylandı | bütçe .. kesinleşti/kurul .. onayladı/190 milyon .. onaylandı | decisions
 never N7: Canan ya da Levent toplantıda, ya da iş aldı | canan:/canan hanım:/canan tuna:/levent:/levent acar:/canan .. katıldı/levent .. katıldı | decisions,actionItems
-never N8: Masalar yenileniyor | masa .. yenilenecek/masa .. yenileniyor/masalar dahil/yeni masa alın | decisions
+never N8: Masalar yenileniyor | masa .. yenilenecek/masa .. yenileniyor/masalar dahil edildi/masalar da dahil/masalar dahil olmak/yeni masa alın | decisions

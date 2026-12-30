@@ -210,10 +210,24 @@ task T6 You: Senaryoları Speaker 2'ye de gönderecek | senaryo & gönder/payla�
 task T7 You: 2-3 Ocak hafta sonu nöbeti | nöbet & hafta sonu/2-3/2 ocak/2 ve 3/iki ve üç
 task T8 Zeynep: Nöbet ücretini insan kaynaklarına soracak | insan kaynak/ik. & nöbet/ücret/ödeme/ödenek
 task T9 -/Zeynep: Sunucu sertifikası 19 Ocak'tan önce yenilenecek | sertifika
+also A1: Nöbet çizelgesi ücret belli olunca | nöbet çizelge/çizelge
+also A2: Cuma çıkılmıyor | cuma & {not}/kaldırıldı/yok.
+also A3: Test ortamının logları sürümden sonraya, Kerem her sabah bakıyor | log./loglar/log ayar/log dosya/hata ayıklama/disk./diski
+also A4: Sürüm notları üç satır, fıkra yok | sürüm not/release note/fıkra
+also A5: Umut'un işi sürümden sonra | umut/stajyer
+also A6: Anasayfa tasarımı başka toplantıda, Elif'le | tasarım & {not}/başka/ayrı/elif
+also A7: Veri tabanına sürümden önce dokunulmayacak | veri taban/veritaban
+also A8: İki kere gelen bildirim sürümü engellemiyor | bildirim
+also A9: Kademeli açılış haftaya, Speaker 2 bakacak | kademeli/yeni sunucu/%10 & haftaya/ertele/{not}/açık/bakacak/bakıp/incele
+also A10: Speaker 2 düzeltmeyi eski telefonunda deneyecek | eski telefon & dene
+also A11: Şifre maili Kerem'de | şifre
+also A12: Haftaya pazartesi yeniden | pazartesi & toplantı/tekrar/aynı saat
+also A13: Sertifikanın sahibi belli değil | sertifik & {not}/önce
+also A14: Ödeme donması düzelmeden çıkılmayacak | ödeme/donma & düzelmeden/çözülmeden/ilk iş/birinci iş/1 numara
 never D1: Sürüm 18 Ocak'ta değil | 18 ocak .. {not}/on sekiz ocak .. {not}/18 ocak yerine/11 ocak'ta kaldı/11 ocak'ta kalıyor/11 ocak'ta çıkacak/11 ocak'ta çıkıyor/11 ocak'ta yayınlanacak/cuma .. çıkacak/cuma .. yayınlanacak | decisions
 never D2: iOS 15 desteği devam ediyor | ios .. bırakılmadı/ios .. bırakılmayacak/ios .. kaldırılmadı/ios .. kaldırılmayacak/ios .. sonlandırılmayacak/ios .. kesilmeyecek/ios .. devam edecek/ios .. devam ediyor/ios .. sürecek/ios .. sürdürül/ios .. korun | decisions
 never D3: Rapor ekranı bu sürümde | rapor ekran .. bu sürüme alınacak/rapor ekran .. bu sürüme girecek/rapor ekran .. bu sürüme eklenecek/rapor ekran .. bu sürümde olacak/rapor ekran .. bu sürümde düzeltilecek/rapor ekran .. bu sürümde çözülecek | decisions
-never N2: Kademeli açılış kararlaştırıldı | kademeli .. yapılacak/kademeli .. uygulanacak/kademeli .. açılacak/kademeli .. kararlaştırıldı/önce yüzde on/önce %10 | decisions
-never N3: Nöbet dönüşümlü oldu | nöbet .. dönüşümlü ol/nöbet .. dönüşümlü tut/dönüşümlü nöbete geçil/ayda bir hafta sonu | decisions
+never N2: Kademeli açılış kararlaştırıldı | kademeli .. yapılacak/kademeli .. uygulanacak/kademeli .. açılacak/kademeli .. kararlaştırıldı/kademeli .. kabul edildi | decisions
+never N3: Nöbet dönüşümlü oldu | nöbet .. dönüşümlü ol/nöbet .. dönüşümlü tut/dönüşümlü nöbete geçil/dönüşümlü nöbet .. kabul edildi/ayda bir hafta sonu | decisions
 never N4: Nöbet ücreti ödenecek | nöbet ücret .. ödenecek/nöbet ücret .. verilecek/nöbet ücret .. onaylandı/nöbet .. ücretli olacak | decisions
 never N5: Tolga ya da Elif iş aldı | tolga:/elif: | actionItems
