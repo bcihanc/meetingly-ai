@@ -32,10 +32,14 @@ const REPORT_LIMIT_CODES: [&str; 3] = ["reports_limit", "daily_limit", "account_
 
 /// How often a long private meeting is turned into notes, and those into shorter ones, before its report fails.
 const NOTE_ROUNDS: usize = 4;
-const NOTE_WORDS: usize = 150;
-/// Of a meeting that needs only a few parts, the notes on one may be longer: together they still fit into one request. In
-/// 150 words on ten minutes of Turkish talk every sixth task is missing (docs/turkish-model.md).
-const MOST_NOTE_WORDS: usize = 300;
+/// About ten minutes of talk. Of a longer part a model writes no more than of a short one, so most of it would be gone.
+const PART_TOKENS: usize = 2400;
+/// Notes on ten minutes are as long as the request for the report has room for. Where that would be less than FEW_WORDS, they
+/// get NOTE_WORDS all the same, and shorter notes are made of all of them (docs/turkish-model.md).
+const NOTE_WORDS: usize = 300;
+const FEW_WORDS: usize = 100;
+/// From this context on a model may think before it writes, and then it needs about half of the context for its reply.
+const THINKING_CONTEXT: usize = 8192;
 
 pub(crate) const SECTIONS: [(&str, &str); 8] = [
     ("title", "TITLE"),
@@ -540,8 +544,6 @@ async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &
     let (mut notes, mut cut): (Option<String>, bool) = (None, false);
     let Some(room) = room else { return Ok((notes, cut)) };
     let transcript = numbered(lines);
-    // At most a quarter of the room, so that every round leaves a third or less. Long words take three tokens.
-    let words = NOTE_WORDS.min(room / 4 / 3);
     let most = room_of_source(room);
     let mut before = usize::MAX;
     for round in 0.. {
@@ -554,14 +556,22 @@ async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &
             return Err(LlmError::message(t("The private model's context size is too small for this meeting.")));
         }
         before = size;
-        let what = if round == 0 { "a meeting transcript" } else { "the notes on a meeting" };
+        let (what, longest) = if round == 0 { ("a meeting transcript", PART_TOKENS.min(room)) } else { ("the notes on a meeting", room) };
         // Two parts at least: notes on a whole meeting at once would be too short.
-        let parts = split_to_fit(text, room.min(size / 5 * 3));
-        // A fifth stays free, because no model counts its words exactly.
-        let words = words.max((most / 5 * 4 / 3 / parts.len()).min(MOST_NOTE_WORDS));
+        let parts = split_to_fit(text, longest.min(size / 5 * 3));
+        // A word of the notes takes up to three tokens. Longer notes find no more: the report on them has no room.
+        let all = if room + RESERVED_TOKENS < THINKING_CONTEXT { most / 3 } else { most / 4 };
+        let share = all / parts.len();
+        let words = |part: &str| match round {
+            0 if share < FEW_WORDS => NOTE_WORDS.min(room / 8),
+            0 => share,
+            // Half of what is there, or a model writes it down as it is. But not so few that they say nothing: then there is
+            // one more round.
+            _ => share.min(part.split_whitespace().count() / 2).max((room / 12).min(100)),
+        };
         let mut written = vec![];
         for (i, part) in parts.iter().enumerate() {
-            let reply = ask(writer, language, build_notes_prompt(what, part, (i + 1, parts.len()), words)).await?;
+            let reply = ask(writer, language, build_notes_prompt(what, part, (i + 1, parts.len()), words(part))).await?;
             cut |= reply.cut;
             if reply.text.trim().is_empty() {
                 return Err(LlmError::message(t("The model gave no answer for a part of this meeting. Try again, or use another model.")));
@@ -908,7 +918,7 @@ mod tests {
     #[tokio::test]
     async fn an_hour_from_one_speaker_becomes_notes_and_then_one_report() {
         let hour = format!("Them: {}", "word ".repeat(11_000));
-        let parts = split_to_fit(&numbered_text(&hour), 4096 - RESERVED_TOKENS).len();
+        let parts = split_to_fit(&numbered_text(&hour), PART_TOKENS).len();
         let mut replies: Vec<Reply> = (1..=parts).map(|i| Reply::Text(leak(format!("Ann promised {i} units")))).collect();
         replies.push(Reply::Text("**TITLE:**\nThe hour"));
         let p = private("private-hour", &hour, 4096, replies);
@@ -917,7 +927,7 @@ mod tests {
         assert_eq!(asked.len(), parts + 1);
         assert!(asked.iter().all(|a| estimate_tokens(a) <= 4096 - 1000), "room is left for the reply");
         for (i, ask) in asked[..parts].iter().enumerate() {
-            assert!(ask.contains(&format!("part {} of {parts} ", i + 1)) && ask.contains("at most 150 words"), "{}", &ask[..400]);
+            assert!(ask.contains(&format!("part {} of {parts} ", i + 1)) && ask.contains("at most 300 words"), "{}", &ask[..400]);
             // A part begins with a line of its own, which says who speaks.
             let first = ask.split(&format!("PART {}:\n\"\"\"\n", i + 1)).nth(1).unwrap();
             assert!(first.starts_with('[') && first.split_once("] ").unwrap().1.starts_with("Them: word"), "{}", &first[..40]);
@@ -944,7 +954,7 @@ mod tests {
     #[tokio::test]
     async fn a_report_has_a_quarter_of_the_context_to_itself_also_in_turkish() {
         let tokens = |text: &str| text.chars().count() * 2 / 5;
-        for (context, rows, parts, words) in [(4096, 90, 0, 0), (4096, 190, 2, 174), (4096, 320, 3, 150), (8192, 240, 0, 0), (8192, 320, 2, 300), (8192, 900, 3, 300)] {
+        for (context, rows, parts, words) in [(4096, 65, 0, 0), (4096, 80, 2, 218), (4096, 190, 2, 218), (4096, 320, 3, 145), (8192, 190, 0, 0), (8192, 320, 3, 322), (8192, 750, 6, 161), (16384, 450, 0, 0), (16384, 750, 6, 374), (32768, 1200, 10, 480)] {
             // Every note is as long as it may be.
             let note = leak("alındı ".repeat(words));
             let p = private("private-quarter", &"Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(rows), context, vec![Reply::Text(note)]);
@@ -960,6 +970,71 @@ mod tests {
         }
     }
 
+    /// One more minute once took a call from 4,200 words in the request to 630, with room for thousands.
+    #[tokio::test]
+    async fn a_call_that_no_longer_fits_whole_fills_its_room_with_notes() {
+        let row = "Them: bunu haftaya kadar bitirip hepinize yollarız\n";
+        for context in [4096, 8192, 16384, 32768] {
+            let quoted = |p: &Private| estimate_tokens(p.asked().last().unwrap().split("\"\"\"").nth(1).unwrap());
+            // The model writes as many words as it may.
+            let reply = |ask: &str| Reply::Text(leak("alındı ".repeat(ask.split("at most ").nth(1).and_then(|rest| rest.split(' ').next()?.parse().ok()).unwrap_or(1))));
+            let mut before = 0;
+            for rows in (1..).map(|n| n * context / 60) {
+                let ask = private(&format!("fills-{context}-{rows}-a"), &row.repeat(rows), context, vec![Reply::Text("x")]);
+                ask.reports.generate("m1").await;
+                let first = ask.asked().remove(0);
+                if first.contains("TRANSCRIPT:") {
+                    before = quoted(&ask);
+                    continue;
+                }
+                let p = private(&format!("fills-{context}-{rows}"), &row.repeat(rows), context, vec![reply(&first)]);
+                p.reports.generate("m1").await;
+                assert!(quoted(&p) * 10 > before * 7, "{rows} rows in {context}: {} tokens after {before}", quoted(&p));
+                break;
+            }
+        }
+    }
+
+    /// A model often writes a little more than it may. Two of twelve calls got no report for that (docs/turkish-model.md).
+    #[tokio::test]
+    async fn notes_that_are_a_little_too_long_are_made_half_as_long_and_the_report_is_written() {
+        let note = |words: usize| Reply::Text(leak("alındı ".repeat(words)));
+        let p = private("little-more", &"Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(160), 4096, vec![note(290), note(290), note(150), note(150), Reply::Text("**TITLE:**\nThe hour")]);
+        assert_eq!(p.report().await.title, "The hour");
+        let second: Vec<String> = p.asked().into_iter().filter(|ask| ask.contains("of the notes on a meeting")).collect();
+        assert_eq!(second.len(), 2);
+        for ask in second {
+            let there = ask.split("\"\"\"").nth(1).unwrap().split_whitespace().count();
+            assert!(ask.contains(&format!("at most {} words", there / 2)), "{there} words: {}", &ask[..300]);
+        }
+    }
+
+    /// A model that thinks first took 9,000 tokens for the report on an hour. With longer notes it ended in the middle of the tasks.
+    #[tokio::test]
+    async fn notes_leave_half_of_a_larger_context_to_the_reply() {
+        let hour = "Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(750);
+        for context in [8192, 16384] {
+            let ask = private(&format!("half-{context}-a"), &hour, context, vec![Reply::Text("x")]);
+            ask.reports.generate("m1").await;
+            let words = ask.asked()[0].split("at most ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            let p = private(&format!("half-{context}"), &hour, context, vec![Reply::Text(leak("alındı ".repeat(words)))]);
+            p.reports.generate("m1").await;
+            assert!(estimate_tokens(p.asked().last().unwrap()) <= context / 2, "{words} words in {context}");
+        }
+    }
+
+    /// Notes of a few words on ten minutes are worth nothing. So they are longer first, and then notes are made of all of them.
+    #[tokio::test]
+    async fn an_hour_in_a_small_context_gets_long_notes_and_then_short_ones_on_them() {
+        let hour = "Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(750);
+        let p = private("hour-small", &hour, 4096, vec![Reply::Text(leak("alındı ".repeat(218)))]);
+        p.reports.generate("m1").await;
+        let (first, second): (Vec<String>, Vec<String>) = p.asked().into_iter().filter(|ask| ask.contains("Write notes")).partition(|ask| ask.contains("of a meeting transcript"));
+        assert_eq!((first.len(), second.len()), (6, 2));
+        assert!(first.iter().all(|ask| ask.contains("at most 300 words")) && second.iter().all(|ask| ask.contains("at most 218 words")), "{}", &second[0][..200]);
+        assert!(p.asked().last().unwrap().contains("NOTES:"));
+    }
+
     #[tokio::test]
     async fn an_hour_fits_the_smallest_context_too() {
         // As long as the notes may be here, in long words; a report as well, because it is the answer to every request.
@@ -967,7 +1042,7 @@ mod tests {
         let p = private("private-small", &format!("Them: {}", "word ".repeat(11_000)), 2048, vec![Reply::Text(reply)]);
         let meeting = p.report().await;
         assert_eq!((meeting.status.as_str(), meeting.title.as_str()), ("completed", "The hour"));
-        assert!(p.asked()[0].contains("at most 45 words"));
+        assert!(p.asked()[0].contains("at most 68 words"));
         assert!(p.asked().iter().all(|a| estimate_tokens(a) <= 1100));
     }
 
@@ -1278,6 +1353,24 @@ mod tests {
 
     const HALF: &str = "**TITLE:**\nPlan\n\n**DECISIONS:**\n- Ofis taşınacak [1]\n- Bütçe onaylandı [1][";
 
+    #[test]
+    fn a_title_and_the_proof_of_a_point_know_a_voice_for_what_it_is() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let reply = "**TITLE:**\nSpeaker 2 ile teklif\n\n**DECISIONS:**\n- Konuşmacı 2 sözleşmeyi imzalayacak [1]\n- Speaker 2 ara verecek [1]";
+        let m = crate::i18n::in_language("tr", || runtime.block_on(async {
+            let p = private("voice", "", 4096, vec![Reply::Text(reply)]);
+            p.meetings.update("m1", true, |m| {
+                turkish(m, &p.settings, &[("them", "İki dakika ara verelim.")]);
+                m.people = (0..2).map(|speaker| crate::meetings::Person { speaker, ..Default::default() }).collect();
+            });
+            p.report().await
+        }));
+        let report = m.summary.unwrap();
+        assert_eq!((m.title.as_str(), &report["title"]), ("Konuşmacı 2 ile teklif", &json!("Speaker 2 ile teklif")));
+        // "İki" is not the 2 of the voice.
+        assert_eq!(["/evidence/decisions/0/unsure", "/evidence/decisions/1/unsure"].map(|path| report.pointer(path).unwrap().clone()), [json!(true), json!(false)]);
+    }
+
     #[tokio::test]
     async fn a_report_that_was_cut_off_keeps_what_came_and_says_so() {
         let server = TestServer::start(vec![Reply::Cut(HALF), Reply::Text("**TITLE:**\nWhole")]);
@@ -1321,24 +1414,6 @@ mod tests {
             for (old, stays) in [(&whole, true), (&half, false)] {
                 let server = TestServer::start(vec![Reply::Cut(HALF)]);
                 let (settings, meetings, reports) = services("cut-again");
-    #[test]
-    fn a_title_and_the_proof_of_a_point_know_a_voice_for_what_it_is() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let reply = "**TITLE:**\nSpeaker 2 ile teklif\n\n**DECISIONS:**\n- Konuşmacı 2 sözleşmeyi imzalayacak [1]\n- Speaker 2 ara verecek [1]";
-        let m = crate::i18n::in_language("tr", || runtime.block_on(async {
-            let p = private("voice", "", 4096, vec![Reply::Text(reply)]);
-            p.meetings.update("m1", true, |m| {
-                turkish(m, &p.settings, &[("them", "İki dakika ara verelim.")]);
-                m.people = (0..2).map(|speaker| crate::meetings::Person { speaker, ..Default::default() }).collect();
-            });
-            p.report().await
-        }));
-        let report = m.summary.unwrap();
-        assert_eq!((m.title.as_str(), &report["title"]), ("Konuşmacı 2 ile teklif", &json!("Speaker 2 ile teklif")));
-        // "İki" is not the 2 of the voice.
-        assert_eq!(["/evidence/decisions/0/unsure", "/evidence/decisions/1/unsure"].map(|path| report.pointer(path).unwrap().clone()), [json!(true), json!(false)]);
-    }
-
                 for slot in ["ownKey", "privateModel"] {
                     settings.update(&json!({ slot: { "baseUrl": server.url, "model": "m", "key": "" } }), Origin::Local);
                 }
