@@ -8,7 +8,7 @@
 use crate::archive::{has_report, lines, speaks_turkish, Line};
 use crate::events::Events;
 use crate::evidence::{self, numbered, take};
-use crate::fit::{estimate_tokens, split_to_fit, RESERVED_TOKENS};
+use crate::fit::{estimate_tokens, fewer_lines, split_evenly, RESERVED_TOKENS};
 use crate::i18n::t;
 use crate::llm::{ai_ready, describe_without_quotes, no_endpoint_message, Chat, LlmError, LlmResult, Message, Task};
 use crate::meeting_event;
@@ -536,31 +536,36 @@ fn room_of_source(room: usize) -> usize {
 }
 
 /// What the report request carries instead of a transcript that is too long for its `room`: notes on its parts, made one
-/// after the other, and shorter notes on those while they are too long as well. None when the transcript fits. It
-/// gives up after a round that saves less than a tenth: another one would only cost more requests. A line is always shorter
-/// than a part, so every part of the transcript begins with a number and with who speaks.
-/// The second value says that some of the notes were cut off.
+/// after the other, and shorter notes on those while they are too long as well. None when the transcript goes along whole.
+/// A line is always shorter than a part, so every part of the transcript begins with a number and with who speaks.
+///
+/// Many models write more than they are asked for, so `most` is what the notes should have, and `limit` what they may have:
+/// with still more the reply ends before the tasks. Whatever is too long even then loses points, because half a report is
+/// better than none. The second value says that points are missing, or that some of the notes were cut off.
 async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &str) -> Result<(Option<String>, bool), LlmError> {
-    let (mut notes, mut cut): (Option<String>, bool) = (None, false);
-    let Some(room) = room else { return Ok((notes, cut)) };
+    let Some(room) = room else { return Ok((None, false)) };
     let transcript = numbered(lines);
     let most = room_of_source(room);
-    let mut before = usize::MAX;
+    let limit = (most + room) / 2;
+    // The calendar has already taken its part of `room`.
+    let context = writer.room.unwrap_or(room) + RESERVED_TOKENS;
+    // A word of the notes takes up to three tokens. Longer notes find no more: the report on them has no room.
+    let all = if context < THINKING_CONTEXT { most / 3 } else { most / 4 };
+    let (mut notes, mut size, mut cut, mut stuck) = (None, estimate_tokens(&transcript), false, false);
     for round in 0.. {
-        let text = notes.as_deref().unwrap_or(&transcript);
-        let size = estimate_tokens(text);
-        if size <= most {
+        if size <= if round == 0 { most } else { limit } {
             break;
         }
-        if round == NOTE_ROUNDS || size > before / 10 * 9 {
-            return Err(LlmError::message(t("The private model's context size is too small for this meeting.")));
+        if round == NOTE_ROUNDS || stuck {
+            crate::warn!("reports", "some points are left out: the notes have about {size} tokens, and {most} is what fits");
+            notes = notes.map(|notes: String| fewer_lines(&notes, most));
+            cut = true;
+            break;
         }
-        before = size;
-        let (what, longest) = if round == 0 { ("a meeting transcript", PART_TOKENS.min(room)) } else { ("the notes on a meeting", room) };
+        let text = notes.as_deref().unwrap_or(&transcript);
+        let (what, longest) = if round == 0 { ("a meeting transcript", PART_TOKENS) } else { ("the notes on a meeting", PART_TOKENS.max(most)) };
         // Two parts at least: notes on a whole meeting at once would be too short.
-        let parts = split_to_fit(text, longest.min(size / 5 * 3));
-        // A word of the notes takes up to three tokens. Longer notes find no more: the report on them has no room.
-        let all = if room + RESERVED_TOKENS < THINKING_CONTEXT { most / 3 } else { most / 4 };
+        let parts = split_evenly(text, longest.min(room).min(size / 5 * 3));
         let share = all / parts.len();
         let words = |part: &str| match round {
             0 if share < FEW_WORDS => NOTE_WORDS.min(room / 8),
@@ -569,17 +574,27 @@ async fn notes(lines: &[Line], writer: &Writer, room: Option<usize>, language: &
             // one more round.
             _ => share.min(part.split_whitespace().count() / 2).max((room / 12).min(100)),
         };
-        let mut written = vec![];
+        let (mut written, mut torn) = (vec![], false);
         for (i, part) in parts.iter().enumerate() {
             let reply = ask(writer, language, build_notes_prompt(what, part, (i + 1, parts.len()), words(part))).await?;
-            cut |= reply.cut;
+            torn |= reply.cut;
             if reply.text.trim().is_empty() {
                 return Err(LlmError::message(t("The model gave no answer for a part of this meeting. Try again, or use another model.")));
             }
             // A number that this part does not have is wrong for certain. Later nobody could tell.
             written.push(evidence::keep_known(reply.text.trim(), part, lines.len()));
         }
-        notes = Some(written.join("\n\n"));
+        let written = written.join("\n\n");
+        let now = estimate_tokens(&written);
+        let saves_little = now > size / 10 * 9;
+        if round == 0 && saves_little && size <= limit {
+            break; // the call itself says more
+        }
+        // Another round would save as little, and only cost more requests.
+        stuck = now > size || saves_little && round > 0;
+        if round == 0 || now < size {
+            (notes, size, cut) = (Some(written), now, cut || torn);
+        }
     }
     Ok((notes, cut))
 }
@@ -590,6 +605,7 @@ mod tests {
     use crate::archive::lines;
     use crate::calendar::Guest;
     use crate::evidence::numbered;
+    use crate::fit::split_to_fit;
     use crate::llm::Llm;
     use crate::meeting_event::tests::{for_event, guest};
     use crate::meetings::MeetingEvent;
@@ -995,11 +1011,16 @@ mod tests {
         }
     }
 
-    /// A model often writes a little more than it may. Two of twelve calls got no report for that (docs/turkish-model.md).
+    /// A model often writes a little more than it may. Notes on the notes would lose more than the end of the report has.
     #[tokio::test]
-    async fn notes_that_are_a_little_too_long_are_made_half_as_long_and_the_report_is_written() {
+    async fn only_notes_that_are_far_too_long_are_made_half_as_long() {
         let note = |words: usize| Reply::Text(leak("alındı ".repeat(words)));
-        let p = private("little-more", &"Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(160), 4096, vec![note(290), note(290), note(150), note(150), Reply::Text("**TITLE:**\nThe hour")]);
+        let call = "Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(160);
+        let p = private("little-more", &call, 4096, vec![note(300), note(300), Reply::Text("**TITLE:**\nThe hour")]);
+        let report = p.report().await.summary.unwrap();
+        assert_eq!((p.asked().len(), &report["title"], report["cut"] == true), (3, &json!("The hour"), false));
+
+        let p = private("much-more", &call, 4096, vec![note(425), note(425), note(150), note(150), Reply::Text("**TITLE:**\nThe hour")]);
         assert_eq!(p.report().await.title, "The hour");
         let second: Vec<String> = p.asked().into_iter().filter(|ask| ask.contains("of the notes on a meeting")).collect();
         assert_eq!(second.len(), 2);
@@ -1021,6 +1042,105 @@ mod tests {
             p.reports.generate("m1").await;
             assert!(estimate_tokens(p.asked().last().unwrap()) <= context / 2, "{words} words in {context}");
         }
+    }
+
+    /// A model that writes so many times the words that it may, as small ones do.
+    struct Talkative {
+        times: f64,
+        asked: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Chat for Talkative {
+        async fn chat(&self, messages: Vec<Message>, _: Option<crate::llm::OnChunk>, _: Task, _: Option<tokio_util::sync::CancellationToken>) -> Result<LlmResult, LlmError> {
+            let ask = messages.last().unwrap().content.to_string();
+            let reply = match ask.split_once("at most ").filter(|_| ask.contains("Write notes")) {
+                Some((_, rest)) => {
+                    let words: usize = rest.split(' ').next().unwrap().parse().unwrap();
+                    let mut there: Vec<usize> = evidence::known(ask.split("\"\"\"").nth(1).unwrap(), 100_000).into_iter().collect();
+                    there.sort_unstable();
+                    let points = ((words as f64 * self.times) as usize / 8).max(1);
+                    (0..points).map(|i| format!("- Ayşe sözleşmeyi cuma gününe kadar hazırlayıp hepinize yollayacak [{}]", there[i * there.len() / points])).collect::<Vec<_>>().join("\n")
+                }
+                None => "**TITLE:**\nThe call\n\n**ACTION ITEMS:**\n- Ayşe: write".into(),
+            };
+            self.asked.lock().unwrap().push((ask, reply.clone()));
+            Ok(LlmResult { text: reply, ..Default::default() })
+        }
+        async fn vision(&self, _: &str, _: &str, _: Option<&str>) -> Result<LlmResult, LlmError> {
+            unreachable!()
+        }
+        fn language(&self) -> &'static crate::shared::Language {
+            crate::shared::language("tr")
+        }
+    }
+
+    /// Whether it gets there depends on the words of the model, and the user has asked for a report.
+    #[tokio::test]
+    async fn every_call_gets_its_report_however_much_the_model_writes() {
+        for context in [2048, 4096, 8192, 16384] {
+            for minutes in [6, 10, 30, 60, 120, 180] {
+                // Seventeen lines of seven words in a minute.
+                let rows = minutes * 17;
+                let meeting = Meeting { full_transcript_text: "Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(rows), duration: minutes as f64 * 60_000.0, ..Default::default() };
+                for times in [1.0, 1.4, 1.8, 3.0] {
+                    let case = format!("{minutes} minutes in {context}, {times} times the words");
+                    let model = Arc::new(Talkative { times, asked: Default::default() });
+                    let writer = Writer { model: model.clone(), room: Some(context - RESERVED_TOKENS) };
+                    let report = report(&meeting, &writer, "", "tr", "").await.unwrap_or_else(|why| panic!("{case}: {}", why.for_log()));
+                    let asked = model.asked.lock().unwrap();
+                    // Turkish takes a fifth more tokens than the estimate, and a word of the reply up to three.
+                    for (ask, _) in &asked[..asked.len() - 1] {
+                        let words: usize = ask.split("at most ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+                        assert!(estimate_tokens(ask) * 6 / 5 + words * 3 <= context, "{case}: no room for {words} words");
+                    }
+                    // No part of a few is a mere rest: it would take the words that the others need.
+                    let parts: Vec<usize> = asked.iter().map(|(ask, _)| ask).take_while(|ask| ask.contains("of a meeting transcript")).map(|ask| estimate_tokens(ask)).collect();
+                    if (2..10).contains(&parts.len()) {
+                        assert!(parts.iter().min().unwrap() * 4 > parts.iter().max().unwrap() * 3, "{case}: {parts:?}");
+                    }
+                    let last = &asked.last().unwrap().0;
+                    assert!(estimate_tokens(last) * 6 / 5 + 500 <= context, "{case}: no room for a report");
+                    let quoted = last.split("\"\"\"\n").nth(1).unwrap();
+                    // Whole points, from every quarter of the call.
+                    let known = evidence::known(quoted, rows);
+                    assert!((0..4).all(|quarter| known.iter().any(|n| (n - 1) * 4 / rows == quarter)), "{case}");
+                    // Whatever is missing, the page says so.
+                    let mut rounds = asked[..asked.len() - 1].chunk_by(|_, (next, _)| !next.contains("part 1 of "));
+                    let whole = last.contains("TRANSCRIPT:") || rounds.any(|round| round.iter().all(|(_, notes)| quoted.contains(notes.as_str())));
+                    if last.contains("NOTES:") {
+                        assert!(quoted.trim().lines().all(|line| line.is_empty() || line.starts_with("- Ayşe") && line.ends_with(']')), "{case}");
+                    }
+                    assert_eq!(report["cut"] == true, !whole, "{case}");
+                    assert!(times > 1.0 || whole, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The requests for the report on a call of so many lines, and whether that says that it is not complete.
+    async fn asked_of(times: f64, context: usize, rows: usize, calendar: &str) -> (Vec<String>, bool) {
+        let meeting = Meeting { full_transcript_text: "Them: bunu haftaya kadar bitirip hepinize yollarız\n".repeat(rows), ..Default::default() };
+        let model = Arc::new(Talkative { times, asked: Default::default() });
+        let report = report(&meeting, &Writer { model: model.clone(), room: Some(context - RESERVED_TOKENS) }, calendar, "tr", "").await.unwrap_or_else(|why| panic!("{}", why.for_log()));
+        let asked = model.asked.lock().unwrap().iter().map(|(ask, _)| ask.clone()).collect();
+        (asked, report["cut"] == true)
+    }
+
+    #[tokio::test]
+    async fn a_calendar_event_does_not_make_the_notes_longer() {
+        let words = |(asked, _): (Vec<String>, bool)| asked[0].split("at most ").nth(1).unwrap().split(' ').next().unwrap().parse::<usize>().unwrap();
+        let without = words(asked_of(1.0, 8192, 350, "").await);
+        let with = words(asked_of(1.0, 8192, 350, "Title: Weekly\nInvited: Ayşe Yılmaz, Mehmet Demir").await);
+        assert!(with < without && with * 10 > without * 9, "{with} and {without}");
+    }
+
+    #[tokio::test]
+    async fn a_short_call_goes_whole_when_the_notes_on_it_are_no_shorter() {
+        let (asked, cut) = asked_of(1.0, 4096, 100, "").await;
+        assert!(asked[2].contains("NOTES:") && !cut);
+        let (asked, cut) = asked_of(3.0, 4096, 100, "").await;
+        assert!(asked[2].contains("TRANSCRIPT:") && !cut);
     }
 
     /// Notes of a few words on ten minutes are worth nothing. So they are longer first, and then notes are made of all of them.
@@ -1047,22 +1167,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notes_that_do_not_shrink_cost_one_request_for_each_part() {
-        // Longer than the part they are about, and only a little shorter than it.
-        for words in [2000, 300] {
-            let p = private("private-endless", &"Them: a few words\n".repeat(400), 2048, vec![Reply::Text(leak("blah ".repeat(words)))]);
-            let parts = split_to_fit(&numbered_text(&p.meetings.get("m1").unwrap().full_transcript_text), 2048 - RESERVED_TOKENS).len();
-            let meeting = p.report().await;
-            assert_eq!((meeting.status.as_str(), meeting.summary), ("failed", None));
-            assert_eq!((p.asked().len(), parts), (6, 6), "{words} words: no second round");
-        }
+    async fn notes_that_are_longer_than_the_call_cost_one_request_for_each_part() {
+        let reply = leak(format!("**TITLE:**\nPlan\n{}", "blah blah\n".repeat(1000)));
+        let p = private("private-endless", &"Them: a few words\n".repeat(400), 2048, vec![Reply::Text(reply)]);
+        let parts = split_to_fit(&numbered_text(&p.meetings.get("m1").unwrap().full_transcript_text), 2048 - RESERVED_TOKENS).len();
+        let meeting = p.report().await;
+        assert_eq!((meeting.status.as_str(), &meeting.summary.unwrap()["cut"]), ("completed", &json!(true)));
+        assert_eq!((p.asked().len(), parts), (7, 6), "no second round");
     }
 
     #[tokio::test]
-    async fn notes_that_shrink_too_slowly_end_as_failed_after_four_rounds() {
+    async fn notes_that_shrink_too_slowly_are_made_four_times_and_then_lose_points() {
         // Every round leaves 60 to 85 percent.
-        let p = private("private-slow", &format!("Them: {}", "word ".repeat(11_000)), 2048, vec![Reply::Text(leak("four words a line\n".repeat(58)))]);
-        assert_eq!(p.report().await.status, "failed");
+        let reply = leak(format!("**TITLE:**\nPlan\n{}", "four words a line\n".repeat(56)));
+        let p = private("private-slow", &format!("Them: {}", "word ".repeat(11_000)), 2048, vec![Reply::Text(reply)]);
+        let meeting = p.report().await;
+        assert_eq!((meeting.status.as_str(), &meeting.summary.unwrap()["cut"]), ("completed", &json!(true)));
         assert_eq!(p.asked().iter().filter(|a| a.contains("part 1 of ")).count(), 4, "four rounds");
     }
 
@@ -1179,7 +1299,6 @@ mod tests {
         let long = "Them: a few words\n".repeat(400);
         for (transcript, reply, why) in [
             ("Them: hello", "I'm sorry, no.", "The model's answer was not a report. Try again, or use another model."),
-            (&long, leak("blah ".repeat(2000)), "The private model's context size is too small for this meeting."),
             (&long, "<think>so much to", "The model gave no answer for a part of this meeting. Try again, or use another model."),
             (" \n", "**TITLE:**\nPlan", "This meeting has no transcript."),
         ] {

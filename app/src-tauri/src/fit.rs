@@ -129,6 +129,27 @@ pub fn split_to_fit(text: &str, max_tokens: usize) -> Vec<String> {
     parts
 }
 
+/// The same, in as many parts, and none of them much shorter than the others: the last one can otherwise be a mere rest.
+pub fn split_evenly(text: &str, max_tokens: usize) -> Vec<String> {
+    let parts = split_to_fit(text, max_tokens).len().max(1);
+    // The smallest size that needs no more parts.
+    let (mut low, mut size) = (estimate_tokens(text) / parts, max_tokens);
+    while low < size {
+        let half = (low + size) / 2;
+        if split_to_fit(text, half).len() > parts { low = half + 1 } else { size = half }
+    }
+    split_to_fit(text, size)
+}
+
+/// Lines from the whole text, as many as fit and each of them whole. Only one of more than 100 tokens is cut, as a part is.
+pub fn fewer_lines(text: &str, max_tokens: usize) -> String {
+    let lines: Vec<String> = text.lines().flat_map(|line| split_to_fit(line, 100.min(max_tokens))).collect();
+    let evenly = |n: usize| (0..n).map(|i| lines[(2 * i + 1) * lines.len() / (2 * n)].as_str()).collect::<Vec<_>>().join("\n");
+    // From twice as many as fit when all are as long as each other.
+    let some = (2 * lines.len() * max_tokens / estimate_tokens(text).max(1)).clamp(1, lines.len().max(1));
+    (1..=some).rev().map(evenly).find(|kept| estimate_tokens(kept) <= max_tokens).unwrap_or_default()
+}
+
 /// The longest start of the characters that measures at most `max`, in bytes, at the end of a word if there is one in
 /// its second half.
 fn reach(chars: impl Iterator<Item = char>, max: usize, measure: fn(Size) -> usize) -> usize {
@@ -222,6 +243,33 @@ mod tests {
         assert_eq!(assert_split("会議です。次は価格の話です。", 9), ["会議です。", "次は価格の話です。"]);
         assert_eq!(assert_split("He said \"stop.\" Then he left.", 6), ["He said \"stop.\"", "Then he left."]);
         assert_eq!(assert_split("version 1.25 is out", 4), ["version 1.25", "is out"]); // no sentence ends there
+    }
+
+    #[test]
+    fn even_parts_are_no_more_and_none_is_a_rest() {
+        let text = "Them: one two three\n".repeat(100);
+        let sizes = |parts: Vec<String>| parts.iter().map(|part| estimate_tokens(part)).collect::<Vec<_>>();
+        assert_eq!(sizes(split_to_fit(&text, 320)), [320, 320, 27]);
+        let even = split_evenly(&text, 320);
+        assert_eq!(solid(&even.join(" ")), solid(&text));
+        let even = sizes(even);
+        assert!(even.len() == 3 && even.iter().all(|size| (210..=230).contains(size)), "{even:?}");
+        assert_eq!(split_evenly("one line", 320), ["one line"]);
+        assert!(split_evenly("", 320).is_empty());
+    }
+
+    #[test]
+    fn fewer_lines_are_whole_and_come_from_the_whole_text() {
+        let text: String = (0..100).map(|i| format!("- Point {i} of all\n\n")).collect();
+        let kept = fewer_lines(&text, 60);
+        assert!(estimate_tokens(&kept) <= 60 && estimate_tokens(&kept) > 50, "{kept}");
+        let points: Vec<usize> = kept.lines().map(|line| line.strip_prefix("- Point ").unwrap().strip_suffix(" of all").unwrap().parse().unwrap()).collect();
+        assert!(points[0] < 12 && points.windows(2).all(|two| two[1] - two[0] <= 12) && points[points.len() - 1] >= 88, "{points:?}");
+        // Somebody who writes no lines still says something about every part.
+        let long = format!("{}\n\n{}", "It starts in May. ".repeat(100), "It ends in June. ".repeat(100));
+        let kept = fewer_lines(&long, 250);
+        assert!(estimate_tokens(&kept) <= 250 && kept.contains("May") && kept.contains("June"), "{kept}");
+        assert_eq!(fewer_lines("- a\n- b", 100), "- a\n- b");
     }
 
     #[test]
