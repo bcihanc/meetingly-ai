@@ -305,7 +305,7 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 
 **A real model** (what was measured is in `docs/turkish-model.md`)
 
-- Two large open models, with 35 and 95 billion parameters, have written reports, mails and answers from made-up meetings. The smaller one found 43 of 45 decisions and 85 of 90 tasks, and every place led to the right lines. No question mark stood on any point, also not on the four that were wrong or only a remark. The person who wrote these meetings has also written the lists, the prompts and the count.
+- Two large open models, with 35 and 95 billion parameters, have written reports, mails and answers from made-up meetings. The smaller one found 43 of 45 decisions and 85 of 90 tasks, and every place led to the right lines. No question mark stood on any point, also not on the seven that were wrong or only a remark, before and after. The person who wrote these meetings has also written the lists, the prompts and the count.
 - Not tried: a model that is small itself, such as one with 8 billion parameters in Ollama. Only its small context was, with the model of 35 billion.
 - Not tried: a transcript of real sound, with the mistakes of the speech model and of telling people apart. The meetings had made-up ones.
 
@@ -367,6 +367,8 @@ Checked on 2026-12-29: a debug build on one Mac (Apple M4 Pro, macOS 26.6, in Tu
 - "Bugün", "yarın" and "haftaya" stay in a report and a mail as they were said, and "ayın sekizi" can get the wrong month (1 report in 9).
 - There is no setting for the thinking of a model (`reasoning_effort`). For the 35 billion one `low` was as good as its default: a report in 12 s and not 18, suggestions in 2.7 s and not 4.8. `off` takes 5 s and 1.1 s, but finds 44 of 60 tasks and leaves questions in a call unanswered (5 of 69 runs). A slow model and a private one with a small context would gain most.
 - An automatic answer and the feedback on a practice do not say when the model was cut off.
+- With a model whose template opens the thinking by itself, on a server that does not separate it, the first streamed answer after each start shows the thinking until the final text takes its place.
+- A private model that writes far more than it is asked for gets points of its own notes left out, evenly over the call. The report says that it is not complete. No small model was tried.
 
 **Files**
 

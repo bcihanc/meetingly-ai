@@ -38,11 +38,12 @@ One person wrote the meetings, the lists of what is true, the prompts and the ju
 
 What got worse, or did not get better:
 
-- **The three tasks more are tasks without an owner.** Of those that somebody has taken on, the report finds as many as before.
+- **The three tasks more are tasks without an owner.** Of those that somebody has taken on, the report finds 73, and 74 before.
 - **A report takes 4 seconds longer**, because the model thinks more about it (3,800 tokens and not 1,700, median).
 - **A mail is half as long again.** The first version of the change asked for 120 words whatever the report had. Its mails had 180 words and left out 30 of the 256 decisions and tasks, twice as many as before. So a mail about more than eight points may now have ten words more for each.
-- **Automatic answers are not better**, with thinking or without. One and two runs of 69 are no difference (see [Method and limits](#method-and-limits)).
-- **In a private report at 4096 tokens** more tasks have the wrong owner, and fewer decisions are found, see below.
+- **Automatic answers are not better**, with thinking or without. One and two runs of 69 are no difference (see [Method and limits](#method-and-limits)). Asked once more, it was 62 of 69 again.
+- **The longest wait for the first word was 16.6 s** in the run after the change, and 3.2 s before. The likely cause: for two minutes of that run another measurement asked the same server for reports, and it answers one request at a time. The next run had the server for itself, and its longest was 3.0 s. The user would wait like that when a report is written during the next call.
+- **In a private report at 4096 tokens** more tasks have the wrong owner, 15 of 78 and not 6 of 77.
 
 "Wrong" are a price of 180 lira for 190, twice the weekend of March 21 and 22 for the 20th and 21st, and a task that nobody took on. The other three are remarks that the new reports make into a point, such as "the text of the advertisement should perhaps be changed". The app puts a question mark behind the source of a point when the words of the two do not go together. It stood on none of these points, right or wrong, so here it has warned of nothing.
 
@@ -54,23 +55,25 @@ Three meetings of 17 to 23 minutes, on a server that really stops there:
 
 | Context, thinking | Reports | Tasks found | Decisions | Right owner | Cut off | Seconds (median) |
 |---|---|---|---|---|---|---|
-| 8192, thinks | 6 | 14 → **40** of 60 | 8 → 27 of 30 | 13 of 13 → 34 of 35 | 6 → 3 | 9 → 25 |
-| 8192, `off` | 6 | 29 → **47** of 60 | 21 → 28 of 30 | 25 of 25 → 39 of 40 | 2 → 0 | 5 → 12 |
-| 4096, `off` | 12 | 85 → **99** of 120 | 52 → 49 of 60 | 71 of 77 → 68 of 85 | 0 → 0 | 7 → 8 |
+| 8192, thinks | 6 | 14 → **37** of 60 | 8 → 26 of 30 | 13 of 13 → 32 of 34 | 6 → 4 | 9 → 25 |
+| 8192, `off` | 6 | 29 → **48** of 60 | 21 → 30 of 30 | 25 of 25 → 37 of 40 | 2 → 0 | 5 → 12 |
+| 4096, `off` | 12 | 85 → **90** of 120 | 52 → 52 of 60 | 71 of 77 → 63 of 78 | 0 → 0 | 7 → 8 |
 
-A call of 57 minutes, with 6,743 words (the three meetings as one), three times each. "Words" are those that reach the last request, which asks for the report:
+The version before this one divided the call into parts of uneven length, and gave a call with a calendar event longer notes at 8192. It found 40, 47 and 99 tasks and 27, 28 and 49 decisions, so that is how much these numbers vary. Three more of each with the code as it is now: 15 of 30 tasks at 8192 with thinking (one of three cut off), 25 of 30 without, and 23 of 30 at 4096.
 
-| Context, thinking | | Words | Tasks found | Decisions | Cut off | Seconds (median) |
-|---|---|---|---|---|---|---|
-| 4096, `off` | before | 1,000 | 0 of 90 | 0 of 45 | 3 | 13 |
-| | after | 360 to 530 | **40** of 90 | 25 of 45 | 1 | 25 |
-| 8192, thinks | after | 1,100 | 2 of 90 | 23 of 45 | 3 | 49 |
-| 8192, `off` | after | 900 | **59** of 90 | 32 of 45 | 0 | 17 |
-| 16384, thinks or not | before | 6,743 | no report | | | 0 |
-| 16384, thinks | after | 2,100 | **68** of 90 | 44 of 45 | 1 | 68 |
-| 16384, `off` | after | 1,860 | **61** of 90 | 34 of 45 | 0 | 27 |
-| 32768, thinks | before | 6,743, whole | 30 of 90 | 27 of 45 | 0 | 32 |
-| | after | 6,743, whole | **77** of 90 | 44 of 45 | 0 | 36 |
+A call of 57 minutes, with 6,743 words (the three meetings as one), three times each, with the version before this one. "Words" are those that reach the last request, which asks for the report:
+
+| Context, thinking | | Words | Tasks found | Decisions | Right owner | Cut off | Seconds (median) |
+|---|---|---|---|---|---|---|---|
+| 4096, `off` | before | 1,000 | 0 of 90 | 0 of 45 | | 3 | 13 |
+| | after | 360 to 530 | **40** of 90 | 25 of 45 | 31 of 37 | 1 | 25 |
+| 8192, thinks | after | 1,100 | 2 of 90 | 23 of 45 | 2 of 2 | 3 | 49 |
+| 8192, `off` | after | 900 | **59** of 90 | 32 of 45 | 45 of 52 | 0 | 17 |
+| 16384, thinks or not | before | 6,743 | no report | | | | 0 |
+| 16384, thinks | after | 2,100 | **68** of 90 | 44 of 45 | 61 of 62 | 1 | 68 |
+| 16384, `off` | after | 1,860 | **61** of 90 | 34 of 45 | 53 of 57 | 0 | 27 |
+| 32768, thinks | before | 6,743, whole | 30 of 90 | 27 of 45 | 27 of 27 | 0 | 32 |
+| | after | 6,743, whole | **77** of 90 | 44 of 45 | 67 of 68 | 0 | 36 |
 
 - **Which model for which call:** without thinking, an hour at 8192 tokens is as good as at 16384. A model that thinks needs 16,000 tokens for a call of 20 minutes, where request and reply together took up to 16,200, and 32,000 for an hour.
 - Before, the request for the report alone took 16,795 tokens, so at 16384 the hour had no report. At 32768 the app kept 12 tasks, whatever the model had written.
@@ -83,7 +86,19 @@ A call of 57 minutes, with 6,743 words (the three meetings as one), three times 
 | up to 320, as it is now | 68 | 61 | 44, 34 | 1 of 6 |
 | up to 300 | 79 | 64 | 32, 39 | 0 of 6 |
 
-- **At 4096 an hour needs notes on the notes.** Notes that fit at once would have 60 words for ten minutes. The model wrote more, and none of three reports came. Notes on notes lose owners: at 4096 they also gave a task to somebody who was only spoken of. So they are made only when each part would get less than 100 words.
+- **At 4096 an hour needs notes on the notes.** Notes that fit at once would have 60 words for ten minutes. The model wrote more, and none of three reports came. Notes on notes lose owners: at 4096 they also gave a task to somebody who was only spoken of. So they are made only when each part would get less than 100 words, or when the notes are much too long.
+- **A model that writes more than it may** gets its report all the same. This one was made to write too much, at 4096 without thinking, on the three meetings twice. The notes went into the request as they were, or were made once more in half the words:
+
+| Times the words | | Tasks found | Decisions | Cut off |
+|---|---|---|---|---|
+| 1.5 | as they were | 46 of 60 | 28 of 30 | 3 of 6 |
+| | once more | 45 | 25 | 0 |
+| 2 | as they were | 45 | 28 | 4 |
+| | once more | 38 | 27 | 2 |
+| 2.6 | as they were | **23** | 24 | 4 |
+| | once more | 37 | 26 | 5 |
+
+- So the notes go along as they are up to the middle between what they should have and what the request holds, and beyond that they are made once more. When that does not make them shorter, points are left out evenly over the call, and the report says that it is not complete.
 - This model takes one token for 2.6 to 3.0 characters of a request in Turkish, and the app estimates 3. The second model takes one for 3.1 or more.
 
 ## Time
@@ -93,7 +108,7 @@ The median and the longest request:
 | | As the server does it | `low` | `off` |
 |---|---|---|---|
 | Report | 18 s, 23 s | 12 s, 22 s | 5 s, 7 s |
-| First word of an automatic answer | 1.3 s, 16.6 s | 0.6 s, 2.7 s | 0.1 s, 0.2 s |
+| First word of an automatic answer | 1.1 s, 3.0 s | 0.6 s, 2.7 s | 0.1 s, 0.2 s |
 | Suggestions (2026-12-29) | 4.8 s, 8.9 s | 2.7 s, 9.8 s | 1.1 s, 1.6 s |
 | Tokens of thinking for a report | 3,800, 6,300 | 2,500, 5,000 | 0 |
 
@@ -121,7 +136,7 @@ The median and the longest request:
 - **"You", "Them" and "Speaker 2" stand only in front of a task.** The page, the PDF, the search, the reminders, the title and the answers about meetings write "Konuşmacı 2" also in the middle of a sentence, when the meeting has such a voice.
 - **A private report has a quarter of the context to itself, and half when it is made from notes** and the model may think. Before, a transcript could take all of it but 1,500 tokens.
 - **Notes are made on ten minutes at a time**, and not on as much as fits into a request. Forty minutes had 300 words before, and now they have four times as many, when there is room.
-- **Notes that are too long are asked for in half the words.** This model writes a little more than it may. In a version in between, notes at 4096 were too long by a few words, and 2 of 12 reports did not come.
+- **A private report comes however much the model writes.** This one writes a little more than it may. In a version in between, notes at 4096 were too long by a few words, and 2 of 12 reports did not come. No smaller model was tried.
 - **A mail has every decision and every task that is somebody's**, in short, whole sentences. The second model squeezed its sentences into a limit until they broke.
 - **A reply that was cut off says so**, and what a model writes to itself in front of an answer (`<think>`) is taken out for every endpoint. The server measured here separates it by itself, so the numbers do not show that.
 - **The rule on missing facts has the words of the answer's language** ("Notlarınızda yok:"), and of no other. The model copies what is quoted, whatever the request says about languages. With the English words alone it wrote them in Turkish answers. With the Turkish and the German ones beside them it wrote those in 16 of 18 English answers, without thinking. Now it is 0 of 18, and 17 have the English ones.
@@ -160,7 +175,8 @@ A sentence in the request for automatic answers that a question by name to someb
 - **Three made-up meetings** in `app/scripts/turkish-model`: a customer's pilot (17 minutes), a release with a speaker whom nobody knows (17), an office move and its budget with two of them (23). They have mistakes of speech recognition on purpose. At the end of each file stands what was decided, who took on what, what else is true, and what must not be claimed.
 - **One person did all of it**: the meetings, the lists, the prompts, the script that counts, and the reading. The prompts were changed until these three meetings came out well. Nobody has measured a fourth one that was not looked at before.
 - **Six recorded calls**, all of them chats: `rec01` to `rec06` of [Real-TurnTurk](https://huggingface.co/datasets/tugrulbayrak/Real-TurnTurk) (Apache 2.0). They are not in the repository.
-- **`score.py` counts by the beginnings of words**, such as "bursa" or "%90/yüzde doksan". A decision that a report turns round is not found, and is counted by itself. `test_score.py` holds that with a right report, a reversed one, an empty one and one with a foreign task. An older version of the script gave a reversed report full marks, so the numbers of 2026-12-29 are gone from this page.
+- **`score.py` counts by the beginnings of words**, such as "bursa" or "%90/yüzde doksan". A decision that a report turns round is not found, and is counted by itself, when it says so in the words that the lists name. `test_score.py` holds that with a right report, a reversed one, an empty one and one with a foreign task. An older version of the script gave a reversed report full marks, so the numbers of 2026-12-29 are gone from this page.
+- **It cannot see every wrong point, so a person has to read the replies.** Somebody else turned 16 decisions round in words of their own, and it took 10 of them for right, such as "Kozyatağı elendi, Maslak’taki ofis tutulacak". Tasks have no opposites in the lists at all. It also refused 2 of 12 right ones. The points that matched were not read in the nine reports, so a reversed one among them would not have been noticed.
 - **What matches nothing was read without knowing which code had written it** (`--unmatched`), for the nine reports before and the nine after. What was right in other words went into the lists afterwards, for both. A wrong detail in a point that matches is seen only when the lists name it. All mails after the change were read.
 - "Really stops" means that a proxy ended the reply when request and reply together had so many tokens. Without that the server goes on, and the app looks better than it is.
 - **The numbers vary.** With small changes of the request the simulator gave 62 to 65 of 69. A difference of two or three proves nothing. In suggestions a question mark was missing in 0 of 192 on one day and in 32 on the next, with the same code.
