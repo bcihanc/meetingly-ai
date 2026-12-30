@@ -16,7 +16,8 @@ It goes by words. What is true of a made-up meeting stands at the end of its fil
 A word is looked for at the beginning of words, because Turkish adds its endings: "liste" also finds "listesini". With a
 dot behind it is the whole word ("ik."), and a number always is. "/" is or, "&" is and. "a .. b" is a and later b, with no
 comma, full stop or "ve" between them, and {not} any verb that says no. Whatever matches nothing is printed, because only
-a reader can tell whether that is invented or said in other words.
+a reader can tell whether that is invented or said in other words. And what matches can be wrong all the same: an opposite is
+known only in the words of its row, and tasks have none. So read the replies as well.
 """
 import json
 import random
